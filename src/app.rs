@@ -245,17 +245,17 @@ impl eframe::App for App {
             }));
         }
         self.poll_discovery();
-        let can_type = self.chat.approvals.is_empty()
+        let can_open_settings = self.chat.approvals.is_empty()
             && self.provider_ui.import.is_none()
-            && self.slash.dialog.is_empty()
             && self.nav.rename.is_none()
             && !self.nav.archive
             && !self.chat.confirm_full_access;
+        let can_type = can_open_settings && self.slash.dialog.is_empty();
         if can_type && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Backtick)) {
             self.toggle_console();
         }
         let terminal_focus = self.console.focused(ctx) && self.page == Page::Chat;
-        if can_type
+        if can_open_settings
             && !terminal_focus
             && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Comma))
         {

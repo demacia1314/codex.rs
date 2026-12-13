@@ -44,11 +44,11 @@ fn read_models<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Mapping
     #[serde(untagged)]
     enum Stored {
         Rows(Vec<Mapping>),
-        Legacy(String),
+        Legacy(Option<String>),
     }
     Ok(match Stored::deserialize(input)? {
         Stored::Rows(rows) => rows,
-        Stored::Legacy(text) => Mapping::parse_rows(&text).collect(),
+        Stored::Legacy(text) => Mapping::parse_rows(text.as_deref().unwrap_or_default()).collect(),
     })
 }
 
@@ -61,7 +61,7 @@ pub struct Provider {
     #[serde(default)]
     pub chat_api: bool,
     pub keys: Vec<String>,
-    #[serde(deserialize_with = "read_models")]
+    #[serde(default, deserialize_with = "read_models")]
     pub models: Vec<Mapping>,
 }
 
@@ -544,6 +544,22 @@ mod tests {
         assert!(restored == settings);
         assert_eq!(restored.models(), ["coding", "more", "other"]);
         assert_eq!(restored.providers[0].preferred(), Some("more"));
+
+        let base = serde_json::json!({
+            "id":"legacy-empty", "enabled":false, "name":"Legacy", "base":"https://example.org", "keys":[""]
+        });
+        for models in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::Value::String(String::new())),
+        ] {
+            let mut legacy = base.clone();
+            if let Some(models) = models {
+                legacy["models"] = models;
+            }
+            let provider: Provider = serde_json::from_value(legacy).unwrap();
+            assert!(provider.models.is_empty());
+        }
     }
 
     #[test]

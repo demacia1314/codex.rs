@@ -88,11 +88,18 @@ impl App {
                             if available < 340.0 {
                                 return;
                             }
-                            ui.label(
+                            let _welcome = ui.label(
                                 RichText::new(crate::i18n::text("今天想做点什么？"))
-                                    .size(27.0)
+                                    .size(f32::from(self.settings.typography.interface) + 12.0)
                                     .strong(),
                             );
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    Id::new("welcome-geometry"),
+                                    _welcome.rect.height(),
+                                )
+                            });
                             let project = if self.chat.active.cwd.is_empty() {
                                 crate::i18n::text("选择项目")
                             } else {
@@ -107,7 +114,11 @@ impl App {
                             if ui
                                 .add(
                                     crate::widgets::Button::new(
-                                        RichText::new(label).size(16.0).color(muted(ui)),
+                                        RichText::new(label)
+                                            .size(
+                                                f32::from(self.settings.typography.interface) + 1.0,
+                                            )
+                                            .color(muted(ui)),
                                     )
                                     .frame_when_inactive(false),
                                 )
@@ -590,6 +601,25 @@ async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
         })
     };
     let full = vec2(920.0, 740.0);
+    render(&mut app, None, full);
+    let (small, _) = render(&mut app, None, full);
+    let welcome = ctx.data(|data| data.get_temp::<f32>(Id::new("welcome-geometry")).unwrap());
+    app.settings.typography.interface = 19;
+    app.transition.update(&ctx, &app.settings);
+    render(&mut app, None, full);
+    let larger_welcome =
+        ctx.data(|data| data.get_temp::<f32>(Id::new("welcome-geometry")).unwrap());
+    assert!(larger_welcome > welcome, "{welcome} -> {larger_welcome}");
+    app.settings.typography.chat = 24;
+    app.transition.update(&ctx, &app.settings);
+    render(&mut app, None, full);
+    let (larger_composer, _) = render(&mut app, None, full);
+    assert!(
+        larger_composer.height() > small.height(),
+        "{small:?} -> {larger_composer:?}"
+    );
+    app.settings.typography = Default::default();
+    app.transition.update(&ctx, &app.settings);
     render(&mut app, None, full);
     let (small, _) = render(&mut app, None, full);
     render(&mut app, Some("中英文 gjpqy_\n".repeat(7)), full);
