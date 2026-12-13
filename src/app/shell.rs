@@ -317,6 +317,15 @@ impl App {
         self.expanded_draft = expanded;
     }
 
+    fn new_project_chat(&mut self, cwd: String) {
+        if !self.chat.active.id.is_empty() {
+            self.nav.history.push(self.chat.active.clone());
+        }
+        self.nav.forward.clear();
+        self.nav.expanded.insert(cwd.clone(), true);
+        self.new_chat(cwd);
+    }
+
     pub(super) fn workspace_picker(&mut self, ui: &mut Ui) {
         self.workspace_menu(
             ui,
@@ -604,9 +613,7 @@ impl App {
             |_| {},
             |ui| {
                 if row(ui, Art::Write, crate::i18n::text("新建对话"), false, None).clicked() {
-                    self.nav.history.push(self.chat.active.clone());
-                    self.nav.forward.clear();
-                    self.new_chat(self.chat.active.cwd.clone());
+                    self.new_project_chat(self.chat.active.cwd.clone());
                 }
                 if row(
                     ui,
@@ -740,6 +747,7 @@ impl App {
             }
             let max = panes.space(ui, 3, 0, 0.);
             let mut add = false;
+            let mut pick_folder = false;
             let ready = self.chat.ready;
             let mut more = false;
             panes.panel(
@@ -762,7 +770,7 @@ impl App {
                         && row(ui, Art::Folder, crate::i18n::text("打开项目"), false, None)
                             .clicked()
                     {
-                        project = Some(String::new());
+                        pick_folder = true;
                     }
                     for (index, (cwd, threads)) in groups.into_iter().enumerate() {
                         if !query.is_empty() && threads.is_empty() {
@@ -795,8 +803,24 @@ impl App {
                                     ink(ui),
                                     Stroke::NONE,
                                 ));
-                                let folder_row =
-                                    row(ui, Art::Folder, folder, false, None).on_hover_text(&cwd);
+                                // Give the shortcut its own hit area, including on collapsed rows.
+                                let width =
+                                    (ui.available_width() - ui.spacing().item_spacing.x - 28.)
+                                        .max(1.);
+                                let folder_row = ui
+                                    .allocate_ui_with_layout(
+                                        vec2(width, 35.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            row(ui, Art::Folder, folder, false, None)
+                                                .on_hover_text(&cwd)
+                                        },
+                                    )
+                                    .inner;
+                                if tool(ui, Icon::Plus, crate::i18n::text("在此新建对话")).clicked()
+                                {
+                                    project = Some(cwd.clone());
+                                }
                                 if click.clicked() {
                                     *expanded = !*expanded;
                                 }
@@ -849,8 +873,8 @@ impl App {
             if more {
                 self.chat.list(true);
             }
-            if add {
-                project = Some(String::new());
+            if add || pick_folder {
+                self.project();
             }
         }
         if panes.save {
@@ -869,11 +893,7 @@ impl App {
             self.history_action(thread, choice);
         }
         if let Some(cwd) = project {
-            if cwd.is_empty() {
-                self.project();
-            } else {
-                self.new_chat(cwd);
-            }
+            self.new_project_chat(cwd);
         }
         if let Some(thread) = open {
             self.nav.history.push(self.chat.active.clone());
@@ -1262,6 +1282,32 @@ mod tests {
             workspace_choices("", &saved, &history),
             ["gamma", "beta", "alpha"]
         );
+    }
+
+    #[tokio::test]
+    async fn project_shortcut_always_opens_a_fresh_draft_and_parks_running_turn() {
+        let settings = Settings::default();
+        let gateway = Gateway::new(settings.clone()).unwrap();
+        let mut app = App::new(&Context::default(), settings, gateway);
+        app.chat.active.id = "running".into();
+        app.chat.active.cwd = "alpha".into();
+        app.chat.turn = "turn".into();
+        app.chat.busy = true;
+        app.nav.expanded.insert("beta".into(), false);
+        app.new_project_chat("beta".into());
+        assert!(app.nav.expanded["beta"]);
+        assert_eq!(app.chat.active.cwd, "beta");
+        assert!(app.chat.active.id.is_empty() && app.focus_draft);
+        assert!(
+            app.chat
+                .background
+                .iter()
+                .any(|s| s.busy && s.active.id == "running")
+        );
+        app.chat.active.id = "another".into();
+        app.new_project_chat("beta".into());
+        assert!(app.chat.active.id.is_empty());
+        assert_eq!(app.nav.history.last().unwrap().id, "another");
     }
 
     #[tokio::test]
