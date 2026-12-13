@@ -1,0 +1,699 @@
+use super::shell::Bar;
+use super::*;
+use crate::config::{Mapping, Provider, Strategy};
+use crate::widgets::TextEdit;
+use std::collections::{HashMap, HashSet};
+
+pub(super) type Discovery = mpsc::Receiver<(Provider, Result<Vec<String>, String>)>;
+
+#[cfg(test)]
+#[tokio::test]
+async fn discovery_refreshes_the_menu_and_gateway_only_after_save() {
+    use axum::{Json, Router, routing::get};
+    use serde_json::{Value, json};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let upstream = Router::new().route("/models", get(|| async {
+        Json(json!({"data": (1..=28).map(|index| json!({"id":format!("upstream-{index}")})).collect::<Vec<_>>() }))
+    }));
+    tokio::spawn(async move { axum::serve(socket, upstream).await.unwrap() });
+    let settings = Settings::default();
+    let gateway = Gateway::new(settings.clone()).unwrap();
+    let mut app = App::new(&Context::default(), settings, gateway.clone());
+    let provider = Provider {
+        base,
+        ..Default::default()
+    };
+    app.edit.providers.push(provider.clone());
+    let result = gateway.discover(provider.clone()).await.unwrap();
+    let (send, receive) = mpsc::channel();
+    app.discovery = Some(receive);
+    send.send((provider, Ok(result))).unwrap();
+    app.poll_discovery();
+    assert!(app.cache_models.is_empty() && app.providers_changed());
+    assert_eq!(app.edit.models().len(), 28);
+    app.chat.draft = "/config".into();
+    app.submit_draft();
+    assert_eq!(app.edit.models().len(), 28);
+    app.edit.providers[0].models[0].alias = "coding".into();
+    let next = app.settings.provider_changes(&app.edit, None).unwrap();
+    app.apply_providers(next);
+    assert_eq!(app.cache_models.len(), 28);
+    assert!(!app.chat.pool && !app.providers_changed());
+    assert!(app.cache_models.contains(&"coding".to_owned()));
+    let (address, _server) = gateway.serve().await.unwrap();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("{address}/models"))
+        .bearer_auth(&gateway.token)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(response["data"].as_array().unwrap().len(), 28);
+    assert_eq!(response["data"][0]["id"], "coding");
+    app.chat.active.id = "existing".into();
+    app.chat.draft = "/model coding".into();
+    app.submit_draft();
+    assert!(!app.chat.pool);
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    index: usize,
+    pub mappings: bool,
+    search: String,
+    reset_scroll: bool,
+    pub import: Option<String>,
+    snapshots: HashMap<String, HashSet<String>>,
+}
+
+fn label(provider: &Provider) -> String {
+    let name = provider.display_name();
+    if name.is_empty() {
+        tr("新供应商", "New provider").into()
+    } else {
+        name
+    }
+}
+
+fn connection(ui: &mut Ui, provider: &mut Provider) {
+    ui.horizontal_wrapped(|ui| {
+        ui.pixel_selectable_value(&mut provider.chat_api, false, "Responses");
+        ui.pixel_selectable_value(&mut provider.chat_api, true, "Chat Completions");
+    });
+    if provider.chat_api {
+        ui.colored_label(ui.visuals().warn_fg_color, tr("兼容模式支持函数调用，部分内置工具和自定义工具可能不可用。", "Compatibility mode supports function calls. Some built-in and custom tools may be unavailable."));
+    }
+    ui.add_space(6.0);
+    for (name, value, hint) in [
+        (
+            tr("名称", "Name"),
+            &mut provider.name,
+            tr("留空使用地址中的域名", "Leave blank to use the host name"),
+        ),
+        (
+            tr("地址", "Base URL"),
+            &mut provider.base,
+            "https://api.example.com/v1",
+        ),
+    ] {
+        ui.horizontal(|ui| {
+            ui.add_sized([84.0, 28.0], Label::new(name));
+            ui.add(
+                TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width() - 30.0),
+            );
+        });
+    }
+    let mut remove = None;
+    for (slot, key) in provider.keys.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.add_sized([84.0, 28.0], Label::new(format!("Key {}", slot + 1)));
+            ui.add(
+                TextEdit::singleline(key)
+                    .password(true)
+                    .hint_text("API Key")
+                    .desired_width(ui.available_width() - 64.0),
+            );
+            if slot > 0 && tool(ui, Icon::Trash, crate::i18n::text("移除")).clicked() {
+                remove = Some(slot);
+            }
+        });
+    }
+    if let Some(slot) = remove {
+        provider.keys.remove(slot);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .pixel_small_button(tr("+ 添加 Key", "+ Add key"))
+            .clicked()
+        {
+            provider.keys.push(String::new());
+        }
+        ui.weak(tr(
+            "使用 Windows DPAPI 加密保存",
+            "Encrypted with Windows DPAPI",
+        ));
+    });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(8.0);
+}
+
+fn mappings(ui: &mut Ui, provider: &mut Provider, editor: &mut Editor) {
+    let snapshot = editor.snapshots.get(&provider.id);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(
+                TextEdit::singleline(&mut editor.search)
+                    .desired_width((ui.available_width() - 240.0).clamp(110.0, 390.0))
+                    .hint_text(tr("搜索别名或模型 ID", "Search alias or model ID")),
+            )
+            .changed()
+        {
+            editor.reset_scroll = true;
+        }
+        if !editor.search.is_empty() && tool(ui, Icon::X, tr("清空搜索", "Clear search")).clicked()
+        {
+            editor.search.clear();
+            editor.reset_scroll = true;
+        }
+        if ui.pixel_small_button(tr("批量添加", "Bulk add")).clicked() {
+            editor.import = Some(String::new());
+        }
+    });
+    let query = editor.search.trim().to_lowercase();
+    let visible = provider
+        .models
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            (query.is_empty()
+                || row.alias.to_lowercase().contains(&query)
+                || row.upstream.to_lowercase().contains(&query))
+            .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if visible.is_empty() {
+        ui.weak(tr("没有匹配的模型", "No matching models"));
+        return;
+    }
+    let mut all = visible.iter().all(|&index| provider.models[index].enabled);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .pixel_checkbox(&mut all, tr("全选筛选结果", "Select filtered"))
+            .changed()
+        {
+            for &index in &visible {
+                provider.models[index].enabled = all;
+            }
+        }
+        ui.weak(tr(
+            "星标设为默认，别名相同的模型会聚合。",
+            "Star a default. Matching aliases share a route.",
+        ));
+    });
+    let preferred = provider
+        .models
+        .iter()
+        .position(|row| row.enabled && row.preferred)
+        .or_else(|| provider.models.iter().position(|row| row.enabled));
+    let width = ((ui.available_width() - 158.0) * 0.5).max(80.0);
+    ui.horizontal(|ui| {
+        ui.add_space(56.0);
+        ui.add_sized(
+            [width + 20.0, 24.0],
+            Label::new(tr("显示别名", "Model alias")),
+        );
+        ui.add_sized(
+            [width + 20.0, 24.0],
+            Label::new(tr("上游模型 ID", "Upstream model ID")),
+        );
+    });
+    let mut star = None;
+    let mut remove = None;
+    let height = (ui.text_style_height(&TextStyle::Body) + 14.0).max(36.0);
+    let mut list = ScrollArea::vertical()
+        .id_salt("model-rows")
+        .max_height((ui.ctx().content_rect().height() - 490.0).clamp(175.0, 520.0));
+    if std::mem::take(&mut editor.reset_scroll) {
+        list = list.vertical_scroll_offset(0.0);
+    }
+    list.show_rows(ui, height, visible.len(), |ui, range| {
+        for &index in &visible[range] {
+            let row = &mut provider.models[index];
+            ui.push_id(index, |ui| {
+                ui.horizontal_centered_height(height, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.pixel_checkbox(&mut row.enabled, "")
+                        .on_hover_text(tr("启用模型", "Enable model"));
+                    let selected = preferred == Some(index);
+                    let response = ui
+                        .scope(|ui| {
+                            if !selected {
+                                ui.multiply_opacity(0.32);
+                            }
+                            pixel::button(ui, Art::Star, tr("设为默认模型", "Set as default"))
+                        })
+                        .inner;
+                    if response.clicked() {
+                        star = Some(index);
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut row.alias)
+                            .desired_width(width)
+                            .hint_text(tr("默认同右侧", "Use model ID")),
+                    );
+                    let upstream = ui.add(
+                        TextEdit::singleline(&mut row.upstream)
+                            .desired_width(width)
+                            .hint_text("model-id"),
+                    );
+                    if snapshot.is_some_and(|ids| {
+                        !row.upstream.is_empty() && !ids.contains(row.upstream.trim())
+                    }) {
+                        ui.painter().hline(
+                            upstream.rect.x_range(),
+                            upstream.rect.bottom(),
+                            Stroke::new(2.0_f32, ui.visuals().warn_fg_color),
+                        );
+                        upstream.on_hover_text(tr(
+                            "上游未返回此模型，已保留手动配置。",
+                            "Not returned by upstream. Manual mapping retained.",
+                        ));
+                    }
+                    if tool(ui, Icon::Trash2, tr("删除映射", "Remove mapping")).clicked() {
+                        remove = Some(index);
+                    }
+                })
+            });
+        }
+    });
+    if let Some(index) = star {
+        for row in &mut provider.models {
+            row.preferred = false;
+        }
+        provider.models[index].enabled = true;
+        provider.models[index].preferred = true;
+    }
+    if let Some(index) = remove {
+        provider.models.remove(index);
+    }
+}
+
+impl App {
+    pub(super) fn import_mappings(&mut self, ctx: &Context) {
+        let Some(text) = &mut self.provider_ui.import else {
+            return;
+        };
+        let Some(provider) = self.edit.providers.get_mut(self.provider_ui.index) else {
+            self.provider_ui.import = None;
+            return;
+        };
+        let mut close = false;
+        let dialog = Modal::new(Id::new("import-models")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(tr("批量添加模型", "Add models in bulk"));
+            ui.label(crate::i18n::text("模型 ID 或 别名=上游模型，每行一个"));
+            ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(text)
+                        .desired_width(430.0)
+                        .desired_rows(6)
+                        .hint_text("coding=example-01\nexample-02"),
+                );
+            });
+            let mut names = provider
+                .models
+                .iter()
+                .map(|row| row.alias.trim())
+                .collect::<HashSet<_>>();
+            let rows = Mapping::parse_rows(text).collect::<Vec<_>>();
+            let problem = rows.iter().position(|row| {
+                row.alias.is_empty()
+                    || row.upstream.is_empty()
+                    || row.upstream.contains('=')
+                    || !names.insert(&row.alias)
+            });
+            if let Some(index) = problem {
+                let number = index + 1;
+                let message = if crate::i18n::english() {
+                    format!("Entry {number} has a duplicate alias or invalid mapping.")
+                } else {
+                    format!("第 {number} 项的别名重复或格式错误。")
+                };
+                ui.colored_label(ui.visuals().error_fg_color, message);
+            }
+            ui.horizontal(|ui| {
+                if ui.pixel_button(tr("取消", "Cancel")).clicked() {
+                    close = true;
+                }
+                if problem.is_none()
+                    && !rows.is_empty()
+                    && primary(ui, tr("添加到列表", "Add to list")).clicked()
+                {
+                    provider.models.splice(0..0, rows);
+                    self.provider_ui.reset_scroll = true;
+                    self.provider_ui.search.clear();
+                    close = true;
+                }
+            });
+        });
+        if close || dialog.should_close() {
+            self.provider_ui.import = None;
+        }
+    }
+
+    pub(super) fn providers_changed(&self) -> bool {
+        self.edit.pool != self.settings.pool
+            || self.edit.providers != self.settings.providers
+            || self.edit.strategy != self.settings.strategy
+    }
+
+    pub(super) fn provider_actions(&mut self, ui: &mut Ui) {
+        let selected = self.edit.providers.get(self.provider_ui.index);
+        let activate = selected.map(|provider| provider.id.clone());
+        if self.providers_changed() {
+            ui.colored_label(accent(ui), tr("未保存", "Unsaved"));
+        } else if ui.available_width() > 520.0 {
+            ui.weak(format!(
+                "{} · {}",
+                tr("可用模型", "Available models"),
+                self.cache_models.len()
+            ));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(id) = activate && primary(ui, tr("保存并使用", "Save & use")).on_hover_text(tr("在新对话使用此供应商的默认模型，同名模型按路由策略分配。", "Use this default model for new chats. Shared aliases follow the routing strategy.")).clicked() {
+                self.save_providers(Some(&id));
+            }
+            if ui.pixel_button(tr("保存", "Save")).clicked() { self.save_providers(None); }
+            if tool(ui, Icon::Undo2, crate::i18n::text("撤销未保存修改")).clicked() {
+                self.edit.providers.clone_from(&self.settings.providers);
+                self.edit.strategy = self.settings.strategy.clone();
+                self.edit.pool = self.settings.pool;
+                self.provider_ui = Editor::default();
+                self.discovery = None;
+                self.notice.clear();
+            }
+        });
+    }
+
+    fn save_providers(&mut self, activate: Option<&str>) {
+        if self.chat.busy && self.chat.pool
+            || self.tools.running.is_some()
+            || self
+                .side
+                .as_ref()
+                .is_some_and(|chat| chat.busy && chat.pool)
+        {
+            self.notice = crate::i18n::text("请等聚合任务完成再保存").into();
+            return;
+        }
+        if self.discovery.is_some() {
+            self.notice = crate::i18n::text("正在拉取模型…").into();
+            return;
+        }
+        let result = self
+            .settings
+            .provider_changes(&self.edit, activate)
+            .and_then(|next| {
+                next.save()?;
+                Ok(next)
+            });
+        let next = match result {
+            Ok(next) => next,
+            Err(error) => {
+                self.notice = error.to_string();
+                return;
+            }
+        };
+        self.apply_providers(next);
+    }
+
+    pub(super) fn apply_providers(&mut self, next: Settings) {
+        self.cache_models = next.models();
+        self.gateway.configure(next.clone());
+        self.edit.providers.clone_from(&next.providers);
+        self.edit.strategy = next.strategy.clone();
+        self.edit.pool = next.pool;
+        if self.chat.active.id.is_empty()
+            && !self.chat.busy
+            && (self.chat.pool != next.pool || self.chat.model != next.model)
+        {
+            self.chat.effort.clear();
+            self.chat.tier = None;
+            self.chat.pool = next.pool;
+            self.chat.model.clone_from(&next.model);
+        }
+        self.settings = next;
+        self.notice = format!(
+            "{} · {} {}",
+            crate::i18n::text("设置已保存"),
+            self.cache_models.len(),
+            tr(
+                "个聚合模型可在新对话选择",
+                "aggregate models available in new chats"
+            )
+        );
+    }
+
+    pub(super) fn providers(&mut self, ui: &mut Ui) {
+        Self::title(
+            ui,
+            Icon::Waypoints,
+            tr("供应商与模型", "Providers & models"),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("新对话", "New chats"));
+            ui.pixel_selectable_value(&mut self.edit.pool, false, tr("Codex 直连", "Codex direct"));
+            ui.pixel_selectable_value(&mut self.edit.pool, true, tr("聚合", "Aggregate"));
+            ui.separator();
+            ui.pixel_menu_button(
+                match &self.edit.strategy {
+                    Strategy::Priority => crate::i18n::text("优先级").to_owned(),
+                    Strategy::RoundRobin => crate::i18n::text("轮询").to_owned(),
+                    Strategy::Pinned(id) => format!(
+                        "{} · {}",
+                        tr("固定", "Pinned"),
+                        self.edit
+                            .providers
+                            .iter()
+                            .find(|provider| &provider.id == id)
+                            .map(|provider| short(&label(provider), 16))
+                            .unwrap_or_default()
+                    ),
+                },
+                |ui| {
+                    ui.pixel_selectable_value(
+                        &mut self.edit.strategy,
+                        Strategy::Priority,
+                        crate::i18n::text("优先级"),
+                    )
+                    .on_hover_text(crate::i18n::text("按供应商顺序，失败时切换"));
+                    ui.pixel_selectable_value(
+                        &mut self.edit.strategy,
+                        Strategy::RoundRobin,
+                        crate::i18n::text("轮询"),
+                    )
+                    .on_hover_text(crate::i18n::text("供应商与 Key 均匀分配"));
+                    for provider in &self.edit.providers {
+                        ui.pixel_selectable_value(
+                            &mut self.edit.strategy,
+                            Strategy::Pinned(provider.id.clone()),
+                            format!(
+                                "{} · {}",
+                                tr("仅使用", "Only use"),
+                                short(&label(provider), 26)
+                            ),
+                        );
+                    }
+                },
+            );
+        });
+        if matches!(self.edit.strategy, Strategy::Pinned(_)) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr(
+                    "固定路由只显示并使用指定供应商的模型。",
+                    "Only the pinned provider's models appear and receive requests.",
+                ),
+            );
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        let editor = &mut self.provider_ui;
+        let providers = &mut self.edit.providers;
+        ui.horizontal_wrapped(|ui| {
+            for (index, provider) in providers.iter().enumerate() {
+                let count = if provider.enabled {
+                    provider.mappings().count().to_string()
+                } else {
+                    tr("已停用", "Off").into()
+                };
+                if ui
+                    .pixel_selectable_label(
+                        editor.index == index,
+                        format!("{} · {count}", short(&label(provider), 20)),
+                    )
+                    .clicked()
+                {
+                    editor.index = index;
+                    editor.search.clear();
+                }
+            }
+            if ui
+                .pixel_button(tr("+ 添加供应商", "+ Add provider"))
+                .clicked()
+            {
+                editor.index = providers.len();
+                providers.push(Default::default());
+                editor.search.clear();
+                editor.mappings = false;
+            }
+        });
+        if providers.is_empty() {
+            ui.add_space(12.0);
+            ui.weak(tr(
+                "添加供应商后，可拉取模型或手动填写模型 ID。",
+                "Add a provider to fetch models or enter model IDs manually.",
+            ));
+            return;
+        }
+        editor.index = editor.index.min(providers.len() - 1);
+        let index = editor.index;
+        let mut remove = false;
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.pixel_selectable_value(&mut editor.mappings, false, tr("连接设置", "Connection"));
+            ui.pixel_selectable_value(&mut editor.mappings, true, crate::i18n::text("模型映射"));
+            ui.separator();
+            ui.pixel_checkbox(&mut providers[index].enabled, tr("启用", "Enabled"));
+            if index > 0 && tool(ui, Icon::ChevronsUp, tr("上移", "Move up")).clicked() {
+                editor.index -= 1;
+            }
+            if index + 1 < providers.len()
+                && tool(ui, Icon::ChevronsDown, tr("下移", "Move down")).clicked()
+            {
+                editor.index += 1;
+            }
+            remove = tool(ui, Icon::Trash2, tr("移除供应商", "Remove provider")).clicked();
+        });
+        if remove {
+            let id = providers.remove(index).id;
+            editor.snapshots.remove(&id);
+            editor.index = index.saturating_sub(1);
+            editor.search.clear();
+            if matches!(&self.edit.strategy, Strategy::Pinned(value) if value == &id) {
+                self.edit.strategy = Strategy::Priority;
+            }
+            return;
+        }
+        providers.swap(index, editor.index);
+        let provider = &mut providers[editor.index];
+        ui.add_space(8.0);
+        let fetch = ui
+            .push_id(provider.id.clone(), |ui| {
+                if !editor.mappings {
+                    connection(ui, provider);
+                }
+                let mut fetch = false;
+                ui.horizontal_wrapped(|ui| {
+                    if self.discovery.is_some() {
+                        ui.spinner();
+                    } else {
+                        fetch = ui.pixel_button(tr("拉取模型", "Fetch models")).clicked();
+                    }
+                    if ui.pixel_button(tr("+ 添加模型", "+ Add model")).clicked() {
+                        editor.mappings = true;
+                        editor.reset_scroll = true;
+                        editor.search.clear();
+                        if !provider
+                            .models
+                            .iter()
+                            .any(|row| row.alias.is_empty() && row.upstream.is_empty())
+                        {
+                            provider.models.insert(0, Mapping::parse(""));
+                        }
+                    }
+                    ui.weak(format!(
+                        "{} / {} {}",
+                        provider.mappings().count(),
+                        provider.models.len(),
+                        tr("已启用", "enabled")
+                    ));
+                });
+                if editor.mappings {
+                    mappings(ui, provider, editor);
+                }
+                fetch
+            })
+            .inner;
+        if fetch {
+            let mut request = provider.clone();
+            request.keys.truncate(1);
+            if let Some(key) = request.keys.first_mut() {
+                *key = key.trim().to_owned();
+            }
+            request.models.clear();
+            if let Err(error) = request.endpoint("models") {
+                self.notice = error.to_string();
+                return;
+            }
+            let gateway = self.gateway.clone();
+            let (send, receive) = mpsc::channel();
+            self.discovery = Some(receive);
+            self.notice.clear();
+            let ctx = ui.ctx().clone();
+            tokio::spawn(async move {
+                let result = gateway
+                    .discover(request.clone())
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = send.send((request, result));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub(super) fn poll_discovery(&mut self) {
+        let Some(receive) = &self.discovery else {
+            return;
+        };
+        let (request, result) = match receive.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => {
+                self.discovery = None;
+                self.notice = tr("拉取已中断", "Fetch interrupted").into();
+                return;
+            }
+        };
+        self.discovery = None;
+        let Some((index, provider)) = self
+            .edit
+            .providers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, item)| item.id == request.id)
+        else {
+            return;
+        };
+        if request.base != provider.base
+            || request.keys.first().map(String::as_str)
+                != provider.keys.first().map(|key| key.trim())
+        {
+            self.notice = tr(
+                "连接信息已更改，请重新拉取。",
+                "Connection changed. Fetch models again.",
+            )
+            .into();
+            return;
+        }
+        match result {
+            Ok(models) => {
+                let count = models.len();
+                let added = provider.sync_models(&models);
+                self.provider_ui
+                    .snapshots
+                    .insert(provider.id.clone(), models.into_iter().collect());
+                if self.provider_ui.index == index {
+                    self.provider_ui.mappings = true;
+                    self.provider_ui.search.clear();
+                }
+                self.notice = if crate::i18n::english() {
+                    format!("Fetched {count} · {added} new. Review selections and save to apply.")
+                } else {
+                    format!("已拉取 {count} 个模型，新增 {added} 个。请核对勾选项并保存。")
+                };
+            }
+            Err(error) => self.notice = format!("{} · {error}", tr("拉取模型失败", "Fetch failed")),
+        }
+    }
+}

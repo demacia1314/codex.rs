@@ -554,7 +554,6 @@ impl App {
                     self.engine_status()
                 ));
                 if ui.pixel_button(tr("打开设置", "Open settings")).clicked() {
-                    self.edit = self.settings.clone();
                     self.page = Page::Settings;
                     return true;
                 }
@@ -565,6 +564,7 @@ impl App {
                 for (key, label) in [
                     ("Ctrl + N", tr("新建对话", "New chat")),
                     ("Ctrl + K", tr("搜索对话", "Search chats")),
+                    ("Ctrl + ,", tr("打开设置", "Open settings")),
                     ("Ctrl + `", tr("切换终端", "Toggle terminal")),
                     ("Shift + Enter", tr("换行", "New line")),
                     ("Tab", tr("补全指令", "Complete command")),
@@ -1449,22 +1449,28 @@ impl App {
                     }
                 }
                 "model" if !args.is_empty() => {
-                    let models = if self.chat.pool {
-                        &self.cache_models
-                    } else {
-                        &self.chat.models
+                    let available = |pool| {
+                        if pool {
+                            &self.cache_models
+                        } else {
+                            &self.chat.models
+                        }
+                        .iter()
+                        .any(|model| model == args)
                     };
-                    if !models.iter().any(|model| model == args) {
+                    let pool = if available(self.chat.pool) {
+                        self.chat.pool
+                    } else if !current && available(!self.chat.pool) {
+                        !self.chat.pool
+                    } else {
                         self.notice = tr(
                             "当前路由找不到该模型。",
                             "Model not found on the current route.",
                         )
                         .into();
                         return;
-                    }
-                    self.chat.model = args.into();
-                    self.chat.tier = None;
-                    self.chat.effort.clear();
+                    };
+                    self.select_model(pool, args.into());
                 }
                 "permissions" if !args.is_empty() => {
                     use crate::engine::Access;
@@ -1521,8 +1527,11 @@ impl App {
                     send = true;
                 }
                 "config" | "login" => {
-                    self.edit = self.settings.clone();
-                    self.page = Page::Settings;
+                    self.page = if name == "login" {
+                        Page::Account
+                    } else {
+                        Page::Settings
+                    };
                 }
                 "theme" => self.switch_mode(),
                 "terminal" => self.toggle_console(),

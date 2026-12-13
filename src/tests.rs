@@ -195,7 +195,7 @@ async fn fixture(keys: &[&[&str]], strategy: Strategy) -> (Settings, Gateway) {
             .map(|(index, keys)| Provider {
                 name: format!("test{index}"),
                 base: base.clone(),
-                models: "native-test=mock-v1".into(),
+                models: vec![crate::config::Mapping::parse("native-test=mock-v1")],
                 keys: keys.iter().map(|key| key.to_string()).collect(),
                 ..Default::default()
             })

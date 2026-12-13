@@ -17,6 +17,7 @@ mod extensions;
 mod interactions;
 mod preferences;
 mod prompts;
+mod providers;
 mod shell;
 mod slash;
 mod tools;
@@ -27,12 +28,20 @@ enum Page {
     Chat,
     Providers,
     Settings,
+    Account,
+    Appearance,
+    Projects,
+    Updates,
     Log,
     Plugins,
     Routines,
 }
 
-type Discovery = mpsc::Receiver<(String, Result<Vec<String>, String>)>;
+impl Page {
+    fn is_settings(self) -> bool {
+        !matches!(self, Self::Chat | Self::Plugins | Self::Routines)
+    }
+}
 
 pub struct App {
     ctx: Context,
@@ -48,9 +57,11 @@ pub struct App {
     search: String,
     focus_search: bool,
     focus_draft: bool,
+    expanded_draft: bool,
     cache: CommonMarkCache,
     notice: String,
-    discovery: Option<Discovery>,
+    discovery: Option<providers::Discovery>,
+    provider_ui: providers::Editor,
     cache_models: Vec<String>,
     nav: shell::Navigation,
     tools: tools::Tools,
@@ -98,19 +109,18 @@ impl App {
             search: String::new(),
             focus_search: false,
             focus_draft: true,
+            expanded_draft: false,
             cache: CommonMarkCache::default(),
             notice: String::new(),
             discovery: None,
+            provider_ui: Default::default(),
             cache_models,
         }
     }
 
     fn persist(&mut self) {
-        self.edit.projects = self.settings.projects.clone();
-        self.edit.pool = self.settings.pool;
         self.edit.pinned.clone_from(&self.settings.pinned);
         self.edit.presets.clone_from(&self.settings.presets);
-        self.edit.model.clone_from(&self.settings.model);
         if let Err(error) = self.settings.save() {
             self.notice = if crate::i18n::english() {
                 format!("Unable to save settings · {error}")
@@ -132,6 +142,9 @@ impl App {
             self.settings.projects.retain(|item| item != &cwd);
             self.settings.projects.insert(0, cwd.clone());
             self.settings.projects.truncate(12);
+            self.edit.projects.retain(|item| item != &cwd);
+            self.edit.projects.insert(0, cwd.clone());
+            self.edit.projects.truncate(12);
             self.persist();
             self.new_chat(cwd);
         }
@@ -142,6 +155,7 @@ impl App {
             return;
         }
         self.chat.reset(cwd);
+        self.expanded_draft = false;
         self.prompts = prompts::load();
         self.extensions_ui = Default::default();
         self.entered = Instant::now();
@@ -195,7 +209,7 @@ impl eframe::App for App {
             }
             _ => {}
         }
-        let appearance = if self.page == Page::Settings {
+        let appearance = if self.page.is_settings() {
             &self.edit
         } else {
             &self.settings
@@ -232,6 +246,7 @@ impl eframe::App for App {
         }
         self.poll_discovery();
         let can_type = self.chat.approvals.is_empty()
+            && self.provider_ui.import.is_none()
             && self.slash.dialog.is_empty()
             && self.nav.rename.is_none()
             && !self.nav.archive
@@ -240,6 +255,12 @@ impl eframe::App for App {
             self.toggle_console();
         }
         let terminal_focus = self.console.focused(ctx) && self.page == Page::Chat;
+        if can_type
+            && !terminal_focus
+            && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Comma))
+        {
+            self.page = Page::Settings;
+        }
         if can_type
             && !terminal_focus
             && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::N))
@@ -252,6 +273,7 @@ impl eframe::App for App {
         {
             self.sidebar = true;
             self.nav.searching = true;
+            self.page = Page::Chat;
             self.focus_search = true;
         }
         if self.chat.busy {
@@ -306,6 +328,7 @@ impl eframe::App for App {
             _ => self.preferences(ctx),
         }
         self.dialogs(ctx);
+        self.import_mappings(ctx);
         self.command_dialog(ctx);
         self.side_chat(ctx);
         self.resize(ctx);
@@ -360,6 +383,26 @@ impl App {
         let frame = ctx.cumulative_frame_nr();
         if frame == 6 {
             match std::env::var("VIEW").as_deref() {
+                Ok(
+                    view @ ("draft" | "draft-long" | "draft-narrow" | "draft-wrap" | "draft-large"),
+                ) => {
+                    if matches!(view, "draft-narrow" | "draft-large") {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
+                    }
+                    if view == "draft-large" {
+                        self.settings.typography.chat = 24;
+                        self.settings.typography.interface = 19;
+                    }
+                    self.expanded_draft = view == "draft-long";
+                    self.chat.draft = if view == "draft" {
+                        ["Explain this project's structure, main entry points and how to run it.";
+                            2]
+                            .join("\n")
+                    } else {
+                        (1..=30).map(|number| format!("{number:02}  请检查自动换行和下缘。Typography, glyphs & descenders: gjpqy_" )).collect::<Vec<_>>().join(if view == "draft-wrap" { " " } else { "\n" })
+                    };
+                    self.focus_draft = true;
+                }
                 Ok("commands" | "commands-narrow") => {
                     if std::env::var("VIEW").as_deref() == Ok("commands-narrow") {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
@@ -399,18 +442,40 @@ impl App {
                         .fields
                         .insert("tools".into(), "false".into());
                 }
-                Ok("providers" | "providers-narrow") => {
+                Ok(view @ ("providers" | "providers-narrow" | "connection" | "model-picker")) => {
                     if std::env::var("VIEW").as_deref() == Ok("providers-narrow") {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
                     self.page = Page::Providers;
-                    self.edit.providers.push(crate::config::Provider::default());
+                    let mut example = crate::config::Provider {
+                        base: "https://api.example.com/v1".into(),
+                        ..Default::default()
+                    };
+                    example.sync_models(
+                        &(1..=28)
+                            .map(|number| format!("example-model-{number:02}"))
+                            .collect::<Vec<_>>(),
+                    );
+                    example.models[0].alias = "coding".into();
+                    example.models[0].preferred = true;
+                    self.edit.providers.push(example);
+                    self.provider_ui.mappings = view != "connection";
+                    if view == "model-picker" {
+                        let saved = self.settings.provider_changes(&self.edit, None).unwrap();
+                        self.apply_providers(saved);
+                        self.page = Page::Chat;
+                        self.notice.clear();
+                    }
                 }
-                Ok("settings" | "theme" | "settings-narrow") => {
+                Ok(view @ ("settings" | "theme" | "settings-narrow" | "fonts")) => {
                     if std::env::var("VIEW").as_deref() == Ok("settings-narrow") {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
-                    self.page = Page::Settings;
+                    self.page = if view == "settings" {
+                        Page::Settings
+                    } else {
+                        Page::Appearance
+                    };
                     if std::env::var("VIEW").as_deref() == Ok("theme") {
                         self.edit.theme = codex_theme::ThemePack::from_json(include_bytes!(
                             "../theme-api/examples/lagoon.json"
@@ -480,6 +545,13 @@ impl App {
                         },
                     ];
                     self.chat.diff = "diff --git a/Car.kt b/Car.kt\n+reuse()\n-load()\ndiff --git a/Test.kt b/Test.kt\n+check()".into();
+                    if std::env::var("VIEW").as_deref() == Ok("narrow") {
+                        self.chat.draft = (1..=15)
+                            .map(|number| format!("{number:02}  底部测试，检查中英文 gjpqy_"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.focus_draft = true;
+                    }
                     if matches!(std::env::var("VIEW").as_deref(), Ok("terminal" | "narrow")) {
                         let path = std::env::current_dir().unwrap().join("Warmpix");
                         if path.is_dir() {
@@ -490,6 +562,9 @@ impl App {
                                 }
                             }
                             self.toggle_console();
+                            if std::env::var("VIEW").as_deref() == Ok("narrow") {
+                                self.focus_draft = true;
+                            }
                         }
                     }
                     self.tools.cwd = self.chat.active.cwd.clone();

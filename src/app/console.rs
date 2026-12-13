@@ -20,7 +20,8 @@ impl App {
     pub(super) fn toggle_console(&mut self) {
         if self.page == Page::Chat && self.console.open {
             self.console.open = false;
-            self.focus_draft = true;
+            self.ctx
+                .memory_mut(|memory| memory.request_focus(Id::new("draft")));
             return;
         }
         if self.chat.active.cwd.is_empty() {

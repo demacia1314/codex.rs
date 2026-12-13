@@ -422,6 +422,9 @@ impl App {
                 "worktree-created" => {
                     if !self.settings.projects.contains(&result) {
                         self.settings.projects.insert(0, result.clone());
+                        if !self.edit.projects.contains(&result) {
+                            self.edit.projects.insert(0, result.clone());
+                        }
                         self.persist();
                     }
                     if !self.chat.busy && self.chat.draft.is_empty() && self.chat.images.is_empty()

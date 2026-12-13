@@ -22,12 +22,15 @@ impl View {
         focus: bool,
         notice: &mut String,
     ) {
-        let font = FontId::monospace(14.0);
+        let font = TextStyle::Name("terminal".into()).resolve(ui.style());
         let cell = ui.fonts_mut(|fonts| {
             let advance = fonts
                 .glyph_width(&font, '0')
                 .max(fonts.glyph_width(&font, '汉') / 2.0);
-            vec2(advance.ceil(), fonts.row_height(&font).ceil().max(19.0))
+            vec2(
+                advance.ceil(),
+                fonts.row_height(&font).ceil().max(font.size * 1.35),
+            )
         });
         let rect = ui.available_rect_before_wrap().shrink2(vec2(14.0, 4.0));
         let size = Size::new(

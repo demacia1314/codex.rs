@@ -12,6 +12,46 @@ pub enum Strategy {
     Pinned(String),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Mapping {
+    pub alias: String,
+    pub upstream: String,
+    pub enabled: bool,
+    pub preferred: bool,
+}
+
+impl Mapping {
+    pub fn parse_rows(text: &str) -> impl Iterator<Item = Self> + '_ {
+        text.split([',', '，', '\n'])
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(Self::parse)
+    }
+
+    pub fn parse(value: &str) -> Self {
+        let (alias, upstream) = value.split_once('=').unwrap_or((value, value));
+        Self {
+            alias: alias.trim().into(),
+            upstream: upstream.trim().into(),
+            enabled: true,
+            preferred: false,
+        }
+    }
+}
+
+fn read_models<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Mapping>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Rows(Vec<Mapping>),
+        Legacy(String),
+    }
+    Ok(match Stored::deserialize(input)? {
+        Stored::Rows(rows) => rows,
+        Stored::Legacy(text) => Mapping::parse_rows(&text).collect(),
+    })
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Provider {
     pub id: String,
@@ -21,7 +61,8 @@ pub struct Provider {
     #[serde(default)]
     pub chat_api: bool,
     pub keys: Vec<String>,
-    pub models: String,
+    #[serde(deserialize_with = "read_models")]
+    pub models: Vec<Mapping>,
 }
 
 impl Default for Provider {
@@ -33,7 +74,7 @@ impl Default for Provider {
             base: String::new(),
             chat_api: false,
             keys: vec![String::new()],
-            models: String::new(),
+            models: Vec::new(),
         }
     }
 }
@@ -91,17 +132,110 @@ impl Provider {
 
     pub fn mappings(&self) -> impl Iterator<Item = (&str, &str)> {
         self.models
-            .split([',', '\n', '，'])
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(|part| part.split_once('=').unwrap_or((part, part)))
-            .map(|(alias, model)| (alias.trim(), model.trim()))
+            .iter()
+            .filter(|row| row.enabled)
+            .map(|row| (row.alias.trim(), row.upstream.trim()))
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            Url::parse(self.base.trim())
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_default()
+        } else {
+            self.name.trim().to_owned()
+        }
+    }
+
+    pub fn preferred(&self) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|row| row.enabled && row.preferred)
+            .or_else(|| self.models.iter().find(|row| row.enabled))
+            .map(|row| row.alias.trim())
+    }
+
+    pub fn sync_models(&mut self, models: &[String]) -> usize {
+        self.models
+            .retain(|row| !row.alias.trim().is_empty() || !row.upstream.trim().is_empty());
+        let initial = self.models.is_empty();
+        let mut aliases: BTreeSet<_> = self
+            .models
+            .iter()
+            .map(|row| row.alias.trim().to_owned())
+            .collect();
+        let mut known: BTreeSet<_> = self
+            .models
+            .iter()
+            .map(|row| row.upstream.trim().to_owned())
+            .collect();
+        let before = self.models.len();
+        for id in models {
+            let id = id.trim();
+            if id.is_empty() || !known.insert(id.to_owned()) {
+                continue;
+            }
+            let mut row = Mapping::parse(id);
+            row.enabled = initial;
+            let mut suffix = 1;
+            while !aliases.insert(row.alias.clone()) {
+                suffix += 1;
+                row.alias = format!("{id}-{suffix}");
+            }
+            self.models.push(row);
+        }
+        self.models.len() - before
+    }
+
+    fn normalize(&mut self) {
+        self.base = self.base.trim().trim_end_matches('/').to_owned();
+        self.name = self.display_name();
+        for key in &mut self.keys {
+            *key = key.trim().to_owned();
+        }
+        self.models
+            .retain(|row| !row.alias.trim().is_empty() || !row.upstream.trim().is_empty());
+        for row in &mut self.models {
+            row.alias = row.alias.trim().to_owned();
+            row.upstream = row.upstream.trim().to_owned();
+            if row.alias.is_empty() {
+                row.alias.clone_from(&row.upstream);
+            }
+            if row.upstream.is_empty() {
+                row.upstream.clone_from(&row.alias);
+            }
+            row.preferred &= row.enabled;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Typography {
+    pub interface: u8,
+    pub chat: u8,
+    pub code: u8,
+    pub terminal: u8,
+    pub draft_rows: u8,
+}
+
+impl Default for Typography {
+    fn default() -> Self {
+        Self {
+            interface: 15,
+            chat: 16,
+            code: 14,
+            terminal: 14,
+            draft_rows: 4,
+        }
     }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub typography: Typography,
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
     pub providers: Vec<Provider>,
@@ -151,6 +285,49 @@ impl Settings {
             .collect()
     }
 
+    pub fn provider_changes(&self, edit: &Self, activate: Option<&str>) -> Result<Self> {
+        let mut next = self.clone();
+        next.providers.clone_from(&edit.providers);
+        next.strategy = edit.strategy.clone();
+        for provider in &mut next.providers {
+            provider.normalize();
+        }
+        next.validate()?;
+        let selected = if let Some(id) = activate {
+            let preferred = next
+                .active()
+                .find(|provider| provider.id == id)
+                .and_then(Provider::preferred);
+            ensure!(
+                preferred.is_some(),
+                "{}",
+                crate::i18n::text("请启用此供应商并检查固定路由")
+            );
+            preferred.map(str::to_owned)
+        } else if edit.pool {
+            let keep = self.pool && next.models().contains(&self.model);
+            if keep {
+                Some(self.model.clone())
+            } else {
+                next.active()
+                    .find_map(Provider::preferred)
+                    .map(str::to_owned)
+            }
+        } else {
+            None
+        };
+        if edit.pool && selected.is_none() {
+            bail!("{}", crate::i18n::text("聚合模式需要至少一个已启用的模型"));
+        }
+        next.pool = selected.is_some();
+        if let Some(alias) = selected {
+            next.model = alias;
+        } else if self.pool {
+            next.model.clear();
+        }
+        Ok(next)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.theme.validate()?;
         for provider in &self.providers {
@@ -161,15 +338,23 @@ impl Settings {
             };
             provider.endpoint("responses")?;
             let mut aliases = BTreeSet::new();
-            for (alias, model) in provider.mappings() {
+            for (index, row) in provider.models.iter().enumerate() {
+                let (alias, model) = (row.alias.trim(), row.upstream.trim());
+                ensure!(
+                    !alias.contains(['=', ',', '，', '\n', '\r'])
+                        && !model.contains([',', '，', '\n', '\r']),
+                    "{}",
+                    crate::i18n::text("模型名称不能包含逗号、等号或换行")
+                );
                 if crate::i18n::english() {
                     ensure!(
                         !alias.is_empty()
                             && !model.is_empty()
                             && !model.contains('=')
                             && aliases.insert(alias),
-                        "{} contains empty, duplicate or invalid model mappings",
-                        provider.name
+                        "{} · mapping {} has an empty, duplicate or invalid model name",
+                        provider.name,
+                        index + 1
                     )
                 } else {
                     ensure!(
@@ -177,19 +362,24 @@ impl Settings {
                             && !model.is_empty()
                             && !model.contains('=')
                             && aliases.insert(alias),
-                        "{}：模型名称为空、重复或映射错误",
-                        provider.name
+                        "{} · 第 {} 行模型名称为空、重复或映射错误",
+                        provider.name,
+                        index + 1
                     )
                 };
             }
-            if crate::i18n::english() {
+            if provider.enabled && crate::i18n::english() {
                 ensure!(
-                    !aliases.is_empty(),
+                    provider.preferred().is_some(),
                     "{} requires model names. Enter them or fetch the list",
                     provider.name
                 )
-            } else {
-                ensure!(!aliases.is_empty(), "{}：请先填写或拉取模型", provider.name)
+            } else if provider.enabled {
+                ensure!(
+                    provider.preferred().is_some(),
+                    "{}：请先添加并勾选至少一个模型",
+                    provider.name
+                )
             };
             if crate::i18n::english() {
                 ensure!(
@@ -256,7 +446,13 @@ impl Settings {
             });
         }
         let clear = crypt(&fs::read(path)?, false)?;
-        let settings: Self = serde_json::from_slice(&clear)?;
+        let mut settings: Self = serde_json::from_slice(&clear)?;
+        let fonts = &mut settings.typography;
+        fonts.interface = fonts.interface.clamp(12, 19);
+        fonts.chat = fonts.chat.clamp(12, 24);
+        fonts.code = fonts.code.clamp(11, 22);
+        fonts.terminal = fonts.terminal.clamp(11, 22);
+        fonts.draft_rows = fonts.draft_rows.clamp(3, 10);
         settings.validate()?;
         Ok(settings)
     }
@@ -324,6 +520,106 @@ fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_mappings_and_typography_survive_encrypted_migration() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({"providers":[{
+            "id":"old", "enabled":true, "name":"Legacy", "base":"https://example.org", "keys":[""],
+            "models":"coding=upstream, test\nother， more=extra"
+        }]}))
+        .unwrap();
+        settings.validate().unwrap();
+        assert_eq!(settings.typography, Typography::default());
+        assert_eq!(
+            settings.providers[0].mappings().next(),
+            Some(("coding", "upstream"))
+        );
+        settings.providers[0].models[1].enabled = false;
+        settings.providers[0].models[3].preferred = true;
+        settings.typography.chat = 22;
+        settings.typography.draft_rows = 9;
+        let encrypted = crypt(&serde_json::to_vec(&settings).unwrap(), true).unwrap();
+        let restored: Settings =
+            serde_json::from_slice(&crypt(&encrypted, false).unwrap()).unwrap();
+        assert!(restored == settings);
+        assert_eq!(restored.models(), ["coding", "more", "other"]);
+        assert_eq!(restored.providers[0].preferred(), Some("more"));
+    }
+
+    #[test]
+    fn direct_mode_lists_all_saved_models_and_activation_uses_star() {
+        let mut draft = Settings::default();
+        let mut provider = Provider {
+            base: " https://api.example.org/ ".into(),
+            ..Default::default()
+        };
+        let ids = (1..=28)
+            .map(|index| format!("model-{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(provider.sync_models(&ids), 28);
+        provider.models[12].alias = "coding".into();
+        provider.models[12].preferred = true;
+        provider.models.push(Mapping::parse("   "));
+        draft.providers.push(provider);
+        let direct = Settings::default().provider_changes(&draft, None).unwrap();
+        assert!(!direct.pool);
+        assert_eq!(direct.providers[0].name, "api.example.org");
+        assert_eq!(
+            direct.providers[0].endpoint("models").unwrap(),
+            "https://api.example.org/models"
+        );
+        assert_eq!(direct.models().len(), 28);
+        assert!(direct.models().contains(&"coding".to_owned()));
+        let id = &direct.providers[0].id;
+        let active = direct.provider_changes(&draft, Some(id)).unwrap();
+        assert!(active.pool);
+        assert_eq!(active.model, "coding");
+        draft.providers[0].models[12].enabled = false;
+        let fallback = active.provider_changes(&draft, Some(id)).unwrap();
+        assert_eq!(fallback.model, "model-1");
+        assert_eq!(fallback.models().len(), 27);
+    }
+
+    #[test]
+    fn sync_preserves_manual_routes_and_pin_limits_the_pool() {
+        let mut provider = Provider {
+            base: "https://example.org/v1".into(),
+            models: vec![
+                Mapping::parse("shared=custom"),
+                Mapping::parse("local=other"),
+            ],
+            ..Default::default()
+        };
+        provider.models[1].preferred = true;
+        let upstream = [
+            "custom".to_owned(),
+            "shared".to_owned(),
+            "shared".to_owned(),
+        ];
+        assert_eq!(provider.sync_models(&upstream), 1);
+        assert_eq!(provider.sync_models(&upstream), 0);
+        assert_eq!(provider.models[2].alias, "shared-2");
+        assert!(!provider.models[2].enabled);
+        assert_eq!(provider.preferred(), Some("local"));
+        assert_eq!(provider.mappings().next(), Some(("shared", "custom")));
+        let other = Provider {
+            base: "https://other.example.org".into(),
+            models: vec![Mapping::parse("extra")],
+            ..Default::default()
+        };
+        let draft = Settings {
+            strategy: Strategy::Pinned(provider.id.clone()),
+            providers: vec![provider, other],
+            ..Default::default()
+        };
+        let saved = Settings::default().provider_changes(&draft, None).unwrap();
+        assert_eq!(saved.models(), ["local", "shared"]);
+        assert!(
+            saved
+                .provider_changes(&draft, Some(&draft.providers[1].id))
+                .is_err()
+        );
+    }
 
     #[test]
     fn dpapi_round_trip() {

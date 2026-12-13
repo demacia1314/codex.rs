@@ -55,14 +55,14 @@ pub fn fonts(ctx: &Context) {
         .families
         .get_mut(&FontFamily::Proportional)
         .unwrap()
-        .insert(0, "lucide".into());
+        .push("lucide".into());
     fonts
         .families
         .insert(FontFamily::Name("icons".into()), vec!["lucide".into()]);
     ctx.set_fonts(fonts);
 }
 
-use crate::config::Settings;
+use crate::config::{Settings, Typography};
 use codex_theme::{Palette, Rgb, ThemePack};
 use std::time::Instant;
 
@@ -95,21 +95,28 @@ pub struct Transition {
     target: Palette,
     dark: bool,
     start: Option<Instant>,
+    typography: Typography,
 }
 
 impl Transition {
     pub fn new(ctx: &Context, settings: &Settings) -> Self {
         let colors = selected(settings);
-        apply(ctx, settings.dark, colors);
+        apply(ctx, settings.dark, colors, settings.typography);
         Self {
             from: colors,
             target: colors,
             dark: settings.dark,
             start: None,
+            typography: settings.typography,
         }
     }
 
     pub fn update(&mut self, ctx: &Context, settings: &Settings) {
+        if self.typography != settings.typography {
+            self.typography = settings.typography;
+            apply_type(ctx, self.typography);
+            ctx.request_repaint();
+        }
         let next = selected(settings);
         if next != self.target || self.dark != settings.dark {
             if settings.custom_theme && next.validate().is_err() {
@@ -130,10 +137,15 @@ impl Transition {
         };
         if amount == 1.0 {
             self.start = None;
-            apply(ctx, self.dark, self.target);
+            apply(ctx, self.dark, self.target, self.typography);
             return;
         }
-        apply(ctx, self.dark, blend(self.from, self.target, amount));
+        apply(
+            ctx,
+            self.dark,
+            blend(self.from, self.target, amount),
+            self.typography,
+        );
         ctx.request_repaint();
     }
 }
@@ -172,7 +184,7 @@ fn blend(from: Palette, to: Palette, amount: f32) -> Palette {
     }
 }
 
-pub fn apply(ctx: &Context, dark: bool, colors: Palette) {
+pub fn apply(ctx: &Context, dark: bool, colors: Palette, typography: Typography) {
     ctx.data_mut(|data| data.insert_temp(Id::new("active-palette"), colors));
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
     let mut visuals = if dark {
@@ -225,17 +237,29 @@ pub fn apply(ctx: &Context, dark: bool, colors: Palette) {
         style.spacing.scroll.handle_min_length = 32.0;
         style.spacing.scroll.dormant_handle_opacity = 0.32;
         style.url_in_tooltip = true;
+    });
+    apply_type(ctx, typography);
+}
+
+fn apply_type(ctx: &Context, typography: Typography) {
+    let base = f32::from(typography.interface);
+    ctx.style_mut(|style| {
         for (kind, size) in [
-            (TextStyle::Button, 14.0),
-            (TextStyle::Small, 13.0),
-            (TextStyle::Body, 16.0),
-            (TextStyle::Heading, 20.0),
+            (TextStyle::Button, (base - 1.0).max(12.0)),
+            (TextStyle::Small, (base - 2.0).max(11.0)),
+            (TextStyle::Body, base),
+            (TextStyle::Heading, base + 6.0),
         ] {
             style.text_styles.insert(kind, FontId::proportional(size));
         }
-        style
-            .text_styles
-            .insert(TextStyle::Monospace, FontId::monospace(13.5));
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::monospace(f32::from(typography.code)),
+        );
+        style.text_styles.insert(
+            TextStyle::Name("terminal".into()),
+            FontId::monospace(f32::from(typography.terminal)),
+        );
     });
 }
 

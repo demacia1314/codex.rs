@@ -67,7 +67,7 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<i64>) -
         );
         right = bounds.left() - 10.0;
     }
-    let size = if stamp.is_some() { 14.0 } else { 15.0 };
+    let size = TextStyle::Body.resolve(ui.style()).size - if stamp.is_some() { 1.0 } else { 0.0 };
     let start = left + 20.0;
     let galley = WidgetText::from(RichText::new(label).size(size)).into_galley(
         ui,
@@ -120,7 +120,7 @@ impl App {
         let width = (ctx.content_rect().width() * 0.226).clamp(236.0, 292.0);
         let shown = ease(ctx.animate_bool_with_time(
             Id::new("nav_motion"),
-            self.sidebar,
+            self.sidebar || self.page.is_settings(),
             ctx.style().animation_time * 1.25,
         ));
         if shown <= 0.0 {
@@ -149,8 +149,75 @@ impl App {
             });
     }
 
+    fn settings_navigation(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if tool(ui, Icon::ArrowLeft, crate::i18n::text("返回对话")).clicked() {
+                self.page = Page::Chat;
+            }
+            ui.heading(crate::i18n::text("设置"));
+        });
+        ui.add_space(14.0);
+        ScrollArea::vertical()
+            .id_salt("settings-nav")
+            .show(ui, |ui| {
+                for (page, art, label) in [
+                    (Page::Settings, Art::Monitor, tr("通用", "General")),
+                    (
+                        Page::Account,
+                        Art::Avatar,
+                        tr("账号与引擎", "Account & engine"),
+                    ),
+                    (
+                        Page::Appearance,
+                        Art::Star,
+                        tr("外观与字体", "Appearance & fonts"),
+                    ),
+                    (
+                        Page::Providers,
+                        Art::Network,
+                        tr("供应商与模型", "Providers & models"),
+                    ),
+                    (Page::Log, Art::Files, crate::i18n::text("路由日志")),
+                    (Page::Projects, Art::Folder, tr("项目", "Projects")),
+                    (
+                        Page::Updates,
+                        Art::Globe,
+                        tr("更新与关于", "Updates & about"),
+                    ),
+                ] {
+                    if row(ui, art, label, self.page == page, None).clicked() {
+                        self.page = page;
+                        self.notice.clear();
+                    }
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                if row(
+                    ui,
+                    Art::Plugin,
+                    tr("插件、MCP 与技能", "Plugins, MCP & skills"),
+                    false,
+                    None,
+                )
+                .clicked()
+                {
+                    self.page = Page::Plugins;
+                    self.extensions_ui = Default::default();
+                    self.extensions();
+                }
+                if row(ui, Art::Chat, crate::i18n::text("返回对话"), false, None).clicked() {
+                    self.page = Page::Chat;
+                }
+            });
+    }
+
     fn sidebar_inner(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+        if self.page.is_settings() {
+            self.settings_navigation(ui);
+            return;
+        }
         let full = ui.max_rect();
         ui.horizontal_centered_height(38.0, |ui| {
             let (rect, drag) = ui.allocate_exact_size(vec2(106.0, 36.0), Sense::click_and_drag());
@@ -541,7 +608,7 @@ impl App {
     }
 }
 
-trait Bar {
+pub(super) trait Bar {
     fn horizontal_centered_height(&mut self, height: f32, body: impl FnOnce(&mut Ui));
 }
 impl Bar for Ui {
@@ -566,16 +633,20 @@ impl App {
                 ui.horizontal_centered_height(38.0, |ui| {
                     ui.add_space(9.0);
                     if !self.sidebar
+                        && !self.page.is_settings()
                         && tool(ui, Icon::Menu, crate::i18n::text("展开侧栏")).clicked()
                     {
                         self.sidebar = true;
                     }
                     if self.page != Page::Chat
+                        && !self.page.is_settings()
                         && tool(ui, Icon::ArrowLeft, crate::i18n::text("返回对话")).clicked()
                     {
                         self.page = Page::Chat;
                     }
-                    if pixel::button(ui, Art::Folder, crate::i18n::text("打开项目")).clicked() {
+                    if !self.page.is_settings()
+                        && pixel::button(ui, Art::Folder, crate::i18n::text("打开项目")).clicked()
+                    {
                         self.project();
                     }
                     let wide = ui.available_width() > 670.0;
@@ -583,8 +654,7 @@ impl App {
                         Page::Chat => self.chat.active.title.as_str(),
                         Page::Plugins => crate::i18n::text("插件"),
                         Page::Routines => crate::i18n::text("自动化"),
-                        Page::Providers | Page::Log => crate::i18n::text("供应商"),
-                        Page::Settings => crate::i18n::text("设置"),
+                        _ => crate::i18n::text("设置"),
                     };
                     let name = file_name(&self.chat.active.cwd);
                     let space = (ui.available_width() - if wide { 387.0 } else { 278.0 })
@@ -627,34 +697,39 @@ impl App {
                     if drag.double_clicked() {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
                     }
-                    ui.pixel_menu_button(icon(Icon::Ellipsis, 17.0), |ui| {
-                        ui.add_enabled_ui(
-                            !self.chat.busy && !self.chat.active.id.is_empty(),
-                            |ui| {
-                                if ui.pixel_button(crate::i18n::text("重命名会话")).clicked() {
-                                    self.nav.rename = Some(self.chat.active.title.clone());
-                                    ui.close();
-                                }
-                                if ui.pixel_button(crate::i18n::text("分支对话")).clicked() {
-                                    self.chat.fork(&self.chat.active.id.clone(), false);
-                                    self.page = Page::Chat;
-                                    ui.close();
-                                }
-                                if ui.pixel_button(crate::i18n::text("归档会话")).clicked() {
-                                    self.nav.archive = true;
-                                    ui.close();
-                                }
-                            },
-                        );
-                        if ui.pixel_button(crate::i18n::text("切换主题")).clicked() {
-                            self.switch_mode();
-                            ui.close();
-                        }
-                        if ui.pixel_button(crate::i18n::text("供应商与路由")).clicked() {
-                            self.page = Page::Providers;
-                            ui.close();
-                        }
-                    });
+                    if !self.page.is_settings() {
+                        ui.pixel_menu_button(icon(Icon::Ellipsis, 17.0), |ui| {
+                            ui.add_enabled_ui(
+                                !self.chat.busy && !self.chat.active.id.is_empty(),
+                                |ui| {
+                                    if ui.pixel_button(crate::i18n::text("重命名会话")).clicked()
+                                    {
+                                        self.nav.rename = Some(self.chat.active.title.clone());
+                                        ui.close();
+                                    }
+                                    if ui.pixel_button(crate::i18n::text("分支对话")).clicked()
+                                    {
+                                        self.chat.fork(&self.chat.active.id.clone(), false);
+                                        self.page = Page::Chat;
+                                        ui.close();
+                                    }
+                                    if ui.pixel_button(crate::i18n::text("归档会话")).clicked()
+                                    {
+                                        self.nav.archive = true;
+                                        ui.close();
+                                    }
+                                },
+                            );
+                            if ui.pixel_button(crate::i18n::text("切换主题")).clicked() {
+                                self.switch_mode();
+                                ui.close();
+                            }
+                            if ui.pixel_button(crate::i18n::text("供应商与路由")).clicked() {
+                                self.page = Page::Providers;
+                                ui.close();
+                            }
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(3.0);
                         if tool(ui, Icon::X, crate::i18n::text("关闭窗口")).clicked() {
@@ -671,6 +746,19 @@ impl App {
                         }
                         if tool(ui, Icon::Minus, crate::i18n::text("最小化")).clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                        if self.page.is_settings() {
+                            let drag = ui.allocate_response(
+                                vec2(ui.available_width(), 34.0),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.drag_started() {
+                                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                            if drag.double_clicked() {
+                                ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
+                            }
+                            return;
                         }
                         ui.separator();
                         if tool(ui, Icon::PanelRight, crate::i18n::text("工作详情")).clicked() {

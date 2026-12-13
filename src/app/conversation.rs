@@ -2,6 +2,25 @@ use super::*;
 use crate::chat::Entry;
 use egui_commonmark::CommonMarkViewer;
 
+fn draft_limits(
+    available: f32,
+    line: f32,
+    rows: u8,
+    expanded: bool,
+    in_thread: bool,
+) -> (usize, f32) {
+    let budget = (available - if in_thread { 205.0 } else { 257.0 }).max(line * 2.0 + 12.0);
+    let fraction = if expanded { 0.65 } else { 0.40 };
+    let height = (available * fraction).min(budget).max(line * 2.0 + 12.0);
+    let limit = ((height - 12.0) / line).floor().max(2.0) as usize;
+    let minimum = if expanded {
+        limit
+    } else {
+        usize::from(rows).min(limit)
+    };
+    (minimum, limit as f32 * line)
+}
+
 fn centered(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     let margin =
         ((ui.available_width() - 860.0) / 2.0).max((ui.available_width() * 0.064).min(58.0));
@@ -46,24 +65,29 @@ impl App {
             self.sidebar = false;
         }
         self.details(ctx);
+        let available = ctx.available_rect().height();
         let empty =
             self.chat.active.id.is_empty() && self.chat.entries.is_empty() && !self.chat.busy;
         if !empty {
             TopBottomPanel::bottom("compose")
                 .show_separator_line(false)
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 10)))
-                .show(ctx, |ui| centered(ui, |ui| self.composer(ui)));
+                .show(ctx, |ui| centered(ui, |ui| self.composer(ui, available)));
         }
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let progress = reveal(ctx, self.entered);
             ui.multiply_opacity(progress);
             ui.add_space((1.0 - progress) * 12.0);
             if empty {
-                let offset = ((ui.available_height() - 320.0) * 0.44).max(6.0);
+                let offset =
+                    ((available - 400.0) * if self.expanded_draft { 0.04 } else { 0.36 }).max(6.0);
                 ScrollArea::vertical().id_salt("start").show(ui, |ui| {
                     ui.add_space(offset);
                     centered(ui, |ui| {
                         ui.vertical_centered(|ui| {
+                            if available < 340.0 {
+                                return;
+                            }
                             ui.label(
                                 RichText::new(crate::i18n::text("今天想做点什么？"))
                                     .size(27.0)
@@ -92,11 +116,16 @@ impl App {
                                 self.project();
                             }
                         });
-                        ui.add_space(20.0);
-                        self.composer(ui);
+                        if available >= 340.0 {
+                            ui.add_space(20.0);
+                        }
+                        self.composer(ui, available);
+                        if self.expanded_draft || available < 420.0 {
+                            return;
+                        }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.add_space(((ui.available_width() - 386.0) / 2.0).max(0.0));
+                            ui.add_space(((ui.available_width() - 550.0) / 2.0).max(0.0));
                             for (symbol, label, text) in [
                                 (
                                     Icon::FileCode,
@@ -152,6 +181,10 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     centered(ui, |ui| {
+                        ui.style_mut().text_styles.insert(
+                            TextStyle::Body,
+                            FontId::proportional(self.settings.typography.chat.into()),
+                        );
                         for entry in &mut self.chat.entries {
                             message(ui, entry, &mut self.cache, self.slash.raw);
                         }
@@ -274,13 +307,9 @@ impl App {
                                     ink(ui)
                                 };
                                 ui.add(
-                                    Label::new(
-                                        RichText::new(line)
-                                            .font(FontId::monospace(12.0))
-                                            .color(color),
-                                    )
-                                    .selectable(true)
-                                    .extend(),
+                                    Label::new(RichText::new(line).monospace().color(color))
+                                        .selectable(true)
+                                        .extend(),
                                 );
                             }
                         });
@@ -376,7 +405,7 @@ impl App {
                 ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     ui.set_max_width(500.0);
                     ui.add(
-                        Label::new(RichText::new(detail).font(FontId::monospace(13.0)))
+                        Label::new(RichText::new(detail).monospace())
                             .selectable(true)
                             .wrap(),
                     );
@@ -438,7 +467,7 @@ fn message(ui: &mut Ui, entry: &mut Entry, cache: &mut CommonMarkCache, raw: boo
             });
         } else if !entry.label.is_empty() {
             let title = RichText::new(short(&entry.label, (width / 13.0).max(10.0) as usize))
-                .font(FontId::monospace(13.0))
+                .monospace()
                 .color(if entry.failed {
                     ui.visuals().error_fg_color
                 } else {
@@ -541,11 +570,70 @@ fn message(ui: &mut Ui, entry: &mut Entry, cache: &mut CommonMarkCache, raw: boo
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(&ctx, settings.clone(), Gateway::new(settings).unwrap());
+    let render = |app: &mut App, paste: Option<String>, size: Vec2| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        if let Some(text) = paste {
+            input.events.push(Event::Paste(text));
+        }
+        let _ = ctx.run(input, |ctx| app.conversation(ctx));
+        ctx.data(|data| {
+            data.get_temp::<(Rect, Rect)>(Id::new("draft-geometry"))
+                .unwrap()
+        })
+    };
+    let full = vec2(920.0, 740.0);
+    render(&mut app, None, full);
+    let (small, _) = render(&mut app, None, full);
+    render(&mut app, Some("中英文 gjpqy_\n".repeat(7)), full);
+    let (grown, cursor) = render(&mut app, None, full);
+    assert!(
+        grown.height() >= small.height() * 1.9,
+        "{small:?} {grown:?}"
+    );
+    assert!(cursor.bottom() <= grown.bottom() + 0.5);
+    render(&mut app, Some("Text 自动换行 gjpqy_ ".repeat(180)), full);
+    let (long, cursor) = render(&mut app, None, full);
+    assert!(long.height() > grown.height() && long.height() <= full.y * 0.4);
+    assert!(
+        cursor.bottom() <= long.bottom() + 0.5 && cursor.top() >= long.top() - 0.5,
+        "{cursor:?} {long:?}"
+    );
+    app.expanded_draft = true;
+    render(&mut app, None, full);
+    let (expanded, _) = render(&mut app, None, full);
+    assert!(expanded.height() > long.height());
+    app.expanded_draft = false;
+    app.settings.typography.chat = 24;
+    for _ in 0..3 {
+        render(&mut app, None, vec2(550.0, 510.0));
+    }
+    let (narrow, cursor) = render(&mut app, None, vec2(550.0, 510.0));
+    assert!(
+        cursor.bottom() <= narrow.bottom() + 0.5 && cursor.top() >= narrow.top() - 0.5,
+        "{cursor:?} {narrow:?}"
+    );
+    assert!(narrow.bottom() < 455.0);
+}
+
+#[cfg(test)]
 #[test]
 fn long_transcript_layout() {
     let ctx = Context::default();
     fonts(&ctx);
-    apply(&ctx, false, codex_theme::ThemePack::default().light);
+    apply(
+        &ctx,
+        false,
+        codex_theme::ThemePack::default().light,
+        Default::default(),
+    );
     let mut cache = CommonMarkCache::default();
     let mut entries: Vec<_> = (0..1000)
         .map(|index| Entry {
@@ -604,81 +692,134 @@ impl App {
         let mut selection = None;
         let new = self.chat.active.id.is_empty();
         let compact = ui.available_width() < 420.0;
-        ui.pixel_menu_button(
-            format!(
-                "{}  {}",
-                short(current, if compact { 11 } else { 21 }),
-                char::from(Icon::ChevronDown)
-            ),
-            |ui| {
-                ui.set_min_width(200.0);
-                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for pool in [false, true] {
-                        if !new && self.chat.pool != pool {
-                            continue;
-                        }
-                        ui.weak(if pool {
-                            crate::i18n::text("聚合供应商")
-                        } else {
-                            crate::i18n::text("Codex 配置")
-                        });
-                        if !pool
-                            && ui
-                                .pixel_selectable_label(
-                                    !self.chat.pool && self.chat.model.is_empty(),
-                                    crate::i18n::text("默认模型"),
-                                )
-                                .clicked()
-                        {
-                            selection = Some((false, String::new()));
-                            ui.close();
-                        }
-                        let models = if pool {
-                            &self.cache_models
-                        } else {
-                            &self.chat.models
-                        };
-                        for model in models {
-                            if ui
-                                .pixel_selectable_label(
-                                    self.chat.pool == pool && self.chat.model == *model,
-                                    model,
-                                )
-                                .clicked()
+        let picker = ui
+            .pixel_menu_button(
+                format!(
+                    "{}  {}",
+                    short(current, if compact { 11 } else { 21 }),
+                    char::from(Icon::ChevronDown)
+                ),
+                |ui| {
+                    ui.set_min_width(270.0);
+                    ui.set_max_width(370.0);
+                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for pool in [false, true] {
+                            if !new && self.chat.pool != pool {
+                                continue;
+                            }
+                            ui.weak(if pool {
+                                crate::i18n::text("聚合供应商")
+                            } else {
+                                crate::i18n::text("Codex 配置")
+                            });
+                            if !pool
+                                && ui
+                                    .pixel_selectable_label(
+                                        !self.chat.pool && self.chat.model.is_empty(),
+                                        crate::i18n::text("默认模型"),
+                                    )
+                                    .clicked()
                             {
-                                selection = Some((pool, model.clone()));
+                                selection = Some((false, String::new()));
                                 ui.close();
                             }
+                            let models = if pool {
+                                &self.cache_models
+                            } else {
+                                &self.chat.models
+                            };
+                            if pool && self.providers_changed() {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    tr("供应商有未保存的更改", "Unsaved provider changes"),
+                                );
+                            }
+                            if pool && models.is_empty() {
+                                ui.weak(tr(
+                                    "尚无可用模型，请添加并保存供应商。",
+                                    "Add and save a provider to list models.",
+                                ));
+                            }
+                            let mut origins = std::collections::HashMap::<&str, Vec<&str>>::new();
+                            if pool {
+                                for provider in self.settings.active() {
+                                    for (alias, _) in provider.mappings() {
+                                        origins.entry(alias).or_default().push(&provider.name);
+                                    }
+                                }
+                            }
+                            for model in models {
+                                let sources = origins
+                                    .get(model.as_str())
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                let label = match sources {
+                                    [] => model.clone(),
+                                    [name] => {
+                                        format!("{}  ·  {}", short(model, 25), short(name, 14))
+                                    }
+                                    names => format!(
+                                        "{}  ·  {} {}",
+                                        short(model, 25),
+                                        names.len(),
+                                        tr("家供应商", "providers")
+                                    ),
+                                };
+                                if ui
+                                    .pixel_selectable_label(
+                                        self.chat.pool == pool && self.chat.model == *model,
+                                        label,
+                                    )
+                                    .on_hover_text(format!("{model}\n{}", sources.join(" · ")))
+                                    .clicked()
+                                {
+                                    selection = Some((pool, model.clone()));
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
                         }
-                        ui.separator();
+                    });
+                    if ui.pixel_button(crate::i18n::text("管理供应商")).clicked() {
+                        self.page = Page::Providers;
+                        ui.close();
                     }
-                });
-                if ui.pixel_button(crate::i18n::text("管理供应商")).clicked() {
-                    self.page = Page::Providers;
-                    ui.close();
-                }
-            },
-        )
-        .response
-        .on_hover_text(if self.chat.pool {
+                },
+            )
+            .response;
+        #[cfg(feature = "ui-smoke")]
+        if ui.ctx().cumulative_frame_nr() == 34
+            && std::env::var("VIEW").as_deref() == Ok("model-picker")
+        {
+            Popup::open_id(ui.ctx(), Popup::default_response_id(&picker));
+        }
+        picker.on_hover_text(if self.chat.pool {
             crate::i18n::text("聚合供应商")
         } else {
             crate::i18n::text("Codex 配置")
         });
         if let Some((pool, model)) = selection {
-            self.chat.effort.clear();
-            self.chat.tier = None;
-            self.chat.pool = pool;
-            self.chat.model = model.clone();
-            if new {
-                self.settings.pool = pool;
-                self.settings.model = model;
-                self.persist();
-            }
+            self.select_model(pool, model);
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui) {
+    pub(super) fn select_model(&mut self, pool: bool, model: String) {
+        self.chat.effort.clear();
+        self.chat.tier = None;
+        self.chat.pool = pool;
+        self.chat.model.clone_from(&model);
+        if self.chat.active.id.is_empty() {
+            if self.edit.pool == self.settings.pool {
+                self.edit.pool = pool;
+            }
+            self.settings.pool = pool;
+            self.settings.model = model;
+            self.persist();
+        }
+    }
+
+    fn composer(&mut self, ui: &mut Ui, available: f32) {
+        let start = ui.next_widget_position().y;
         if !self.chat.queued.is_empty() {
             let mut selected = None;
             ui.pixel_menu_button(
@@ -774,33 +915,116 @@ impl App {
                             && input.consume_key(Modifiers::NONE, Key::Enter)
                     });
                 }
+                let font = FontId::proportional(self.settings.typography.chat.into());
+                let line = ui.fonts_mut(|fonts| fonts.row_height(&font)).ceil();
+                let remaining = available - (ui.next_widget_position().y - start);
+                let (rows, height) = draft_limits(
+                    remaining,
+                    line,
+                    self.settings.typography.draft_rows,
+                    self.expanded_draft,
+                    !self.chat.active.id.is_empty() || available < 340.0,
+                );
+                let mut layout = |ui: &Ui, text: &dyn TextBuffer, width: f32| {
+                    let mut job = text::LayoutJob::simple(
+                        text.as_str().to_owned(),
+                        font.clone(),
+                        ink(ui),
+                        width,
+                    );
+                    job.sections[0].format.line_height = Some(line);
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+                ui.add_space(4.0);
+                let previous_margin = ui.visuals().clip_rect_margin;
+                ui.visuals_mut().clip_rect_margin = 0.0;
                 ScrollArea::vertical()
                     .id_salt("input")
-                    .max_height(if short_window { 72.0 } else { 132.0 })
+                    .animated(false)
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(height)
+                    .max_height(height)
                     .show(ui, |ui| {
-                        let edit = ui.add(
-                            crate::widgets::TextEdit::multiline(&mut self.chat.draft)
-                                .id(id)
-                                .frame(false)
-                                .desired_rows(if short_window { 1 } else { 2 })
-                                .desired_width(f32::INFINITY)
-                                .hint_text(
-                                    RichText::new(if self.chat.active.id.is_empty() {
-                                        crate::i18n::text("描述任务")
-                                    } else {
-                                        crate::i18n::text("询问后续问题")
-                                    })
-                                    .color(muted(ui)),
+                        let mut edit = TextEdit::multiline(&mut self.chat.draft)
+                            .id(id)
+                            .frame(false)
+                            .font(font.clone())
+                            .layouter(&mut layout)
+                            .margin(Margin {
+                                left: 3,
+                                right: 10,
+                                top: 0,
+                                bottom: 0,
+                            })
+                            .desired_rows(rows)
+                            .min_size(vec2(0.0, line * rows as f32))
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                RichText::new(if self.chat.active.id.is_empty() {
+                                    crate::i18n::text("描述任务")
+                                } else {
+                                    crate::i18n::text("询问后续问题")
+                                })
+                                .color(muted(ui)),
+                            )
+                            .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                            .show(ui);
+                        #[cfg(test)]
+                        {
+                            let bounds = edit.text_clip_rect.intersect(ui.clip_rect());
+                            let cursor = edit
+                                .galley
+                                .pos_from_cursor(
+                                    edit.cursor_range
+                                        .map_or_else(|| edit.galley.end(), |range| range.primary),
                                 )
-                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-                        );
+                                .translate(edit.galley_pos.to_vec2());
+                            ui.data_mut(|data| {
+                                data.insert_temp(Id::new("draft-geometry"), (bounds, cursor))
+                            });
+                        }
+                        if edit.response.changed()
+                            && edit.galley.size().y > edit.text_clip_rect.height() + 0.5
+                        {
+                            ui.ctx().request_discard("composer grew");
+                        }
+                        let size = vec2(edit.text_clip_rect.width(), height);
+                        let resized = ui.data_mut(|data| {
+                            let old = data.get_temp::<Vec2>(id.with("viewport"));
+                            data.insert_temp(id.with("viewport"), size);
+                            old != Some(size)
+                        });
                         if self.focus_draft {
-                            edit.request_focus();
+                            edit.response.request_focus();
+                            let end = edit.galley.end();
+                            edit.state
+                                .cursor
+                                .set_char_range(Some(text::CCursorRange::one(end)));
+                            edit.state.store(ui.ctx(), id);
+                            ui.scroll_to_rect(
+                                edit.galley
+                                    .pos_from_cursor(end)
+                                    .translate(edit.galley_pos.to_vec2()),
+                                Some(Align::Max),
+                            );
                             self.focus_draft = false;
+                        } else if (resized || edit.response.changed())
+                            && let Some(range) = edit.cursor_range
+                        {
+                            let cursor = edit
+                                .galley
+                                .pos_from_cursor(range.primary)
+                                .translate(edit.galley_pos.to_vec2());
+                            ui.scroll_to_rect(
+                                cursor,
+                                (range.primary == edit.galley.end()).then_some(Align::Max),
+                            );
                         }
                     });
-                ui.add_space(if short_window { 4.0 } else { 8.0 });
-                let compact = ui.available_width() < 560.0;
+                ui.visuals_mut().clip_rect_margin = previous_margin;
+                ui.add_space(if short_window { 8.0 } else { 13.0 });
+                let compact = ui.available_width() < 600.0
+                    || self.settings.typography.interface >= 18 && ui.available_width() < 710.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if tool(ui, Icon::Plus, crate::i18n::text("添加图片")).clicked()
@@ -814,6 +1038,24 @@ impl App {
                         self.chat
                             .images
                             .extend(files.iter().map(|path| path.display().to_string()));
+                    }
+                    if tool(
+                        ui,
+                        if self.expanded_draft {
+                            Icon::ChevronsDown
+                        } else {
+                            Icon::ChevronsUp
+                        },
+                        if self.expanded_draft {
+                            tr("收起输入框", "Collapse composer")
+                        } else {
+                            tr("展开输入框", "Expand composer")
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.expanded_draft = !self.expanded_draft;
+                        ui.memory_mut(|memory| memory.request_focus(id));
                     }
                     ui.separator();
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -1075,6 +1317,9 @@ impl App {
                 self.focus_draft = true;
             }
             self.submit_draft();
+            if self.chat.busy || self.chat.draft.is_empty() {
+                self.expanded_draft = false;
+            }
         }
     }
 }

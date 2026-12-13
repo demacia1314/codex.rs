@@ -1,8 +1,8 @@
 use super::*;
-use crate::config::{Provider, Strategy};
 
 impl App {
     pub fn preferences(&mut self, ctx: &Context) {
+        self.settings_footer(ctx);
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let progress = reveal(ctx, self.entered);
             ui.multiply_opacity(progress);
@@ -24,6 +24,14 @@ impl App {
                             match self.page {
                                 Page::Providers => self.providers(ui),
                                 Page::Settings => self.settings_page(ui),
+                                Page::Appearance => {
+                                    Self::title(ui, Icon::Palette, crate::i18n::text("外观"));
+                                    self.typography(ui);
+                                    self.appearance(ui);
+                                }
+                                Page::Account => self.account_page(ui),
+                                Page::Projects => self.projects_page(ui),
+                                Page::Updates => self.update_settings(ui),
                                 Page::Log => self.log_page(ui),
                                 _ => {}
                             }
@@ -34,7 +42,7 @@ impl App {
         });
     }
 
-    fn title(ui: &mut Ui, icon_name: Icon, title: &str) {
+    pub(super) fn title(ui: &mut Ui, icon_name: Icon, title: &str) {
         ui.horizontal(|ui| {
             ui.label(icon(icon_name, 21.0).color(accent(ui)));
             ui.heading(title);
@@ -42,272 +50,146 @@ impl App {
         ui.add_space(14.0);
     }
 
-    fn providers(&mut self, ui: &mut Ui) {
-        Self::title(ui, Icon::Waypoints, crate::i18n::text("供应商与路由"));
-        ui.horizontal(|ui| {
-            ui.pixel_selectable_value(
-                &mut self.edit.pool,
-                true,
-                if crate::i18n::english() {
-                    format!("{}  Aggregate", char::from(Icon::Layers))
-                } else {
-                    format!("{}  聚合", char::from(Icon::Layers))
-                },
-            );
-            ui.pixel_selectable_value(
-                &mut self.edit.pool,
-                false,
-                if crate::i18n::english() {
-                    format!("{}  Codex direct", char::from(Icon::Cloud))
-                } else {
-                    format!("{}  Codex 直连", char::from(Icon::Cloud))
-                },
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, crate::i18n::text("保存设置")).clicked() {
-                    self.save_edit();
-                }
-                if tool(ui, Icon::Undo2, crate::i18n::text("撤销未保存修改")).clicked() {
-                    self.edit = self.settings.clone();
-                }
-                if tool(ui, Icon::ScrollText, crate::i18n::text("路由日志")).clicked() {
-                    self.page = Page::Log;
-                }
-            });
-        });
-        ui.add_space(14.0);
-        ui.separator();
-        ui.horizontal_wrapped(|ui|{
-            ui.label(icon(Icon::Route,16.0).color(accent(ui)));ui.label(RichText::new(crate::i18n::text("路由策略")).strong());
-            ui.horizontal_wrapped(|ui|{
-                for (strategy,label,desc) in [(Strategy::Priority,crate::i18n::text("优先级"),crate::i18n::text("按供应商顺序，失败时切换")),(Strategy::RoundRobin,crate::i18n::text("轮询"),crate::i18n::text("供应商与 Key 均匀分配"))]{
-                    let selected=self.edit.strategy==strategy;
-                    if ui.pixel_selectable_label(selected,label).on_hover_text(desc).clicked(){self.edit.strategy=strategy;}
-                }
-                let pinned=self.edit.providers.iter().find(|provider|matches!(&self.edit.strategy,Strategy::Pinned(id) if id==&provider.id)).map(|provider|if crate::i18n::english() { format!("Pinned · {}",short(&provider.name,12)) } else { format!("固定：{}",short(&provider.name,12)) }).unwrap_or_else(||crate::i18n::text("固定一家").into());
-                ui.pixel_menu_button(pinned,|ui|{
-                    let ids:Vec<_>=self.edit.providers.iter().map(|provider|(provider.id.clone(),provider.name.clone())).collect();
-                    for (id,name) in ids {if ui.pixel_selectable_label(matches!(&self.edit.strategy,Strategy::Pinned(value) if value==&id),name).clicked(){self.edit.strategy=Strategy::Pinned(id);ui.close();}}
+    fn settings_footer(&mut self, ctx: &Context) {
+        if !matches!(
+            self.page,
+            Page::Settings | Page::Projects | Page::Appearance | Page::Providers
+        ) {
+            return;
+        }
+        TopBottomPanel::bottom("settings-actions")
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(18, 12)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.page == Page::Providers {
+                        self.provider_actions(ui);
+                        return;
+                    }
+                    let changed = match self.page {
+                        Page::Projects => self.edit.projects != self.settings.projects,
+                        Page::Appearance => {
+                            self.edit.dark != self.settings.dark
+                                || self.edit.custom_theme != self.settings.custom_theme
+                                || self.edit.theme != self.settings.theme
+                                || self.edit.reduced_motion != self.settings.reduced_motion
+                                || self.edit.typography != self.settings.typography
+                        }
+                        _ => self.edit.language != self.settings.language,
+                    };
+                    if changed {
+                        ui.colored_label(accent(ui), tr("未保存", "Unsaved"));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary(ui, crate::i18n::text("保存设置")).clicked() {
+                            let mut next = self.settings.clone();
+                            self.copy_category(&self.edit, &mut next);
+                            match next.save() {
+                                Ok(()) => {
+                                    if next.typography != self.settings.typography {
+                                        for entry in &mut self.chat.entries {
+                                            entry.size = None;
+                                        }
+                                        self.cache = CommonMarkCache::default();
+                                    }
+                                    self.settings = next;
+                                    self.notice = crate::i18n::text("设置已保存").into();
+                                }
+                                Err(error) => self.notice = error.to_string(),
+                            }
+                        }
+                        if tool(ui, Icon::Undo2, crate::i18n::text("撤销未保存修改")).clicked()
+                        {
+                            let mut draft = self.edit.clone();
+                            self.copy_category(&self.settings, &mut draft);
+                            self.edit = draft;
+                            self.notice.clear();
+                        }
+                    });
                 });
             });
-        });
-        ui.separator();
-        ui.add_space(14.0);
-        let mut remove = None;
-        let mut move_up = None;
-        let mut move_down = None;
-        let mut discover = None;
-        for (index, provider) in self.edit.providers.iter_mut().enumerate() {
-            let fill = if provider.enabled {
-                ui.visuals().panel_fill
-            } else {
-                ui.visuals().faint_bg_color
-            };
-            ui.push_id(Id::new(&provider.id), |ui| {
-                Frame::NONE
-                    .fill(fill)
-                    .stroke(line(ui))
-                    .corner_radius(0)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.pixel_checkbox(&mut provider.enabled, "");
-                            ui.label(icon(Icon::Server, 17.0).color(if provider.enabled {
-                                accent(ui)
-                            } else {
-                                muted(ui)
-                            }));
-                            ui.add(
-                                crate::widgets::TextEdit::singleline(&mut provider.name)
-                                    .hint_text(crate::i18n::text("供应商名称"))
-                                    .desired_width(
-                                        (ui.available_width() - 225.0).clamp(66.0, 250.0),
-                                    ),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if tool(ui, Icon::Trash2, crate::i18n::text("删除供应商")).clicked()
-                                {
-                                    remove = Some(index);
-                                }
-                                if tool(ui, Icon::ArrowDownToLine, crate::i18n::text("下移"))
-                                    .clicked()
-                                {
-                                    move_down = Some(index);
-                                }
-                                if tool(ui, Icon::ArrowUp, crate::i18n::text("上移")).clicked() {
-                                    move_up = Some(index);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.discovery.is_none() && !provider.base.is_empty(),
-                                        crate::widgets::Button::new({
-                                            if crate::i18n::english() {
-                                                format!(
-                                                    "{}  Fetch models",
-                                                    char::from(Icon::RefreshCw)
-                                                )
-                                            } else {
-                                                format!("{}  拉取模型", char::from(Icon::RefreshCw))
-                                            }
-                                        }),
-                                    )
-                                    .clicked()
-                                {
-                                    discover = Some((index, provider.clone()));
-                                }
-                            });
-                        });
-                        ui.add_space(7.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(27.0);
-                            ui.small(crate::i18n::text("协议   "));
-                            ui.pixel_selectable_value(&mut provider.chat_api, false, "Responses");
-                            ui.pixel_selectable_value(
-                                &mut provider.chat_api,
-                                true,
-                                "Chat Completions",
-                            );
-                        });
-                        if provider.chat_api {
-                            ui.colored_label(ui.visuals().warn_fg_color,tr("兼容模式支持普通函数调用。自定义工具和内建工具可能不可用，完整工具链优先使用 Responses。","Compatibility mode supports function calls. Custom and built-in tools may be unavailable. Prefer Responses for full tool support."));
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add_space(27.0);
-                            ui.small(crate::i18n::text("地址   "));
-                            ui.add(
-                                crate::widgets::TextEdit::singleline(&mut provider.base)
-                                    .hint_text("https://api.example.com/v1")
-                                    .desired_width(ui.available_width() - 39.0),
-                            );
-                        });
-                        ui.add_space(7.0);
-                        let mut remove_key = None;
-                        let mut add = false;
-                        for (slot, key) in provider.keys.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add_space(27.0);
-                                ui.label(
-                                    RichText::new(format!("Key {}", slot + 1))
-                                        .small()
-                                        .color(muted(ui)),
-                                );
-                                ui.add(
-                                    crate::widgets::TextEdit::singleline(key)
-                                        .password(true)
-                                        .hint_text("API Key")
-                                        .desired_width(ui.available_width() - 39.0),
-                                );
-                                if slot > 0
-                                    && tool(ui, Icon::Trash, crate::i18n::text("移除")).clicked()
-                                {
-                                    remove_key = Some(slot);
-                                }
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add_space(27.0);
-                            if ui
-                                .pixel_small_button(if crate::i18n::english() {
-                                    format!("{} Add key", char::from(Icon::Plus))
-                                } else {
-                                    format!("{} 添加 Key", char::from(Icon::Plus))
-                                })
-                                .clicked()
-                            {
-                                add = true;
-                            }
-                        });
-                        if let Some(slot) = remove_key {
-                            provider.keys.remove(slot);
-                        }
-                        if add {
-                            provider.keys.push(String::new());
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add_space(27.0);
-                            ui.label(
-                                RichText::new(crate::i18n::text("模型映射"))
-                                    .small()
-                                    .color(muted(ui)),
-                            );
-                        });
-                        ui.horizontal_top(|ui| {
-                            ui.add_space(27.0);
-                            ScrollArea::vertical()
-                                .id_salt("ids")
-                                .max_height(106.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        crate::widgets::TextEdit::multiline(&mut provider.models)
-                                            .hint_text(crate::i18n::text(
-                                                "模型 ID 或 别名=上游模型，每行一个",
-                                            ))
-                                            .desired_rows(3)
-                                            .desired_width(ui.available_width()),
-                                    );
-                                });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add_space(27.0);
-                            ui.small({
-                                if crate::i18n::english() {
-                                    format!(
-                                        "{} model mappings · {} keys",
-                                        provider.mappings().count(),
-                                        provider.keys.len()
-                                    )
-                                } else {
-                                    format!(
-                                        "{} 个模型映射 · {} 个 Key",
-                                        provider.mappings().count(),
-                                        provider.keys.len()
-                                    )
-                                }
-                            });
-                        });
-                    })
-            });
-            ui.add_space(8.0);
-        }
-        if let Some(index) = remove {
-            let id = self.edit.providers[index].id.clone();
-            self.edit.providers.remove(index);
-            if matches!(&self.edit.strategy,Strategy::Pinned(value) if value==&id) {
-                self.edit.strategy = Strategy::Priority;
+    }
+
+    fn copy_category(&self, source: &Settings, target: &mut Settings) {
+        match self.page {
+            Page::Projects => target.projects.clone_from(&source.projects),
+            Page::Appearance => {
+                target.dark = source.dark;
+                target.theme.clone_from(&source.theme);
+                target.custom_theme = source.custom_theme;
+                target.reduced_motion = source.reduced_motion;
+                target.typography = source.typography;
             }
+            _ => target.language = source.language,
         }
-        if let Some(index) = move_up
-            && index > 0
-        {
-            self.edit.providers.swap(index, index - 1);
-        }
-        if let Some(index) = move_down
-            && index + 1 < self.edit.providers.len()
-        {
-            self.edit.providers.swap(index, index + 1);
-        }
-        if let Some((_, provider)) = discover {
-            self.discover(ui.ctx().clone(), provider);
-        }
-        if ui
-            .add(
-                crate::widgets::Button::new(if crate::i18n::english() {
-                    format!("{}  Add provider", char::from(Icon::CirclePlus))
-                } else {
-                    format!("{}  添加供应商", char::from(Icon::CirclePlus))
-                })
+    }
+
+    fn typography(&mut self, ui: &mut Ui) {
+        section(ui, tr("字体与输入框", "Fonts & composer"), |ui| {
+            let fonts = &mut self.edit.typography;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(tr("微软雅黑 · 实时预览", "Microsoft YaHei · Live preview"));
+                if ui
+                    .pixel_small_button(tr("恢复默认", "Restore defaults"))
+                    .clicked()
+                {
+                    *fonts = Default::default();
+                }
+            });
+            for (label, value, low, high) in [
+                (
+                    tr("界面字号", "Interface size"),
+                    &mut fonts.interface,
+                    12,
+                    19,
+                ),
+                (
+                    tr("聊天和输入字号", "Chat & input size"),
+                    &mut fonts.chat,
+                    12,
+                    24,
+                ),
+                (tr("代码字号", "Code size"), &mut fonts.code, 11, 22),
+                (tr("终端字号", "Terminal size"), &mut fonts.terminal, 11, 22),
+                (
+                    tr("输入框起始行数", "Initial input rows"),
+                    &mut fonts.draft_rows,
+                    3,
+                    10,
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tool(ui, Icon::Plus, tr("增大", "Increase")).clicked() {
+                            *value = (*value + 1).min(high);
+                        }
+                        ui.add_sized([40.0, 26.0], Label::new(value.to_string()));
+                        if tool(ui, Icon::Minus, tr("减小", "Decrease")).clicked() {
+                            *value = (*value - 1).max(low);
+                        }
+                    });
+                });
+            }
+            ui.add_space(6.0);
+            Frame::NONE
                 .fill(ui.visuals().faint_bg_color)
-                .min_size(vec2(ui.available_width(), 36.0)),
-            )
-            .clicked()
-        {
-            self.edit.providers.push(Provider::default());
-        }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.label(icon(Icon::Shield, 14.0).color(accent(ui)));
-            ui.small("Windows DPAPI  ·  127.0.0.1");
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(tr(
+                            "检查输入框的最后一行。",
+                            "Check the last line of the composer.",
+                        ))
+                        .size(fonts.chat.into()),
+                    );
+                    ui.monospace("fn main() { println!(\"codex.rs\"); }");
+                    ui.label(
+                        RichText::new("PS > cargo run")
+                            .font(FontId::monospace(fonts.terminal.into()))
+                            .color(accent(ui)),
+                    );
+                });
         });
     }
 
@@ -399,8 +281,7 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
-        Self::title(ui, Icon::Settings, crate::i18n::text("应用设置"));
-        self.engine_settings(ui);
+        Self::title(ui, Icon::Settings, tr("通用", "General"));
         section(ui, crate::i18n::text("界面语言"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (language, name) in [
@@ -421,9 +302,51 @@ impl App {
                 }
             });
         });
-        self.appearance(ui);
-        ui.separator();
-        self.update_settings(ui);
+        section(
+            ui,
+            tr(
+                "窗口与状态栏 · 即时生效",
+                "Window & status bar · Applied immediately",
+            ),
+            |ui| {
+                let mut branch = !self.settings.hide_branch;
+                let mut usage = !self.settings.hide_usage;
+                let title = ui
+                    .pixel_checkbox(
+                        &mut self.settings.show_chat_title,
+                        tr("在窗口标题显示对话名称", "Show chat name in window title"),
+                    )
+                    .changed();
+                let git = ui
+                    .pixel_checkbox(&mut branch, tr("显示 Git 分支", "Show Git branch"))
+                    .changed();
+                let context = ui
+                    .pixel_checkbox(&mut usage, tr("显示上下文用量", "Show context usage"))
+                    .changed();
+                if title || git || context {
+                    self.settings.hide_branch = !branch;
+                    self.settings.hide_usage = !usage;
+                    self.persist();
+                }
+            },
+        );
+        section(ui, tr("快捷键", "Shortcuts"), |ui| {
+            for (name, key) in [
+                (tr("新建对话", "New chat"), "Ctrl + N"),
+                (tr("搜索对话", "Search chats"), "Ctrl + K"),
+                (tr("打开设置", "Open settings"), "Ctrl + ,"),
+                (tr("切换终端", "Toggle terminal"), "Ctrl + `"),
+                (tr("输入换行", "Insert newline"), "Shift + Enter"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(key));
+                });
+            }
+        });
+    }
+
+    fn projects_page(&mut self, ui: &mut Ui) {
         section(ui, crate::i18n::text("项目列表"), |ui| {
             for cwd in self.edit.projects.clone() {
                 ui.horizontal(|ui| {
@@ -449,9 +372,10 @@ impl App {
                 }
             }
         });
-        if primary(ui, crate::i18n::text("保存设置")).clicked() {
-            self.save_edit();
-        }
+    }
+
+    fn account_page(&mut self, ui: &mut Ui) {
+        self.engine_settings(ui);
         if ui
             .add_enabled(
                 !self.chat.busy && !self.chat.waiting("initialize"),
@@ -485,104 +409,6 @@ impl App {
                     ui.label(icon(Icon::CircleDot, 13.0).color(accent(ui)));
                     ui.label(RichText::new(event).font(FontId::monospace(12.5)));
                 });
-            }
-        }
-    }
-
-    fn save_edit(&mut self) {
-        let mut next = self.settings.clone();
-        if self.page == Page::Providers {
-            if self.chat.busy && self.chat.pool || self.tools.running.is_some() {
-                self.notice = crate::i18n::text("请等聚合任务完成再保存").into();
-                return;
-            }
-            next.providers = self.edit.providers.clone();
-            next.strategy = self.edit.strategy.clone();
-            next.pool = self.edit.pool;
-            let models = next.models();
-            if next.pool && models.is_empty() {
-                self.notice = crate::i18n::text("聚合模式需要至少一个已启用的模型").into();
-                return;
-            }
-            if next.pool && (!self.settings.pool || !models.contains(&next.model)) {
-                next.model = models[0].clone();
-            }
-            if !next.pool && self.settings.pool {
-                next.model.clear();
-            }
-        } else {
-            next.language = self.edit.language;
-            next.dark = self.edit.dark;
-            if self.edit.custom_theme {
-                next.theme = self.edit.theme.clone();
-            }
-            next.custom_theme = self.edit.custom_theme;
-            next.reduced_motion = self.edit.reduced_motion;
-            next.projects = self.edit.projects.clone();
-        }
-        if let Err(error) = next.save() {
-            self.notice = error.to_string();
-            return;
-        }
-        if self.page == Page::Providers {
-            self.cache_models = next.models();
-            self.gateway.configure(next.clone());
-            if self.chat.active.id.is_empty() && !self.chat.busy {
-                self.chat.pool = next.pool;
-                self.chat.model = next.model.clone();
-            }
-        }
-        self.settings = next;
-        self.notice = crate::i18n::text("设置已保存").into();
-    }
-
-    fn discover(&mut self, ctx: Context, provider: Provider) {
-        let gateway = self.gateway.clone();
-        let (send, receive) = mpsc::channel();
-        self.discovery = Some(receive);
-        self.notice = crate::i18n::text("正在拉取模型…").into();
-        tokio::spawn(async move {
-            let id = provider.id.clone();
-            let result = gateway
-                .discover(provider)
-                .await
-                .map_err(|error| error.to_string());
-            let _ = send.send((id, result));
-            ctx.request_repaint();
-        });
-    }
-
-    pub(super) fn poll_discovery(&mut self) {
-        if let Some(receive) = &self.discovery
-            && let Ok((id, result)) = receive.try_recv()
-        {
-            self.discovery = None;
-            match result {
-                Ok(models) => {
-                    if let Some(provider) =
-                        self.edit.providers.iter_mut().find(|item| item.id == id)
-                    {
-                        let added: Vec<_> = models
-                            .into_iter()
-                            .filter(|model| !provider.mappings().any(|(alias, _)| alias == model))
-                            .collect();
-                        self.notice = if crate::i18n::english() {
-                            format!("Added {} models. Save to apply", added.len())
-                        } else {
-                            format!("新增 {} 个模型，尚未保存", added.len())
-                        };
-                        provider.models = format!("{}\n{}", provider.models, added.join("\n"))
-                            .trim()
-                            .to_owned();
-                    }
-                }
-                Err(error) => {
-                    self.notice = if crate::i18n::english() {
-                        format!("Failed to fetch models · {error}")
-                    } else {
-                        format!("拉取模型失败：{error}")
-                    }
-                }
             }
         }
     }

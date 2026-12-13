@@ -1,6 +1,6 @@
 # codex.rs 命令与兼容性
 
-2026-12-13 · Windows x64 · codex.rs 0.3.0 · 内置 Rust 引擎 0.177.1
+2026-12-14 · Windows x64 · codex.rs 0.4.0 · 内置 Rust 引擎 0.177.1
 
 按[桌面端](https://learn.chatgpt.com/docs/reference/slash-commands)、[CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) 和 [IDE](https://learn.chatgpt.com/docs/developer-commands?surface=ide) 的公开列表合并去重，含别名共 73 个命令名。60 个有本地处理路径，其中一部分有功能差异。13 个暂不可用。另有 `/login` 和 `/terminal`。命令名称覆盖率不代表功能等价。客户端不启动外部 Codex 应用。
 
@@ -32,7 +32,8 @@
 
 ## 独立客户端操作
 
-- `/app` 显示本应用版本和引擎状态。`/login` 打开设置，`/terminal` 切换 PowerShell 面板。已移除 `/cli`。
+- `/app` 显示本应用版本和引擎状态。`/login` 打开「账号与引擎」，`/config` 或 `Ctrl+,` 打开通用设置，`/terminal` 切换 PowerShell 面板。已移除 `/cli`。
+- 新对话中 `/model <ID>` 优先匹配当前路线，找不到时尝试另一条路线。已有会话只能选择原路线上的模型。聚合模型使用保存的显示别名。
 - `/worktree` 确认后从 HEAD 新建分离的 Git 工作树，在其中开始只读对话，不复制未提交的更改或原对话历史。
 - `/keymap` 查看快捷键，暂不支持重映射。`/statusline` 控制分支和用量显示，`/title` 切换是否把对话标题显示在系统窗口标题中。
 - `/import` 由用户选定 Claude Code 或 Cursor，点击检测后查看本地可迁移项并确认导入。导入前请检查作用范围，配置和钩子可能改变项目行为。

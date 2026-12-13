@@ -32,15 +32,15 @@ impl App {
         }
         let edit = &self.edit;
         let saved = &self.settings;
-        if edit.language != saved.language
+        if self.provider_ui.import.is_some()
+            || edit.language != saved.language
+            || edit.typography != saved.typography
             || edit.projects != saved.projects
             || edit.dark != saved.dark
             || edit.custom_theme != saved.custom_theme
             || edit.theme != saved.theme
             || edit.reduced_motion != saved.reduced_motion
-            || edit.providers != saved.providers
-            || edit.strategy != saved.strategy
-            || edit.pool != saved.pool
+            || self.providers_changed()
         {
             return Some(text("请先保存或撤销设置更改"));
         }

@@ -213,6 +213,12 @@ fn translate(original: &str) -> &str {
         "应用设置" => "Application settings",
         "应用运行期间 · 只读" => "While app is running · read-only",
         "引擎尚未连接" => "Engine is not connected",
+        "请启用此供应商并检查固定路由" => {
+            "Enable this provider and check the pinned route"
+        }
+        "模型名称不能包含逗号、等号或换行" => {
+            "Model names cannot contain commas, equals signs or newlines"
+        }
         "内置引擎启动超时，请重新连接" => {
             "Built-in engine startup timed out. Reconnect to retry."
         }

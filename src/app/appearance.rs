@@ -100,7 +100,7 @@ fn scheme(ui: &mut Ui, colors: Palette, dark: bool, selected: bool) -> Response 
 
 impl App {
     pub(super) fn switch_mode(&mut self) {
-        self.settings.dark = if self.page == Page::Settings {
+        self.settings.dark = if self.page == Page::Appearance {
             !self.edit.dark
         } else {
             !self.settings.dark
@@ -170,13 +170,6 @@ impl App {
                             }
                         }
                     }
-                }
-                if tool(ui, Icon::Undo2, crate::i18n::text("撤销未保存的外观修改")).clicked()
-                {
-                    self.edit.dark = self.settings.dark;
-                    self.edit.theme = self.settings.theme.clone();
-                    self.edit.custom_theme = self.settings.custom_theme;
-                    self.edit.reduced_motion = self.settings.reduced_motion;
                 }
             });
         });
@@ -269,30 +262,9 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
             }
         }
-        ui.horizontal(|ui| {
-            ui.pixel_checkbox(
-                &mut self.edit.reduced_motion,
-                crate::i18n::text("减少动态效果"),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary(ui, crate::i18n::text("保存外观")).clicked() {
-                    let mut updated = self.settings.clone();
-                    updated.language = self.edit.language;
-                    updated.dark = self.edit.dark;
-                    updated.reduced_motion = self.edit.reduced_motion;
-                    updated.custom_theme = self.edit.custom_theme;
-                    if updated.custom_theme {
-                        updated.theme = self.edit.theme.clone();
-                    }
-                    match updated.save() {
-                        Ok(()) => {
-                            self.settings = updated;
-                            self.notice = crate::i18n::text("外观已保存").into();
-                        }
-                        Err(error) => self.notice = error.to_string(),
-                    }
-                }
-            });
-        });
+        ui.pixel_checkbox(
+            &mut self.edit.reduced_motion,
+            crate::i18n::text("减少动态效果"),
+        );
     }
 }

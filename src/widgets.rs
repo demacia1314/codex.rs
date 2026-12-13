@@ -260,20 +260,17 @@ impl PixelUi for Ui {
 
 pub struct TextEdit<'text> {
     inner: eframe::egui::TextEdit<'text>,
-    framed: bool,
 }
 
 impl<'text> TextEdit<'text> {
     pub fn singleline(text: &'text mut dyn TextBuffer) -> Self {
         Self {
             inner: eframe::egui::TextEdit::singleline(text),
-            framed: true,
         }
     }
     pub fn multiline(text: &'text mut dyn TextBuffer) -> Self {
         Self {
             inner: eframe::egui::TextEdit::multiline(text),
-            framed: true,
         }
     }
     pub fn hint_text(mut self, text: impl Into<WidgetText>) -> Self {
@@ -296,46 +293,28 @@ impl<'text> TextEdit<'text> {
         self.inner = self.inner.password(password);
         self
     }
-    pub fn id(mut self, id: Id) -> Self {
-        self.inner = self.inner.id(id);
-        self
-    }
-    pub fn frame(mut self, framed: bool) -> Self {
-        self.framed = framed;
-        self
-    }
     pub fn background_color(mut self, color: Color32) -> Self {
         self.inner = self.inner.background_color(color);
         self
     }
-    pub fn return_key(mut self, shortcut: KeyboardShortcut) -> Self {
-        self.inner = self.inner.return_key(shortcut);
-        self
-    }
     pub fn show(self, ui: &mut Ui) -> text_edit::TextEditOutput {
         let background = ui.painter().add(Shape::Noop);
-        let padding = if self.framed {
-            vec2(10.0, 6.0)
-        } else {
-            vec2(3.0, 3.0)
-        };
+        let padding = vec2(10.0, 6.0);
         let output = self.inner.frame(false).margin(padding).show(ui);
-        if self.framed {
-            let fill = current(ui.ctx()).sidebar.color();
-            let border = if output.response.has_focus() {
-                Stroke::new(1.0_f32, accent(ui))
-            } else if output.response.hovered() {
-                Stroke::new(1.0_f32, crate::theme::muted(ui))
-            } else {
-                line(ui)
-            };
-            let painter = ui.painter();
-            painter.set(
-                background,
-                Shape::rect_filled(output.response.rect.shrink(1.0), 0, fill),
-            );
-            panel(painter, output.response.rect, Color32::TRANSPARENT, border);
-        }
+        let fill = current(ui.ctx()).sidebar.color();
+        let border = if output.response.has_focus() {
+            Stroke::new(1.0_f32, accent(ui))
+        } else if output.response.hovered() {
+            Stroke::new(1.0_f32, crate::theme::muted(ui))
+        } else {
+            line(ui)
+        };
+        let painter = ui.painter();
+        painter.set(
+            background,
+            Shape::rect_filled(output.response.rect.shrink(1.0), 0, fill),
+        );
+        panel(painter, output.response.rect, Color32::TRANSPARENT, border);
         output
     }
 }
