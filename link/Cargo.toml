@@ -1,0 +1,7 @@
+[workspace]
+members=["server","client","android"]
+resolver="3"
+
+[profile.release]
+strip=true
+opt-level="s"

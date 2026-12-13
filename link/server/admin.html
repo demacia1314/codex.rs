@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>codex.rs · Link / Admin</title>
+<style>
+:root{color-scheme:dark;--ink:#edf3f7;--dim:#91a3b8;--mint:#63ecc2;--line:#273342;--amber:#ffcb72}*{box-sizing:border-box}body{margin:auto;max-width:1060px;padding:24px clamp(14px,4vw,48px);background:#090d14;color:var(--ink);font:15px/1.55 system-ui,sans-serif}header,.row,form{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{margin:14px 0 34px}b,code,button,h1,small{font-family:ui-monospace,monospace}b{font-size:21px;letter-spacing:-.7px}strong,h1{color:var(--mint)}h1{font-size:13px;letter-spacing:2px}h2{font-size:20px;margin:0}p,small{color:var(--dim)}article{border:1px solid var(--line);background:#101722;border-top:3px solid #40536a;padding:20px;margin:16px 0;box-shadow:4px 4px #05070a}#gate{max-width:440px;margin:12vh auto;border-top-color:var(--mint)}input,button{color:inherit;padding:10px 14px;border:1px solid #374859;background:#192433;font-size:14px;border-radius:3px}button{cursor:pointer}input{background:#0a1019;min-width:0;width:100%}button.primary{background:var(--mint);color:#0d2722;font-weight:bold}button:hover{border-color:var(--mint);filter:brightness(1.12)}button:active{transform:translateY(1px)}.grow{flex:1}code{color:var(--amber);overflow-wrap:anywhere}#msg{color:#ff97a5}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:15px}#grid article{margin:0}section{max-height:410px;overflow-y:auto}section .row{padding:12px 0;border-top:1px solid var(--line)}section button{font-size:13px;padding:6px 9px}svg{width:36px;height:36px;image-rendering:pixelated}#out{display:block;font-size:18px;letter-spacing:1px}#out:empty{display:none}
+</style></head><body>
+<header><svg viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><path fill="#ff8660" d="M2 4h2v2h2V4h4v2h2V4h2v3h2v5h-2v-2h-2v3H4v-3H2v2H0V7h2Z"/><path fill="#101622" d="M5 7h2v2H5zm4 0h2v2H9z"/></svg><b>codex<strong>.rs</strong></b><small class="grow">/ LINK ADMIN</small><button hidden id="exit">退出</button></header>
+<p id="msg" role="alert"></p>
+<article id="gate"><h1>01 &nbsp; ACCESS</h1><h2>管理控制台</h2><p>登录凭证仅在此页面打开时保留。</p><form id="login"><input autocomplete="username" value="admin" aria-label="用户名" required><input type="password" autocomplete="current-password" placeholder="管理员密码" required><button class="primary grow">进入控制台 →</button></form></article>
+<main hidden id="board"><div class="row"><h2 class="grow">账号与设备</h2><button id="refresh">刷新</button><button class="primary" id="issue">＋ 生成邀请码</button></div>
+<article><h1>INVITATIONS</h1><code id="out"></code><p>邀请码仅显示一次，24 小时内可使用一次。下方仅保留校验值前缀。</p><section id="invites"></section></article>
+<div id="grid"><article><h1>USERS</h1><section id="users"></section></article><article><h1>ACTIVITY</h1><section id="logs"></section></article></div></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+let token='';
+async function api(op,data={}) {
+ $('msg').textContent='';
+ const r=await fetch('./api',{method:'POST',redirect:'error',credentials:'omit',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({op,...data})});
+ if(r.status===401)clear();
+ if(!r.ok)throw Error(r.status===429?'请求频繁，请稍后再试':r.status===403?'账号或密码错误，或权限不足':'请求失败 · '+r.status);
+ return r.json();
+}
+function clear(){token='';$('gate').hidden=false;$('board').hidden=$('exit').hidden=true;for(let k of ['out','users','logs','invites'])$(k).replaceChildren()}
+function run(fn){return async e=>{e.preventDefault();e.currentTarget.inert=true;const t=e.currentTarget;try{await fn()}catch(err){$('msg').textContent=err.message}finally{t.inert=false}}}
+function row(section,label,hint,buttons=[]){
+ const r=document.createElement('div');r.className='row';
+ const a=document.createElement('div');a.className='grow';a.textContent=label;const s=document.createElement('small');s.textContent=hint;a.append(document.createElement('br'),s);r.append(a);
+ for(const [caption,op,arg] of buttons){const b=document.createElement('button');b.textContent=caption;b.onclick=run(async()=>{if(confirm(caption+' · '+label+'？')){await api(op,arg);await load()}});r.append(b)}
+ $(section).append(r)
+}
+const time=v=>new Date(v*1000).toLocaleString();
+async function load(){
+ const d=await api('admin');for(let k of ['users','logs','invites'])$(k).replaceChildren();
+ for(let [user,off,n] of d.users)row('users',user,(off?'已停用':'正常')+' · '+n+' 台已登录设备',[[off?'启用':'停用',off?'enable':'disable',{user}],['登出全部','kick',{user}]]);
+ for(let [hash,until,who] of d.invites){const ok=!who&&Date.now()<until*1000;row('invites',hash.slice(0,10),who?'已由 '+who+' 使用':(ok?'到期 ':'已过期 ')+time(until),ok?[['撤销','cancel',{code:hash}]]:[])}
+ for(let [t,u,e,v] of d.logs)row('logs',u+' · '+e,time(t)+'  '+v);
+ for(let k of ['users','logs','invites'])if(!$(k).children.length)$(k).textContent='暂无记录';
+}
+$('login').onsubmit=run(async()=>{const f=$('login').elements;const password=f[1].value;f[1].value='';token=(await api('login',{user:f[0].value,password,admin:true,label:'Admin console'})).token;await load();$('gate').hidden=true;$('board').hidden=$('exit').hidden=false});
+$('refresh').onclick=run(load);$('exit').onclick=run(async()=>{try{await api('logout')}finally{clear()}});
+$('issue').onclick=run(async()=>{$('out').textContent=(await api('invite')).code;await load()});
+window.addEventListener('pagehide',clear);
+</script></body></html>

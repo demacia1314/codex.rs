@@ -4,6 +4,7 @@ mod app;
 mod chat;
 mod compat;
 mod config;
+mod control;
 mod engine;
 mod gateway;
 mod i18n;
@@ -39,6 +40,12 @@ fn trace_close(stage: &str) {
     }
 }
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--control-mcp")) {
+        if control::serve().is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     if let Err(error) = run() {
         if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--session-worker")) {
             std::process::exit(1)

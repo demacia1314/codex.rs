@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  Native Rust. One EXE. Tiny crab. <br>
+  Native Rust. Tiny crab. <br>
+  <a href="https://github.com/demacia1314/codex.rs/releases/latest/download/codex-rs-android-arm64.apk">Android APK</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.8.0/codex-rs-4k.mp4">4K trailer</a> · <a href="link/README.md">Link</a><br>
   <sub>Unofficial Codex client · <a href="GUIDE.md">Guide</a> · <a href="COMMANDS.md">Commands</a> · <a href="https://github.com/demacia1314/codex.rs/releases/latest">Releases</a></sub>
 </p>
 

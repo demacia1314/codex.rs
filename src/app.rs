@@ -21,6 +21,7 @@ mod extensions;
 mod files;
 mod instructions;
 mod interactions;
+mod link;
 mod preferences;
 mod prompts;
 mod providers;
@@ -40,6 +41,8 @@ enum Page {
     Providers,
     Settings,
     Account,
+    Devices,
+    Control,
     Appearance,
     Projects,
     Updates,
@@ -64,6 +67,8 @@ pub struct App {
     edit: Settings,
     gateway: Gateway,
     chat: Chat,
+    control: crate::control::Panel,
+    devices: codex_link::Link,
     page: Page,
     sidebar: bool,
     details: bool,
@@ -130,6 +135,8 @@ impl App {
             settings,
             gateway,
             chat,
+            devices: link::init(),
+            control: Default::default(),
             page: Page::Chat,
             sidebar: true,
             details: false,
@@ -284,6 +291,7 @@ impl App {
                 self.extensions();
             }
         }
+        self.link_tick(ctx);
         self.update_tools(ctx);
         let title = if self.settings.show_chat_title {
             self.chat.active.title.as_str()
@@ -569,6 +577,8 @@ impl App {
                     self.chat.draft = "/".into();
                     self.focus_draft = true;
                 }
+                Ok("devices") => self.page = Page::Devices,
+                Ok("control") => self.page = Page::Control,
                 Ok("account") => self.page = Page::Account,
                 Ok(view @ ("download" | "update-ready" | "update" | "install")) => {
                     self.updater.example(view)
@@ -1153,6 +1163,35 @@ impl App {
             self.menu_preview(ctx);
         }
         if std::env::var_os("CODEX_RS_CLOSE_TRACE").is_some() {
+            return;
+        }
+        // Record only this smoke fixture's GPU frames, never the desktop.
+        if let Ok(path) = std::env::var("CAPTURE_VIDEO")
+            && frame >= 12
+        {
+            if let Some(image) = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            }) {
+                use std::io::Write;
+                let bytes: Vec<_> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(path)
+                    .unwrap();
+                file.write_all(&bytes).unwrap();
+                let count = self.capture_frame.unwrap_or_default() + 1;
+                self.capture_frame = Some(count);
+                if count >= 96 {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            ctx.request_repaint();
             return;
         }
         if frame >= 68

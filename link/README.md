@@ -1,0 +1,39 @@
+# codex.rs Link
+
+Sign in under **Settings → Devices & friends** on Windows and in the native Android app. Use one Link account for your own devices. Register with a single-use invitation from the administrator. No QR code or email is required. Keep the Windows app running.
+
+## Access
+
+- Devices on your account can see and control your online clients. Revoke lost devices under **Account**. Sessions expire after 30 days.
+- To share a device, accept a friend request, then select **View** or **Control** on that device. Sharing starts private. A friend can see the shared device name and online status before connecting.
+- Each friend connection requires the receiving device to approve a specific request within 90 seconds. Access lasts up to 30 minutes. The owner can decline, disconnect, change the grant or remove the friend. Changes to grants invalidate active connections between the accounts.
+- **Control** can send messages, switch or create chats, stop a running turn and respond to supported tool approvals on Windows. This can change files and run commands with the permissions of that session. Only grant it to people you trust. Android can control the Windows client and receive notes. It does not expose the phone OS.
+- The Android UI and networking are Rust. A small Java bridge handles NativeActivity, keyboard dialogs and Android Keystore. The APK targets ARM64 devices with Android 8+ and OpenGL ES 3.0.
+
+## Privacy
+
+Link is optional and separate from your model account. Live data passes through a trusted relay over HTTPS. The relay **can read** shared content. There is no end-to-end encryption. Signing in on Windows publishes up to 36 recent text messages (16,000 bytes total), 24 recent chat titles, current model, task state and supported approval prompts. Avoid sharing sessions containing secrets.
+
+Live snapshots and pending actions are held in memory. After a device stops reporting, it is considered offline after 40 seconds. A periodic sweep drops stale snapshots. Accounts, password hashes, session token hashes, friendships, grants, invitation hashes and audit metadata are stored in SQLite. Windows uses DPAPI and Android uses Keystore-backed AES-GCM to protect the saved device session.
+
+## Build
+
+The desktop build is in the [guide](../GUIDE.md). For the server on Linux, run from the repository root.
+
+```sh
+cargo test --locked --release --manifest-path link/Cargo.toml -p codex-link-server
+cargo build --locked --release --manifest-path link/Cargo.toml -p codex-link-server
+```
+
+Run the binary as a dedicated unprivileged user in a private, persistent directory with a restrictive umask. Run `codex-link-server init-admin` once, supplying a strong random password of at least 20 characters on standard input. Launch `codex-link-server` from the same directory. It stores `link.sqlite3` there and binds to `127.0.0.1:29186`.
+
+Proxy `/codex-link/` over HTTPS to the loopback service, stripping the prefix. Overwrite `X-Real-IP` at your trusted edge, allow 30 seconds for long polls, disable caching and keep authorization headers and request bodies out of logs. Use a private encrypted tunnel if the proxy and server run on separate machines. The dashboard at `/codex-link/admin` uses the separate `admin` login. Admin sessions last one hour. Invitations expire in 24 hours. To self-host, change `ENDPOINT` in [transport.rs](client/src/transport.rs) before building both clients.
+
+For the Android release use PowerShell 7, JDK 21, Android SDK platform 35, SDK build tools and NDK r28c on Windows. Supply a private PKCS#12 keystore, set `JAVA_HOME` and load `CODEX_RS_SIGNING_PASSWORD` from a secret store. Keep signing keys and passwords out of the repository.
+
+```powershell
+rustup target add aarch64-linux-android
+./link/android/build.ps1 -Tools $buildTools -Platform $androidJar -Ndk $ndk -KeyStore $keyStore
+```
+
+Use absolute paths. `$buildTools` contains aapt2 and zipalign. `$androidJar` points to the platform android.jar. The verified APK is written to `target/codex-rs-android-arm64.apk`. For a local x86_64 emulator build, install the matching Rust target and set `CODEX_ANDROID_EMULATOR=1`.

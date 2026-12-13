@@ -4,3 +4,9 @@
 *.dpapi
 .env
 .env.*
+/link/target
+*.p12
+*.keystore
+*.jks
+*.apk
+*.sqlite3*

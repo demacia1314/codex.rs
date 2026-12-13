@@ -521,6 +521,16 @@ impl App {
                         tr("账号与引擎", "Account & engine"),
                     ),
                     (
+                        Page::Devices,
+                        Art::Agent(2),
+                        if self.devices.pending() > 0 {
+                            tr("设备与好友 · 待确认", "Devices · Request")
+                        } else {
+                            tr("设备与好友", "Devices & friends")
+                        },
+                    ),
+                    (Page::Control, Art::Bot, tr("后台操作", "Computer Use")),
+                    (
                         Page::Appearance,
                         Art::Star,
                         tr("外观与字体", "Appearance & fonts"),

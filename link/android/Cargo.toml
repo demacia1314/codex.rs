@@ -1,0 +1,13 @@
+[package]
+name="codex-pocket"
+version="0.8.0"
+edition="2024"
+publish=false
+[lib]
+crate-type=["cdylib"]
+[target.'cfg(target_os="android")'.dependencies]
+codex-link={path="../client"}
+eframe={version="=0.33.3",default-features=false,features=["glow","default_fonts","android-native-activity"]}
+android-activity={version="0.6",features=["native-activity"]}
+jni="0.21"
+serde_json="1"

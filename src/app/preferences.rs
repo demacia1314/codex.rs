@@ -62,6 +62,8 @@ impl App {
                                     self.appearance(ui);
                                 }
                                 Page::Account => self.account_page(ui),
+                                Page::Control => self.control.show(ui, &mut self.chat),
+                                Page::Devices => self.devices.show(ui, crate::i18n::english()),
                                 Page::Projects => self.projects_page(ui),
                                 Page::Updates => self.update_settings(ui),
                                 Page::Log => self.log_page(ui),
