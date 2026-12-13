@@ -1,8 +1,8 @@
 # codex.rs 命令与兼容性
 
-2026-12-14 · Windows x64 · codex.rs 0.6.0 · 内置 Rust 引擎 0.177.1
+2026-12-14 · Windows x64 · codex.rs 0.7.1 · 内置 Rust 引擎 0.177.4
 
-按[桌面端](https://learn.chatgpt.com/docs/reference/slash-commands)、[CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) 和 [IDE](https://learn.chatgpt.com/docs/developer-commands?surface=ide) 的公开列表合并去重，含别名共 73 个命令名。61 个有本地处理路径，其中一部分有功能差异。12 个暂不可用。另有 /login、/terminal、/ultrafast、/find、/search、/archived、/files、/grep 和 /drafts 这 9 个名称。命令名称覆盖率不代表功能等价。客户端不启动外部 Codex 应用。
+按[桌面端](https://learn.chatgpt.com/docs/reference/slash-commands)、[CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) 和 [IDE](https://learn.chatgpt.com/docs/developer-commands?surface=ide) 的公开列表合并去重，含别名共 73 个命令名。61 个有本地处理路径，其中一部分有功能差异。12 个暂不可用。另有 /login、/terminal、/ultrafast、/find、/search、/archived、/files、/grep、/agents.md 和 /drafts 这 10 个名称。命令名称覆盖率不代表功能等价。客户端不启动外部 Codex 应用。
 
 ## 原生操作
 
@@ -20,6 +20,7 @@
 | `/presets` | 管理 9 个本机预设，可保存提示词、命令或当前模型、权限对应的命令。`/presets 3` 打开第 3 项，填入后按回车运行。预设随本客户端设置加密保存，和 CLI 分开管理。 |
 | `/agents` `/subagents` | 列出最近会话或当前线程派生的会话，最多 100 项。/subagents 可在运行中预览子会话，保留主任务与草稿。/subagents 加任务描述会向模型明确请求分派，引擎和模型决定实际调用。 |
 | `/plan` `/goal` | 切换计划模式，或用 `/plan 问题` 直接规划。`/goal 目标` 使用引擎目标接口。支持 `status`、`pause`、`resume`、`clear` 和输入区上方的操作按钮。在模型提供 persistent 档位且没有旧目标时，/goal 加任务描述会直接使用持续模式。 |
+| `/agents.md` | 在应用内查看项目与全局指令。显示引擎最近报告的来源，保存前检查外部编辑冲突。 |
 | `/review` `/compact` `/init` | 选择审查工作区、分支、提交或自定义目标，压缩会话，或请求模型整理 AGENTS.md。支持 `/review base main` 和 `/review commit <SHA>`。生成文件仍受沙箱限制。 |
 | `/model` `/reasoning` `/fast` `/permissions` | 选择模型及推理档位。支持 `/model <ID>`、`/reasoning auto`、`/fast on`、`/fast off`。直连按模型目录返回的档位显示。聚合模型的实际能力由上游决定。`/permissions full` 必须再次确认。 |
 | `/setup-default-sandbox` | 查询 Windows 沙箱状态。需要配置或更新时，用户确认后才由引擎发起系统配置。这不会将对话切到完全访问。 |
@@ -30,21 +31,21 @@
 | `/diff` `/mention` `/copy` `/export` `/raw` | 查看 Git 状态和已跟踪文件差异、插入文件路径、复制最近回复、导出已加载的 Markdown 记录、切换 Markdown 原文。导出的工具输出可能含敏感信息。 |
 | `/theme` `/config` `/experimental` `/warnings` | 切换深浅主题、打开客户端设置、调整当前进程的 beta 功能、查看最多 100 条引擎警告。 |
 | `/feedback` `/logout` | 保存本地诊断 ZIP，默认不附日志、不上传。退出本应用的直连账号需要确认。 |
-| `/quit` `/exit` | 确认后退出 codex.rs。内置终端及本地任务会随窗口关闭。 |
+| `/quit` `/exit` | 确认后退出 codex.rs。内置终端随窗口关闭。已交接的常规会话会继续在本机后台运行。 |
 
 `$技能名` 和 `/技能名` 可以选择启用的技能。重名时请在列表中按路径选择。`/prompts:名称` 读取 `%LOCALAPPDATA%\codex.rs\home\prompts` 下顶层 Markdown 模板，支持 `$1` 到 `$9`、`$ARGUMENTS`、`$NAME` 和 `$$`。新建对话时重新加载。未知命令保留草稿。输入 `//goal` 可以发送字面量 `/goal`。
 
 ## 推理、速度和协作
 
 - /persistent on 开启持续模式，/persistent off 退出。可直接输入 /persistent 加任务描述。该模式使用模型目录中的 persistent 推理档位，可能消耗更多用量。未提供此档位时保留草稿，仍可用 /goal 设置传统目标。
-- /ultrafast on 与 /ultrafast off 控制极速服务。/fast 选择快速服务。可在模型或推理菜单里切换标准、快速和极速。服务档位与推理强度分别传递，支持程度由直连账号和模型目录决定。聚合模式不会把直连账号的档位套用到同名模型。
+- /ultrafast on 与 /ultrafast off 控制极速服务。/fast 选择快速服务。点击推理强度按钮后，可在滑条下方切换已提供的服务档位。服务档位与推理强度分别传递，支持程度由直连账号和模型目录决定。聚合模式不会把直连账号的档位套用到同名模型。
 - /subagents 展示子代理、模型、状态和预览。用 /subagents 加任务描述请求协作，在任务运行时会追加到本轮。只在引擎实际返回子会话后展示结果。
 - /permissions full 需要确认。勾选记忆后，重新打开相同目录可恢复权限。选择只读或在设置的项目页撤销即可清除。新目录、临时追问和自动化默认只读。/status 可查看最近一次引擎回报的权限。
 
 ## 独立客户端操作
 
 - `/app` 显示本应用版本和引擎状态。`/login` 打开「账号与引擎」，`/config` 或 `Ctrl+,` 打开通用设置，`/terminal` 切换 PowerShell 面板。已移除 `/cli`。
-- 新对话中 `/model <ID>` 优先匹配当前路线，找不到时尝试另一条路线。已有会话只能选择原路线上的模型。聚合模型使用保存的显示别名。
+- 新对话中 `/model <ID>` 优先匹配当前路线，找不到时尝试另一条路线。已有会话可切换聚合供应商，直连与聚合互切需确认创建分支。聚合模型使用保存的显示别名。
 - `/worktree` 确认后从 HEAD 新建分离的 Git 工作树，在其中开始只读对话，不复制未提交的更改或原对话历史。
 - `/keymap` 或 `Ctrl+/` 查看快捷键，暂不支持重映射。`/statusline` 控制分支和用量显示，`/title` 切换是否把对话标题显示在系统窗口标题中。
 - `/import` 由用户选定 Claude Code 或 Cursor，点击检测后查看本地可迁移项并确认导入。导入前请检查作用范围，配置和钩子可能改变项目行为。

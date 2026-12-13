@@ -107,9 +107,9 @@ impl App {
         let mut restore = None;
         let mut remove = None;
         let mut close = false;
-        let window=Modal::new(Id::new("drafts")).show(ctx,|ui|{
+        let window=crate::app::overlay(ctx,Id::new("drafts")).show(ctx,|ui|{
             ui.set_width(550.0_f32.min(ctx.content_rect().width()-72.0));
-            ui.heading(tr("草稿","Drafts"));
+            crate::app::dialog_title(ui, Art::Write, tr("草稿","Drafts"));
             ui.weak(tr("切换聊天时暂存未发送的消息。Ctrl+S 可加密保存到本机。图片只保留路径。","Unsent messages stay in memory when switching chats. Ctrl+S saves an encrypted copy with image paths only."));
             ui.add(crate::widgets::TextEdit::singleline(&mut shelf.query).hint_text(tr("搜索文字或项目","Filter by text or project")).desired_width(ui.available_width()-20.0));
             if !shelf.status.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&shelf.status);}

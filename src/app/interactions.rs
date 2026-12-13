@@ -108,9 +108,9 @@ pub(super) fn mcp_form(ui: &mut Ui, form: &mut McpForm, params: &Value) -> bool 
 
 impl App {
     pub(super) fn questions(&mut self, ctx: &Context, request: &serde_json::Value) {
-        Modal::new(Id::new("agent-questions")).show(ctx, |ui| {
+        crate::app::overlay(ctx, Id::new("agent-questions")).show(ctx, |ui| {
             ui.set_width(500.0);
-            ui.heading(crate::i18n::text("需要你的回答"));
+            crate::app::dialog_title(ui, Art::Chat, crate::i18n::text("需要你的回答"));
             let mut complete = true;
             ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
                 for question in request["params"]["questions"]

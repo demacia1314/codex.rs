@@ -41,6 +41,11 @@ try {
         if ($client.HasExited) { throw 'Application stopped during startup' }
         $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($client.Id)"
         if ($children | Where-Object { $_.Name -in 'codex.exe','CodexDesktop.exe' }) { throw 'External Codex process detected' }
+        $hostProcess = $children | Where-Object { $_.Name -eq 'codex-rs.exe' -and $_.CommandLine -match '--session-worker' } | Select-Object -First 1
+        if ($hostProcess) {
+            $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($hostProcess.ProcessId)"
+            if ($children | Where-Object { $_.Name -in 'codex.exe','CodexDesktop.exe' }) { throw 'External Codex process detected' }
+        }
         $worker = $children | Where-Object Name -eq 'codex-rs-engine.exe' | Select-Object -First 1
         if ($worker) {
             $workerPath = (Get-Process -Id $worker.ProcessId -ErrorAction SilentlyContinue).Path
@@ -58,10 +63,21 @@ try {
     Write-Output "Standalone startup passed. Engine PID $($worker.ProcessId)"
 } finally {
     if (!$client.HasExited) {
+        $client.Refresh()
+        $watch = [Diagnostics.Stopwatch]::StartNew()
         $null = $client.CloseMainWindow()
-        if (!$client.WaitForExit(5000)) { $client.Kill(); $client.WaitForExit() }
+        if (!$client.WaitForExit(5000)) {
+            $client.Kill()
+            $client.WaitForExit()
+            throw 'Frontend did not exit within five seconds'
+        }
+        if ($client.ExitCode -ne 0) { throw "Frontend exited with $($client.ExitCode)" }
+        Write-Output "Frontend exited in $($watch.ElapsedMilliseconds) ms"
     }
 }
+if (!$hostProcess) { throw 'Session worker did not start' }
+$background = Get-Process -Id $hostProcess.ProcessId -ErrorAction SilentlyContinue
+if ($background -and !$background.WaitForExit(15000)) { throw 'Idle session worker failed to exit' }
 $component = Join-Path $runtime 'rg.exe'
 $digest = (Get-FileHash -LiteralPath $component).Hash
 [IO.File]::WriteAllBytes($component, [byte[]](1,2,3))

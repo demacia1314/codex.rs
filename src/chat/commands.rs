@@ -1,5 +1,129 @@
 use super::*;
 
+// For display only. Never parse this representation for execution or approval.
+fn word(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    if let Some(q @ ('\'' | '"')) = s.chars().next()
+        && let Some((value, rest)) = s[1..].split_once(q)
+    {
+        return (value, rest.trim_start());
+    }
+    s.split_once(char::is_whitespace)
+        .map_or((s, ""), |(word, tail)| (word, tail.trim_start()))
+}
+
+pub(crate) fn unwrap_shell(text: &str) -> &str {
+    let (exe, mut rest) = word(text);
+    let exe = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let shell = exe.strip_suffix(".exe").unwrap_or(&exe);
+    let switches: &[&str] = match shell {
+        "pwsh" | "powershell" => &["-command", "-c"],
+        "cmd" => &["/c"],
+        "bash" | "zsh" | "sh" => &["-c", "-lc"],
+        _ => return text,
+    };
+    while !rest.is_empty() {
+        let (flag, tail) = word(rest);
+        if switches.iter().any(|f| flag.eq_ignore_ascii_case(f)) && !tail.is_empty() {
+            let cmd = tail.trim();
+            for quote in ['"', '\''] {
+                if let Some(inner) = cmd.strip_prefix(quote).and_then(|t| t.strip_suffix(quote)) {
+                    return inner.trim_start();
+                }
+            }
+            return cmd;
+        }
+        if !matches!(
+            flag.to_ascii_lowercase().as_str(),
+            "-noprofile" | "-nologo" | "-noninteractive" | "-nop" | "-nol" | "/d" | "/s"
+        ) {
+            break;
+        }
+        rest = tail;
+    }
+    text
+}
+
+pub(super) fn classify(cmd: &str) -> (Activity, Option<Box<str>>) {
+    let fallback = (Activity::Command, None);
+    let (op, mut tail) = word(unwrap_shell(cmd));
+    if !matches!(
+        op.to_ascii_lowercase().as_str(),
+        "get-content" | "cat" | "type" | "gc" | "bat"
+    ) {
+        return fallback;
+    }
+    let path = loop {
+        let (token, rest) = word(tail);
+        if token.is_empty() {
+            return fallback;
+        }
+        if !token.starts_with('-') {
+            if !rest.is_empty() {
+                return fallback;
+            }
+            break token;
+        }
+        if !matches!(
+            token.to_ascii_lowercase().as_str(),
+            "-path" | "-literalpath" | "-raw" | "--"
+        ) {
+            return fallback;
+        }
+        tail = rest;
+    };
+    let mut parts = path.rsplit(['\\', '/']);
+    let file = parts.next().unwrap_or("");
+    let dir = parts.next().filter(|s| !s.is_empty() && *s != ".");
+    if file.eq_ignore_ascii_case("skill.md") {
+        let title = dir.map_or_else(|| file.to_owned(), |d| format!("${d} · SKILL.md"));
+        return (Activity::Skill, Some(title.into()));
+    }
+    if file.eq_ignore_ascii_case("agents.md") || file.eq_ignore_ascii_case("agents.override.md") {
+        let title = dir.map_or_else(|| file.to_owned(), |d| format!("{d} / {file}"));
+        return (Activity::Instructions, Some(title.into()));
+    }
+    fallback
+}
+
+#[test]
+fn image_previews_do_not_add_placeholder_text_to_user_messages() {
+    let path = r"C:\images\有空格 photo.png";
+    let mut content = vec![json!({"type":"localImage","path":path})];
+    for expected in ["", "Look at this"] {
+        if !expected.is_empty() {
+            content.push(json!({"type":"text","text":expected}));
+        }
+        let msg = Entry::parse(&json!({"type":"userMessage","content":content}), "turn").unwrap();
+        assert_eq!(msg.body, expected);
+        assert_eq!(msg.media, [path]);
+    }
+}
+
+#[test]
+fn instruction_reads_are_distinct_from_shell_writes() {
+    let (kind, label) = classify(
+        r#"pwsh -NoProfile -Command "Get-Content -Raw -LiteralPath 'C:\User Name\skills\build\SKILL.md'""#,
+    );
+    assert!(kind == Activity::Skill);
+    assert_eq!(label.as_deref(), Some("$build · SKILL.md"));
+    assert!(classify("cat AGENTS.md").0 == Activity::Instructions);
+    assert!(classify("cat AGENTS.md > backup").0 == Activity::Command);
+    assert!(classify("Set-Content AGENTS.md hello").0 == Activity::Command);
+    let msg = Entry::parse(
+        &json!({"type":"userMessage","content":[
+        {"type":"text","text":"[$build](path/SKILL.md) test"},
+        {"type":"skill","name":"build","path":"path/SKILL.md"}]}),
+        "A",
+    )
+    .unwrap();
+    assert_eq!(msg.body, "$build test");
+}
+
 pub(super) fn speed_tier(model: &Value, ultra: bool) -> Option<String> {
     let matches_tier = |s: &str| {
         if ultra {
@@ -116,6 +240,63 @@ impl Chat {
             .unwrap_or_default()
     }
 
+    // The engine ignores modelProvider overrides on a loaded thread.
+    // Switch transport explicitly, retaining the original and never sending a turn.
+    pub fn fork_route(&mut self, pool: bool, model: String) {
+        if !self.ready
+            || self.active.id.is_empty()
+            || !self.adjustable()
+            || self.managing(&self.active.id)
+            || self.pool == pool
+        {
+            return;
+        }
+        let mut params =
+            engine::thread_params(&self.active.cwd, engine::Access::ReadOnly, pool, &model);
+        params["threadId"] = json!(self.active.id);
+        params["modelProvider"] = json!(if pool { POOL } else { "openai" });
+        params["deferGoalContinuation"] = json!(true);
+        params["ephemeral"] = json!(self.temporary);
+        if self.busy {
+            let draft = std::mem::take(&mut self.draft);
+            let images = std::mem::take(&mut self.images);
+            self.reset(self.active.cwd.clone());
+            self.draft = draft;
+            self.images = images;
+        }
+        self.route_change = Some((pool, model));
+        self.error.clear();
+        self.busy = true;
+        self.since = Instant::now();
+        self.rpc("thread/fork", params);
+    }
+
+    pub fn can_rewind(&self) -> bool {
+        self.ready
+            && !self.temporary
+            && !self.busy
+            && self.loading.is_none()
+            && !self.active.id.is_empty()
+            && self.active.accepts_input != Some(false)
+            && !self.history_pending()
+            && self.queued.is_empty()
+            && !self.waiting("thread/queue/add")
+            && !self.waiting("thread/queue/start")
+            && self.approvals.is_empty()
+    }
+
+    pub fn rewind(&mut self, turn: &str) {
+        if !self.can_rewind()
+            || turn.is_empty()
+            || !self.entries.iter().any(|e| e.user && e.turn_id == turn)
+        {
+            return;
+        }
+        self.error.clear();
+        self.rewind_turn = Some(turn.into());
+        self.fork(&self.active.id.clone(), false);
+    }
+
     pub fn fork(&mut self, source: &str, temporary: bool) {
         let mut params = engine::thread_params(
             &self.active.cwd,
@@ -124,6 +305,9 @@ impl Chat {
             &self.model,
         );
         params["threadId"] = json!(source);
+        if let Some(boundary) = &self.rewind_turn {
+            params["beforeTurnId"] = json!(boundary);
+        }
         params["ephemeral"] = json!(temporary);
         if temporary {
             params["excludeTurns"] = json!(true);
@@ -151,7 +335,7 @@ impl Chat {
             &self.model,
             &self.effort,
             &self.submitted,
-            &self.submitted_images,
+            &self.prepared,
         );
         attach_skills(&mut params, &self.submitted, &self.skills);
         attach_mentions(&mut params, &self.submitted);
@@ -173,6 +357,9 @@ impl Chat {
                 engine::collaboration(self.plan_mode, &self.model, effort);
         }
         self.apply_turn_settings(&mut params);
+        if let Some((client, _)) = &self.echo {
+            params["clientUserMessageId"] = json!(client);
+        }
         self.rpc("turn/start", params);
     }
 
@@ -236,11 +423,13 @@ impl Chat {
     }
 
     pub(super) fn consume_submission(&mut self) {
-        if self.draft == self.submitted {
-            self.draft.clear();
-        }
-        if self.images.starts_with(&self.submitted_images) {
-            self.images.drain(..self.submitted_images.len());
+        if self.echo.take().is_none() {
+            if self.draft == self.submitted {
+                self.draft.clear();
+            }
+            if self.images.starts_with(&self.submitted_images) {
+                self.images.drain(..self.submitted_images.len());
+            }
         }
         self.submitted.clear();
         self.submitted_command = false;
@@ -260,9 +449,27 @@ impl Chat {
         );
     }
 
+    pub fn has_input(&self) -> bool {
+        !self.images.is_empty() || !self.draft.trim().is_empty()
+    }
+    pub(super) fn prepare_attachments(&mut self) -> bool {
+        if let Some(files) = self.media.prepare(&self.images) {
+            self.prepared = files;
+            true
+        } else {
+            self.error = if crate::i18n::english() {
+                "Check the attachments and wait for previews to finish."
+            } else {
+                "请检查附件并等待预览完成。"
+            }
+            .into();
+            false
+        }
+    }
     pub fn follow_up(&mut self, queue: bool) {
         if self.turn.is_empty()
-            || self.draft.trim().is_empty()
+            || !self.has_input()
+            || self.loading.is_some()
             || !self.approvals.is_empty()
             || self
                 .pending
@@ -271,17 +478,22 @@ impl Chat {
         {
             return;
         }
+        if !self.prepare_attachments() {
+            return;
+        }
         self.submitted_command = false;
-        self.submitted.clone_from(&self.draft);
-        self.submitted_images.clone_from(&self.images);
-        let mut params = engine::turn_params(&self.active.id, "", "", &self.draft, &self.images);
+        let mut params = engine::turn_params(&self.active.id, "", "", &self.draft, &self.prepared);
         attach_skills(&mut params, &self.draft, &self.skills);
         attach_mentions(&mut params, &self.draft);
         if queue {
+            self.submitted.clone_from(&self.draft);
+            self.submitted_images.clone_from(&self.images);
             params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
             self.rpc("thread/queue/add", params);
             return;
         }
+        self.echo_input();
+        params["clientUserMessageId"] = json!(self.echo.as_ref().unwrap().0);
         params["expectedTurnId"] = json!(self.turn);
         self.rpc("turn/steer", params);
     }

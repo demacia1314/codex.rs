@@ -463,7 +463,7 @@ impl Changes {
     pub fn pending(&self) -> bool {
         self.worker.is_some()
     }
-    fn writing(&self) -> bool {
+    pub(super) fn writing(&self) -> bool {
         self.worker.as_ref().is_some_and(|job| job.writing)
     }
 
@@ -585,7 +585,8 @@ impl Changes {
         self.closing |= cwd != self.cwd;
         self.poll(ctx);
         if !self.closing {
-            let modal = Modal::new(Id::new("git-file-review")).show(ctx, |ui| self.panel(ui));
+            let modal =
+                crate::app::overlay(ctx, Id::new("git-file-review")).show(ctx, |ui| self.panel(ui));
             self.closing |= modal.should_close();
         }
         if self.closing && !self.writing() {
@@ -692,7 +693,12 @@ impl Changes {
             Layout::left_to_right(Align::Min),
             |ui| {
                 ui.set_height(height);
-                let left = (width * 0.31).clamp(146.0, 315.0);
+                let left = split::preview_width(
+                    ui,
+                    "changes-split",
+                    width,
+                    (width * 0.31).clamp(146.0, 315.0),
+                );
                 ui.allocate_ui_with_layout(
                     vec2(left, height),
                     Layout::top_down(Align::Min),
@@ -706,8 +712,7 @@ impl Changes {
                         }
                     },
                 );
-                let (bar, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
-                ui.painter().vline(bar.center().x, bar.y_range(), line(ui));
+                split::preview_edge(ui, "changes-split", left, width, height);
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), height),
                     Layout::top_down(Align::Min),

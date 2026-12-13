@@ -96,13 +96,21 @@ impl App {
                                 if tool(ui, Icon::RefreshCw, crate::i18n::text("重新读取"))
                                     .clicked()
                                 {
-                                    self.extensions();
+                                    if self.extensions_ui.tab == "agents.md" {
+                                        self.instructions.refresh();
+                                    } else {
+                                        self.extensions();
+                                    }
                                 }
-                                ui.add(
-                                    crate::widgets::TextEdit::singleline(&mut self.tools.filter)
+                                if self.extensions_ui.tab != "agents.md" {
+                                    ui.add(
+                                        crate::widgets::TextEdit::singleline(
+                                            &mut self.tools.filter,
+                                        )
                                         .hint_text(crate::i18n::text("搜索名称"))
                                         .desired_width(150.0),
-                                );
+                                    );
+                                }
                             });
                             self.extension_panel(ui);
                         } else {
@@ -256,10 +264,11 @@ impl App {
     }
 
     pub(super) fn dialogs(&mut self, ctx: &Context) {
+        self.history_dialog(ctx);
         if let Some(name) = &mut self.nav.rename {
             let mut close = false;
-            Modal::new(Id::new("rename")).show(ctx, |ui| {
-                ui.heading(crate::i18n::text("重命名会话"));
+            crate::app::overlay(ctx, Id::new("rename")).show(ctx, |ui| {
+                crate::app::dialog_title(ui, Art::Write, crate::i18n::text("重命名会话"));
                 ui.add(crate::widgets::TextEdit::singleline(name).desired_width(320.0));
                 ui.horizontal(|ui| {
                     if ui.pixel_button(crate::i18n::text("取消")).clicked() {
@@ -280,8 +289,8 @@ impl App {
             }
         }
         if self.nav.archive {
-            Modal::new(Id::new("archive")).show(ctx, |ui| {
-                ui.heading(crate::i18n::text("归档当前会话？"));
+            crate::app::overlay(ctx, Id::new("archive")).show(ctx, |ui| {
+                crate::app::dialog_title(ui, Art::Folder, crate::i18n::text("归档当前会话？"));
                 ui.label(short(&self.chat.active.title, 36));
                 ui.horizontal(|ui| {
                     if ui.pixel_button(crate::i18n::text("取消")).clicked() {
@@ -502,7 +511,7 @@ impl App {
     pub(super) fn git_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(icon(Icon::GitBranch, 17.0).color(accent(ui)));
-            ui.heading("Git");
+            crate::app::dialog_title(ui, Art::Network, "Git");
             if tool(ui, Icon::RefreshCw, crate::i18n::text("刷新状态")).clicked() {
                 self.run_command("status");
             }

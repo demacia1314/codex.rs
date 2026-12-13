@@ -15,12 +15,14 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub mod worker;
 pub const POOL: &str = "codex_relay";
 const RELAY_KEY: &str = "CODEX_RELAY_KEY";
 const HIDDEN: u32 = 0x08000000;
 
 pub struct Engine {
     pub events: mpsc::Receiver<Value>,
+    pub persistent: bool,
     outbound: mpsc::UnboundedSender<Value>,
     handle: JoinHandle<()>,
 }
@@ -34,11 +36,40 @@ impl Drop for Listener {
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub fn test_channel() -> (Self, mpsc::UnboundedReceiver<Value>) {
+        let (outbound, wire) = mpsc::unbounded_channel();
+        let (_, events) = mpsc::channel(1);
+        (
+            Self {
+                outbound,
+                events,
+                persistent: false,
+                handle: tokio::spawn(async {}),
+            },
+            wire,
+        )
+    }
+    pub fn desktop(ctx: UiContext, gateway: Gateway) -> Self {
+        Self::transport(ctx, gateway, None, !cfg!(any(test, feature = "ui-smoke")))
+    }
     pub fn launch(ctx: UiContext, gateway: Gateway, home: Option<PathBuf>) -> Self {
+        Self::transport(ctx, gateway, home, false)
+    }
+    pub(crate) fn transport(
+        ctx: UiContext,
+        gateway: Gateway,
+        home: Option<PathBuf>,
+        persistent: bool,
+    ) -> Self {
         let (outbound, recv) = mpsc::unbounded_channel();
         let (send, events) = mpsc::channel(512);
         let handle = tokio::spawn(async move {
-            let result = run(&ctx, &gateway, home.as_deref(), recv, &send).await;
+            let result = if persistent {
+                worker::connect(&ctx, &gateway, recv, &send).await
+            } else {
+                run(&ctx, &gateway, home.as_deref(), recv, &send).await
+            };
             if let Err(error) = result {
                 let _ = send.send(json!({"method":"client/disconnected","params":{"message":format!("{error:#}")}})).await;
                 ctx.request_repaint();
@@ -46,6 +77,7 @@ impl Engine {
         });
         Self {
             events,
+            persistent,
             outbound,
             handle,
         }
@@ -210,6 +242,13 @@ impl Burst {
         if message["method"]
             .as_str()
             .is_some_and(|name| name.starts_with("codex/event/"))
+        {
+            return Ok([None, None]);
+        }
+        // The bundled server exposes image-only completions on this stream.
+        // Drop other raw items before crossing the UI pipe or caching anything.
+        if message["method"] == "rawResponseItem/completed"
+            && message["params"]["item"]["type"] != "image_generation_call"
         {
             return Ok([None, None]);
         }
@@ -417,9 +456,11 @@ pub fn turn_params(
 ) -> Value {
     let mut input: Vec<Value> = images
         .iter()
-        .map(|path| json!({"type":"localImage","path":path}))
+        .map(|path| json!({"type":if crate::media::audio(path){"localAudio"}else{"localImage"},"path":path}))
         .collect();
-    input.push(json!({"type":"text","text":text,"text_elements":[]}));
+    if !text.trim().is_empty() {
+        input.push(json!({"type":"text","text":text,"text_elements":[]}));
+    }
     let mut params = json!({"threadId":thread,"input":input});
     if !model.is_empty() {
         params["model"] = json!(model);

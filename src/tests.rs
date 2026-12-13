@@ -129,6 +129,20 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
         .find(|v| v["role"] == "user")
         .map(Value::to_string)
         .unwrap_or_default();
+    if user_text.contains("explicit-second-provider") && headers["authorization"] != "Bearer second"
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if user_text.contains("input_image")
+        && !input.iter().any(|v| v["type"] == "image_generation_call")
+    {
+        let item = json!({"type":"image_generation_call","id":"ig_fixture","status":"completed","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        return mock_sse(&[
+            json!({"type":"response.created","response":{"id":"resp_image","status":"in_progress"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp_image","status":"completed","output":[item]}}),
+        ]);
+    }
     if user_text.contains("spawn-fixture-worker")
         && !input.iter().any(|v| v["call_id"] == "agent_fixture")
     {
@@ -565,10 +579,12 @@ while ($line=[Console]::ReadLine()) {
 }
 "#).unwrap();
     let config = format!(
-        "[mcp_servers.fixture]\ncommand = 'powershell.exe'\nargs = ['-NoLogo','-NonInteractive','-NoProfile','-File','{}']\n",
+        "[mcp_servers.fixture]\nrequired = true\nstartup_timeout_sec = 30\ncommand = 'powershell.exe'\nargs = ['-NoLogo','-NonInteractive','-NoProfile','-File','{}']\n",
         server.display()
     );
-    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    if chat_api {
+        std::fs::write(home.path().join("config.toml"), config).unwrap();
+    }
     settings.projects.push(home.path().display().to_string());
     settings.pool = true;
     settings.model = "native-test".into();
@@ -577,6 +593,22 @@ while ($line=[Console]::ReadLine()) {
         &settings,
     );
     settle(&mut chat, |chat| chat.ready && !chat.waiting("skills/list")).await;
+    if !chat_api {
+        chat.read_layers();
+        settle(&mut chat, |c| !c.waiting("config/read")).await;
+        chat.rpc("config/value/write",json!({"keyPath":"mcp_servers.fixture","mergeStrategy":"upsert",
+            "expectedVersion":chat.catalog.config_version,
+            "value":{"required":true,"startup_timeout_sec":30,"command":"powershell.exe","args":["-NoLogo","-NonInteractive","-NoProfile","-File",server]}}));
+        settle(&mut chat, |c| {
+            !c.waiting("config/value/write")
+                && !c.waiting("config/read")
+                && !c.waiting("config/mcpServer/reload")
+                && !c.waiting("skills/list")
+        })
+        .await;
+        assert!(chat.catalog.mcp_names.iter().any(|v| v == "fixture"));
+        assert!(chat.catalog.config_version.is_some());
+    }
     assert!(chat.skills.iter().any(|item| item.0 == "sample"));
     for enabled in [false, true] {
         chat.rpc(
@@ -681,9 +713,13 @@ async fn assert_model_call(chat: &mut crate::chat::Chat, expected: &str) {
         settle(chat, |chat| !chat.busy).await;
     }
     assert!(
-        chat.entries.iter().any(
-            |item| item.label.contains("fixture") && item.body.contains("echo-model-roundtrip")
-        )
+        chat.entries
+            .iter()
+            .any(|item| item.activity == Some(crate::chat::Activity::Mcp)
+                && !item.running
+                && !item.failed
+                && item.label.contains("fixture")
+                && item.body.contains("echo-model-roundtrip"))
     );
     assert_eq!(chat.entries.last().unwrap().body, expected);
 }
@@ -907,6 +943,19 @@ async fn isolated_side_and_goal() {
         !chat.turn.is_empty() && !chat.waiting("turn/start")
     })
     .await;
+    let turn = chat.turn.clone();
+    chat.effort = "high".into();
+    chat.plan_mode = true;
+    chat.adjust_live();
+    settle(&mut chat, |c| !c.tuning_pending()).await;
+    assert_eq!(chat.tuning.synced, Some(true));
+    assert_eq!(chat.turn, turn);
+    chat.plan_mode = false;
+    chat.effort = "medium".into();
+    chat.adjust_live();
+    settle(&mut chat, |c| !c.tuning_pending()).await;
+    assert_eq!(chat.tuning.synced, Some(true));
+    assert_eq!(chat.turn, turn);
     for prompt in ["queued message", "cancel this"] {
         chat.draft = prompt.into();
         chat.follow_up(true);
@@ -1120,9 +1169,71 @@ async fn full_text_search_and_archive_restore_use_local_history() {
 }
 
 #[tokio::test]
+async fn switch_provider_inside_live_thread_then_fork_transport_with_draft() {
+    let (mut settings, gateway) = fixture(&[&["first"], &["second"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    settings.strategy = Strategy::Pinned(settings.providers[0].id.clone());
+    gateway.configure(settings.clone());
+    let selection = format!("cpx-{}/native-test", settings.providers[1].id);
+    assert_eq!(settings.scoped_model(&selection).unwrap().0.name, "test1");
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(
+            Default::default(),
+            gateway.clone(),
+            Some(home.path().to_owned()),
+        ),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "first turn".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    let first = chat.active.id.clone();
+    chat.model = selection.clone();
+    chat.draft = "explicit-second-provider".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert_eq!(chat.active.id, first);
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        2
+    );
+    let before = gateway.events().len();
+    chat.draft = "unsent text".into();
+    chat.images = vec!["unsent.png".into()];
+    chat.fork_route(false, String::new());
+    settle(&mut chat, |c| !c.busy).await;
+    assert_ne!(chat.active.id, first);
+    assert!(!chat.pool);
+    assert_eq!(chat.active.provider, "openai");
+    assert_eq!(chat.draft, "unsent text");
+    assert_eq!(chat.images, ["unsent.png"]);
+    assert!(
+        chat.entries
+            .iter()
+            .any(|e| e.body == "explicit-second-provider")
+    );
+    chat.fork_route(true, selection.clone());
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(chat.pool);
+    assert_eq!(chat.model, selection);
+    assert_eq!(chat.draft, "unsent text");
+    assert_eq!(chat.images, ["unsent.png"]);
+    assert_eq!(gateway.events().len(), before);
+    assert_eq!(chat.access, crate::engine::Access::ReadOnly);
+}
+
+#[tokio::test]
 async fn two_turns_and_reload() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("AGENTS.md"), "# Testing\nUse cargo test.").unwrap();
     settings.projects.push(home.path().display().to_string());
     settings.model = "native-test".into();
     settings.pool = true;
@@ -1160,6 +1271,16 @@ async fn two_turns_and_reload() {
             .count(),
         2
     );
+    assert!(
+        chat.instructions
+            .as_ref()
+            .is_some_and(|files| files.iter().any(|s| s.ends_with("AGENTS.md"))),
+        "{:?}",
+        chat.instructions
+    );
+    let average = chat.average().expect("completed replies were timed");
+    assert_eq!(average.count, 2);
+    assert!(average.speed().is_some_and(|speed| speed > 0.));
     let thread_id = chat.active.id.clone();
     assert!(!thread_id.is_empty());
     drop(chat);
@@ -1208,6 +1329,33 @@ async fn two_turns_and_reload() {
     assert!(!chat.busy && !chat.goal_pending);
     assert!(chat.goal.is_null() && !chat.error.is_empty());
     assert!(chat.draft.is_empty());
+    let source = chat.active.id.clone();
+    let turn = chat
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.user)
+        .unwrap()
+        .turn_id
+        .clone();
+    chat.draft = "keep draft".into();
+    chat.rewind(&turn);
+    settle(&mut chat, |c| !c.busy && !c.history_pending()).await;
+    assert_ne!(chat.active.id, source);
+    assert_eq!(chat.draft, "keep draft");
+    assert_eq!(chat.entries.iter().filter(|e| e.user).count(), 1);
+    assert!(chat.entries.iter().all(|e| e.body != "follow up"));
+    assert!(!chat.history.iter().any(|t| t.id == source));
+    let first = chat
+        .entries
+        .iter()
+        .find(|e| e.user)
+        .unwrap()
+        .turn_id
+        .clone();
+    chat.rewind(&first);
+    settle(&mut chat, |c| !c.busy && !c.history_pending()).await;
+    assert!(chat.entries.iter().all(|e| !e.user));
     chat.access = crate::engine::Access::Full;
     chat.plan_mode = true;
     chat.reset(home.path().display().to_string());
@@ -1252,4 +1400,205 @@ async fn engine_accepts_all_access_modes() {
                 .is_some_and(|id| !id.is_empty())
         );
     }
+}
+
+#[tokio::test]
+async fn attachment_only_roundtrip_returns_viewable_image() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    let path = home.path().join("sample.png");
+    image::RgbImage::new(32, 32).save(&path).unwrap();
+    chat.images.push(path.display().to_string());
+    chat.send();
+    assert!(chat.busy);
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(chat.images.is_empty());
+    let generated = chat
+        .entries
+        .iter()
+        .find(|e| !e.user && !e.media.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "Expected image, got {:?}",
+                chat.entries
+                    .iter()
+                    .map(|e| (&e.label, &e.body))
+                    .collect::<Vec<_>>()
+            )
+        });
+    for _ in 0..50 {
+        if image::open(&generated.media[0]).is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("Output image is missing")
+}
+
+#[tokio::test]
+async fn switch_while_starting_then_navigate_and_manage_inactive_thread() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().display().to_string();
+    settings.projects.push(cwd.clone());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "queue-delay-fixture A".into();
+    chat.send();
+    chat.reset(cwd);
+    chat.pool = true;
+    chat.model = "native-test".into();
+    chat.draft = "quick B".into();
+    chat.send();
+    settle(&mut chat, |c| {
+        !c.busy && !c.background[0].active.id.is_empty()
+    })
+    .await;
+    let b = chat.active.clone();
+    let a = chat.background[0].active.clone();
+    assert_ne!(a.id, b.id);
+    chat.draft = "B draft".into();
+    chat.navigate(a.clone());
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(
+        chat.entries
+            .iter()
+            .any(|e| e.body == "queue-delay-fixture A")
+    );
+    assert!(chat.entries.iter().all(|e| e.body != "quick B"));
+    chat.navigate(b.clone());
+    assert!(chat.loading.is_none() && chat.active.id == b.id && chat.draft == "B draft");
+    chat.navigate(crate::chat::Thread {
+        id: "missing".into(),
+        ..Default::default()
+    });
+    assert_eq!(chat.active.id, b.id);
+    chat.navigate(a.clone());
+    settle(&mut chat, |c| {
+        c.loading.is_none() && !c.waiting("thread/list")
+    })
+    .await;
+    assert_eq!(chat.active.id, a.id);
+    chat.change_history(&b.id, "thread/name/set", "renamed B");
+    settle(&mut chat, |c| !c.history_pending()).await;
+    chat.change_history(&b.id, "thread/archive", "");
+    settle(&mut chat, |c| !c.history_pending()).await;
+    assert_eq!(chat.active.id, a.id);
+    assert!(chat.entries.iter().any(|e| e.body == "Hello native"));
+    assert!(!chat.background.iter().any(|s| s.active.id == b.id));
+    chat.library.removed = None;
+    chat.change_history(&b.id, "thread/delete", "");
+    settle(&mut chat, |c| !c.history_pending()).await;
+    assert_eq!(
+        chat.library.removed.as_deref(),
+        Some(b.id.as_str()),
+        "{}",
+        chat.error
+    );
+    assert_eq!(chat.active.id, a.id);
+}
+
+#[tokio::test]
+#[ignore = "requires a freshly built worker executable and an isolated LOCALAPPDATA directory"]
+async fn live_worker_reconnect_without_replay() {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(
+        local
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("isolated-worker")
+    );
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    settings.save().unwrap();
+    let create = || {
+        crate::chat::Chat::with_engine(
+            Engine::transport(Default::default(), gateway.clone(), None, true),
+            &settings,
+        )
+    };
+    let mut chat = create();
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "queue-delay-fixture worker".into();
+    chat.send();
+    assert!(chat.submitting());
+    chat.handoff().await;
+    assert!(!chat.turn.is_empty(), "immediate close lost the turn");
+    let thread = chat.active.id.clone();
+    let turn = chat.turn.clone();
+    assert!(chat.detachable());
+    drop(chat);
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let mut transport = Engine::transport(Default::default(), gateway.clone(), None, true);
+    let greeting = tokio::time::timeout(Duration::from_secs(8), transport.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let state = &greeting["workerState"];
+    assert_eq!(
+        state["returning"], true,
+        "worker was replaced during handoff"
+    );
+    assert_eq!(
+        state["ids"],
+        json!([thread]),
+        "worker did not retain the active thread"
+    );
+    assert_eq!(
+        state["live"][&thread], turn,
+        "worker did not retain the turn"
+    );
+    let mut rejoined = crate::chat::Chat::with_engine(transport, &settings);
+    rejoined.dispatch_packet(&Default::default(), greeting);
+    settle(&mut rejoined, |c| c.ready && !c.waiting("thread/read")).await;
+    assert_eq!(rejoined.active.id, thread);
+    assert_eq!(rejoined.turn, turn);
+    assert!(rejoined.busy);
+    settle(&mut rejoined, |c| !c.busy).await;
+    assert_eq!(
+        rejoined
+            .entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        1
+    );
+    rejoined.worker_request("stats");
+    settle(&mut rejoined, |_| gateway.remote.lock().unwrap().is_some()).await;
+    assert_eq!(gateway.route_stats().unwrap().total.requests, 1);
+    rejoined.draft = "queue-delay-fixture again".into();
+    rejoined.send();
+    settle(&mut rejoined, |c| !c.turn.is_empty()).await;
+    drop(rejoined);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let mut cold = create();
+    settle(&mut cold, |c| {
+        c.ready && !c.busy && !c.waiting("thread/read")
+    })
+    .await;
+    assert_eq!(cold.active.id, thread);
+    assert_eq!(
+        cold.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        2
+    );
 }

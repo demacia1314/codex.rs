@@ -3,6 +3,8 @@ use super::*;
 #[derive(Default)]
 pub struct Catalog {
     pub plugins: Vec<Plugin>,
+    pub mcp_names: Vec<String>,
+    pub config_version: Option<String>,
     pub layers: Vec<(String, String, bool)>,
     pub sources: Vec<(String, String)>,
     pub search: String,
@@ -16,6 +18,7 @@ pub struct Catalog {
     pub detail: Value,
     pub oauth: String,
     pub tool_result: String,
+    pub tool_media: Vec<String>,
     pub authorizations: Vec<Value>,
     pub warnings: Vec<String>,
 }
@@ -99,7 +102,7 @@ impl Chat {
     }
 
     fn cwds(&self) -> Vec<&str> {
-        if self.active.cwd.is_empty() {
+        if !std::path::Path::new(&self.active.cwd).is_absolute() {
             Vec::new()
         } else {
             vec![&self.active.cwd]
@@ -132,8 +135,12 @@ impl Chat {
     pub fn read_layers(&mut self) {
         self.pending.retain(|_, method| *method != "config/read");
         self.catalog.layers.clear();
+        self.catalog.config_version = None;
+        self.catalog.mcp_names.clear();
         self.catalog.sources.clear();
-        let cwd = (!self.active.cwd.is_empty()).then_some(&self.active.cwd);
+        let cwd = std::path::Path::new(&self.active.cwd)
+            .is_absolute()
+            .then_some(&self.active.cwd);
         self.rpc("config/read", json!({"includeLayers":true,"cwd":cwd}));
     }
 
@@ -184,12 +191,16 @@ impl Chat {
             "config/read" => {
                 for layer in result["layers"].as_array().into_iter().flatten() {
                     let source = &layer["name"];
+                    if let Some(servers) = layer["config"]["mcp_servers"].as_object() {
+                        catalog.mcp_names.extend(servers.keys().cloned());
+                    }
                     catalog.layers.push((
                         text(&source["type"]),
                         text(&source["file"]),
                         layer["disabledReason"].is_null(),
                     ));
                     if source["type"] == "user" && layer["disabledReason"].is_null() {
+                        catalog.config_version = layer["version"].as_str().map(str::to_owned);
                         for (name, entry) in layer["config"]["marketplaces"]
                             .as_object()
                             .into_iter()
@@ -306,7 +317,10 @@ impl Chat {
             }
             "mcpServer/oauth/login" => catalog.oauth = text(&result["authorizationUrl"]),
             "mcpServer/tool/call" | "mcpServer/resource/read" => {
-                let mut output = serde_json::to_string_pretty(result).unwrap_or_default();
+                let mut result = result.clone();
+                catalog.tool_media.clear();
+                crate::media::tool_images(&mut result, &mut catalog.tool_media);
+                let mut output = serde_json::to_string_pretty(&result).unwrap_or_default();
                 if let Some((boundary, _)) = output.char_indices().nth(65536) {
                     output.truncate(boundary);
                     output.push_str(crate::i18n::text("\n… 输出已截断"));

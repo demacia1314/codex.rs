@@ -13,6 +13,28 @@ use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 
 pub(crate) mod accounts;
 pub(crate) mod drafts;
+pub(crate) mod continuity {
+    use super::*;
+    pub fn lock() -> Result<fs::File> {
+        lock_file(&data_dir()?.join("engine-v1.dpapi"))
+    }
+    pub fn read(file: &str) -> Result<serde_json::Value> {
+        let Some(bytes) = read_optional(&data_dir()?.join(file))? else {
+            return Ok(serde_json::Value::Null);
+        };
+        Ok(serde_json::from_slice(&crypt(&bytes, false)?)?)
+    }
+    pub fn write(file: &str, value: &serde_json::Value) -> Result<()> {
+        let path = data_dir()?.join(file);
+        if value.is_null() {
+            if path.exists() {
+                fs::remove_file(path)?;
+            }
+            return Ok(());
+        }
+        atomic_write(&path, &crypt(&serde_json::to_vec(value)?, true)?)
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum Strategy {
@@ -236,6 +258,8 @@ pub struct Typography {
     pub code: u8,
     pub terminal: u8,
     pub draft_rows: u8,
+    #[serde(default)]
+    pub adaptive_draft: bool,
 }
 
 impl Default for Typography {
@@ -245,7 +269,8 @@ impl Default for Typography {
             chat: 16,
             code: 14,
             terminal: 14,
-            draft_rows: 4,
+            draft_rows: 2,
+            adaptive_draft: true,
         }
     }
 }
@@ -258,6 +283,9 @@ pub struct Settings {
     #[serde(skip)]
     pub recovered: bool,
     pub typography: Typography,
+    pub sidebar_sizes: [u16; 4],
+    pub panel_widths: [u16; 2],
+    pub sidebar_folded: [bool; 4],
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
     pub providers: Vec<Provider>,
@@ -299,13 +327,19 @@ pub fn split_model(model: &str) -> Option<(&str, &str)> {
 
 impl Settings {
     pub fn active(&self) -> impl Iterator<Item = &Provider> {
-        self.providers.iter().filter(|provider| {
-            provider.enabled
-                && match &self.strategy {
-                    Strategy::Pinned(id) => id == &provider.id,
-                    _ => true,
-                }
-        })
+        self.routes(None)
+    }
+
+    // An explicit per-turn choice supersedes the default routing strategy.
+    // Disabled providers and fallbacks to a different account stay excluded.
+    pub fn routes<'a>(&'a self, selected: Option<&'a str>) -> impl Iterator<Item = &'a Provider> {
+        let pin = selected.or(match &self.strategy {
+            Strategy::Pinned(id) => Some(id.as_str()),
+            _ => None,
+        });
+        self.providers
+            .iter()
+            .filter(move |p| p.enabled && pin.is_none_or(|id| p.id == id))
     }
 
     pub fn models(&self) -> Vec<String> {
@@ -318,8 +352,8 @@ impl Settings {
 
     pub fn scoped_model<'a>(&'a self, model: &'a str) -> Option<(&'a Provider, &'a str)> {
         let (id, alias) = split_model(model)?;
-        self.active()
-            .find(|p| p.id == id && p.mappings().any(|m| m.0 == alias))
+        self.routes(Some(id))
+            .find(|p| p.mappings().any(|m| m.0 == alias))
             .map(|p| (p, alias))
     }
 
@@ -515,7 +549,11 @@ impl Settings {
         fonts.chat = fonts.chat.clamp(12, 24);
         fonts.code = fonts.code.clamp(11, 22);
         fonts.terminal = fonts.terminal.clamp(11, 22);
-        fonts.draft_rows = fonts.draft_rows.clamp(3, 10);
+        if !fonts.adaptive_draft && fonts.draft_rows == 4 {
+            fonts.draft_rows = Typography::default().draft_rows;
+        }
+        fonts.adaptive_draft = true;
+        fonts.draft_rows = fonts.draft_rows.clamp(1, 10);
         settings.validate()?;
         Ok(settings)
     }

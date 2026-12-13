@@ -6,7 +6,9 @@ pub enum Art {
     Search,
     Plugin,
     Bot,
+    Agent(u8),
     Folder,
+    MintFolder,
     Star,
     Monitor,
     Terminal,
@@ -16,6 +18,7 @@ pub enum Art {
     Flask,
     Files,
     Avatar,
+    Crab,
     Chat,
     Globe,
     Car,
@@ -23,43 +26,63 @@ pub enum Art {
 }
 
 impl Art {
+    pub fn agent(name: &str) -> Self {
+        Self::Agent(
+            (name
+                .bytes()
+                .fold(0u32, |a, n| a.wrapping_mul(31).wrapping_add(n.into()))
+                % 6) as u8,
+        )
+    }
     fn sprite(self) -> (&'static str, [u32; 4]) {
         use Art::*;
-        let gold = [0x8d5307, 0xd48b12, 0xffc538, 0xffed93];
+        let gold = [0x89501c, 0xe09228, 0xffc34b, 0xffeaaa];
         let blue = [0x183c76, 0x2b6baf, 0x45b7f4, 0x9bdfff];
-        let purple = [0x4c3188, 0x8350be, 0xb083f3, 0xdcc0ff];
+        let purple = [0x412572, 0x7249bd, 0xb08afa, 0xe3ccff];
         let green = [0x09633a, 0x16a845, 0x49de60, 0xb5ff97];
         match self {
             Terminal => (
                 "................\n.wwwwwwwwwwwwww.\n.wddddddddddddg.\n.wd1111111111dg.\n.wd1311111111dg.\n.wd1131111111dg.\n.wd1114111111dg.\n.wd1131111111dg.\n.wd1311333311dg.\n.wd1111111111dg.\n.wddddddddddddg.\n.gggggggggggggd.\n......ddd.......\n.....ggggg......\n....ggggggg.....",
                 [0x121a18, 0x127d3f, 0x49de60, 0xb5ff97],
             ),
+            MintFolder => (Folder.sprite().0, [0x085644, 0x14ac78, 0x44f7ac, 0xc2ffdd]),
             Folder => (
-                "................\n................\n..wwww..........\n.w4444w.........\n.w33334wwwwwww..\n.4333334444444w.\n.42wwwwwwwwwww4.\n.42333333333332.\n.42333333333332.\n.42333333333332.\n.42333333333332.\n.42333333333332.\n.42222222222221.\n..111111111111..",
+                ".44444..........\n4333334.........\n43333334444444..\n432222233333332.\n42wwwwwwwwwwww2.\n4444444444444444\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n.22222222222221.",
                 gold,
             ),
             Write => (
-                ".............rr.\n.wwwwwwwwww.rwwr\n.wgggggggg.grrwr\n.wggggggg.4grrr.\n.wdddddd.344gg..\n.wggggg.33444...\n.wgggg.33443....\n.wddd.33443.....\n.wgg.33443.g....\n.wgg.4433.gg....\n.wg.gw23.ggg....\n.wd.d11.gggg....\n.wg...gggggd....\n.wgggggggdd.....\n.gdddddddd......",
+                "..wwwwwwww...pp.\n.wgggggggg..prrp\n.wggggggg..wwrrp\n.wgddddd..4ggwr.\n.wggggg..4334g..\n.wgggg..43332...\n.wgdd..43332....\n.wgg..43332..g..\n.wg..43332..wg..\n.wg..ww32..wwg..\n.wg..kww..wwwg..\n.wg..kk..wwwwg..\n.wggggggggggwg..\n.wwwwwwwwwwwwg..\n..ggggggggggg...",
                 gold,
             ),
             Search => (
-                "....gggg........\n..gw4444wg......\n.gw333333wg.....\n.g34ww3333g.....\ng433w333333g....\ng4333333322g....\ng4333333322g....\n.g33333222g.....\n.gw222222wg.....\n..gg1111ggbb....\n....gggg..bbb...\n..........bobb..\n...........bobb.\n............bobb\n.............bb.",
+                "....4444........\n..44wwww44......\n.4w43333334.....\n.443ww33334.....\n4w3w33333334....\n4w3w33333324....\n443333333224....\n443333332224....\n.4333332224.....\n.4322222243.....\n..44222243gg....\n....3333..goo...\n...........goo..\n............boo.\n.............bo2\n..............2.",
                 blue,
             ),
             Plugin => (
                 "......44w.......\n.....43334......\n.....43334......\n..44443334444...\n..43333333332...\n..43333333332...\n.44333333..22...\n43333333....2...\n43333333....2...\n.22333333..32...\n..43333333332...\n..42223332222...\n......3332......\n......3322......\n.......11.......",
                 purple,
             ),
+            Agent(n) => (
+                ".......44.......\n.......33.......\n...4444444444...\n..433333333332..\n.43311111111332.\n.4311ww11ww1132.\n.4311ww11ww1132.\n.43111111111132.\n..322222222222..\n...1111111111...\n.....444444.....\n...4323ww2324...\n...2323332322...\n...1122222211...\n.....11..11.....",
+                match n {
+                    0 => purple,
+                    1 => green,
+                    2 => gold,
+                    3 => [0x733453, 0xb94171, 0xf477ae, 0xffced8],
+                    4 => [0x105f69, 0x14aba7, 0x49f4e7, 0xccfffa],
+                    _ => blue,
+                },
+            ),
             Bot => (
-                ".......ww.......\n.......dd.......\n.......dd.......\n...gwwwwwwwwg...\n..wggggggggggd..\n..w..........d..\n.ow..444444..do.\n.ow..422222..do.\n.ow..422222..do.\n.ow..422222..do.\n.ow..222222..do.\n..g..........d..\n..gddddddddddd..\n...dddddddddd...",
+                ".......44.......\n.......33.......\n.......22.......\n...4wwwwwwww4...\n..4wwwwwwwwww4..\n.4w3111111113w4.\n.4w1111111111w4.\no4w11cc11cc11w4o\no4w11cc11cc11w4o\no4w1111111111w4o\n.3w3111111113w3.\n.23wwwwwwwwww32.\n..233333333332..\n....22222222....\n......3443......",
                 blue,
             ),
             Star => (
-                ".......4........\n......434.......\n......434.......\n.....43334......\n.....43334......\n.4444333334444..\n.4333333333332..\n..23333333332...\n...233333332....\n....3333332.....\n...43333332.....\n...433323332....\n...4322..232....\n...22......2....",
+                ".......44.......\n.......43.......\n......4332......\n......4332......\n.....433332.....\n4444433333344444\n.43333333333332.\n..233333333332..\n...2333333332...\n....33333332....\n...4333333322...\n...4333223332...\n...4322..2332...\n...22......22...",
                 gold,
             ),
             Monitor => (
-                "................\n.wwwwwwwwwwwwww.\n.wddddddddddddg.\n.wd4444444444dg.\n.wd4333333322dg.\n.wd4333333222dg.\n.wd4333332222dg.\n.wd4333322222dg.\n.wd2222222222dg.\n.wddddddddddddg.\n.gggggggggggggd.\n......ddd.......\n.....ggggg......\n....ggggggg.....",
+                ".wwwwwwwwwwwwww.\nwggggggggggggggg\nwg111111111111dg\nwg144444433331dg\nwg144444333331dg\nwg144443333321dg\nwg144433333221dg\nwg143333332221dg\nwg133333322221dg\nwg111111111111dg\nwgggggggggggvggg\n.dddddddddddddd.\n......gggg......\n......gddd......\n....wggggggg....",
                 blue,
             ),
             Chip => (
@@ -83,7 +106,7 @@ impl Art {
                 purple,
             ),
             Chat => (
-                "................\n..444444444.....\n.43333333332....\n.43333333332....\n.43.33.33.32....\n.43333333332....\n.43333333332.44.\n..222322222.3322\n.....32...333332\n......2..4333332\n.........4333332\n..........222322\n.............32.",
+                "..4444444444....\n.433333333332...\n.433333333332...\n.433333333332...\n.43k33k33k332...\n.433333333332...\n.433333333332.4.\n..2223222222.332\n.....32.....3332\n......2..4333332\n.........4333332\n..........222322\n.............32.\n..............2.",
                 purple,
             ),
             Globe => (
@@ -95,68 +118,174 @@ impl Art {
                 green,
             ),
             Network => (
-                "......444.......\n.....43332......\n.....43222......\n......222.......\n.......3........\n.......3........\n...333333333....\n...3.......3....\n...3.......3....\n..444.....444...\n.43332...43332..\n.43222...43222..\n..222.....222...",
+                "......4444......\n.....433332.....\n.....433332.....\n.....433332.....\n......2222......\n.......33.......\n.......33.......\n...3333333333...\n...3........3...\n...3........3...\n.4444.....4444..\n433332...433332.\n433332...433332.\n433332...433332.\n.2222.....2222..",
                 purple,
             ),
+            Crab => (
+                ".....uuuuuu.....\n...uuaaaaaauu...\n..uu..4444..uu..\n.au.44333344.ua.\n.au4333333334ua.\nau333333333333ua\naau3ww3333ww3uaa\nawu3113333113uwa\nauu3pp3113pp3uua\n.a233333333332a.\n.34433322333443.\n4344433..3344434\n3233322..2233323\n21222......22212\n.2............2.",
+                [0x391c35, 0xd04d30, 0xff803d, 0xffca7f],
+            ),
             Avatar => (
-                ".....22333......\n...233444332....\n..23334333332...\n..23333332332...\n.223323323232...\n.2232232o2o22...\n.222o22oooo22...\n..2oowoowoo2....\n..2oo.oo.oo2....\n...boooooob.....\n....boooob......\n.....2ww2.......\n....4w22w4......\n...34w22w43.....\n...23w22w32.....",
-                [0x181d2d, 0x242d4c, 0x3e5082, 0x849adb],
+                ".....222222.....\n...2233333322...\n..234433344332..\n..244333333332..\n.23333233233322.\n.23332232o22332.\n.232oo22ooo2322.\n.22o11oooo11o22.\n.2oo1woooo1woo2.\n..2oppooooppo2..\n...2oooooooo2...\n.....22oo22.....\n....34w33w43....\n...34w2cc2w43...\n...3222332223...\n...1222222221...",
+                [0x20223e, 0x313465, 0x5356a7, 0x9299ff],
             ),
         }
     }
 }
 
-fn texture(ctx: &Context, art: Art) -> TextureHandle {
-    let id = Id::new(("pixel", art));
-    if let Some(handle) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
-        return handle;
-    }
+const GRID: usize = 18;
+
+fn raster(art: Art, dark: bool) -> ColorImage {
     let (pattern, palette) = art.sprite();
-    let mut pixels = ColorImage::filled([16, 16], Color32::TRANSPARENT);
-    for (row, line) in pattern.lines().enumerate() {
-        for (column, code) in line.bytes().enumerate() {
-            let rgb = match code {
-                b'1'..=b'4' => palette[(code - b'1') as usize],
-                b'w' => 0xfffef5,
-                b'g' => 0xbcc1ca,
-                b'd' => 0x656976,
-                b'r' => 0xf45559,
+    let mut pixels = ColorImage::filled([GRID, GRID], Color32::TRANSPARENT);
+    let rows = pattern.lines().count();
+    let mut bounds = [GRID, 0, GRID, 0];
+    for (y, line) in pattern.lines().enumerate() {
+        for (x, cell) in line.bytes().enumerate() {
+            if cell != b'.' {
+                bounds = [
+                    bounds[0].min(x),
+                    bounds[1].max(x),
+                    bounds[2].min(y),
+                    bounds[3].max(y),
+                ];
+            }
+        }
+    }
+    let [left, right, top, bottom] = bounds;
+    debug_assert!(rows <= 16 && right < 16);
+    let ox = (GRID - (right - left + 1)) / 2;
+    let oy = (GRID - (bottom - top + 1)) / 2;
+    for (y, line) in pattern.lines().enumerate() {
+        for (x, cell) in line.bytes().enumerate() {
+            let rgb = match cell {
+                b'1'..=b'4' => palette[(cell - b'1') as usize],
+                b'w' => 0xfffcf5,
+                b'g' => 0xbec7dd,
+                b'd' => 0x575d77,
+                b'k' => 0x292040,
+                b'r' => 0xfc535c,
+                b'p' => 0xff999c,
                 b'b' => 0x99552f,
-                b'o' => 0xf3bc84,
-                b'v' => 0x49c56c,
-                b'c' => 0x50cfff,
+                b'o' => 0xffd09a,
+                b'v' => 0x54d779,
+                b'c' => 0x5efaff,
+                b'u' => 0xb187ff,
+                b'a' => 0x7146b8,
                 _ => continue,
             };
-            pixels[(column, row)] =
+            pixels[(x - left + ox, y - top + oy)] =
                 Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
         }
     }
-    let handle = ctx.load_texture("pixel", pixels, TextureOptions::NEAREST);
+    // Ink only the four-connected rim. Interior holes stay readable on white.
+    let rim = if dark {
+        Color32::from_rgb(24, 22, 42)
+    } else {
+        Color32::from_rgb(58, 54, 85)
+    };
+    for y in 1..GRID - 1 {
+        for x in 1..GRID - 1 {
+            let pixel = pixels[(x, y)];
+            if pixel == Color32::TRANSPARENT || pixel == rim {
+                continue;
+            }
+            for pos in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if pixels[pos] == Color32::TRANSPARENT {
+                    pixels[pos] = rim;
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn texture(ctx: &Context, art: Art, dark: bool) -> TextureHandle {
+    let id = Id::new(("pixel", art, dark));
+    if let Some(handle) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+        return handle;
+    }
+    let handle = ctx.load_texture("pixel", raster(art, dark), TextureOptions::NEAREST);
     ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
     handle
 }
 
+fn pixel_rect(center: Pos2, size: f32, energy: f32, ppp: f32) -> Rect {
+    let physical = size * ppp;
+    let integer = (physical / GRID as f32).round().max(1.) * GRID as f32;
+    let side = if (integer - physical).abs() <= physical * 0.14 {
+        integer
+    } else {
+        physical.round().max(GRID as f32)
+    };
+    let xy = center.to_vec2() * ppp - vec2(side / 2., side / 2. + energy * 1.8 * ppp);
+    Rect::from_min_size(
+        pos2(xy.x.round() / ppp, xy.y.round() / ppp),
+        Vec2::splat(side / ppp),
+    )
+}
+
 pub fn paint(ui: &Ui, art: Art, center: Pos2, size: f32, energy: f32) {
-    let texture = texture(ui.ctx(), art);
-    let rect = Rect::from_center_size(
-        center - vec2(0.0, energy * 2.2),
-        Vec2::splat(size * (1.0 + 0.12 * energy)),
-    );
-    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    let texture = texture(ui.ctx(), art, ui.visuals().dark_mode);
+    let rect = pixel_rect(center, size, energy, ui.painter().pixels_per_point());
     ui.painter().image(
         texture.id(),
-        rect.translate(vec2(1.0, 2.0)),
-        uv,
-        Color32::from_black_alpha(110),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
     );
-    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+}
+
+#[cfg(test)]
+#[test]
+fn sprites_have_theme_ink_and_never_rescale_during_hover() {
+    use Art::*;
+    for art in [
+        Write,
+        Search,
+        Plugin,
+        Bot,
+        Agent(0),
+        Folder,
+        MintFolder,
+        Star,
+        Monitor,
+        Terminal,
+        Chip,
+        Shield,
+        Clock,
+        Flask,
+        Files,
+        Avatar,
+        Crab,
+        Chat,
+        Globe,
+        Car,
+        Network,
+    ] {
+        let dark = raster(art, true);
+        let light = raster(art, false);
+        assert_ne!(dark.pixels, light.pixels);
+        assert!(dark.pixels.iter().all(|c| matches!(c.a(), 0 | 255)));
+    }
+    for ppp in [1., 1.25, 1.5, 1.75, 2.] {
+        let rect = |k| pixel_rect(pos2(21.3, 73.7), 23., k, ppp);
+        for k in [0., 0.4, 1.] {
+            let r = rect(k);
+            assert!((r.width() - rect(0.).width()).abs() < 0.001);
+            for p in [r.left(), r.right(), r.top(), r.bottom()] {
+                assert!((p * ppp - (p * ppp).round()).abs() < 0.001);
+            }
+        }
+    }
 }
 
 pub fn button(ui: &mut Ui, art: Art, label: &str) -> Response {
+    icon_button(ui, art).on_hover_text(label)
+}
+pub fn icon_button(ui: &mut Ui, art: Art) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let energy = ui.ctx().animate_bool(response.id, response.hovered());
     paint(ui, art, rect.center(), 23.0, energy);
-    response
-        .on_hover_text(label)
-        .on_hover_cursor(CursorIcon::PointingHand)
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }

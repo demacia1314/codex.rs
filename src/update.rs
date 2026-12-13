@@ -7,7 +7,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -36,12 +36,15 @@ struct Asset {
 #[derive(Clone, Debug)]
 pub struct Package {
     pub version: Version,
-    size: u64,
+    pub size: u64,
     digest: String,
 }
 
 impl Release {
     fn newer(self) -> Result<Option<Package>> {
+        self.newer_than(&Version::parse(VERSION)?)
+    }
+    fn newer_than(self, current: &Version) -> Result<Option<Package>> {
         if self.draft || self.prerelease {
             return Ok(None);
         }
@@ -50,10 +53,7 @@ impl Release {
                 .strip_prefix('v')
                 .context(text("版本标签无效"))?,
         )?;
-        if !version.pre.is_empty()
-            || !version.build.is_empty()
-            || version <= Version::parse(VERSION)?
-        {
+        if !version.pre.is_empty() || !version.build.is_empty() || &version <= current {
             return Ok(None);
         }
         let asset = self
@@ -85,7 +85,7 @@ fn client() -> Result<Client> {
         .https_only(true)
         .user_agent(concat!("codex.rs/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(180))
+        .read_timeout(Duration::from_secs(40))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() < 4
                 && matches!(
@@ -101,8 +101,109 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
+const REPO: &str = env!("CARGO_PKG_REPOSITORY");
+
+fn redirect_version(location: &str) -> Result<Version> {
+    let tag = location
+        .strip_prefix(&format!("{REPO}/releases/tag/v"))
+        .context(text("版本标签无效"))?;
+    let version = Version::parse(tag)?;
+    ensure!(
+        version.pre.is_empty() && version.build.is_empty(),
+        "unstable tag"
+    );
+    Ok(version)
+}
+
+fn checksum(manifest: &str) -> Result<&str> {
+    let mut matches = manifest.lines().filter_map(|line| {
+        let (value, name) = line.split_once("  ")?;
+        (name == FILE).then_some(value)
+    });
+    let hash = matches.next().context(text("缺少 Windows 更新包"))?;
+    ensure!(
+        matches.next().is_none() && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid checksum entry"
+    );
+    Ok(hash)
+}
+
+// Resolve once, then pin both files to that tag even if a release ships mid-check.
+// The redirect policy stops at the tag page. Only asset hosts can be followed.
+async fn check_public(client: &Client, current: &Version) -> Result<State> {
+    let response = client
+        .head(format!("{REPO}/releases/latest"))
+        .send()
+        .await?;
+    ensure!(response.status().is_redirection(), "expected a release tag");
+    let version = redirect_version(
+        response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .context(text("版本标签无效"))?
+            .to_str()?,
+    )?;
+    if &version <= current {
+        return Ok(State::Current);
+    }
+    let root = format!("{REPO}/releases/download/v{version}");
+    let (manifest, binary) = tokio::try_join!(
+        client.get(format!("{root}/SHA256SUMS.txt")).send(),
+        client.head(format!("{root}/{FILE}")).send()
+    )?;
+    ensure!(
+        manifest.status() == StatusCode::OK && binary.status() == StatusCode::OK,
+        "missing release assets"
+    );
+    let size = binary
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .context(text("更新包大小异常"))?
+        .to_str()?
+        .parse()?;
+    let mut bytes = Vec::new();
+    let mut manifest = manifest;
+    while let Some(chunk) = manifest.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= 32768, "oversized manifest");
+        bytes.extend_from_slice(&chunk);
+    }
+    let hash = checksum(std::str::from_utf8(&bytes)?)?;
+    let release = Release {
+        tag_name: format!("v{version}"),
+        draft: false,
+        prerelease: false,
+        assets: vec![Asset {
+            name: FILE.into(),
+            size,
+            digest: Some(format!("sha256:{hash}")),
+        }],
+    };
+    Ok(release
+        .newer_than(current)?
+        .map_or(State::Current, State::Available))
+}
+
 async fn check() -> Result<State> {
-    let response = client()?
+    let client = client()?;
+    if let Ok(Ok(state)) = tokio::time::timeout(
+        Duration::from_secs(15),
+        check_public(&client, &Version::parse(VERSION)?),
+    )
+    .await
+    {
+        return Ok(state);
+    }
+    check_api(&client).await.map_err(|_| {
+        anyhow::anyhow!(if crate::i18n::english() {
+            "Couldn’t verify the GitHub release. Try again later."
+        } else {
+            "暂时无法验证 GitHub 发布版本，请稍后重试。"
+        })
+    })
+}
+
+async fn check_api(client: &Client) -> Result<State> {
+    let response = client
         .get(LATEST)
         .timeout(Duration::from_secs(15))
         .send()
@@ -114,11 +215,40 @@ async fn check() -> Result<State> {
     Ok(release.newer()?.map_or(State::Current, State::Available))
 }
 
-fn verify(package: &Package, bytes: &[u8]) -> Result<()> {
+fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
+    let directory = path.parent().context(text("无法定位安装目录"))?;
+    tempfile::Builder::new()
+        .prefix(".codex-rs-")
+        .tempfile_in(directory)
+        .with_context(|| {
+            format!(
+                "{} {}",
+                if crate::i18n::english() {
+                    "Cannot write to"
+                } else {
+                    "无法写入安装目录"
+                },
+                directory.display()
+            )
+        })
+}
+
+// Never buffer the full executable. Re-read the file on disk before a swap,
+// including when the user leaves a verified package waiting for hours.
+fn verify(package: &Package, path: &Path) -> Result<()> {
+    let mut file = fs::File::open(path)?;
     ensure!(
-        bytes.len() as u64 == package.size
-            && bytes.starts_with(b"MZ")
-            && format!("{:x}", Sha256::digest(bytes)) == package.digest,
+        file.metadata()?.len() == package.size,
+        "{}",
+        text("更新包大小异常")
+    );
+    let mut magic = [0; 2];
+    file.read_exact(&mut magic)?;
+    let mut hash = Sha256::new();
+    hash.update(magic);
+    std::io::copy(&mut file, &mut hash)?;
+    ensure!(
+        &magic == b"MZ" && format!("{:x}", hash.finalize()) == package.digest,
         "{}",
         text("更新包校验失败")
     );
@@ -130,41 +260,53 @@ async fn download(
     send: &mpsc::Sender<State>,
     ctx: &egui::Context,
 ) -> Result<State> {
+    use tokio::io::AsyncWriteExt;
     let url = format!(
         "{}/releases/download/v{}/{FILE}",
         env!("CARGO_PKG_REPOSITORY"),
         package.version
     );
+    let (file, staged) = stage(&std::env::current_exe()?)?.into_parts();
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
     let mut response = client()?.get(url).send().await?.error_for_status()?;
-    let mut bytes = Vec::with_capacity(package.size as usize);
-    let mut previous = 0;
+    let mut received = 0u64;
+    let mut tick = Instant::now();
+    let mut hash = Sha256::new();
+    let mut header = Vec::with_capacity(2);
     while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes.len() + chunk.len() <= package.size as usize,
-            "{}",
-            text("更新包大小异常")
-        );
-        bytes.extend_from_slice(&chunk);
-        let percent = (bytes.len() as u64 * 100 / package.size) as u8;
-        if percent != previous {
-            previous = percent;
-            send.send(State::Downloading(percent)).ok();
+        received += chunk.len() as u64;
+        ensure!(received <= package.size, "{}", text("更新包大小异常"));
+        header.extend_from_slice(&chunk[..chunk.len().min(2 - header.len())]);
+        hash.update(&chunk);
+        file.write_all(&chunk).await?;
+        if tick.elapsed() >= Duration::from_millis(80) || received == package.size {
+            tick = Instant::now();
+            send.send(State::Downloading(received))?;
             ctx.request_repaint();
         }
     }
-    verify(&package, &bytes)?;
-    Ok(State::Ready(package, bytes))
+    send.send(State::Verifying)?;
+    ctx.request_repaint();
+    file.flush().await?;
+    file.get_ref().sync_all().await?;
+    drop(file);
+    ensure!(
+        received == package.size
+            && header == b"MZ"
+            && format!("{:x}", hash.finalize()) == package.digest,
+        "{}",
+        text("更新包校验失败")
+    );
+    Ok(State::Ready(package, staged))
 }
 
-fn replace(path: &Path, package: &Package, bytes: &[u8]) -> Result<PathBuf> {
-    verify(package, bytes)?;
-    let directory = path.parent().context(text("无法定位安装目录"))?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".codex-rs-")
-        .tempfile_in(directory)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    let staged = file.into_temp_path();
+fn replace(path: &Path, package: &Package, staged: tempfile::TempPath) -> Result<PathBuf> {
+    ensure!(
+        path.parent() == staged.parent(),
+        "{}",
+        text("无法定位安装目录")
+    );
+    verify(package, &staged)?;
     let backup = path.with_extension(format!("previous-{VERSION}.exe"));
     ensure!(
         !backup.try_exists()?,
@@ -181,11 +323,10 @@ fn replace(path: &Path, package: &Package, bytes: &[u8]) -> Result<PathBuf> {
     Ok(backup)
 }
 
-fn install(package: Package, bytes: Vec<u8>) -> Result<State> {
-    let path = std::env::current_exe()?;
-    let backup = replace(&path, &package, &bytes)?;
-    if let Err(error) = std::process::Command::new(&path).spawn() {
-        fs::rename(&backup, &path)
+fn install_at(path: &Path, package: Package, staged: tempfile::TempPath) -> Result<State> {
+    let backup = replace(path, &package, staged)?;
+    if let Err(error) = std::process::Command::new(path).spawn() {
+        fs::rename(&backup, path)
             .with_context(|| format!("{} {}", text("请从备份恢复"), backup.display()))?;
         return Err(error.into());
     }
@@ -200,8 +341,9 @@ pub enum State {
     NoRelease,
     Current,
     Available(Package),
-    Downloading(u8),
-    Ready(Package, Vec<u8>),
+    Downloading(u64),
+    Verifying,
+    Ready(Package, tempfile::TempPath),
     Installing,
     Restarting,
     Failed(String),
@@ -210,14 +352,58 @@ pub enum State {
 #[derive(Default)]
 pub struct Updater {
     pub state: State,
+    pub offer: Option<Package>,
+    pub dismissed: bool,
+    pub since: Option<Instant>,
     next: Option<Instant>,
     task: Option<tokio::task::JoinHandle<()>>,
     events: Option<mpsc::Receiver<State>>,
 }
 
 impl Updater {
+    #[cfg(feature = "ui-smoke")]
+    pub fn example(&mut self, view: &str) {
+        let p = Package {
+            version: Version::new(0, 8, 0),
+            size: 190_285_312,
+            digest: String::new(),
+        };
+        self.offer = Some(p.clone());
+        self.since = Instant::now().checked_sub(Duration::from_secs(7));
+        self.state = match view {
+            "download" => State::Downloading(124_400_000),
+            "install" => State::Installing,
+            "update-ready" => {
+                State::Ready(p, tempfile::NamedTempFile::new().unwrap().into_temp_path())
+            }
+            _ => State::Available(p),
+        };
+    }
     pub fn start(&mut self, ctx: &egui::Context) {
-        let before = std::mem::take(&mut self.state);
+        self.begin(ctx, false);
+    }
+    fn begin(&mut self, ctx: &egui::Context, automatic: bool) {
+        if matches!(
+            self.state,
+            State::Installing
+                | State::Restarting
+                | State::Downloading(_)
+                | State::Checking
+                | State::Verifying
+        ) {
+            return;
+        }
+        self.since = Some(Instant::now());
+        if !automatic {
+            self.dismissed = false;
+        }
+        // A daily refresh can replace a stale offer, but it must never
+        // turn a version check into an automatic download or installation.
+        let before = if automatic {
+            State::Idle
+        } else {
+            std::mem::take(&mut self.state)
+        };
         self.state = match &before {
             State::Ready(..) => State::Installing,
             State::Available(_) => State::Downloading(0),
@@ -229,31 +415,67 @@ impl Updater {
         let ctx = ctx.clone();
         self.task = Some(tokio::spawn(async move {
             let result = match before {
-                State::Ready(package, bytes) => {
-                    tokio::task::spawn_blocking(move || install(package, bytes))
-                        .await
-                        .unwrap_or_else(|error| Err(error.into()))
-                }
+                State::Ready(package, staged) => tokio::task::spawn_blocking(move || {
+                    install_at(&std::env::current_exe()?, package, staged)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.into())),
                 State::Available(package) => download(package, &send, &ctx).await,
                 _ => check().await,
             };
-            let state = result.unwrap_or_else(|error| State::Failed(error.to_string()));
+            let state = result.unwrap_or_else(|error| State::Failed(format!("{error:#}")));
             let _ = send.send(state);
             ctx.request_repaint();
         }));
     }
 
+    pub async fn finish(&mut self) -> Result<()> {
+        if matches!(self.state, State::Installing) {
+            if let Some(task) = self.task.take() {
+                task.await?;
+            }
+            if let Some(events) = self.events.take() {
+                for event in events.try_iter() {
+                    if let State::Failed(error) = event {
+                        anyhow::bail!(error);
+                    }
+                }
+            }
+        } else if !matches!(self.state, State::Restarting) {
+            self.cancel();
+        }
+        Ok(())
+    }
     pub fn cancel(&mut self) {
+        if matches!(self.state, State::Installing | State::Restarting) {
+            return;
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
         self.events = None;
-        self.state = State::Idle;
+        self.state = self.offer.clone().map_or(State::Idle, State::Available);
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, automatic: bool) {
         if let Some(events) = &self.events {
             for state in events.try_iter() {
+                match &state {
+                    State::Available(offer) => {
+                        if self
+                            .offer
+                            .as_ref()
+                            .is_none_or(|old| old.version != offer.version)
+                        {
+                            self.dismissed = false;
+                        }
+                        self.offer = Some(offer.clone());
+                        self.since = Some(Instant::now());
+                    }
+                    State::Ready(..) => self.since = Some(Instant::now()),
+                    State::Current | State::NoRelease => self.offer = None,
+                    _ => {}
+                }
                 self.state = state;
             }
         }
@@ -261,14 +483,18 @@ impl Updater {
             && !cfg!(feature = "ui-smoke")
             && matches!(
                 self.state,
-                State::Idle | State::NoRelease | State::Current | State::Failed(_)
+                State::Idle
+                    | State::NoRelease
+                    | State::Current
+                    | State::Failed(_)
+                    | State::Available(_)
             )
         {
             let deadline = *self
                 .next
                 .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
             if Instant::now() >= deadline {
-                self.start(ctx);
+                self.begin(ctx, true);
             } else {
                 ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
             }
@@ -280,6 +506,22 @@ impl Updater {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires public GitHub Releases access"]
+    async fn public_updater_without_rest_or_auth() -> Result<()> {
+        let client = client()?;
+        let State::Available(pkg) = check_public(&client, &Version::new(0, 0, 0)).await? else {
+            anyhow::bail!("no public package");
+        };
+        eprintln!(
+            "Verified public release metadata v{} {} bytes {}",
+            pkg.version, pkg.size, pkg.digest
+        );
+        if let Ok(file) = std::env::var("CODEX_RS_VERIFY_PUBLIC_PACKAGE") {
+            verify(&pkg, Path::new(&file))?;
+        }
+        Ok(())
+    }
     fn release(tag: &str) -> Release {
         Release {
             tag_name: tag.into(),
@@ -290,6 +532,56 @@ mod tests {
                 size: 5,
                 digest: Some(format!("sha256:{:x}", Sha256::digest(b"MZnew"))),
             }],
+        }
+    }
+
+    #[test]
+    fn dismissed_release_stays_hidden_until_a_new_version_arrives() {
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut updater = Updater {
+            events: Some(rx),
+            ..Default::default()
+        };
+        for (tag, hidden) in [("v90.0.0", false), ("v90.0.0", true), ("v91.0.0", false)] {
+            tx.send(State::Available(release(tag).newer().unwrap().unwrap()))
+                .ok()
+                .unwrap();
+            updater.poll(&ctx, false);
+            assert_eq!(updater.dismissed, hidden);
+            updater.dismissed = true;
+        }
+    }
+
+    #[test]
+    fn public_release_only_trusts_exact_repo_and_stable_version() {
+        let url = format!("{REPO}/releases/tag/v1.2.3");
+        assert_eq!(redirect_version(&url).unwrap(), Version::new(1, 2, 3));
+        for bad in [
+            url.replace("github.com", "github.com.example"),
+            format!("{url}-beta"),
+            format!("{url}/more"),
+            format!("{url}+abc"),
+        ] {
+            assert!(redirect_version(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn manifest_requires_one_exact_windows_filename() {
+        let digest = "ab".repeat(32);
+        let line = format!("{digest}  {FILE}");
+        assert_eq!(
+            checksum(&format!("bad  other.zip\r\n{line}\r\n")).unwrap(),
+            digest
+        );
+        for bad in [
+            format!("{line}\n{line}"),
+            format!("{line}.bak"),
+            format!("{digest}  ../{FILE}"),
+            format!("xyz  {FILE}"),
+        ] {
+            assert!(checksum(&bad).is_err());
         }
     }
 
@@ -312,17 +604,36 @@ mod tests {
         assert!(candidate.newer().is_err());
     }
 
+    fn fixture(path: &Path, data: &[u8]) -> tempfile::TempPath {
+        let temp = stage(path).unwrap().into_temp_path();
+        fs::write(&temp, data).unwrap();
+        temp
+    }
+
+    #[test]
+    fn failed_launch_restores_renamed_exe_in_custom_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("自定义 路径");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("renamed client.exe");
+        fs::write(&path, b"original").unwrap();
+        let package = release("v99.0.0").newer().unwrap().unwrap();
+        let temp = fixture(&path, b"MZnew");
+        assert!(install_at(&path, package, temp).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
     #[test]
     fn bad_updates_leave_existing_app_untouched_and_valid_updates_keep_backup() {
         let package = release("v99.0.0").newer().unwrap().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("codex-rs.exe");
         fs::write(&path, b"old").unwrap();
-        assert!(replace(&path, &package, b"MZbad").is_err());
+        assert!(replace(&path, &package, fixture(&path, b"MZbad")).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        let backup = replace(&path, &package, b"MZnew").unwrap();
+        let backup = replace(&path, &package, fixture(&path, b"MZnew")).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"MZnew");
-        assert!(replace(&path, &package, b"MZnew").is_err());
+        assert!(replace(&path, &package, fixture(&path, b"MZnew")).is_err());
         assert_eq!(fs::read(backup).unwrap(), b"old");
     }
 }

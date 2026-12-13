@@ -3,8 +3,12 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 include!(concat!(env!("OUT_DIR"), "/runtime.rs"));
@@ -21,12 +25,29 @@ pub fn home() -> Result<PathBuf> {
     Ok(root()?.join("home"))
 }
 
+// Decompression may still be running when a cold-start window closes.
+// Stop between blocks so NamedTempFile gets dropped before the runtime exits.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+pub fn stop() {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+const BLOCK: usize = 256 * 1024;
+
 fn matches_digest(path: &Path, expected: &str) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == expected
+    let mut buf = vec![0; BLOCK];
+    while !STOPPING.load(Ordering::Relaxed) {
+        match file.read(&mut buf) {
+            Ok(0) => return format!("{:x}", hash.finalize()) == expected,
+            Ok(n) => hash.update(&buf[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    false
 }
 
 fn install_component(dir: &Path, name: &str, digest: &str, compressed: &[u8]) -> Result<()> {
@@ -35,7 +56,16 @@ fn install_component(dir: &Path, name: &str, digest: &str, compressed: &[u8]) ->
         return Ok(());
     }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    io::copy(&mut GzDecoder::new(compressed), &mut temp)?;
+    let mut decoder = GzDecoder::new(compressed);
+    let mut buffer = vec![0; BLOCK];
+    loop {
+        ensure!(!STOPPING.load(Ordering::Relaxed), "Application closing");
+        let n = decoder.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        temp.write_all(&buffer[..n])?;
+    }
     temp.as_file().sync_all()?;
     ensure!(
         matches_digest(temp.path(), digest),

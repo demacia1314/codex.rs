@@ -9,6 +9,8 @@ pub struct Library {
     pub query: Option<(String, bool)>,
     pub error: String,
     pub restored: bool,
+    pub(super) change: Option<(u64, String, &'static str, String)>,
+    pub removed: Option<String>,
 }
 
 impl Chat {
@@ -70,7 +72,64 @@ impl Chat {
         }
     }
 
+    pub fn history_pending(&self) -> bool {
+        self.library.change.is_some()
+    }
+    pub fn managing(&self, id: &str) -> bool {
+        self.library.change.as_ref().is_some_and(|c| c.1 == id)
+    }
+    pub fn change_history(&mut self, id: &str, method: &'static str, name: &str) {
+        if !self.ready
+            || self.library.change.is_some()
+            || id.is_empty()
+            || (method != "thread/name/set" && self.running(id))
+        {
+            return;
+        }
+        let mut params = json!({"threadId":id});
+        if method == "thread/name/set" {
+            params["name"] = json!(name);
+        }
+        self.rpc(method, params);
+        if self.ready {
+            self.library.change = Some((self.serial, id.to_owned(), method, name.to_owned()));
+        }
+    }
     pub(super) fn library_response(&mut self, id: u64, message: &Value) -> bool {
+        if self.library.change.as_ref().is_some_and(|c| c.0 == id) {
+            let (_, target, method, name) = self.library.change.take().unwrap();
+            if !message["error"].is_null() {
+                self.error = error_message(&message["error"]);
+                return true;
+            }
+            if method == "thread/name/set" {
+                for thread in self
+                    .history
+                    .iter_mut()
+                    .chain(self.background.iter_mut().map(|s| &mut s.active))
+                    .chain(self.library.hits.iter_mut().map(|h| &mut h.0))
+                    .chain(std::iter::once(&mut self.active))
+                {
+                    if thread.id == target {
+                        thread.title.clone_from(&name)
+                    }
+                }
+            } else {
+                self.history.retain(|t| t.id != target);
+                self.library.hits.retain(|h| h.0.id != target);
+                self.background.retain(|s| s.active.id != target || s.busy);
+                if self.active.id == target && !self.busy {
+                    self.queued.clear();
+                    self.reset(self.active.cwd.clone());
+                }
+                if method == "thread/delete" {
+                    self.recent_drafts.retain(|d| d.thread != target);
+                }
+                self.library.removed = Some(target);
+            }
+            self.list(false);
+            return true;
+        }
         let result = &message["result"];
         if self.library.restoring == Some(id) {
             self.library.restoring = None;

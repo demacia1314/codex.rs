@@ -11,20 +11,26 @@ use std::time::Instant;
 use std::{sync::mpsc, time::Duration};
 
 mod appearance;
+mod attachments;
 mod changes;
+mod close;
 mod console;
 mod conversation;
 mod drafts;
 mod extensions;
 mod files;
+mod instructions;
 mod interactions;
 mod preferences;
 mod prompts;
 mod providers;
 mod queue;
+mod quota;
 mod route_stats;
+mod selector;
 mod shell;
 mod slash;
+mod split;
 mod tools;
 mod updates;
 
@@ -50,9 +56,11 @@ impl Page {
 
 pub struct App {
     ctx: Context,
+    close_area: Option<(Rect, LayerId)>,
     settings: Settings,
     transition: Transition,
     updater: crate::update::Updater,
+    picker: selector::Picker,
     edit: Settings,
     gateway: Gateway,
     chat: Chat,
@@ -70,8 +78,10 @@ pub struct App {
     focus_draft: bool,
     expanded_draft: bool,
     remember_full: bool,
+    rewind: Option<(String, String, usize)>,
     cache: CommonMarkCache,
     notice: String,
+    media_export: Option<mpsc::Receiver<Result<(), String>>>,
     discovery: Option<providers::Discovery>,
     provider_ui: providers::Editor,
     cache_models: Vec<String>,
@@ -79,6 +89,7 @@ pub struct App {
     tools: tools::Tools,
     console: console::Dock,
     extensions_ui: extensions::Browser,
+    instructions: instructions::Editor,
     slash: slash::Palette,
     side: Option<Chat>,
     prompts: Vec<prompts::Prompt>,
@@ -93,16 +104,19 @@ impl App {
     pub fn new(ctx: &Context, settings: Settings, gateway: Gateway) -> Self {
         fonts(ctx);
         let transition = Transition::new(ctx, &settings);
-        let mut chat = Chat::new(ctx, gateway.clone(), &settings);
+        let mut chat = Chat::desktop(ctx, gateway.clone(), &settings);
         chat.restore_permissions(&settings);
         let cache_models = settings.models();
         Self {
             extensions_ui: Default::default(),
+            instructions: Default::default(),
             slash: Default::default(),
             side: None,
             prompts: prompts::load(),
             ctx: ctx.clone(),
+            close_area: None,
             updater: Default::default(),
+            picker: Default::default(),
             console: Default::default(),
             nav: Default::default(),
             tools: Default::default(),
@@ -129,9 +143,11 @@ impl App {
             focus_search: false,
             focus_draft: true,
             expanded_draft: false,
+            rewind: None,
             remember_full: true,
             cache: CommonMarkCache::default(),
             notice: String::new(),
+            media_export: None,
             discovery: None,
             provider_ui: Default::default(),
             cache_models,
@@ -151,16 +167,9 @@ impl App {
     }
 
     fn new_chat(&mut self, cwd: String) {
-        if self.chat.busy {
-            return;
-        }
         self.chat.reset(cwd);
-        self.expanded_draft = false;
+        self.reset_view();
         self.prompts = prompts::load();
-        self.extensions_ui = Default::default();
-        self.entered = Instant::now();
-        self.page = Page::Chat;
-        self.focus_draft = true;
         self.chat.model = self.settings.model.clone();
         self.chat.pool = self.settings.pool;
     }
@@ -178,6 +187,7 @@ impl App {
 
     fn set_access(&mut self, access: crate::engine::Access, remember: bool) {
         self.chat.access = access;
+        self.chat.adjust_live();
         self.chat.confirm_full_access = false;
         if self.chat.remember_permission(&mut self.settings, remember) {
             self.edit
@@ -202,7 +212,7 @@ impl App {
         let images = std::mem::take(&mut self.chat.images);
         let cwd = self.chat.active.cwd.clone();
         let recent = std::mem::take(&mut self.chat.recent_drafts);
-        self.chat = Chat::new(ctx, self.gateway.clone(), &self.settings);
+        self.chat = Chat::desktop(ctx, self.gateway.clone(), &self.settings);
         self.chat.active.cwd = cwd;
         self.chat.recent_drafts = recent;
         self.chat.restore_permissions(&self.settings);
@@ -211,25 +221,29 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
-    }
+pub use close::Desktop;
 
+fn close_window(ctx: &Context) {
+    #[cfg(feature = "ui-smoke")]
+    crate::trace_close("close command");
+    ctx.send_viewport_cmd(ViewportCommand::Close);
+    ctx.request_repaint();
+}
+
+impl App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.updater.poll(ctx, !self.settings.disable_update_checks);
         match self.updater.state {
             crate::update::State::Restarting => {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                close_window(ctx);
                 return;
             }
             crate::update::State::Installing => {
-                if ctx.input(|input| input.viewport().close_requested()) {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                }
                 CentralPanel::default().show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| ui.heading(crate::i18n::text("正在安装更新…")));
+                    self.installing(ui);
                 });
+                #[cfg(feature = "ui-smoke")]
+                self.capture(ctx);
                 return;
             }
             _ => {}
@@ -250,7 +264,22 @@ impl eframe::App for App {
             || matches!(self.page, Page::Settings | Page::Plugins)
         {
             let starting = self.chat.waiting("initialize");
+            let target = self.chat.loading.as_ref().map(|(_, t)| t.id.clone());
             self.chat.poll(ctx);
+            if target.as_ref().is_some_and(|id| id == &self.chat.active.id) {
+                self.reset_view();
+                if self.nav.searching && !self.search.trim().is_empty() {
+                    self.find.open(self.search.trim());
+                }
+            }
+            self.poll_avatar(ctx);
+            if let Some(id) = self.chat.library.removed.take() {
+                self.nav.forget(&id);
+                if self.settings.pinned.contains(&id) {
+                    self.settings.pinned.retain(|v| v != &id);
+                    self.persist();
+                }
+            }
             if starting && self.chat.ready && self.page == Page::Plugins {
                 self.extensions();
             }
@@ -270,13 +299,15 @@ impl eframe::App for App {
             }));
         }
         self.poll_discovery();
-        let can_open_settings = !self.files.open
+        let can_open_settings = self.chat.media.expanded.is_none()
+            && !self.files.open
             && !self.changes.visible()
             && !self.shelf.open
             && self.queue.is_none()
             && !self.provider_ui.transfer_busy()
             && self.chat.approvals.is_empty()
             && self.provider_ui.import.is_none()
+            && self.nav.manage.is_none()
             && self.nav.rename.is_none()
             && !self.nav.archive
             && !self.chat.confirm_full_access;
@@ -307,9 +338,25 @@ impl eframe::App for App {
             self.page = Page::Chat;
             self.focus_search = true;
         }
+        let composer = can_type
+            && !terminal_focus
+            && self.page == Page::Chat
+            && ctx.memory(|m| m.focused().is_none_or(|id| id == Id::new("draft")));
+        if crate::media::paste_target(ctx, composer) {
+            match self.chat.media.clipboard(ctx) {
+                Ok(files) => self.add_files(files),
+                Err(e) => self.notice = e.to_string(),
+            }
+        }
         if can_type && !terminal_focus && self.page == Page::Chat {
             let chord = Modifiers::CTRL | Modifiers::SHIFT;
+            self.navigate_keys(ctx);
             self.dropped_files(ctx);
+            if !self.chat.active.id.is_empty()
+                && ctx.input_mut(|i| i.consume_key(chord, Key::Delete))
+            {
+                self.request_delete();
+            }
             if ctx.input_mut(|i| i.consume_key(chord, Key::G)) {
                 self.changes.open(ctx, &self.chat.active.cwd);
             }
@@ -345,6 +392,9 @@ impl eframe::App for App {
         }
         self.sidebar(ctx);
         self.header(ctx);
+        if self.page == Page::Chat {
+            self.update_banner(ctx);
+        }
         if self.page != self.previous {
             self.entered = Instant::now();
             self.previous = self.page;
@@ -387,7 +437,10 @@ impl eframe::App for App {
             &mut self.notice,
         );
         match self.page {
-            Page::Chat => self.conversation(ctx),
+            Page::Chat => {
+                self.conversation(ctx);
+                self.conversation_links(ctx);
+            }
             Page::Plugins | Page::Routines => self.utilities(ctx),
             _ => self.preferences(ctx),
         }
@@ -397,6 +450,7 @@ impl eframe::App for App {
         self.queue_editor(ctx);
         self.drafts_dialog(ctx);
         self.files_dialog(ctx);
+        self.media_dialog(ctx);
         if self.chat.approvals.is_empty()
             && self.changes.show(ctx, &self.chat.active.cwd)
             && self.nav.git
@@ -408,10 +462,36 @@ impl eframe::App for App {
         if !self.chat.approvals.is_empty() {
             self.approval(ctx);
         }
+        self.rewind_dialog(ctx);
         self.permission_dialog(ctx);
+        self.route_dialog(ctx);
         #[cfg(feature = "ui-smoke")]
         self.capture(ctx);
     }
+}
+
+fn dialog_title(ui: &mut Ui, art: Art, title: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(25.), Sense::hover());
+        pixel::paint(ui, art, rect.center(), 24., 0.);
+        ui.add(Label::new(RichText::new(title).strong().size(19.).color(ink(ui))).truncate());
+    });
+    ui.separator();
+}
+
+fn overlay(ctx: &Context, id: Id) -> Modal {
+    let style = ctx.style();
+    let v = &style.visuals;
+    Modal::new(id)
+        .area(Modal::default_area(id).default_size(ctx.content_rect().size() * 0.78))
+        .backdrop_color(Color32::from_black_alpha(145))
+        .frame(
+            Frame::popup(&style)
+                .inner_margin(14)
+                .fill(v.panel_fill.lerp_to_gamma(v.window_fill, 0.45))
+                .corner_radius(2)
+                .stroke(v.window_stroke),
+        )
 }
 
 fn tr<'a>(zh: &'a str, en: &'a str) -> &'a str {
@@ -454,7 +534,13 @@ fn age(timestamp: i64) -> String {
 impl App {
     fn capture(&mut self, ctx: &Context) {
         let frame = ctx.cumulative_frame_nr();
-        if frame == 6 {
+        if frame == 6
+            && !ctx.data(|d| {
+                d.get_temp::<bool>(Id::new("fixture-loaded"))
+                    .unwrap_or(false)
+            })
+        {
+            ctx.data_mut(|d| d.insert_temp(Id::new("fixture-loaded"), true));
             match std::env::var("VIEW").as_deref() {
                 Ok(
                     view @ ("draft" | "draft-long" | "draft-narrow" | "draft-wrap" | "draft-large"),
@@ -484,6 +570,24 @@ impl App {
                     self.focus_draft = true;
                 }
                 Ok("account") => self.page = Page::Account,
+                Ok(view @ ("download" | "update-ready" | "update" | "install")) => {
+                    self.updater.example(view)
+                }
+                Ok(view @ ("quota" | "account-card")) => {
+                    if view == "quota" {
+                        self.page = Page::Account;
+                    }
+                    self.chat.account = "demo@example.test".into();
+                    let now = chrono::Local::now().timestamp();
+                    let q = &mut self.chat.quota;
+                    q.active = true;
+                    q.plan = "plus".into();
+                    q.workspace = "Personal".into();
+                    q.until = Some(now + 16 * 86400);
+                    q.fetched = Some(now);
+                    q.usage = serde_json::json!({"summary":{"lifetimeTokens":1206200,"currentStreakDays":12,"longestStreakDays":38,"peakDailyTokens":36520}});
+                    q.limits = serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":24,"resetsAt":now+9000},"secondary":{"windowDurationMins":10080,"usedPercent":62,"resetsAt":now+300000}},"rateLimitResetCredits":{"availableCount":3,"credits":[{"status":"available","expiresAt":now+864000},{"status":"available","expiresAt":now+864000},{"status":"available","expiresAt":now+1296000}]}});
+                }
                 Ok("stats") => {
                     self.page = Page::Log;
                     self.gateway.example_stats();
@@ -520,7 +624,10 @@ impl App {
                         .fields
                         .insert("tools".into(), "false".into());
                 }
-                Ok(view @ ("providers" | "providers-narrow" | "connection" | "model-picker")) => {
+                Ok(
+                    view @ ("providers" | "providers-narrow" | "connection" | "model-picker"
+                    | "model-short" | "folders" | "folders-light"),
+                ) => {
                     if std::env::var("VIEW").as_deref() == Ok("providers-narrow") {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
@@ -538,13 +645,54 @@ impl App {
                     example.models[0].preferred = true;
                     self.edit.providers.push(example);
                     self.provider_ui.mappings = view != "connection";
+                    if view.starts_with("folders") {
+                        self.settings.dark = view != "folders-light";
+                        self.edit.dark = self.settings.dark;
+                        self.edit.providers[0].name = "subtoken".into();
+                        let mut p = crate::config::Provider {
+                            name: "qwen".into(),
+                            base: "https://api.example.com/v1".into(),
+                            ..Default::default()
+                        };
+                        p.sync_models(&["qwen".into()]);
+                        self.edit.providers.push(p);
+                        self.edit.providers.push(Default::default());
+                        self.edit.pool = true;
+                        self.provider_ui.preview_folder();
+                    }
                     if view == "connection" {
                         self.edit.strategy = crate::config::Strategy::WeightedRoundRobin;
                         self.edit.providers[0].weight = 3;
                     }
-                    if view == "model-picker" {
+                    if matches!(view, "model-picker" | "model-short") {
+                        let p = &mut self.edit.providers[0];
+                        p.name = "subtoken".into();
+                        p.models.clear();
+                        p.sync_models(
+                            &[
+                                "auto",
+                                "codex-auto-review",
+                                "gpt-5.2",
+                                "gpt-5.3-codex",
+                                "gpt-5.3-codex-spark",
+                                "gpt-5.4",
+                                "gpt-5.4-mini",
+                                "gpt-5.5",
+                            ]
+                            .map(String::from),
+                        );
+                        let mut qwen = crate::config::Provider {
+                            name: "qwen".into(),
+                            base: "https://api.example.com/v1".into(),
+                            ..Default::default()
+                        };
+                        qwen.sync_models(&["Qwen4-35B-A3B".into()]);
+                        self.edit.providers.push(qwen);
                         let saved = self.settings.provider_changes(&self.edit, None).unwrap();
                         self.apply_providers(saved);
+                        self.chat.pool = true;
+                        self.chat.model = format!("cpx-{}/gpt-5.4", self.settings.providers[0].id);
+                        self.chat.effort = "xhigh".into();
                         self.page = Page::Chat;
                         self.notice.clear();
                     }
@@ -569,14 +717,25 @@ impl App {
                 Ok(
                     "thread" | "terminal" | "narrow" | "light" | "summary" | "access" | "agents"
                     | "find" | "files" | "files-narrow" | "git" | "git-narrow" | "archive"
-                    | "drafts" | "queue",
+                    | "drafts" | "queue" | "media" | "media-hover" | "history-menu" | "background"
+                    | "commands-closed" | "commands-open" | "commands-find" | "mcp-log"
+                    | "instructions" | "skills-panel" | "mcp-panel" | "activity" | "effort-picker"
+                    | "welcome" | "access-picker" | "selector-small" | "effort-small"
+                    | "link-preview" | "approval" | "approval-small" | "agent-strip"
+                    | "agent-cards" | "current" | "skill-create" | "mcp-create" | "rewind"
+                    | "split" | "rename-title",
                 ) => {
                     if std::env::var("VIEW").as_deref() == Ok("light") {
                         self.settings.dark = false;
                     }
                     if matches!(
                         std::env::var("VIEW").as_deref(),
-                        Ok("narrow" | "files-narrow" | "git-narrow")
+                        Ok("narrow"
+                            | "files-narrow"
+                            | "git-narrow"
+                            | "selector-small"
+                            | "effort-small"
+                            | "approval-small")
                     ) {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
@@ -609,9 +768,36 @@ impl App {
                     })
                     .collect();
                     self.settings.pinned = vec!["5".into(), "6".into()];
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("rename-title" | "current" | "light")
+                    ) {
+                        self.chat.history[0].cwd = "minecraft_server".into();
+                    }
                     self.chat.active = self.chat.history[0].clone();
+                    if std::env::var("VIEW").as_deref() == Ok("current") {
+                        self.chat.quota.active = true;
+                        self.chat.quota.limits = serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":28},"secondary":{"windowDurationMins":10080,"usedPercent":11}}});
+                    }
+                    if std::env::var("VIEW").as_deref() == Ok("rename-title") {
+                        self.preview_rename();
+                    }
                     self.chat.model = "GPT-5.3-Codex".into();
                     self.chat.effort = "high".into();
+                    self.chat.efforts.insert(
+                        self.chat.model.clone(),
+                        ["low", "medium", "high", "xhigh"]
+                            .map(String::from)
+                            .to_vec(),
+                    );
+                    self.chat
+                        .fast_tiers
+                        .insert(self.chat.model.clone(), "priority".into());
+                    self.chat
+                        .ultra_tiers
+                        .insert(self.chat.model.clone(), "ultrafast".into());
+                    self.chat.tier = Some("priority".into());
+                    self.chat.sample_rate();
                     self.chat.window = 200000;
                     self.chat.usage = 12400;
                     self.tools.branch = "main".into();
@@ -634,8 +820,148 @@ impl App {
                             ..Default::default()
                         },
                     ];
+                    for (i, e) in self.chat.entries.iter_mut().enumerate() {
+                        e.turn_id = if i < 2 { "one" } else { "two" }.into();
+                    }
                     if let Ok(view) = std::env::var("VIEW") {
                         match view.as_str() {
+                            "rewind" => {
+                                for entry in &mut self.chat.entries {
+                                    entry.turn_id = "demo".into();
+                                }
+                                self.rewind = Some((
+                                    self.chat.active.id.clone(),
+                                    "demo".into(),
+                                    self.chat.entries.len(),
+                                ));
+                            }
+                            "split" => {
+                                self.settings.panel_widths = [300, 360];
+                                self.details = true;
+                            }
+                            "skills-panel" | "mcp-panel" | "skill-create" | "mcp-create" => {
+                                self.extensions_ui.adding = view.ends_with("create");
+                                self.chat.active.cwd = std::env::current_dir()
+                                    .unwrap()
+                                    .join("Warmpix")
+                                    .display()
+                                    .to_string();
+                                self.page = Page::Plugins;
+                                self.extensions_ui.tab = if view.starts_with("skill") {
+                                    "skills"
+                                } else {
+                                    "mcp"
+                                };
+                            }
+                            "activity" => {
+                                self.chat.entries.splice(3..4, ["cat ./AGENTS.md","cat app/AGENTS.md","cat skills/audit/SKILL.md","cat skills/bench/SKILL.md","git status --short","cargo test --offline"].iter().enumerate().map(|(i,cmd)|crate::chat::Entry::parse(&serde_json::json!({"id":format!("log-{i}"),"type":"commandExecution","command":cmd,"status":"completed","exitCode":0}),"batch").unwrap()));
+                            }
+                            "mcp-log" => {
+                                self.chat.entries.splice(
+                                    3..4,
+                                    ["search", "get_file", "get_file", "list_changes"]
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, tool)| crate::chat::Entry {
+                                            id: format!("mcp-{i}"),
+                                            turn_id: "batch".into(),
+                                            activity: Some(crate::chat::Activity::Mcp),
+                                            label: format!(
+                                                "MCP · workspace / {tool} · {} ms",
+                                                65 + i * 13
+                                            ),
+                                            failed: i == 1,
+                                            body: if i == 1 { "File not found" } else { "OK" }
+                                                .into(),
+                                            ..Default::default()
+                                        }),
+                                );
+                            }
+                            "instructions" => {
+                                self.page = Page::Plugins;
+                                self.extensions_ui.tab = "agents.md";
+                                self.chat.active.cwd = std::env::current_dir()
+                                    .unwrap()
+                                    .join("Warmpix")
+                                    .display()
+                                    .to_string();
+                                self.chat.instructions = Some(vec![
+                                    std::path::Path::new(&self.chat.active.cwd)
+                                        .join("AGENTS.md")
+                                        .display()
+                                        .to_string(),
+                                ]);
+                            }
+                            "commands-closed" | "commands-open" | "commands-find" => {
+                                let cmds = [
+                                    "git status --short",
+                                    "rg paint src",
+                                    "cargo test --offline",
+                                    "cargo fmt --check",
+                                    "git diff --stat",
+                                ];
+                                self.chat.entries.splice(3..4,cmds.into_iter().enumerate().map(|(i,c)|crate::chat::Entry{
+                                    id:format!("cmd-{i}"),turn_id:"batch".into(),activity:Some(crate::chat::Activity::Command),
+                                    label: format!(r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "{c}""#),
+                                    expanded:i==0&&view=="commands-open",body: if i==2 {"test paint_switch ... ok"} else {"Exit code 0"}.into(),..Default::default()
+                                }));
+                                if view == "commands-find" {
+                                    self.find.open("paint_switch");
+                                }
+                            }
+                            "media" | "media-hover" => {
+                                let base = std::env::current_dir().unwrap();
+                                let sample = base.join("test.png").display().to_string();
+                                self.chat.images = vec![
+                                    sample.clone(),
+                                    base.join("test.mp4").display().to_string(),
+                                ];
+                                self.chat.entries.push(crate::chat::Entry {
+                                    id: "generated".into(),
+                                    label: tr("生成图片", "Generated image").into(),
+                                    media: vec![sample],
+                                    ..Default::default()
+                                });
+                            }
+                            "agent-strip" | "agent-cards" => {
+                                for (id, name, state) in [
+                                    ("A", "ui_start", "started"),
+                                    ("B", "sync_path", "completed"),
+                                    ("C", "build_check", "errored"),
+                                ] {
+                                    let item = serde_json::json!({"id":id,"agentThreadId":id,"type":"subAgentActivity","kind":state,"agentPath":format!("/root/{name}"),"model":"demo","reasoningEffort":"high"});
+                                    self.chat.observe_agent(id, name, "", state, false);
+                                    self.chat
+                                        .entries
+                                        .push(crate::chat::Entry::parse(&item, "t1").unwrap());
+                                }
+                                if view == "agent-cards" {
+                                    self.show_command("subagents");
+                                }
+                            }
+                            "approval" | "approval-small" => {
+                                self.chat.busy = true;
+                                self.chat.turn = "parent-turn".into();
+                                self.chat.approvals.push_back(serde_json::json!({"id":447,"method":"item/commandExecution/requestApproval","params":{
+                                  "threadId":"agent-example","turnId":"child-turn","availableDecisions":["accept","decline"],
+                                  "command":"cargo test --release --locked --workspace","reason":tr("验证项目修改并检查回归。","Check the changes for regressions."),"cwd":"C:/Projects/Warmpix"
+                                }}));
+                            }
+                            "background" | "current" => {
+                                self.chat
+                                    .outcomes
+                                    .insert("1".into(), crate::chat::Outcome::Finished);
+                                self.chat
+                                    .outcomes
+                                    .insert("2".into(), crate::chat::Outcome::Error);
+                                self.chat.busy = true;
+                                self.chat.turn = "fixture".into();
+                                self.chat.tracked = true;
+                                self.new_chat("Warmpix".into());
+                                if view == "current" {
+                                    self.chat.activate(0);
+                                }
+                            }
                             "find" => self.find.open("预览"),
                             "files" | "files-narrow" | "git" | "git-narrow" => {
                                 self.chat.active.cwd = std::env::current_dir()
@@ -751,6 +1077,20 @@ impl App {
                             }
                         }
                     }
+                    if std::env::var("VIEW").as_deref() == Ok("welcome") {
+                        self.chat.active.id.clear();
+                        self.chat.entries.clear();
+                        self.chat.window = 0;
+                        self.chat.usage = 0;
+                        self.chat.diff.clear();
+                        self.chat.diff_stats = Default::default();
+                    }
+                    if std::env::var("VIEW").as_deref() == Ok("link-preview") {
+                        self.chat.active.cwd =
+                            std::env::current_dir().unwrap().display().to_string();
+                        ctx.open_url(OpenUrl::new_tab("preview.rs#L3-L6"));
+                        self.conversation_links(ctx);
+                    }
                     self.tools.cwd = self.chat.active.cwd.clone();
                 }
                 _ => {}
@@ -759,15 +1099,66 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(70));
         let waiting = match self.page {
             Page::Settings => self.chat.waiting("initialize") || self.chat.waiting("account/read"),
-            Page::Plugins => self.chat.waiting("initialize") || self.chat.waiting("plugin/list"),
+            Page::Plugins => {
+                self.chat.waiting("initialize")
+                    || self.chat.waiting("plugin/list")
+                    || self.chat.waiting("skills/list")
+                    || self.chat.waiting("mcpServerStatus/list")
+            }
             _ => false,
         };
         if self.files.open {
             self.files.preview_first(ctx);
         }
+        if std::env::var("VIEW").as_deref() == Ok("skills-panel") && frame > 6 {
+            self.chat.skills = [
+                (
+                    "audit",
+                    tr(
+                        "核对项目结构与依赖版本。",
+                        "Check project structure and dependency versions.",
+                    ),
+                ),
+                (
+                    "bench",
+                    tr(
+                        "运行本地性能基准，标出帧耗时的变化。",
+                        "Run benchmarks and identify changes in frame time.",
+                    ),
+                ),
+                ("review", tr("审查当前变更。", "Review local changes.")),
+                (
+                    "theme",
+                    tr("预览暗色与亮色主题。", "Preview dark and light themes."),
+                ),
+            ]
+            .map(|(name, d)| {
+                (
+                    name.into(),
+                    d.into(),
+                    format!("C:/example/skills/{name}/SKILL.md"),
+                )
+            })
+            .to_vec();
+            self.chat.catalog.disabled = vec![(
+                "docs".into(),
+                "Documentation".into(),
+                "C:/example/skills/docs/SKILL.md".into(),
+            )];
+        }
+        if std::env::var("VIEW").as_deref() == Ok("mcp-panel") && frame > 6 {
+            self.chat.catalog.servers=["workspace","design","docs"].map(|name|serde_json::json!({"name":name,"tools":{"read_file":{},"list":{},"find":{}},"resources":[{"name":"notes"}],"authStatus":"oAuth"})).to_vec();
+        }
+        if std::env::var("VIEW").as_deref() == Ok("history-menu") && frame > 6 {
+            self.menu_preview(ctx);
+        }
+        if std::env::var_os("CODEX_RS_CLOSE_TRACE").is_some() {
+            return;
+        }
         if frame >= 68
             && self.capture_frame.is_none()
             && !waiting
+            && !self.chat.media.pending()
             && !self.files.loading()
             && !self.changes.pending()
         {

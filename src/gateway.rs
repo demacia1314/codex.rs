@@ -25,6 +25,7 @@ pub struct Gateway {
     stats: Arc<Mutex<stats::Book>>,
     client: Client,
     pub token: String,
+    pub remote: Arc<Mutex<Option<serde_json::Value>>>,
 }
 
 #[derive(Default)]
@@ -66,8 +67,8 @@ impl RouterState {
             crate::config::split_model(alias).map_or((None, alias), |(id, name)| (Some(id), name));
         let weighted = self.settings.strategy == Strategy::WeightedRoundRobin;
         let mut weights = Vec::new();
-        for provider in self.settings.active() {
-            if pinned.is_some_and(|id| provider.id != id) || self.down.contains_key(&provider.id) {
+        for provider in self.settings.routes(pinned) {
+            if self.down.contains_key(&provider.id) {
                 continue;
             }
             let Some((_, model)) = provider.mappings().find(|mapping| mapping.0 == alias) else {
@@ -164,6 +165,7 @@ impl Gateway {
                 .connect_timeout(Duration::from_secs(8))
                 .read_timeout(Duration::from_secs(120))
                 .build()?,
+            remote: Default::default(),
             token: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
@@ -179,6 +181,9 @@ impl Gateway {
     }
 
     pub fn events(&self) -> Vec<String> {
+        if let Some(value) = self.remote.lock().unwrap().as_ref() {
+            return serde_json::from_value(value["events"].clone()).unwrap_or_default();
+        }
         self.inner.lock().unwrap().recent.iter().cloned().collect()
     }
     pub fn clear_events(&self) {

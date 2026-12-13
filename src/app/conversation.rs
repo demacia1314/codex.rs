@@ -1,11 +1,105 @@
 use super::*;
-use crate::chat::Entry;
+use crate::chat::{Entry, Phase};
 use egui_commonmark::CommonMarkViewer;
 
+mod activity;
+mod approval;
+mod children;
 mod find;
 mod heights;
 pub(super) use find::Find;
 pub(super) use heights::Heights;
+
+fn elapsed_label(s: u64) -> String {
+    let (major, unit, minor, subunit) = match s {
+        0..60 => return format!("{s}s"),
+        60..3600 => (s / 60, "m", s % 60, "s"),
+        3600..86400 => (s / 3600, "h", s / 60 % 60, "m"),
+        _ => (s / 86400, "d", s / 3600 % 24, "h"),
+    };
+    if minor == 0 {
+        format!("{major}{unit}")
+    } else {
+        format!("{major}{unit} {minor:02}{subunit}")
+    }
+}
+
+#[test]
+fn compact_elapsed_time_rolls_over() {
+    for (s, label) in [
+        (0, "0s"),
+        (59, "59s"),
+        (60, "1m"),
+        (770, "12m 50s"),
+        (3600, "1h"),
+        (3660, "1h 01m"),
+        (86400, "1d"),
+        (90000, "1d 01h"),
+    ] {
+        assert_eq!(elapsed_label(s), label);
+    }
+}
+
+fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
+    let (label, art) = match phase {
+        Phase::Preparing => (tr("准备会话", "Preparing chat"), Art::Crab),
+        Phase::Sending => (tr("正在发送", "Sending"), Art::Crab),
+        Phase::Waiting => (tr("等待响应", "Waiting for response"), Art::Crab),
+        Phase::Thinking => (tr("思考中", "Thinking"), Art::Crab),
+        Phase::Writing => (tr("正在回复", "Writing"), Art::Crab),
+        Phase::Tool => (tr("正在使用工具", "Using tools"), Art::Terminal),
+        Phase::Approval => (tr("等待确认", "Needs input"), Art::Shield),
+        Phase::Retry => (tr("正在重试", "Retrying"), Art::Network),
+        Phase::Stopping => (tr("正在停止", "Stopping"), Art::Clock),
+    };
+    let tint = if matches!(phase, Phase::Writing | Phase::Thinking) {
+        accent(ui)
+    } else {
+        ui.visuals().warn_fg_color
+    };
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+    let motion = ui.style().animation_time > 0. && ui.is_rect_visible(r);
+    let t = if motion {
+        ui.ctx().request_repaint_after(Duration::from_millis(24));
+        ui.input(|i| (i.time % 60.) as f32) * 5.
+    } else {
+        0.
+    };
+    pixel::paint(
+        ui,
+        art,
+        r.center(),
+        26.,
+        if motion { 0.55 * t.sin() } else { 0. },
+    );
+    ui.label(RichText::new(label).size(14.).strong().color(tint));
+    let (dots, _) = ui.allocate_exact_size(vec2(25., 20.), Sense::hover());
+    for i in 0..3 {
+        let a = if motion {
+            (t - i as f32 * 0.92).sin()
+        } else {
+            0.
+        };
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                dots.center() + vec2((i as f32 - 1.) * 7., -2. * a),
+                Vec2::splat(4.),
+            ),
+            0,
+            tint.gamma_multiply(0.7 + 0.3 * a),
+        );
+    }
+    if age >= 20
+        && !matches!(phase, Phase::Approval | Phase::Stopping)
+        && ui.available_width() > 150.
+    {
+        ui.small(if crate::i18n::english() {
+            format!("No new events for {}", elapsed_label(age))
+        } else {
+            format!("已 {} 无新事件", elapsed_label(age))
+        });
+    }
+}
 
 fn draft_limits(
     available: f32,
@@ -18,6 +112,13 @@ fn draft_limits(
     let fraction = if expanded { 0.65 } else { 0.40 };
     let height = (available * fraction).min(budget).max(line * 2.0 + 12.0);
     let limit = ((height - 12.0) / line).floor().max(2.0) as usize;
+    // The initial number of rows is a floor. Grow with visual lines (including
+    // wrapping), then let the inner scroll view handle a longer draft.
+    let limit = if expanded {
+        limit
+    } else {
+        limit.min(usize::from(rows).max(6))
+    };
     let minimum = if expanded {
         limit
     } else {
@@ -40,11 +141,62 @@ fn centered(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 }
 
 impl App {
+    pub(super) fn rewind_dialog(&mut self, ctx: &Context) {
+        let Some((thread, turn, len)) = &self.rewind else {
+            return;
+        };
+        if self.chat.active.id != *thread || *len != self.chat.entries.len() {
+            self.rewind = None;
+            return;
+        }
+        let Some(start) = self.chat.entries.iter().position(|e| e.turn_id == *turn) else {
+            self.rewind = None;
+            return;
+        };
+        let tail = &self.chat.entries[start..];
+        let count = tail.iter().filter(|e| e.user).count();
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal=crate::app::overlay(ctx,Id::new("rewind-thread")).show(ctx,|ui|{
+            ui.set_width(406.);
+            ui.horizontal(|ui|{
+                ui.label(icon(Icon::Undo2,20.).color(ui.visuals().warn_fg_color));
+                ui.heading(tr("从这轮撤回？","Rewind from this turn?"));
+            });
+            ui.separator();
+            if let Some(msg)=tail.iter().find(|e|e.user) {
+                ui.label(RichText::new(if msg.body.is_empty(){tr("附件","Attachment").to_owned()}else{short(&msg.body,84)}).strong());
+            }
+            ui.colored_label(ui.visuals().warn_fg_color,if crate::i18n::english(){
+                format!("{count} user message(s) and all replies from this turn will leave the conversation.")
+            }else{format!("将移除从本轮起的 {count} 条用户消息及其后的所有内容。")});
+            ui.label(tr("将从上一轮结束处继续，原对话移入归档。新分支默认只读。已修改的文件和执行过的命令不受影响。","Continue in a read-only branch. The original goes to the archive. File changes and commands are unaffected."));
+            if !self.chat.can_rewind() {
+                ui.weak(tr("请等待任务和队列结束，再撤回普通对话。","Available for saved chats after tasks and queued messages finish."));
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui|{
+                cancel=ui.pixel_button(tr("取消","Cancel")).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    ui.add_enabled_ui(self.chat.can_rewind(),|ui|{
+                        confirm=primary(ui,tr("撤回并继续","Rewind chat")).clicked();
+                    });
+                });
+            });
+        });
+        if confirm {
+            self.chat.rewind(turn);
+        }
+        if confirm || cancel || modal.should_close() {
+            self.rewind = None;
+        }
+    }
+
     pub(super) fn permission_dialog(&mut self, ctx: &Context) {
         if !self.chat.confirm_full_access {
             return;
         }
-        Modal::new(Id::new("full-access-confirmation")).show(ctx, |ui| {
+        crate::app::overlay(ctx,Id::new("full-access-confirmation")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.heading(crate::i18n::text("启用完全访问？"));
             ui.add_space(10.0);
@@ -54,7 +206,7 @@ impl App {
                 ui.small(tr("请先选择工作区，才能记住权限。", "Choose a workspace to remember this permission."));
             } else {
                 ui.label(&self.chat.active.cwd);
-                ui.checkbox(&mut self.remember_full, tr("为此工作区记住完全访问，重启后仍生效", "Remember full access for this workspace after restart"));
+                ui.pixel_checkbox(&mut self.remember_full, tr("为此工作区记住完全访问，重启后仍生效", "Remember full access for this workspace after restart"));
             }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
@@ -70,11 +222,9 @@ impl App {
     }
 
     pub fn conversation(&mut self, ctx: &Context) {
-        if self.details && ctx.available_rect().width() < 710.0 {
-            self.sidebar = false;
-        }
         self.details(ctx);
         self.find_bar(ctx);
+        self.agent_strip(ctx);
         let available = ctx.available_rect().height();
         let empty =
             self.chat.active.id.is_empty() && self.chat.entries.is_empty() && !self.chat.busy;
@@ -85,15 +235,18 @@ impl App {
                 .show(ctx, |ui| centered(ui, |ui| self.composer(ui, available)));
         }
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            let progress = reveal(ctx, self.entered);
-            ui.multiply_opacity(progress);
-            ui.add_space((1.0 - progress) * 12.0);
             if empty {
-                let offset =
-                    ((available - 400.0) * if self.expanded_draft { 0.04 } else { 0.36 }).max(6.0);
+                // Center the heading and composer as one block. Exclude the
+                // optional suggestion row so typing the first letter won't move it.
+                let size_id = Id::new("new-conversation-height");
+                let measured = ctx.data(|data| data.get_temp::<f32>(size_id));
+                let offset = ((available - measured.unwrap_or(326.)) * 0.5)
+                    .max(6.)
+                    .round();
                 ScrollArea::vertical().id_salt("start").show(ui, |ui| {
                     ui.add_space(offset);
                     centered(ui, |ui| {
+                        let top = ui.next_widget_position().y;
                         ui.vertical_centered(|ui| {
                             if available < 340.0 {
                                 return;
@@ -141,6 +294,19 @@ impl App {
                             ui.add_space(20.0);
                         }
                         self.composer(ui, available);
+                        let height = (ui.min_rect().bottom() - top).round();
+                        if measured != Some(height) {
+                            ctx.data_mut(|data| data.insert_temp(size_id, height));
+                            if measured.is_none() {
+                                ctx.request_discard("Measure the new conversation composer");
+                            } else {
+                                ctx.request_repaint();
+                            }
+                        }
+                        #[cfg(test)]
+                        ctx.data_mut(|data| {
+                            data.insert_temp(Id::new("composer-center"), top + height * 0.5)
+                        });
                         if self.expanded_draft
                             || available < 420.0
                             || !self.chat.draft.is_empty()
@@ -205,7 +371,23 @@ impl App {
                 typography.chat,
                 typography.code,
             )));
+            // egui smooths one detent over several frames. Preserve the source
+            // across those frames, but reset it as soon as a touchpad event arrives.
+            let unit = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    Event::MouseWheel { unit, delta, .. } if delta.y != 0. => Some(*unit),
+                    _ => None,
+                })
+            });
+            let key = Id::new("chat-wheel-lines");
+            let detent = ui.ctx().data_mut(|d| {
+                if let Some(unit) = unit {
+                    d.insert_temp(key, unit == MouseWheelUnit::Line);
+                }
+                d.get_temp::<bool>(key).unwrap_or(false)
+            });
             ScrollArea::vertical()
+                .wheel_scroll_multiplier(vec2(1., if detent { 1.75 } else { 1. }))
                 .id_salt(("conversation", &self.chat.active.id))
                 .stick_to_bottom(self.find.following())
                 .animated(false)
@@ -217,17 +399,50 @@ impl App {
                             TextStyle::Body,
                             FontId::proportional(self.settings.typography.chat.into()),
                         );
-                        if let Some(index) = transcript(
+                        let stage = self.chat.phase();
+                        let writing = stage.is_some_and(|(p, _)| p == Phase::Writing)
+                            && self.chat.entries.last().is_some_and(|e| {
+                                !e.user
+                                    && e.label.is_empty()
+                                    && !e.body.is_empty()
+                                    && e.activity.is_none()
+                            });
+                        self.heights.writing = if writing {
+                            stage.map(|(_, age)| age)
+                        } else {
+                            None
+                        };
+                        if let Some((index, rewind)) = transcript(
                             ui,
                             &mut self.chat.entries,
                             &mut self.cache,
                             self.slash.raw,
                             &self.find,
                             &mut self.heights,
+                            &mut self.chat.media,
                         ) {
-                            append_to_draft(&mut self.chat.draft, &self.chat.entries[index].body);
-                            self.focus_draft = true;
+                            if rewind {
+                                self.rewind = Some((
+                                    self.chat.active.id.clone(),
+                                    self.chat.entries[index].turn_id.clone(),
+                                    self.chat.entries.len(),
+                                ));
+                            } else {
+                                append_to_draft(
+                                    &mut self.chat.draft,
+                                    &self.chat.entries[index].body,
+                                );
+                                self.focus_draft = true;
+                            }
                             ui.ctx().request_repaint();
+                        }
+                        if let Some((phase, age)) = stage
+                            && !writing
+                        {
+                            ui.add_space(8.);
+                            ui.horizontal(|ui| {
+                                phase_badge(ui, phase, age);
+                            });
                         }
                         if !self.chat.retry_status.is_empty() {
                             ui.horizontal_wrapped(|ui| {
@@ -284,13 +499,16 @@ impl App {
         if amount <= 0.0 {
             return;
         }
-        let width = (ctx.available_rect().width() - 410.0).clamp(258.0, 348.0);
+        let full = ctx.available_rect().width();
+        let width = split::panel_width(self.settings.panel_widths[1], full, true, false);
         SidePanel::right("details")
+            .show_separator_line(false)
             .exact_width(width * amount)
             .resizable(false)
             .frame(Frame::NONE.fill(ctx.style().visuals.faint_bg_color))
             .show(ctx, |outer| {
                 let bounds = outer.max_rect();
+                self.panel_edge(outer, true, width, amount, full, false);
                 let mut child = outer.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
                     bounds.min + vec2(14.0, 12.0),
                     vec2(width - 28.0, bounds.height() - 24.0),
@@ -363,106 +581,64 @@ impl App {
         let request = self.chat.approvals.front().cloned().unwrap_or_default();
         if request["method"] == "mcpServer/elicitation/request" {
             let params = &request["params"];
-            Modal::new(Id::new(("mcp-form", request["id"].to_string()))).show(ctx, |ui| {
-                ui.set_width(440.0_f32.min(ctx.content_rect().width() * 0.8));
-                ui.heading(format!(
-                    "MCP · {}",
-                    params["serverName"].as_str().unwrap_or_default()
-                ));
-                let valid = ScrollArea::vertical()
-                    .max_height(ctx.content_rect().height() * 0.55)
-                    .show(ui, |ui| {
-                        ui.label(
-                            params["message"]
-                                .as_str()
-                                .or(params["description"].as_str())
-                                .unwrap_or_default(),
-                        );
-                        if params["mode"] != "url" {
-                            return interactions::mcp_form(ui, &mut self.chat.mcp_reply, params);
+            crate::app::overlay(ctx, Id::new(("mcp-form", request["id"].to_string()))).show(
+                ctx,
+                |ui| {
+                    ui.set_width(440.0_f32.min(ctx.content_rect().width() * 0.8));
+                    ui.heading(format!(
+                        "MCP · {}",
+                        params["serverName"].as_str().unwrap_or_default()
+                    ));
+                    let valid = ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.55)
+                        .show(ui, |ui| {
+                            ui.label(
+                                params["message"]
+                                    .as_str()
+                                    .or(params["description"].as_str())
+                                    .unwrap_or_default(),
+                            );
+                            if params["mode"] != "url" {
+                                return interactions::mcp_form(
+                                    ui,
+                                    &mut self.chat.mcp_reply,
+                                    params,
+                                );
+                            }
+                            extensions::web_link(
+                                ui,
+                                params["url"].as_str().unwrap_or_default(),
+                                tr("打开链接", "Open link"),
+                            );
+                            reqwest::Url::parse(params["url"].as_str().unwrap_or_default())
+                                .is_ok_and(|url| {
+                                    url.scheme() == "https" && url.host_str().is_some()
+                                })
+                        })
+                        .inner;
+                    ui.horizontal(|ui| {
+                        if ui.pixel_button(tr("拒绝", "Decline")).clicked() {
+                            self.chat.answer_mcp(false);
                         }
-                        extensions::web_link(
-                            ui,
-                            params["url"].as_str().unwrap_or_default(),
-                            tr("打开链接", "Open link"),
-                        );
-                        reqwest::Url::parse(params["url"].as_str().unwrap_or_default())
-                            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
-                    })
-                    .inner;
-                ui.horizontal(|ui| {
-                    if ui.pixel_button(tr("拒绝", "Decline")).clicked() {
-                        self.chat.answer_mcp(false);
-                    }
-                    if ui
-                        .add_enabled(
-                            valid,
-                            crate::widgets::Button::new(tr("确认发送", "Send response")),
-                        )
-                        .clicked()
-                    {
-                        self.chat.answer_mcp(true);
-                    }
-                });
-            });
+                        if ui
+                            .add_enabled(
+                                valid,
+                                crate::widgets::Button::new(tr("确认发送", "Send response")),
+                            )
+                            .clicked()
+                        {
+                            self.chat.answer_mcp(true);
+                        }
+                    });
+                },
+            );
             return;
         }
         if request["method"] == "item/tool/requestUserInput" {
             self.questions(ctx, &request);
             return;
         }
-        Window::new(crate::i18n::text("需要确认"))
-            .collapsible(false)
-            .resizable(false)
-            .default_width(470.0)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        if request["method"] == "item/commandExecution/requestApproval" {
-                            crate::i18n::text("Codex 请求执行命令")
-                        } else if request["method"] == "item/fileChange/requestApproval" {
-                            crate::i18n::text("Codex 请求修改文件")
-                        } else {
-                            crate::i18n::text("Codex 请求额外权限")
-                        },
-                    )
-                    .strong()
-                    .size(17.0),
-                );
-                ui.add_space(8.0);
-                let params = &request["params"];
-                let mut detail = serde_json::to_string_pretty(params).unwrap_or_default();
-                if let Some(entry) = self.chat.entries.iter().rev().find(|entry| {
-                    params["itemId"] == entry.id
-                        && params["turnId"]
-                            .as_str()
-                            .is_none_or(|turn| turn == entry.turn_id)
-                        && (entry.label.starts_with("文件变更")
-                            || entry.label.starts_with("File changes"))
-                }) {
-                    detail.push_str(&format!("\n{}", entry.body));
-                }
-                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    ui.set_max_width(500.0);
-                    ui.add(
-                        Label::new(RichText::new(detail).monospace())
-                            .selectable(true)
-                            .wrap(),
-                    );
-                });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primary(ui, crate::i18n::text("允许")).clicked() {
-                            self.chat.approve(true);
-                        }
-                        if ui.pixel_button(crate::i18n::text("拒绝")).clicked() {
-                            self.chat.approve(false);
-                        }
-                    });
-                });
-            });
+        self.approval_card(ctx, &request);
     }
 }
 
@@ -480,7 +656,8 @@ fn transcript(
     raw: bool,
     find: &Find,
     heights: &mut Heights,
-) -> Option<usize> {
+    media: &mut crate::media::Media,
+) -> Option<(usize, bool)> {
     let selected = find.selected();
     let mut reuse = None;
     let width = ui.available_width();
@@ -494,33 +671,60 @@ fn transcript(
         ui.allocate_space(vec2(width, (gap - spacing).max(0.0)));
     }
     let mut end = start;
-    for (index, entry) in entries.iter_mut().enumerate().skip(start) {
-        if ui.next_widget_position().y > clip.bottom() {
-            break;
+    while end < entries.len() && ui.next_widget_position().y <= clip.bottom() {
+        let index = end;
+        let mut title_height = 0.;
+        if let Some(after) = heights.group_end(index) {
+            let before = ui.next_widget_position().y;
+            if activity::header(ui, &entries[index..after]) {
+                heights.toggle(entries, index);
+                ui.ctx().request_repaint();
+            }
+            if !entries[index].expanded {
+                if let Some(hit) = selected.filter(|hit| (index..after).contains(&hit.row)) {
+                    let rect = hit.highlight(ui, &entries[hit.row], true);
+                    find.target(ui, rect);
+                }
+                heights.measure(index, ui.next_widget_position().y - before - spacing);
+                end = after;
+                continue;
+            }
+            title_height = ui.next_widget_position().y - before;
         }
         let hit = selected.filter(|hit| hit.row == index);
-        let (append, anchor) = message(ui, entry, cache, raw, hit);
+        let nested = title_height > 0.
+            || (entries[index].activity.is_some() && heights.head(index) != index);
+        let writing = heights.writing.filter(|_| index + 1 == entries.len());
+        let entry = &mut entries[index];
+        let (append, rewind, anchor) =
+            message(ui, entry, cache, raw, hit, media, (nested, writing));
         if let Some((_, height)) = entry.size {
-            heights.measure(index, height);
+            heights.measure(index, height + title_height);
         }
-        if append {
-            reuse = Some(index);
+        if append || rewind {
+            reuse = Some((index, rewind));
         }
         if let Some(rect) = anchor {
             find.target(ui, rect);
         }
-        end = index + 1;
+        end += 1;
     }
     if let Some(hit) = selected
         && hit.row < entries.len()
         && !(start..end).contains(&hit.row)
     {
-        let y = origin + heights.before(hit.row);
+        let head = heights.head(hit.row);
+        let row = if entries[head].expanded {
+            hit.row
+        } else {
+            head
+        };
+        let y = origin + heights.before(row);
         find.target(
             ui,
             Rect::from_min_size(
                 pos2(ui.min_rect().left(), y),
-                vec2(width, heights.height(hit.row).min(84.0)),
+                vec2(width, heights.height(row).min(84.0)),
             ),
         );
     }
@@ -531,13 +735,51 @@ fn transcript(
     reuse
 }
 
+// Draw the visible width only. Stepped corners and the two-pixel lower edge
+// do not change text layout or the transcript's hit rectangles.
+fn bubble(ui: &Ui, slot: layers::ShapeIdx, rect: Rect, tint: Color32, heat: f32) {
+    let base = current(ui.ctx()).bubble.color();
+    let fill = base.lerp_to_gamma(tint, if ui.visuals().dark_mode { 0.067 } else { 0.09 });
+    let edge = fill.lerp_to_gamma(tint, 0.26 + 0.29 * heat);
+    let mut shapes = Vec::with_capacity(12);
+    for (r, c) in [
+        (rect.translate(vec2(0., 2.)), edge.gamma_multiply(0.46)),
+        (rect, edge),
+        (rect.shrink(1.), fill),
+    ] {
+        for (x, y) in [(0., 6.), (3., 3.), (6., 0.)] {
+            shapes.push(Shape::rect_filled(r.shrink2(vec2(x, y)), 0, c));
+        }
+    }
+    let at = pos2(rect.right(), rect.top() + 15.);
+    shapes.push(Shape::rect_filled(
+        Rect::from_min_size(at, vec2(4., 7.)),
+        0,
+        edge,
+    ));
+    shapes.push(Shape::rect_filled(
+        Rect::from_min_size(at + vec2(4., 0.), vec2(3., 4.)),
+        0,
+        edge,
+    ));
+    shapes.push(Shape::rect_filled(
+        Rect::from_min_size(at + vec2(-2., 1.), vec2(5., 4.)),
+        0,
+        fill,
+    ));
+    ui.painter().set(slot, Shape::Vec(shapes));
+}
+
 fn message(
     ui: &mut Ui,
     entry: &mut Entry,
     cache: &mut CommonMarkCache,
     raw: bool,
     hit: Option<find::Hit>,
-) -> (bool, Option<Rect>) {
+    media: &mut crate::media::Media,
+    (nested, writing): (bool, Option<u64>),
+) -> (bool, bool, Option<Rect>) {
+    let mut rewind = false;
     let mut reuse = false;
     let mut anchor = None;
     let width = ui.available_width();
@@ -554,25 +796,65 @@ fn message(
             anchor = Some(hit.highlight(ui, entry, !entry.summary));
         }
         if entry.user {
-            ui.add_space(24.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Frame::NONE
-                    .fill(current(ui.ctx()).bubble.color())
-                    .corner_radius(0)
-                    .inner_margin(Margin::symmetric(13, 9))
+            ui.add_space(24.0 + 6. * (1. - amount));
+        }
+        if entry.user && !entry.body.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let (portrait, _) = ui.allocate_exact_size(vec2(34., 38.), Sense::hover());
+                ui.add_space(4.);
+                let slot = ui.painter().add(Shape::Noop);
+                let r = Frame::NONE
+                    .inner_margin(Margin::symmetric(15, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width((width * 0.82).min((width - 102.0).max(30.0)));
+                        ui.set_max_width((width * 0.78).min((width - 173.).max(42.)));
                         if let Some(hit) = hit {
                             anchor = Some(hit.highlight(ui, entry, false));
                         } else {
                             ui.add(Label::new(&entry.body).wrap().selectable(true));
                         }
-                    });
-                if tool(ui, Icon::Copy, tr("复制消息", "Copy message")).clicked() {
-                    ui.ctx().copy_text(entry.body.clone());
-                }
-                reuse = tool(ui, Icon::Plus, tr("追加到草稿", "Append to draft")).clicked();
+                    })
+                    .response
+                    .rect;
+                let actions = r
+                    .union(portrait)
+                    .union(Rect::from_min_size(
+                        r.left_top() - vec2(102., 0.),
+                        vec2(102., 40.),
+                    ))
+                    .expand(5.);
+                let hot = ui.rect_contains_pointer(actions);
+                let heat = ease(ui.ctx().animate_bool(ui.id().with("message-actions"), hot));
+                pixel::paint(ui, Art::Avatar, portrait.center(), 29., heat * 0.5);
+                bubble(ui, slot, r, accent(ui), heat);
+                ui.add_space(4.);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    let key = ui.id().with("action-focus");
+                    let had_focus = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+                    if !had_focus {
+                        ui.multiply_opacity(heat);
+                    }
+                    let mut focused = false;
+                    let mut action = |ui: &mut Ui, symbol, label| {
+                        let res = tool(ui, symbol, label);
+                        focused |= res.has_focus();
+                        res.clicked()
+                    };
+                    if action(ui, Icon::Copy, tr("复制消息", "Copy message")) {
+                        ui.ctx().copy_text(entry.body.clone());
+                    }
+                    reuse = action(ui, Icon::Plus, tr("追加到草稿", "Append to draft"));
+                    if !entry.turn_id.is_empty() {
+                        rewind = action(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"));
+                    }
+                    if focused != had_focus {
+                        ui.data_mut(|d| d.insert_temp(key, focused));
+                        ui.ctx().request_repaint();
+                    }
+                });
             });
+        } else if !entry.media.is_empty() && entry.activity.is_none() && entry.body.is_empty() {
+            // The preview is the message. Omit empty bubbles and captions.
         } else if entry.summary {
             let preview = entry
                 .body
@@ -591,38 +873,36 @@ fn message(
             CollapsingHeader::new(RichText::new(title).color(muted(ui)))
                 .id_salt("summary")
                 .show(ui, |ui| {
-                    if entry.body.is_empty() {
-                        ui.weak(tr(
-                            "模型尚未提供可显示的摘要。",
-                            "No summary provided by the model.",
-                        ));
-                    } else {
-                        ui.add(Label::new(&entry.body).wrap().selectable(true));
-                    }
+                    ui.add(Label::new(&entry.body).wrap().selectable(true));
                 });
-        } else if !entry.label.is_empty() {
-            let title = RichText::new(short(&entry.label, (width / 13.0).max(10.0) as usize))
-                .monospace()
-                .color(if entry.failed {
-                    ui.visuals().error_fg_color
-                } else {
-                    muted(ui)
-                });
+        } else if !entry.label.is_empty() || entry.activity.is_some() {
+            let mut caption = short(activity::preview(entry), (width / 13.0).max(10.0) as usize);
+            if entry.running {
+                caption = format!("{} · {caption}", tr("运行中", "Running"));
+            } else if entry.failed && entry.activity.is_some() {
+                caption = format!("{} · {caption}", tr("失败", "Failed"));
+            }
+            let title = RichText::new(caption).monospace().color(if entry.failed {
+                ui.visuals().error_fg_color
+            } else if entry.running {
+                super::shell::status_badge(ui, crate::chat::Outcome::Running).1
+            } else {
+                muted(ui)
+            });
             ui.horizontal_top(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                pixel::paint(
-                    ui,
-                    if entry.label.starts_with("文件变更")
-                        || entry.label.starts_with("File changes")
-                    {
-                        Art::Files
-                    } else {
-                        Art::Flask
-                    },
-                    rect.center(),
-                    24.0,
-                    1.0 - amount,
-                );
+                if nested {
+                    let joint = rect.center();
+                    ui.painter().vline(
+                        joint.x,
+                        rect.y_range().expand(ui.spacing().item_spacing.y * 0.5),
+                        line(ui),
+                    );
+                    ui.painter()
+                        .hline(joint.x..=rect.right(), joint.y, line(ui));
+                } else {
+                    pixel::paint(ui, activity::art(entry), rect.center(), 24., 1. - amount);
+                }
                 CollapsingHeader::new(title)
                     .icon(|ui, openness, response| {
                         ui.painter().text(
@@ -644,6 +924,9 @@ fn message(
                                 .wrap()
                                 .selectable(true),
                         );
+                        for path in &entry.media {
+                            super::attachments::inline(ui, media, path);
+                        }
                         ScrollArea::both().max_height(280.0).show(ui, |ui| {
                             ui.monospace(&entry.body);
                         });
@@ -651,23 +934,25 @@ fn message(
             });
         } else if !entry.body.is_empty() {
             ui.add_space(9.0);
-            if let Some(seconds) = entry.elapsed {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(23.0), Sense::hover());
-                    pixel::paint(ui, Art::Clock, rect.center(), 23.0, 0.0);
-                    let duration = if seconds >= 60 {
-                        if crate::i18n::english() {
-                            format!("{} min {} s", seconds / 60, seconds % 60)
-                        } else {
-                            format!("{} 分 {} 秒", seconds / 60, seconds % 60)
-                        }
-                    } else {
-                        if crate::i18n::english() {
-                            format!("{seconds} s")
-                        } else {
-                            format!("{seconds} 秒")
-                        }
-                    };
+            ui.horizontal(|ui| {
+                let y = ui.next_widget_position().y + 13.;
+                if let Some(age) = writing {
+                    phase_badge(ui, Phase::Writing, age);
+                } else {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+                    pixel::paint(ui, Art::Crab, rect.center(), 26., 1. - amount);
+                    ui.label(
+                        RichText::new("codex.rs")
+                            .monospace()
+                            .strong()
+                            .size(14.)
+                            .color(ink(ui)),
+                    );
+                }
+                if let Some(seconds) = entry.elapsed {
+                    ui.add_space(3.);
+                    ui.label(RichText::new("·").color(muted(ui)));
+                    let duration = elapsed_label(seconds);
                     ui.label(
                         RichText::new(if crate::i18n::english() {
                             format!("Worked for {duration}")
@@ -677,13 +962,18 @@ fn message(
                         .size(14.5)
                         .color(muted(ui)),
                     );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tool(ui, Icon::Copy, crate::i18n::text("复制回复")).clicked() {
+                        ui.ctx().copy_text(entry.body.clone());
+                    }
                     ui.painter().hline(
                         ui.available_rect_before_wrap().x_range(),
-                        rect.center().y,
-                        line(ui),
+                        y,
+                        Stroke::new(1_f32, line(ui).color.gamma_multiply(0.55)),
                     );
                 });
-            }
+            });
             ui.add_space(6.0);
             if let Some(hit) = hit {
                 // Only the active result shows source text so markers, link
@@ -696,17 +986,45 @@ fn message(
                         .selectable(true),
                 );
             } else {
-                CommonMarkViewer::new().show(ui, cache, &entry.body);
-            }
-            ui.horizontal(|ui| {
-                if tool(ui, Icon::Copy, crate::i18n::text("复制回复")).clicked() {
-                    ui.ctx().copy_text(entry.body.clone());
+                let mut shown = entry.body.len();
+                if let Some(motion) = &mut entry.stream {
+                    if ui.style().animation_time > 0. && entry.body.len() < 65536 {
+                        shown = motion.step(&entry.body);
+                    }
+                    if shown == entry.body.len() {
+                        entry.stream = None;
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
                 }
-            });
+                CommonMarkViewer::new().show(ui, cache, &entry.body[..shown]);
+            }
+            ui.add_space(8.);
+        }
+        if entry.user {
+            ui.add_space(6. * amount);
+        }
+        if entry.user && !entry.media.is_empty() {
+            ui.with_layout(
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                |ui| {
+                    for path in &entry.media {
+                        super::attachments::thumbnail(ui, media, path, false);
+                    }
+                    if entry.body.is_empty() && !entry.turn_id.is_empty() {
+                        rewind = tool(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"))
+                            .clicked();
+                    }
+                },
+            );
+        } else if entry.activity.is_none() {
+            for path in &entry.media {
+                super::attachments::inline(ui, media, path);
+            }
         }
     });
     entry.size = Some((width, response.response.rect.height()));
-    (reuse, anchor)
+    (reuse, rewind, anchor)
 }
 
 #[cfg(test)]
@@ -732,6 +1050,8 @@ async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
     let full = vec2(920.0, 740.0);
     render(&mut app, None, full);
     let (small, _) = render(&mut app, None, full);
+    let mid = ctx.data(|data| data.get_temp::<f32>(Id::new("composer-center")).unwrap());
+    assert!((mid - full.y * 0.5).abs() <= 2., "composer center {mid}");
     let welcome = ctx.data(|data| data.get_temp::<f32>(Id::new("welcome-geometry")).unwrap());
     app.settings.typography.interface = 19;
     app.transition.update(&ctx, &app.settings);
@@ -751,7 +1071,7 @@ async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
     app.transition.update(&ctx, &app.settings);
     render(&mut app, None, full);
     let (small, _) = render(&mut app, None, full);
-    render(&mut app, Some("中英文 gjpqy_\n".repeat(7)), full);
+    render(&mut app, Some("中英文 gjpqy_\n".repeat(4)), full);
     let (grown, cursor) = render(&mut app, None, full);
     assert!(
         grown.height() >= small.height() * 1.9,
@@ -761,6 +1081,10 @@ async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
     render(&mut app, Some("Text 自动换行 gjpqy_ ".repeat(180)), full);
     let (long, cursor) = render(&mut app, None, full);
     assert!(long.height() > grown.height() && long.height() <= full.y * 0.4);
+    assert!(
+        (long.height() - small.height() * 3.).abs() < 4.,
+        "expected a two to six line viewport: {small:?} {long:?}"
+    );
     assert!(
         cursor.bottom() <= long.bottom() + 0.5 && cursor.top() >= long.top() - 0.5,
         "{cursor:?} {long:?}"
@@ -780,6 +1104,72 @@ async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
         "{cursor:?} {narrow:?}"
     );
     assert!(narrow.bottom() < 455.0);
+}
+
+#[cfg(test)]
+#[test]
+fn clicking_the_group_reveals_and_refolds_the_original_rows() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    apply(
+        &ctx,
+        true,
+        codex_theme::ThemePack::default().dark,
+        Default::default(),
+    );
+    let mut heights = Heights::default();
+    let mut cache = CommonMarkCache::default();
+    let mut rows: Vec<_> = (0..5)
+        .map(|i| Entry {
+            activity: Some(crate::chat::Activity::Command),
+            id: i.to_string(),
+            turn_id: "t".into(),
+            body: "complete transcript".into(),
+            label: format!("pwsh -c 'echo {i}'"),
+            ..Default::default()
+        })
+        .collect();
+    let mut click = |pressed: Option<bool>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 450.))),
+            ..Default::default()
+        };
+        if let Some(pressed) = pressed {
+            let pos = pos2(55., 19.);
+            input.events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+        }
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let _ = transcript(
+                    ui,
+                    &mut rows,
+                    &mut cache,
+                    false,
+                    &Find::default(),
+                    &mut heights,
+                    &mut Default::default(),
+                );
+            });
+        });
+        (rows[0].expanded, heights.before(rows.len()))
+    };
+    let (open, initial) = click(None);
+    assert!(!open && initial < 60.);
+    click(Some(true));
+    let (open, expanded) = click(Some(false));
+    assert!(open && expanded > initial * 3.);
+    click(Some(true));
+    let (open, folded) = click(Some(false));
+    assert!(!open && (initial - folded).abs() < 1.);
+    assert!(rows.iter().all(|e| e.body == "complete transcript"));
 }
 
 #[cfg(test)]
@@ -838,6 +1228,7 @@ fn bench_scroll(count: usize) {
                                 false,
                                 &Find::default(),
                                 &mut heights,
+                                &mut Default::default(),
                             );
                         });
                     });
@@ -859,194 +1250,19 @@ fn bench_scroll(count: usize) {
     );
 }
 impl App {
-    pub(super) fn model_picker(&mut self, ui: &mut Ui, include_effort: bool) {
-        let display;
-        let current = if self.chat.model.is_empty() {
-            crate::i18n::text("默认模型")
-        } else if self.chat.pool
-            && let Some((provider, alias)) = self.settings.scoped_model(&self.chat.model)
-        {
-            display = format!("{alias} · {}", provider.name);
-            &display
-        } else {
-            &self.chat.model
-        };
-        let mut selection = None;
-        let new = self.chat.active.id.is_empty();
-        let compact = ui.available_width() < 420.0;
-        let speed = match self.chat.tier.as_deref() {
-            Some(tier) if self.chat.offered_tier(true) == Some(tier) => " · Ultrafast",
-            Some(tier) if self.chat.offered_tier(false) == Some(tier) => " · Fast",
-            _ => "",
-        };
-        let picker = ui
-            .pixel_menu_button(
-                format!(
-                    "{}{}  {}",
-                    short(
-                        current,
-                        if compact {
-                            if ui.available_width() > 193.0 { 16 } else { 11 }
-                        } else if speed.is_empty() {
-                            21
-                        } else {
-                            13
-                        }
-                    ),
-                    if compact { "" } else { speed },
-                    char::from(Icon::ChevronDown)
-                ),
-                |ui| {
-                    ui.set_min_width(270.0);
-                    ui.set_max_width(370.0);
-                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for pool in [false, true] {
-                            if !new && self.chat.pool != pool {
-                                continue;
-                            }
-                            ui.weak(if pool {
-                                crate::i18n::text("聚合供应商")
-                            } else {
-                                crate::i18n::text("Codex 配置")
-                            });
-                            if !pool
-                                && ui
-                                    .pixel_selectable_label(
-                                        !self.chat.pool && self.chat.model.is_empty(),
-                                        crate::i18n::text("默认模型"),
-                                    )
-                                    .clicked()
-                            {
-                                selection = Some((false, String::new()));
-                                ui.close();
-                            }
-                            let models = if pool {
-                                &self.cache_models
-                            } else {
-                                &self.chat.models
-                            };
-                            if pool && self.providers_changed() {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    tr("供应商有未保存的更改", "Unsaved provider changes"),
-                                );
-                            }
-                            if pool && models.is_empty() {
-                                ui.weak(tr(
-                                    "尚无可用模型，请添加并保存供应商。",
-                                    "Add and save a provider to list models.",
-                                ));
-                            }
-                            let mut origins = std::collections::HashMap::<&str, Vec<&str>>::new();
-                            if pool {
-                                for provider in self.settings.active() {
-                                    for (alias, _) in provider.mappings() {
-                                        origins.entry(alias).or_default().push(&provider.name);
-                                    }
-                                }
-                            }
-                            for model in models {
-                                let sources = origins
-                                    .get(model.as_str())
-                                    .map(Vec::as_slice)
-                                    .unwrap_or_default();
-                                let label = match sources {
-                                    [] => model.clone(),
-                                    [name] => {
-                                        format!("{}  ·  {}", short(model, 25), short(name, 14))
-                                    }
-                                    names => format!(
-                                        "{}  ·  {} {}",
-                                        short(model, 25),
-                                        names.len(),
-                                        tr("家供应商", "providers")
-                                    ),
-                                };
-                                if ui
-                                    .pixel_selectable_label(
-                                        self.chat.pool == pool && self.chat.model == *model,
-                                        label,
-                                    )
-                                    .on_hover_text(format!("{model}\n{}", sources.join(" · ")))
-                                    .clicked()
-                                {
-                                    selection = Some((pool, model.clone()));
-                                    ui.close();
-                                }
-                                if sources.len() > 1 {
-                                    ui.push_id(model, |ui| {
-                                        ui.collapsing(
-                                            tr("仅使用指定供应商", "Route to one provider"),
-                                            |ui| {
-                                                for provider in self
-                                                    .settings
-                                                    .active()
-                                                    .filter(|p| p.mappings().any(|m| m.0 == model))
-                                                {
-                                                    if uuid::Uuid::try_parse(&provider.id).is_err()
-                                                    {
-                                                        continue;
-                                                    }
-                                                    let name =
-                                                        format!("cpx-{}/{model}", provider.id);
-                                                    if ui
-                                                        .pixel_selectable_label(
-                                                            self.chat.model == name,
-                                                            format!(
-                                                                "{} · {}",
-                                                                short(&provider.name, 16),
-                                                                short(model, 20)
-                                                            ),
-                                                        )
-                                                        .on_hover_text(&name)
-                                                        .clicked()
-                                                    {
-                                                        selection = Some((true, name));
-                                                        ui.close();
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            }
-                            ui.separator();
-                        }
-                    });
-                    if include_effort {
-                        ui.weak(crate::i18n::text("推理强度"));
-                        self.effort_picker(ui);
-                    } else {
-                        self.speed_picker(ui);
-                    }
-                    if ui.pixel_button(crate::i18n::text("管理供应商")).clicked() {
-                        self.page = Page::Providers;
-                        ui.close();
-                    }
-                },
-            )
-            .response;
-        #[cfg(feature = "ui-smoke")]
-        if ui.ctx().cumulative_frame_nr() == 34
-            && std::env::var("VIEW").as_deref() == Ok("model-picker")
-        {
-            Popup::open_id(ui.ctx(), Popup::default_response_id(&picker));
-        }
-        picker.on_hover_text(if self.chat.pool {
-            crate::i18n::text("聚合供应商")
-        } else {
-            crate::i18n::text("Codex 配置")
-        });
-        if let Some((pool, model)) = selection {
-            self.select_model(pool, model);
-        }
-    }
-
     pub(super) fn select_model(&mut self, pool: bool, model: String) {
+        if !self.chat.adjustable() || self.chat.pool == pool && self.chat.model == model {
+            return;
+        }
+        if !self.chat.active.id.is_empty() && self.chat.pool != pool {
+            self.picker.confirm = Some((self.chat.active.id.clone(), pool, model));
+            return;
+        }
         self.chat.effort.clear();
         self.chat.tier = None;
         self.chat.pool = pool;
         self.chat.model.clone_from(&model);
+        self.chat.adjust_live();
         if self.chat.active.id.is_empty() {
             if self.edit.pool == self.settings.pool {
                 self.edit.pool = pool;
@@ -1067,28 +1283,16 @@ impl App {
             ui.memory(|memory| memory.has_focus(Id::new("draft"))),
         );
         let short_window = self.console.open || ui.ctx().content_rect().height() < 660.0;
+        let background = ui.painter().add(Shape::Noop);
+        let mut divider = 0.;
         let frame = Frame::NONE
-            .fill(surface(ui))
-            .inner_margin(Margin::symmetric(14, if short_window { 8 } else { 11 }))
+            .inner_margin(Margin::symmetric(13, if short_window { 7 } else { 10 }))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if !self.chat.images.is_empty() {
-                    let mut remove = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (index, path) in self.chat.images.iter().enumerate() {
-                            ui.small(short(file_name(path), 25));
-                            if tool(ui, Icon::X, crate::i18n::text("移除图片")).clicked() {
-                                remove = Some(index);
-                            }
-                        }
-                    });
-                    if let Some(index) = remove {
-                        self.chat.images.remove(index);
-                    }
-                }
+                self.attachment_strip(ui);
                 let id = Id::new("draft");
                 if !self.chat.turn.is_empty()
-                    && !self.chat.draft.trim().is_empty()
+                    && self.chat.has_input()
                     && !self.chat.draft.trim_start().starts_with('/')
                     && ui.memory(|memory| memory.has_focus(id))
                     && ui.input_mut(|input| {
@@ -1221,22 +1425,27 @@ impl App {
                         }
                     });
                 ui.visuals_mut().clip_rect_margin = previous_margin;
-                ui.add_space(if short_window { 8.0 } else { 13.0 });
+                divider = ui.next_widget_position().y + if short_window { 1. } else { 3. };
+                ui.add_space(if short_window { 7.0 } else { 11.0 });
                 let compact = ui.available_width() < 600.0
                     || self.settings.typography.interface >= 18 && ui.available_width() < 710.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if tool(ui, Icon::Plus, crate::i18n::text("添加图片")).clicked()
+                    if tool(
+                        ui,
+                        Icon::Plus,
+                        tr("添加附件 · Ctrl+V", "Attach files · Ctrl+V"),
+                    )
+                    .clicked()
                         && let Some(files) = rfd::FileDialog::new()
                             .add_filter(
-                                crate::i18n::text("图片"),
-                                &["png", "jpg", "jpeg", "webp", "gif"],
+                                tr("图片、视频与音频", "Images, video & audio"),
+                                crate::media::TYPES,
                             )
+                            .add_filter(tr("所有文件", "All files"), &["*"])
                             .pick_files()
                     {
-                        self.chat
-                            .images
-                            .extend(files.iter().map(|path| path.display().to_string()));
+                        self.add_files(files);
                     }
                     if tool(
                         ui,
@@ -1259,41 +1468,14 @@ impl App {
                     ui.separator();
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                    if !compact {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(21.0), Sense::hover());
-                        pixel::paint(ui, Art::Shield, rect.center(), 23.0, 0.0);
-                    }
-                    ui.add_enabled_ui(!self.chat.busy, |ui| {
-                        let name = crate::i18n::text(self.chat.access.label());
-                        ui.pixel_menu_button(
-                            format!("{name}  {}", char::from(Icon::ChevronDown)),
-                            |ui| {
-                                for value in [
-                                    crate::engine::Access::ReadOnly,
-                                    crate::engine::Access::Workspace,
-                                    crate::engine::Access::Full,
-                                ] {
-                                    if ui
-                                        .pixel_selectable_label(
-                                            self.chat.access == value,
-                                            crate::i18n::text(value.label()),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.choose_access(value);
-                                        ui.close();
-                                    }
-                                }
-                            },
-                        )
-                        .response
-                        .on_hover_text(crate::i18n::text("沙箱权限"));
+                    ui.add_enabled_ui(self.chat.adjustable() && !self.chat.temporary, |ui| {
+                        self.access_button(ui, compact)
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let live = self.chat.busy;
                         if live
                             && !self.chat.turn.is_empty()
-                            && !self.chat.draft.trim().is_empty()
+                            && self.chat.has_input()
                             && tool(ui, Icon::ArrowUp, tr("追加指令", "Steer turn")).clicked()
                         {
                             send = true;
@@ -1301,7 +1483,7 @@ impl App {
                         let enabled = if live {
                             !self.chat.turn.is_empty()
                         } else {
-                            self.chat.ready && !self.chat.draft.trim().is_empty()
+                            self.chat.ready && self.chat.has_input()
                         };
                         let (rect, reply) =
                             ui.allocate_exact_size(Vec2::splat(33.0), Sense::click());
@@ -1315,8 +1497,10 @@ impl App {
                         let center = rect.center();
                         let tone = if live {
                             ui.visuals().error_fg_color
+                        } else if enabled {
+                            accent(ui)
                         } else {
-                            ink(ui)
+                            muted(ui)
                         };
                         crate::widgets::panel(
                             ui.painter(),
@@ -1346,56 +1530,61 @@ impl App {
                                 send = true;
                             }
                         }
-                        ui.add_enabled_ui(!live, |ui| {
-                            if !compact {
-                                ui.separator();
-                                let level = slash::effort_name(&self.chat.effort);
-                                ui.pixel_menu_button(
-                                    format!("{level}  {}", char::from(Icon::ChevronDown)),
-                                    |ui| {
-                                        self.effort_picker(ui);
-                                    },
-                                )
-                                .response
-                                .on_hover_text(crate::i18n::text("推理强度"));
-                                ui.separator();
-                            }
+                        ui.add_enabled_ui(self.chat.adjustable(), |ui| {
+                            self.effort_button(ui, compact);
                             self.model_picker(ui, compact);
-                            if !compact {
-                                let (chip, _) =
-                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                                pixel::paint(ui, Art::Chip, chip.center(), 22.0, 0.0);
-                            }
                         });
                     });
                 });
             });
-        crate::widgets::panel(
-            ui.painter(),
-            frame.response.rect,
-            Color32::TRANSPARENT,
-            Stroke::new(
-                1.0_f32,
-                line(ui)
-                    .color
-                    .lerp_to_gamma(accent(ui), 0.05 + focus * 0.62),
-            ),
+        let rect = frame.response.rect;
+        let tint = if self.chat.busy {
+            ui.visuals().warn_fg_color
+        } else {
+            accent(ui)
+        };
+        let outer = line(ui).color.lerp_to_gamma(tint, 0.08 + 0.58 * focus);
+        let field = ui.visuals().panel_fill.lerp_to_gamma(surface(ui), 0.68);
+        let footer = surface(ui).lerp_to_gamma(accent(ui), 0.025 * focus);
+        let mut shapes = Vec::with_capacity(10);
+        for (r, fill) in [(rect, outer), (rect.shrink(1.), field)] {
+            for (x, y) in [(0., 6.), (3., 3.), (6., 0.)] {
+                shapes.push(Shape::rect_filled(r.shrink2(vec2(x, y)), 0, fill));
+            }
+        }
+        for (x, y) in [(1., 7.), (4., 4.), (7., 1.)] {
+            shapes.push(Shape::rect_filled(
+                Rect::from_min_max(pos2(rect.left() + x, divider), rect.max - vec2(x, y)),
+                0,
+                footer,
+            ));
+        }
+        ui.painter().set(background, Shape::Vec(shapes));
+        ui.painter().hline(
+            rect.left() + 1.0..=rect.right() - 1.,
+            divider,
+            Stroke::new(1_f32, line(ui).color.gamma_multiply(0.48)),
+        );
+        let end = (rect.width() - 18.) * (0.18 + focus * 0.64);
+        ui.painter().hline(
+            rect.left() + 9.0..=rect.left() + 9. + end,
+            rect.top() + 0.5,
+            Stroke::new(2_f32, tint.gamma_multiply(0.15 + 0.52 * focus)),
         );
         if self.chat.busy && !self.settings.reduced_motion {
-            let rect = frame.response.rect;
-            let time = ui.input(|input| input.time) as f32;
-            let position = (time * 0.55).fract();
-            let tint = accent(ui);
-            for index in 0..28 {
-                let offset = index as f32 / 28.0;
-                let left = rect.left() + rect.width() * (position - offset * 0.17).rem_euclid(1.0);
-                ui.painter().hline(
-                    left..=(left + rect.width() * 0.007).min(rect.right()),
-                    rect.top(),
-                    Stroke::new(1.5_f32, tint.gamma_multiply(1.0 - offset)),
+            let time = ui.input(|input| (input.time % 60.) as f32);
+            let phase = (time * 0.46).fract();
+            for i in 0..9 {
+                let x = rect.left()
+                    + 9.
+                    + (rect.width() - 22.) * (phase - 0.012 * i as f32).rem_euclid(1.);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(x, rect.top() - 1.), vec2(4., 3.)),
+                    0,
+                    tint.gamma_multiply(1. - i as f32 * 0.1),
                 );
             }
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            ui.ctx().request_repaint_after(Duration::from_millis(24));
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -1457,22 +1646,38 @@ impl App {
                 }
             }
             if ui.available_width() > 200.0 {
-                ui.add_enabled_ui(!self.chat.busy, |ui| {
+                ui.add_enabled_ui(self.chat.adjustable(), |ui| {
                     if ui
                         .pixel_selectable_label(self.chat.plan_mode, crate::i18n::text("计划模式"))
                         .clicked()
                     {
                         self.chat.plan_mode = !self.chat.plan_mode;
+                        self.chat.adjust_live();
                     }
                 });
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.chat.busy {
+                    let tuning = if self.chat.tuning_pending() {
+                        Some((tr("同步中…", "Syncing…"),ui.visuals().warn_fg_color))
+                    } else {
+                        self.chat.tuning.synced.map(|ok| if ok {
+                            (tr("设置已同步", "Settings synced"),accent(ui))
+                        } else {
+                            (tr("同步失败", "Sync failed"),ui.visuals().error_fg_color)
+                        })
+                    };
+                    if let Some((label, color)) = tuning {
+                        ui.label(RichText::new(label).size(13.).color(color)).on_hover_text(tr(
+                            "引擎将在后续请求中使用新设置。已发出的请求和已启动的子代理保留原设置。",
+                            "Updates apply to subsequent requests. Current calls and existing subagents keep their settings."));
+                        if ui.available_width() < 158. { return; }
+                    }
                     ui.label(
                         RichText::new(if crate::i18n::english() {
-                            format!("Working for {} s", self.chat.since.elapsed().as_secs())
+                            format!("Working for {}", elapsed_label(self.chat.since.elapsed().as_secs()))
                         } else {
-                            format!("已工作 {} 秒", self.chat.since.elapsed().as_secs())
+                            format!("已工作 {}", elapsed_label(self.chat.since.elapsed().as_secs()))
                         })
                         .color(muted(ui))
                         .size(14.0),
@@ -1519,11 +1724,45 @@ impl App {
                 }
             });
         });
-        if send && !self.chat.draft.trim().is_empty() {
+        if !self.settings.hide_usage {
+            let show_quota = !self.chat.pool && self.chat.quota.active;
+            if show_quota {
+                self.chat.sync_quota(false, false);
+            }
+            if show_quota || self.chat.average().is_some() {
+                ui.horizontal_wrapped(|ui|{
+            if let Some(avg)=self.chat.average(){
+            ui.horizontal(|ui|{
+                ui.add_space(6.);
+                ui.label(icon(Icon::Clock,14.).color(muted(ui)));
+                ui.label(RichText::new(format!("{} {:.2} s",tr("平均首字","Avg first token"),avg.first())).color(muted(ui)).size(13.));
+                if let Some(speed)=avg.speed(){
+                    ui.separator();
+                    ui.label(RichText::new(format!("{} {speed:.1} t/s",tr("平均","Avg"))).color(accent(ui)).size(13.));
+                }
+                ui.weak(format!("·  {} {}",avg.count,tr("轮","turns")));
+            }).response.on_hover_text(tr("本次打开期间当前会话的已完成轮次。首字从提交到正文，速度按引擎报告的输出 token 总数除以对应轮次总用时，包含等待与工具时间。","Completed turns observed in this session. First token measures time to visible text. Throughput divides reported output tokens by total elapsed time, including waits and tools."));
+            }
+            if show_quota && quota::summary(ui,&self.chat.quota) {self.page=Page::Account;}
+            });
+            }
+        }
+        if send && self.chat.loading.is_none() && self.chat.has_input() {
             if self.chat.active.cwd.is_empty() {
                 self.focus_draft = true;
             }
+            let before = self.chat.entries.len();
             self.submit_draft();
+            if self.chat.entries.len() > before && self.chat.sending_input() {
+                self.find.after_send();
+                self.focus_draft = true;
+                ui.ctx().data_mut(|d| {
+                    d.remove::<eframe::egui::text_edit::TextEditState>(Id::new("draft"))
+                });
+                ui.ctx()
+                    .request_discard("draw local echo and clear the composer together");
+                ui.ctx().request_repaint();
+            }
             if self.chat.busy || self.chat.draft.is_empty() {
                 self.expanded_draft = false;
             }

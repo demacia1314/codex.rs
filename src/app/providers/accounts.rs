@@ -98,7 +98,7 @@ impl App {
                 "Import your own accounts only. Windows DPAPI protects stored credentials. After sign-in, the engine uses your AT and refreshes only with OpenAI. Signing out keeps local records."
             ));
                 let allow_switch = self.chat.ready
-                    && !self.chat.busy
+                    && !self.chat.any_busy()
                     && self.side.is_none()
                     && self.tools.running.is_none()
                     && self.chat.login.is_none()

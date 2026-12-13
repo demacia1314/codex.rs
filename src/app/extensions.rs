@@ -1,3 +1,4 @@
+mod add;
 use super::*;
 use crate::chat::Plugin;
 use serde_json::{Value, json};
@@ -5,13 +6,98 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(super) struct Browser {
     pub tab: &'static str,
+    pub(super) adding: bool,
+    creator: add::Creator,
     confirm: Option<Plugin>,
     tool: Option<(String, String, String)>,
     arguments: String,
+    skill: SkillPreview,
     source: String,
     source_action: Option<(&'static str, String)>,
 }
 
+#[derive(Default)]
+struct SkillPreview {
+    path: String,
+    content: String,
+    job: Option<mpsc::Receiver<String>>,
+}
+
+impl SkillPreview {
+    fn show(&mut self, ui: &mut Ui, path: &str) {
+        let open = self.path == path && !path.is_empty();
+        let file = std::path::Path::new(path);
+        let local = file.is_absolute()
+            && !path.starts_with(r"\\")
+            && !path.starts_with("//")
+            && file
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("skill.md"));
+        ui.horizontal_wrapped(|ui| {
+            if tool(ui, Icon::Copy, tr("复制路径", "Copy path")).clicked() {
+                ui.ctx().copy_text(path.to_owned());
+            }
+            if local
+                && ui
+                    .pixel_button(if open {
+                        tr("收起", "Collapse")
+                    } else {
+                        tr("查看 SKILL.md", "View SKILL.md")
+                    })
+                    .clicked()
+            {
+                *self = Self::default();
+                if open {
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.job = Some(rx);
+                self.path = path.into();
+                let file = file.to_owned();
+                let ctx = ui.ctx().clone();
+                tokio::task::spawn_blocking(move || {
+                    let content = match super::instructions::read(&file) {
+                        Ok(Some(body)) => body,
+                        Ok(None) => "SKILL.md not found".into(),
+                        Err(e) => e.to_string(),
+                    };
+                    let _ = tx.send(content);
+                    ctx.request_repaint();
+                });
+            }
+            ui.add(
+                Label::new(RichText::new(path).weak().size(13.))
+                    .wrap()
+                    .selectable(true),
+            );
+        });
+        if self.path != path || path.is_empty() {
+            return;
+        }
+        if let Some(rx) = &self.job {
+            match rx.try_recv() {
+                Ok(body) => self.content = body,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    return;
+                }
+                Err(_) => self.content = tr("无法预览技能", "Could not preview skill").into(),
+            }
+            self.job = None;
+        }
+        ScrollArea::vertical()
+            .id_salt(("skill", path))
+            .max_height(310.)
+            .show(ui, |ui| {
+                ui.add(
+                    Label::new(RichText::new(&self.content).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+    }
+}
 fn valid_source(source: &str) -> bool {
     let path = std::path::Path::new(source);
     if path.is_absolute() {
@@ -125,27 +211,34 @@ impl App {
         if browser.tab.is_empty() {
             browser.tab = "plugins";
         }
-        ui.add_space(8.0);
+        ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
-            for (key, title) in [
-                ("plugins", tr("已安装", "Installed")),
-                ("market", tr("插件市场", "Marketplace")),
-                ("skills", tr("技能", "Skills")),
-                ("mcp", "MCP"),
-                ("apps", tr("连接器", "Apps")),
-                ("hooks", "Hooks"),
+            ui.spacing_mut().item_spacing = vec2(5., 6.);
+            for (key, title, art) in [
+                ("plugins", tr("已安装", "Installed"), Art::Plugin),
+                ("market", tr("插件市场", "Marketplace"), Art::Globe),
+                ("skills", tr("技能", "Skills"), Art::Star),
+                ("mcp", "MCP", Art::Network),
+                ("agents.md", "AGENTS.md", Art::Files),
+                ("apps", tr("连接器", "Apps"), Art::MintFolder),
+                ("hooks", "Hooks", Art::Terminal),
             ] {
-                if ui
-                    .pixel_selectable_label(browser.tab == key, title)
-                    .clicked()
-                {
+                if add::tab(ui, key, title, art, browser.tab == key).clicked() {
                     browser.tab = key;
                     browser.confirm = None;
                     browser.source_action = None;
+                    browser.adding = false;
+                    self.tools.filter.clear();
                 }
             }
         });
+        ui.add_space(4.);
+        browser.creator.poll(&mut self.chat, &mut browser.adding);
         let tab = browser.tab;
+        if tab == "agents.md" {
+            self.instructions.show(ui, &self.chat);
+            return;
+        }
         if tab == "apps"
             && self.chat.ready
             && !self.chat.catalog.apps_loaded
@@ -181,6 +274,52 @@ impl App {
         let searching = self.chat.waiting("plugin/search");
         if pending || loading || searching {
             ui.spinner();
+        }
+        if matches!(tab, "skills" | "mcp") {
+            let skill = tab == "skills";
+            ui.horizontal_wrapped(|ui| {
+                let n = if skill {
+                    self.chat.skills.len() + self.chat.catalog.disabled.len()
+                } else {
+                    self.chat.catalog.servers.len()
+                };
+                let title = if skill {
+                    tr("技能库", "Skill library")
+                } else {
+                    tr("MCP 服务", "MCP servers")
+                };
+                ui.label(RichText::new(title).strong().size(18.));
+                ui.colored_label(accent(ui), format!("{n:02}"));
+                ui.separator();
+                let action = if browser.adding {
+                    tr("收起", "Collapse")
+                } else if skill {
+                    tr("+ 新建技能", "+ New skill")
+                } else {
+                    tr("+ 添加服务", "+ Add server")
+                };
+                if primary(ui, action).clicked() {
+                    browser.adding = !browser.adding;
+                }
+                if !skill
+                    && tool(
+                        ui,
+                        Icon::RefreshCw,
+                        tr("重新载入 MCP 配置", "Reload MCP configuration"),
+                    )
+                    .clicked()
+                {
+                    rpc = Some(("config/mcpServer/reload", json!({})));
+                }
+            });
+            if browser.adding {
+                ui.add_space(6.);
+                super::preferences::settings_card(ui, |ui| {
+                    browser.creator.form(ui, skill, &mut self.chat, pending);
+                });
+            }
+            browser.creator.feedback(ui);
+            ui.add_space(6.);
         }
         if tab == "market" {
             let term = self.tools.filter.trim();
@@ -240,39 +379,86 @@ impl App {
         match tab {
             "skills" => {
                 for (enabled, skills) in [(true, &self.chat.skills), (false, &catalog.disabled)] {
-                    for (name, description, path) in skills {
-                        if !matches(name) && !matches(description) {
-                            continue;
-                        }
-                        count += 1;
-                        ui.horizontal(|ui| {
-                            if enabled
-                                && tool(ui, Icon::Plus, tr("加入对话", "Insert into chat"))
-                                    .clicked()
-                            {
-                                mention = Some(format!("[${name}]({path}) "));
-                            }
-                            if ui
-                                .add_enabled(
-                                    !pending && !path.is_empty(),
-                                    crate::widgets::Button::new(if enabled {
-                                        tr("停用", "Disable")
-                                    } else {
-                                        tr("启用", "Enable")
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                rpc = Some((
-                                    "skills/config/write",
-                                    json!({"path":path,"enabled":!enabled}),
-                                ));
-                            }
-                            ui.label(name).on_hover_text(path);
-                            ui.add(Label::new(RichText::new(description).weak()).truncate())
-                                .on_hover_text(description);
-                        });
+                    let filtered = skills.iter().filter(|(name, description, path)| {
+                        matches(name) || matches(description) || matches(path)
+                    });
+                    let n = filtered.clone().count();
+                    if n == 0 {
+                        continue;
                     }
+                    count += n;
+                    let section = if enabled {
+                        tr("已启用", "Enabled")
+                    } else {
+                        tr("已停用", "Disabled")
+                    };
+                    let key = ("skills", enabled, !query.is_empty());
+                    CollapsingHeader::new(RichText::new(format!("{section} · {n}")).strong())
+                        .id_salt(key)
+                        .default_open(enabled || !query.is_empty())
+                        .show(ui, |ui| {
+                            for (name, description, path) in filtered {
+                                ui.push_id((path, name), |ui| {
+                                    let preview = short(
+                                        description.lines().next().unwrap_or(""),
+                                        (ui.available_width() / 15.).max(4.) as usize,
+                                    );
+                                    let title = if preview.is_empty() {
+                                        format!("${name}")
+                                    } else {
+                                        format!("${name}    ·    {preview}")
+                                    };
+                                    add::card(ui, Art::Star, |ui| {
+                                        ui.horizontal_top(|ui| {
+                                            if enabled
+                                                && !path.is_empty()
+                                                && tool(
+                                                    ui,
+                                                    Icon::Plus,
+                                                    tr("加入对话", "Insert into chat"),
+                                                )
+                                                .clicked()
+                                            {
+                                                mention = Some(format!("[${name}]({path}) "));
+                                            }
+                                            ui.vertical(|ui| {
+                                                CollapsingHeader::new(RichText::new(title).color(
+                                                    if enabled { ink(ui) } else { muted(ui) },
+                                                ))
+                                                .id_salt("details")
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        Label::new(description)
+                                                            .wrap()
+                                                            .selectable(true),
+                                                    );
+                                                    browser.skill.show(ui, path);
+                                                    if ui
+                                                        .add_enabled(
+                                                            !pending && !path.is_empty(),
+                                                            crate::widgets::Button::new(
+                                                                if enabled {
+                                                                    tr("停用技能", "Disable skill")
+                                                                } else {
+                                                                    tr("启用技能", "Enable skill")
+                                                                },
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        rpc = Some((
+                                                            "skills/config/write",
+                                                            json!({"path":path,"enabled":!enabled}),
+                                                        ));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                    ui.separator();
                 }
             }
             "mcp" => {
@@ -289,6 +475,9 @@ impl App {
                     ui.collapsing(
                         tr("上次调用或读取结果", "Last tool or resource result"),
                         |ui| {
+                            for path in &catalog.tool_media {
+                                super::attachments::inline(ui, &mut self.chat.media, path);
+                            }
                             ui.add(
                                 Label::new(RichText::new(&catalog.tool_result).monospace())
                                     .wrap()
@@ -296,12 +485,6 @@ impl App {
                             );
                         },
                     );
-                }
-                if ui
-                    .pixel_button(tr("重新载入 MCP 配置", "Reload MCP configuration"))
-                    .clicked()
-                {
-                    rpc = Some(("config/mcpServer/reload", json!({})));
                 }
                 web_link(
                     ui,
@@ -343,27 +526,46 @@ impl App {
                         continue;
                     }
                     count += 1;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(icon(Icon::Network, 16.0));
-                        ui.strong(name);
-                        if !environment.is_empty() {
-                            ui.small(environment);
-                        }
-                        ui.small(label(&server["authStatus"]));
-                        if server["authStatus"] == "notLoggedIn"
-                            && !pending
-                            && ui.pixel_button(tr("授权", "Authorize")).clicked()
-                        {
+                    let resources_count = resources.clone().count() + templates.clone().count();
+                    let tools_count = visible.clone().count();
+                    let status = server["toolsError"].as_str();
+                    let header = if crate::i18n::english() {
+                        format!(
+                            "{name}    ·    {tools_count} tools    ·    {resources_count} resources"
+                        )
+                    } else {
+                        format!(
+                            "{name}    ·    {tools_count} 个工具    ·    {resources_count} 个资源"
+                        )
+                    };
+                    let key = (name, environment, !query.is_empty());
+                    let auth = match label(&server["authStatus"]) {
+                        "notLoggedIn" => tr("未授权", "Sign in required"),
+                        "bearerToken" => tr("令牌", "Token"),
+                        "oAuth" | "oauth" => "OAuth",
+                        _ => "",
+                    };
+                    let summary = RichText::new(format!("{header}    {environment}    {auth}"))
+                        .strong()
+                        .color(if status.is_some() {
+                            ui.visuals().error_fg_color
+                        } else {
+                            ink(ui)
+                        });
+                    ui.add_space(5.);
+                    add::card(ui, Art::Network, |ui| {
+                        CollapsingHeader::new(summary).id_salt(key)
+                        .default_open(!query.is_empty() || status.is_some()).show(ui, |ui| {
+                        if server["authStatus"]=="notLoggedIn" && !pending && ui.pixel_button(tr("授权","Authorize")).clicked(){
                             rpc = Some(("mcpServer/oauth/login", json!({"name":name})));
                         }
-                    });
-                    if let Some(error) = server["toolsError"].as_str() {
+                    if let Some(error) = status {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
-                    let resource_count = resources.clone().count() + templates.clone().count();
+                    let resource_count = resources_count;
                     if resource_count > 0 {
                         CollapsingHeader::new(format!("{} · {resource_count}",tr("资源与模板", "Resources and templates")))
-                            .id_salt((name,environment,"resources")).default_open(!query.is_empty()).show(ui,|ui| {
+                            .id_salt((key,"resources")).default_open(!query.is_empty()).show(ui,|ui| {
                                 for item in resources {
                                     let uri = label(&item["uri"]);
                                     ui.strong(label(&item["name"]));
@@ -387,7 +589,7 @@ impl App {
                         tr("工具", "Tools"),
                         tools.map_or(0, |tools| tools.len())
                     ))
-                    .id_salt((name, count))
+                    .id_salt((key, "tools"))
                     .default_open(!query.is_empty())
                     .show(ui, |ui| {
                         for (key, tool) in visible {
@@ -415,7 +617,8 @@ impl App {
                             }
                         }
                     });
-                    ui.separator();
+                    });
+                    });
                 }
             }
             "apps" => {
@@ -425,19 +628,22 @@ impl App {
                         continue;
                     }
                     count += 1;
-                    ui.horizontal_wrapped(|ui| {
-                        if app["isAccessible"] == true && app["isEnabled"] != false {
-                            if tool(ui, Icon::Plus, tr("加入对话", "Insert into chat")).clicked()
-                            {
-                                mention = Some(format!("[${name}](app://{}) ", label(&app["id"])));
+                    add::card(ui, Art::MintFolder, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if app["isAccessible"] == true && app["isEnabled"] != false {
+                                if tool(ui, Icon::Plus, tr("加入对话", "Insert into chat"))
+                                    .clicked()
+                                {
+                                    mention =
+                                        Some(format!("[${name}](app://{}) ", label(&app["id"])));
+                                }
+                            } else {
+                                web_link(ui, label(&app["installUrl"]), tr("连接", "Connect"));
                             }
-                        } else {
-                            web_link(ui, label(&app["installUrl"]), tr("连接", "Connect"));
-                        }
-                        ui.strong(name);
+                            ui.strong(name);
+                        });
+                        ui.small(label(&app["description"]));
                     });
-                    ui.small(label(&app["description"]));
-                    ui.separator();
                 }
             }
             "hooks" => {
@@ -446,14 +652,15 @@ impl App {
                         continue;
                     }
                     count += 1;
-                    ui.strong(format!(
-                        "{} · {}",
-                        label(&hook["eventName"]),
-                        label(&hook["trustStatus"])
-                    ));
-                    ui.label(label(&hook["sourcePath"]));
-                    ui.small(label(&hook["statusMessage"]));
-                    ui.separator();
+                    add::card(ui, Art::Terminal, |ui| {
+                        ui.strong(format!(
+                            "{} · {}",
+                            label(&hook["eventName"]),
+                            label(&hook["trustStatus"])
+                        ));
+                        ui.label(label(&hook["sourcePath"]));
+                        ui.small(label(&hook["statusMessage"]));
+                    });
                 }
             }
             _ => {
@@ -629,7 +836,7 @@ impl App {
                 }
             }
         }
-        if count == 0 && !loading && !searching {
+        if count == 0 && !loading && !searching && !browser.adding {
             ui.weak(tr("没有匹配的项目", "No matching items"));
         }
         if let Some((method, params)) = rpc {
@@ -645,6 +852,9 @@ impl App {
             self.chat.rpc(method, params);
         }
         if let Some(value) = mention {
+            if !self.chat.draft.is_empty() && !self.chat.draft.ends_with(char::is_whitespace) {
+                self.chat.draft.push(' ');
+            }
             self.chat.draft.push_str(&value);
             self.page = Page::Chat;
             self.focus_draft = true;

@@ -37,8 +37,8 @@ impl App {
         self.settings_footer(ctx);
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let progress = reveal(ctx, self.entered);
-            ui.multiply_opacity(progress);
-            ui.add_space((1.0 - progress) * 12.0);
+            ui.multiply_opacity(0.92 + progress * 0.08);
+            ui.add_space((1.0 - progress) * 3.0);
             ScrollArea::vertical()
                 .id_salt(self.page as u8)
                 .auto_shrink([false, false])
@@ -185,7 +185,7 @@ impl App {
                 (
                     tr("输入框起始行数", "Initial input rows"),
                     &mut fonts.draft_rows,
-                    3,
+                    1,
                     10,
                 ),
             ] {
@@ -231,7 +231,7 @@ impl App {
             tr("内置引擎与账号", "Built-in engine & account"),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("Rust  0.177.1  ·  {}", self.engine_status()));
+                    ui.strong(format!("Rust  0.177.4  ·  {}", self.engine_status()));
                     if !self.chat.account.is_empty() {
                         ui.label(&self.chat.account);
                     }
@@ -276,7 +276,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                !self.chat.busy,
+                                !self.chat.any_busy(),
                                 crate::widgets::Button::new(tr(
                                     "登录 ChatGPT",
                                     "Sign in with ChatGPT",
@@ -290,7 +290,7 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                !self.chat.busy,
+                                !self.chat.any_busy(),
                                 crate::widgets::Button::new(tr("设备码登录", "Use device code")),
                             )
                             .clicked()
@@ -307,7 +307,7 @@ impl App {
                         "No sign-in required for pooled providers.",
                     ));
                 } else if self.chat.ready
-                    && !self.chat.busy
+                    && !self.chat.any_busy()
                     && ui.pixel_button(tr("退出登录", "Sign out")).clicked()
                 {
                     self.show_command("logout");
@@ -387,7 +387,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(
-                                    !self.chat.busy,
+                                    !self.chat.any_busy(),
                                     crate::widgets::Button::new(tr("撤销", "Revoke")),
                                 )
                                 .clicked()
@@ -451,10 +451,15 @@ impl App {
 
     fn account_page(&mut self, ui: &mut Ui) {
         self.engine_settings(ui);
+        if self.chat.quota.active {
+            ui.add_space(9.);
+            settings_card(ui, |ui| self.quota_panel(ui));
+            ui.add_space(9.);
+        }
         self.imported_accounts(ui);
         if ui
             .add_enabled(
-                !self.chat.busy
+                !self.chat.any_busy()
                     && !self.chat.waiting("initialize")
                     && !self.chat.waiting("account/login/start")
                     && !self.chat.waiting("account/logout")
@@ -475,10 +480,20 @@ impl App {
             }
             if tool(ui, Icon::Trash2, crate::i18n::text("清空日志")).clicked() {
                 self.gateway.clear_events();
+                self.chat.worker_request("clearEvents");
             }
         });
         ui.add_space(10.0);
-        route_stats::show(ui, &self.gateway);
+        let tick = Id::new("worker-telemetry");
+        if ui
+            .ctx()
+            .data(|d| d.get_temp::<Instant>(tick))
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.chat.worker_request("stats");
+            ui.ctx().data_mut(|d| d.insert_temp(tick, Instant::now()));
+        }
+        route_stats::show(ui, &self.gateway, &self.chat);
         let events = self.gateway.events();
         if events.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -496,10 +511,26 @@ impl App {
 }
 
 pub(super) fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    settings_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(3., 15.), Sense::hover());
+            ui.painter().rect_filled(r, 1, accent(ui));
+            ui.label(RichText::new(title).strong().size(16.));
+        });
+        ui.add_space(8.);
+        content(ui);
+    });
     ui.add_space(10.0);
-    ui.label(RichText::new(title).strong());
-    ui.add_space(6.0);
-    content(ui);
-    ui.add_space(10.0);
-    ui.separator();
+}
+pub(super) fn settings_card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::NONE
+        .fill(ink(ui).gamma_multiply(if ui.visuals().dark_mode { 0.058 } else { 0.035 }))
+        .corner_radius(2)
+        .stroke(Stroke::new(1_f32, ink(ui).gamma_multiply(0.16)))
+        .inner_margin(Margin::symmetric(16, 13))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui)
+        })
+        .inner
 }

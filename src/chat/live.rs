@@ -1,0 +1,333 @@
+//! One transport, one account and one RPC counter. Only swap the document state.
+use super::*;
+
+macro_rules! session_fields {
+    ($($name:ident : $ty:ty),+ $(,)?) => {
+        pub struct Session {
+            $(pub $name:$ty,)+
+            pub cached:bool,
+            cost:usize,
+            pending:HashMap<u64,&'static str>,
+            pub since:Instant,
+        }
+        impl Session {
+            fn empty() -> Self {
+                Self { $($name:Default::default(),)+ cached:false, cost:0,pending:Default::default(), since:Instant::now() }
+            }
+            fn exchange(&mut self, chat:&mut Chat) {
+                // Library searches, the history list, authentication and model
+                // discovery are global. Keep them on the shared connection.
+                let agent_list=chat.agent_request;
+                let managing=chat.library.change.as_ref().map(|c|c.0);
+                let owned=chat.pending.extract_if(|id,method|{
+                    if Some(*id)==managing{return false}
+                    (method.starts_with("thread/") && !matches!(*method,"thread/list"|"thread/search"|"thread/unarchive"))
+                        || Some(*id)==agent_list
+                        || method.starts_with("turn/") || method.starts_with("review/")
+                        || method.starts_with("mcpServer/") || catalog::is_scoped(method)
+                        || *method=="process/refresh"
+                }).collect();
+                chat.pending.extend(std::mem::replace(&mut self.pending,owned));
+                self.swap_document(chat);
+            }
+            fn swap_document(&mut self,chat:&mut Chat){
+                use std::mem::swap;
+                $(swap(&mut self.$name,&mut chat.$name);)+
+                swap(&mut self.since,&mut chat.since);
+            }
+        }
+    }
+}
+session_fields! {
+    echo:Option<(String,usize)>, progress:progress::Progress,rewind_turn:Option<String>,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
+    approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
+    child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,
+    agent_read:Option<u64>, preview_agent:String, agent_messages:Vec<Entry>,
+    route_change:Option<(bool,String)>, tier:Option<String>, report:Value, queued:Vec<Value>, temporary:bool, loaded:bool, instructions:Option<Vec<String>>,
+    goal:Value, goal_pending:bool, submitted:String, submitted_command:bool,
+    prepared:Vec<String>,submitted_images:Vec<String>, model:String, pool:bool, access:engine::Access,
+    engine_access:Option<engine::Access>, retry_status:String, confirm_full_access:bool,
+    plan_mode:bool, effort:String, draft:String, images:Vec<String>, usage:u64, window:u64,
+    catalog:catalog::Catalog, skills:Vec<(String,String,String)>, diff:String, diff_stats:(usize,usize,usize),
+    plan:Vec<(String,String)>, error:String, search_dirty_from:usize,
+}
+impl Chat {
+    pub fn cancel_navigation(&mut self) {
+        if let Some((id, _)) = self.loading.take() {
+            self.pending.remove(&id);
+        }
+    }
+    // Keep the current document visible until the requested snapshot is complete.
+    pub fn navigate(&mut self, thread: Thread) {
+        if !self.ready || thread.id.is_empty() || self.managing(&thread.id) {
+            return;
+        }
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|(_, t)| t.id == thread.id)
+        {
+            return;
+        }
+        self.cancel_navigation();
+        if thread.id == self.active.id {
+            return;
+        }
+        if let Some(pos) = self
+            .background
+            .iter()
+            .position(|s| s.active.id == thread.id)
+        {
+            self.activate(pos);
+            return;
+        }
+        self.rpc(
+            "thread/read",
+            json!({"threadId":thread.id,"includeTurns":true}),
+        );
+        if self.ready {
+            self.pending.insert(self.serial, "history/read");
+            self.loading = Some((self.serial, thread));
+        }
+    }
+    pub(super) fn finish_navigation(&mut self, id: u64, message: &Value) {
+        if !self.loading.as_ref().is_some_and(|s| s.0 == id) {
+            return;
+        }
+        let (_, thread) = self.loading.take().unwrap();
+        if message["result"]["thread"]["id"] != thread.id {
+            self.error = error_message(&message["error"]);
+            return;
+        }
+        self.cache_idle();
+        self.select_thread(thread);
+        self.response("thread/read", &message["result"]);
+    }
+    fn cache_idle(&mut self) {
+        if self.must_keep() || self.active.id.is_empty() || self.temporary {
+            return;
+        }
+        self.stash_input();
+        self.images.clear();
+        self.draft.clear();
+        let mut s = Session::empty();
+        s.cached = true;
+        s.cost = self
+            .entries
+            .iter()
+            .map(|e| e.body.capacity() + e.label.capacity() + std::mem::size_of::<Entry>())
+            .sum::<usize>();
+        while self.background.iter().filter(|v| v.cached).count() >= 4
+            || self
+                .background
+                .iter()
+                .filter(|v| v.cached)
+                .map(|v| v.cost)
+                .sum::<usize>()
+                + s.cost
+                > 24 * 1024 * 1024
+        {
+            let Some(i) = self.background.iter().position(|v| v.cached) else {
+                return;
+            };
+            self.background.remove(i);
+        }
+        s.exchange(self);
+        self.background.push(s);
+    }
+    // Only a two-step submission needs the client to receive an RPC reply
+    // and send the next call. Acknowledged turns stay entirely in the worker.
+    pub async fn handoff(&mut self) {
+        if !self.submitting() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let ctx = Context::default();
+        while self.submitting() && tokio::time::Instant::now() < deadline {
+            let Ok(Some(packet)) =
+                tokio::time::timeout_at(deadline, self.engine.events.recv()).await
+            else {
+                break;
+            };
+            self.dispatch_packet(&ctx, packet);
+        }
+    }
+    pub fn submitting(&self) -> bool {
+        let in_flight = |requests: &HashMap<u64, &'static str>| {
+            requests.values().any(|method| {
+                matches!(
+                    *method,
+                    "thread/start"
+                        | "thread/resume"
+                        | "thread/settings/update"
+                        | "thread/live-settings"
+                        | "thread/fork"
+                        | "turn/start"
+                        | "review/start"
+                        | "thread/queue/add"
+                        | "thread/queue/start"
+                        | "turn/steer"
+                )
+            })
+        };
+        self.engine.persistent
+            && self.ready
+            && (in_flight(&self.pending) || self.background.iter().any(|s| in_flight(&s.pending)))
+    }
+    pub fn any_busy(&self) -> bool {
+        self.busy
+            || self
+                .background
+                .iter()
+                .any(|s| s.busy || !s.approvals.is_empty())
+    }
+    pub fn running(&self, id: &str) -> bool {
+        !id.is_empty()
+            && ((self.active.id == id && self.busy)
+                || self.background.iter().any(|s| s.active.id == id && s.busy))
+    }
+    fn must_keep(&self) -> bool {
+        self.busy
+            || !self.approvals.is_empty()
+            || !self.queued.is_empty()
+            || self
+                .pending
+                .values()
+                .any(|m| matches!(*m, "thread/queue/add" | "thread/queue/start" | "turn/steer"))
+    }
+    pub(super) fn park(&mut self) {
+        if self.must_keep() {
+            let mut session = Session::empty();
+            session.exchange(self);
+            self.background.push(session);
+        }
+    }
+    pub fn activate(&mut self, index: usize) {
+        if index >= self.background.len() || self.managing(&self.background[index].active.id) {
+            return;
+        }
+        self.cancel_navigation();
+        let mut next = self.background.remove(index);
+        let was_cached = next.cached;
+        next.cached = false;
+        self.cache_idle();
+        if self.must_keep() {
+            next.exchange(self);
+            self.background.push(next);
+        } else {
+            self.stash_input();
+            next.exchange(self);
+        }
+        if was_cached
+            && let Some(idx) = self
+                .recent_drafts
+                .iter()
+                .position(|d| d.thread == self.active.id && d.cwd == self.active.cwd)
+        {
+            let d = self.recent_drafts.remove(idx);
+            self.draft = d.text;
+            self.images = d.images;
+        }
+        self.search_dirty_from = 0;
+    }
+    pub(crate) fn dispatch_packet(&mut self, ctx: &Context, message: Value) {
+        if message["method"] == "client/disconnected" {
+            for s in &mut self.background {
+                progress::reject(&mut s.echo, &mut s.entries, &mut s.draft, &mut s.images);
+                s.pending.clear();
+                s.loaded = false;
+                s.busy = false;
+                s.turn.clear();
+                s.approvals.clear();
+                s.error = text(&message["params"]["message"]);
+            }
+        }
+        let target = if self.background.is_empty() {
+            None
+        } else if message.get("method").is_none() {
+            message["id"].as_u64().and_then(|id| {
+                self.background
+                    .iter()
+                    .position(|s| s.pending.contains_key(&id))
+            })
+        } else {
+            let p = &message["params"];
+            let thread = p["threadId"]
+                .as_str()
+                .or_else(|| p["thread"]["parentThreadId"].as_str());
+            thread
+                .filter(|id| !id.is_empty() && *id != self.active.id)
+                .and_then(|id| {
+                    self.background
+                        .iter()
+                        .position(|s| s.active.id == id)
+                        .or_else(|| {
+                            self.background
+                                .iter()
+                                .position(|s| s.child_threads.contains(id))
+                        })
+                })
+        };
+        if let Some(i) = target {
+            let mut bg = self.background.swap_remove(i);
+            // Deltas never touch request routing. No map allocation per chunk.
+            if message.get("id").is_none()
+                && matches!(
+                    message["method"].as_str(),
+                    Some(
+                        "item/agentMessage/delta"
+                            | "item/commandExecution/outputDelta"
+                            | "item/reasoning/summaryTextDelta"
+                            | "item/plan/delta"
+                            | "thread/tokenUsage/updated"
+                    )
+                )
+            {
+                bg.swap_document(self);
+                self.notify(message);
+                bg.swap_document(self);
+            } else {
+                bg.exchange(self);
+                self.receive_packet(ctx, message);
+                bg.exchange(self);
+            }
+            if bg.busy || !bg.approvals.is_empty() {
+                bg.cached = false;
+            }
+            let last = self.background.len();
+            self.background.push(bg);
+            if i < last {
+                self.background.swap(i, last);
+            }
+        } else {
+            self.receive_packet(ctx, message);
+        }
+    }
+    pub(super) fn trim_finished(&mut self) {
+        // Never evict a running turn, approval, unsent draft or pending queue.
+        if self.background.len() <= 5 {
+            return;
+        }
+        let mut count = self
+            .background
+            .iter()
+            .filter(|s| !s.cached)
+            .count()
+            .saturating_sub(5);
+        self.background.retain(|s| {
+            let discard = count > 0
+                && !s.cached
+                && !s.busy
+                && s.approvals.is_empty()
+                && s.draft.is_empty()
+                && s.images.is_empty()
+                && s.queued.is_empty()
+                && s.pending.is_empty()
+                && s.error.is_empty();
+            if discard {
+                count -= 1;
+            }
+            !discard
+        });
+    }
+}

@@ -81,6 +81,7 @@ impl App {
             self.chat.search_history(term, archived, false);
         }
         let mut open = None;
+        let mut action = None;
         let mut restore = None;
         let mut more = false;
         let view = &self.chat.library;
@@ -106,15 +107,18 @@ impl App {
                             ui.add(Label::new(RichText::new(label).strong()).truncate())
                                 .on_hover_text(&thread.title);
                         } else {
-                            ui.add_enabled_ui(!self.chat.busy, |ui| {
-                                if ui
-                                    .pixel_selectable_label(self.chat.active.id == thread.id, label)
-                                    .on_hover_text(&thread.title)
-                                    .clicked()
-                                {
+                            if let Some(choice) = actions::history_row(
+                                ui,
+                                &self.chat,
+                                thread,
+                                self.settings.pinned.contains(&thread.id),
+                            ) {
+                                if choice == actions::Action::Open {
                                     open = Some(thread.clone());
+                                } else {
+                                    action = Some((thread.clone(), choice));
                                 }
-                            });
+                            }
                         }
                         if !snippet.trim().is_empty() {
                             ui.add(
@@ -158,6 +162,9 @@ impl App {
         }
         if more {
             self.chat.search_history(term, archived, true);
+        }
+        if let Some((thread, choice)) = action {
+            self.history_action(thread, choice);
         }
         open
     }

@@ -128,6 +128,13 @@ impl Find {
         }
     }
 
+    pub(super) fn after_send(&mut self) {
+        *self = Self {
+            jump: Jump::Latest(3),
+            ..Default::default()
+        };
+    }
+
     pub(super) fn following(&self) -> bool {
         self.jump == Jump::None && self.total == 0
     }
@@ -496,7 +503,15 @@ mod tests {
                         .animated(false)
                         .show(ui, |ui| {
                             let start = ui.next_widget_position();
-                            let _ = transcript(ui, entries, cache, false, find, &mut heights);
+                            let _ = transcript(
+                                ui,
+                                entries,
+                                cache,
+                                false,
+                                find,
+                                &mut heights,
+                                &mut Default::default(),
+                            );
                             find.finish_scroll(ui, start);
                         });
                     offset = area.state.offset.y;

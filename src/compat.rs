@@ -22,6 +22,19 @@ fn content(value: &Value) -> Result<Value> {
             Some("input_image") if part["image_url"].is_string() => {
                 parts.push(json!({"type":"image_url","image_url":{"url":part["image_url"]}}))
             }
+            Some("input_audio") if part["audio_url"].is_string() => {
+                let (header, raw) = part["audio_url"]
+                    .as_str()
+                    .and_then(|url| url.split_once(";base64,"))
+                    .context("Missing inline audio")?;
+                let format = match header {
+                    "data:audio/wav" | "data:audio/x-wav" => "wav",
+                    "data:audio/mpeg" | "data:audio/mp3" => "mp3",
+                    _ => bail!("Unsupported audio format"),
+                };
+                parts
+                    .push(json!({"type":"input_audio","input_audio":{"data":raw,"format":format}}));
+            }
             _ => bail!("unsupported content"),
         }
     }
@@ -151,7 +164,7 @@ pub fn request(body: &Value) -> Result<(Value, ToolNames)> {
     let mut deferred = Vec::new();
     for item in body["input"].as_array().into_iter().flatten() {
         match item["type"].as_str() {
-            Some("reasoning") => continue,
+            Some("reasoning" | "image_generation_call") => continue,
             Some("function_call" | "custom_tool_call") => {
                 let alias = names.alias(
                     item["namespace"].as_str().unwrap_or_default(),
@@ -371,6 +384,7 @@ fn translated(
         let mut output = Vec::new();
         let mut text = String::new();
         let mut summary = String::new();
+        let mut images=Vec::new();
         let mut calls = BTreeMap::new();
         let mut finish = String::new();
         let mut usage = Value::Null;
@@ -402,6 +416,14 @@ fn translated(
                 finished_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
             }
             let delta = &choice["delta"];
+            for image in delta["images"].as_array().into_iter().flatten().chain(delta["content"].as_array().into_iter().flatten()){
+                if let Some(url)=image["image_url"]["url"].as_str().or_else(||image["image_url"].as_str())
+                    && let Some((ty,data))=url.split_once(";base64,")
+                    && matches!(ty,"data:image/png"|"data:image/jpeg"|"data:image/webp") && !data.is_empty() && data.len()<48*1024*1024 && images.len()<8
+                {
+                    images.push(json!({"id":format!("ig_{}",uuid::Uuid::new_v4().simple()),"type":"image_generation_call","status":"completed","result":data}));
+                }
+            }
             // Forward explicitly published summaries only, never private
             // reasoning_content or raw model reasoning.
             if text.is_empty() && let Some(part) = delta["reasoning_summary"].as_str()
@@ -439,7 +461,7 @@ fn translated(
         // omit [DONE]. A transport error or [DONE] without finish_reason isn't.
         let tools = tool_items(calls, &names);
         let valid = !failed && matches!(finish.as_str(), "stop" | "tool_calls")
-            && tools.as_ref().is_ok_and(|items| !items.is_empty() || (!text.is_empty() && finish == "stop"));
+            && tools.as_ref().is_ok_and(|items| !items.is_empty() || ((!text.is_empty() || !images.is_empty()) && finish == "stop"));
         if !valid {
             yield json!({"type":"response.failed","response":{"id":response_id,"status":"failed","error":{"code":"invalid_response","message":crate::i18n::text("Chat Completions 流中断或输出不完整")}}});
             return;
@@ -452,6 +474,10 @@ fn translated(
         }
         if !text.is_empty() {
             let item = json!({"type":"message","id":message_id,"role":"assistant","content":[{"type":"output_text","text":text}]});
+            yield json!({"type":"response.output_item.done","output_index":output.len(),"item":item});
+            output.push(item);
+        }
+        for item in images{
             yield json!({"type":"response.output_item.done","output_index":output.len(),"item":item});
             output.push(item);
         }
@@ -533,6 +559,24 @@ mod stream_tests {
         Ok(json!({"choices":[{"delta":delta,"finish_reason":finish}]}).to_string())
     }
 
+    #[tokio::test]
+    async fn chat_image_only_and_audio_input() {
+        let chunks = vec![choice(
+            json!({"images":[{"image_url":{"url":"data:image/png;base64,YWJj"}}]}),
+            Some("stop"),
+        )];
+        let events: Vec<_> = translated(iter(chunks), ToolNames::default())
+            .collect()
+            .await;
+        let item = &events.last().unwrap()["response"]["output"][0];
+        assert_eq!(item["type"], "image_generation_call");
+        assert_eq!(item["result"], "YWJj");
+        let audio =
+            content(&json!([{"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="}]))
+                .unwrap();
+        assert_eq!(audio[0]["input_audio"]["data"], "QQ==");
+        assert_eq!(audio[0]["input_audio"]["format"], "wav");
+    }
     #[tokio::test]
     async fn summaries_are_separate_and_usage_can_follow_finish() {
         let chunks = vec![

@@ -13,7 +13,7 @@ pub(super) struct Book {
     next: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Row {
     key: u64,
     serial: u64,
@@ -22,7 +22,7 @@ pub(crate) struct Row {
     pub counts: Counts,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Counts {
     pub requests: u64,
     pub ok: u64,
@@ -66,12 +66,14 @@ impl Counts {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
     pub rows: Vec<Row>,
     pub total: Counts,
     pub health: Vec<Health>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Health {
     pub name: String,
     pub keys: usize,
@@ -119,6 +121,9 @@ impl Gateway {
         }
     }
     pub(crate) fn route_stats(&self) -> Option<Snapshot> {
+        if let Some(value) = self.remote.try_lock().ok()?.as_ref() {
+            return serde_json::from_value(value["stats"].clone()).ok();
+        }
         // A contended frame can retry shortly. Never wait on the router or
         // hold a lock across layout, network I/O or JSON decoding.
         let rows: Vec<_> = self.stats.try_lock().ok()?.rows.iter().cloned().collect();

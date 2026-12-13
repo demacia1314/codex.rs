@@ -4,35 +4,62 @@ use eframe::emath::GuiRounding;
 
 pub fn panel(painter: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
     let rect = rect.round_to_pixels(painter.pixels_per_point());
-    let cut = 3.0_f32.min(rect.width() / 4.0).min(rect.height() / 4.0);
-    let points = vec![
-        pos2(rect.left() + cut, rect.top()),
-        pos2(rect.right() - cut, rect.top()),
-        pos2(rect.right() - cut, rect.top() + cut),
-        pos2(rect.right(), rect.top() + cut),
-        pos2(rect.right(), rect.bottom() - cut),
-        pos2(rect.right() - cut, rect.bottom() - cut),
-        pos2(rect.right() - cut, rect.bottom()),
-        pos2(rect.left() + cut, rect.bottom()),
-        pos2(rect.left() + cut, rect.bottom() - cut),
-        pos2(rect.left(), rect.bottom() - cut),
-        pos2(rect.left(), rect.top() + cut),
-        pos2(rect.left() + cut, rect.top() + cut),
-    ];
-    if fill != Color32::TRANSPARENT {
-        painter.rect_filled(rect.shrink2(vec2(0.0, cut)), 0, fill);
-        for top in [rect.top(), rect.bottom() - cut] {
-            painter.rect_filled(
-                Rect::from_min_size(
-                    pos2(rect.left() + cut, top),
-                    vec2(rect.width() - cut * 2.0, cut),
-                ),
-                0,
-                fill,
+    if !painter.is_visible() || !painter.clip_rect().intersects(rect) || !rect.is_positive() {
+        return;
+    }
+    // A single mesh with non-overlapping strips keeps translucent corners crisp.
+    let ppp = painter.pixels_per_point();
+    let unit = (2. * ppp).round() / ppp;
+    let edge = (stroke.width * ppp).round() / ppp;
+    if rect.width() < 8. * unit || rect.height() < 6. * unit || edge > unit {
+        painter.rect(rect, 1, fill, stroke, StrokeKind::Inside);
+        return;
+    }
+    let mut mesh = Mesh::default();
+    let mut strip = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
+        if w > 0. && h > 0. && color != Color32::TRANSPARENT {
+            mesh.add_colored_rect(
+                Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h)),
+                color,
             );
         }
+    };
+    let (w, h) = (rect.width(), rect.height());
+    for bottom in [false, true] {
+        let line = |y: f32, dy: f32| if bottom { h - y - dy } else { y };
+        strip(unit * 2., line(0., edge), w - 4. * unit, edge, stroke.color);
+        strip(
+            unit * 2. + edge,
+            line(edge, unit - edge),
+            w - 4. * unit - 2. * edge,
+            unit - edge,
+            fill,
+        );
+        strip(
+            unit + edge,
+            line(unit, unit),
+            w - 2. * (unit + edge),
+            unit,
+            fill,
+        );
+        for right in [false, true] {
+            let x = if right { w - unit - edge } else { unit };
+            strip(x, line(unit, unit), edge, unit, stroke.color);
+            let x = if right {
+                w - 2. * unit - edge
+            } else {
+                2. * unit
+            };
+            strip(x, line(edge, unit - edge), edge, unit - edge, stroke.color);
+        }
     }
-    painter.add(Shape::closed_line(points, stroke));
+    for x in [0., w - edge] {
+        strip(x, 2. * unit, edge, h - 4. * unit, stroke.color);
+    }
+    strip(edge, 2. * unit, w - 2. * edge, h - 4. * unit, fill);
+    if !mesh.indices.is_empty() {
+        painter.add(mesh);
+    }
 }
 
 pub struct Button {
@@ -81,9 +108,13 @@ impl Widget for Button {
             (ui.available_width() - padding.x * 2.0 - 8.0).max(24.0),
             TextStyle::Button,
         );
-        let size = (galley.size() + padding * 2.0 + vec2(8.0, 3.0))
+        let in_menu = eframe::egui::containers::menu::is_in_menu(ui);
+        let mut size = (galley.size() + padding * 2.0 + vec2(8.0, 3.0))
             .max(self.min_size)
             .max(vec2(26.0, ui.spacing().interact_size.y));
+        if in_menu && ui.layout().main_dir().is_vertical() {
+            size.x = size.x.max(ui.min_size().x.min(ui.available_width()));
+        }
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         response.widget_info(|| {
             WidgetInfo::selected(
@@ -113,32 +144,44 @@ impl Widget for Button {
             let fill = Color32::from(
                 Rgba::from(fill) * (1.0 - hover * 0.08) + Rgba::from(tone) * (hover * 0.08),
             );
-            let border = if self.selected || response.has_focus() {
-                Stroke::new(1.0_f32, tone)
-            } else {
-                line(ui)
-            };
             let face = rect
                 .shrink2(vec2(0.0, 1.0))
                 .translate(vec2(0.0, press.round()));
-            if self.framed || self.selected || hover > 0.0 || response.has_focus() {
-                panel(ui.painter(), face, fill, border);
-                if self.selected {
-                    ui.painter().hline(
-                        face.left() + 5.0..=face.right() - 5.0,
-                        face.bottom() - 2.0,
-                        Stroke::new(2.0_f32, tone),
-                    );
-                } else if press < 0.5 {
-                    ui.painter().hline(
-                        face.left() + 5.0..=face.right() - 5.0,
-                        face.top() + 1.0,
-                        Stroke::new(1.0_f32, ink(ui).gamma_multiply(0.08 + hover * 0.05)),
+            if self.selected {
+                panel(
+                    ui.painter(),
+                    face,
+                    tone.gamma_multiply(0.14 + hover * 0.06),
+                    Stroke::NONE,
+                );
+            } else if in_menu || !self.framed {
+                if hover > 0. || response.has_focus() {
+                    panel(
+                        ui.painter(),
+                        face,
+                        ink(ui).gamma_multiply(0.09 * hover),
+                        Stroke::NONE,
                     );
                 }
+            } else {
+                panel(
+                    ui.painter(),
+                    face,
+                    fill,
+                    Stroke::new(1_f32, ink(ui).gamma_multiply(0.12 + hover * 0.14)),
+                );
             }
-            let position = face.center() - galley.size() * 0.5;
-            ui.painter().galley(position, galley, ink(ui));
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(face, 6, Stroke::new(1_f32, tone), StrokeKind::Inside);
+            }
+            let position = if in_menu {
+                face.left_center() + vec2(padding.x + 5., -galley.size().y / 2.)
+            } else {
+                face.center() - galley.size() * 0.5
+            };
+            ui.painter()
+                .galley(position, galley, if self.selected { tone } else { ink(ui) });
         }
         response.on_hover_cursor(CursorIcon::PointingHand)
     }
@@ -337,7 +380,7 @@ impl<'text> TextEdit<'text> {
         let painter = ui.painter();
         painter.set(
             background,
-            Shape::rect_filled(output.response.rect.shrink(1.0), 0, fill),
+            Shape::rect_filled(output.response.rect.shrink(1.0), 5, fill),
         );
         panel(painter, output.response.rect, Color32::TRANSPARENT, border);
         output

@@ -80,7 +80,7 @@ impl Preview {
 
     fn show(&mut self, ctx: &Context) -> Option<bool> {
         let mut choice = None;
-        let dialog = Modal::new(Id::new("provider-import-preview")).show(ctx, |ui| {
+        let dialog = crate::app::overlay(ctx,Id::new("provider-import-preview")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.0).clamp(360.0, 650.0));
             ui.heading(if self.encrypted {
                 tr("预览加密备份", "Preview encrypted backup")
@@ -187,7 +187,7 @@ impl Transfer {
             });
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
             ui.add_enabled_ui(!discovering, |ui| {
                 if ui
                     .pixel_button(tr("导入供应商", "Import providers"))
@@ -199,6 +199,7 @@ impl Transfer {
                         )
                         .pick_file()
                 {
+                    ui.close();
                     self.run(ui.ctx(), move || {
                         provider_archive::read(&path).map(Complete::Loaded)
                     });
@@ -235,6 +236,7 @@ impl Transfer {
                             .save_file()
                     {
                         let providers = saved.to_vec();
+                        ui.close();
                         self.run(ui.ctx(), move || {
                             provider_archive::write(&path, &providers, encrypted)?;
                             Ok(Complete::Saved)

@@ -190,9 +190,9 @@ impl App {
             editor.thread == self.chat.active.id && self.chat.queued.contains(&editor.item);
         let mut close = false;
         let mut submit = false;
-        let dialog = Modal::new(Id::new("edit-queued")).show(ctx, |ui| {
+        let dialog = crate::app::overlay(ctx, Id::new("edit-queued")).show(ctx, |ui| {
             ui.set_width(480.0_f32.min(ctx.content_rect().width() - 64.0));
-            ui.heading(tr("编辑排队消息", "Edit queued message"));
+            crate::app::dialog_title(ui, Art::Write, tr("编辑排队消息", "Edit queued message"));
             ui.weak(tr(
                 "队列仍在运行。图片、技能和工具引用会保留。",
                 "The queue keeps running. Images, skills and tool references are preserved.",

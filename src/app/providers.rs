@@ -5,6 +5,7 @@ use crate::widgets::TextEdit;
 use std::collections::{HashMap, HashSet};
 
 mod accounts;
+pub(super) mod controls;
 mod transfer;
 
 pub(super) type Discovery = mpsc::Receiver<(Provider, Result<Vec<String>, String>)>;
@@ -73,8 +74,17 @@ pub(super) struct Editor {
     pub mappings: bool,
     search: String,
     reset_scroll: bool,
+    reveal_tab: bool,
     pub import: Option<String>,
     snapshots: HashMap<String, HashSet<String>>,
+}
+
+#[cfg(feature = "ui-smoke")]
+impl Editor {
+    pub(super) fn preview_folder(&mut self) {
+        self.index = 2;
+        self.mappings = false;
+    }
 }
 
 fn label(provider: &Provider) -> String {
@@ -98,8 +108,13 @@ fn connection(ui: &mut Ui, provider: &mut Provider, weighted: bool) {
         });
     }
     ui.horizontal_wrapped(|ui| {
-        ui.pixel_selectable_value(&mut provider.chat_api, false, "Responses");
-        ui.pixel_selectable_value(&mut provider.chat_api, true, "Chat Completions");
+        controls::segments(
+            ui,
+            "wire-api",
+            &mut provider.chat_api,
+            ["Responses", "Chat Completions"],
+            false,
+        );
     });
     if provider.chat_api {
         ui.colored_label(ui.visuals().warn_fg_color, tr("兼容模式支持函数调用，部分内置工具和自定义工具可能不可用。", "Compatibility mode supports function calls. Some built-in and custom tools may be unavailable."));
@@ -118,7 +133,7 @@ fn connection(ui: &mut Ui, provider: &mut Provider, weighted: bool) {
         ),
     ] {
         ui.horizontal(|ui| {
-            ui.add_sized([84.0, 28.0], Label::new(name));
+            ui.add_sized([84.0, 28.0], Label::new(RichText::new(name).strong()));
             ui.add(
                 TextEdit::singleline(value)
                     .hint_text(hint)
@@ -129,13 +144,31 @@ fn connection(ui: &mut Ui, provider: &mut Provider, weighted: bool) {
     let mut remove = None;
     for (slot, key) in provider.keys.iter_mut().enumerate() {
         ui.horizontal(|ui| {
-            ui.add_sized([84.0, 28.0], Label::new(format!("Key {}", slot + 1)));
+            ui.add_sized(
+                [84.0, 28.0],
+                Label::new(RichText::new(format!("Key {}", slot + 1)).strong()),
+            );
+            let show = ui.ctx().data(|d| {
+                d.get_temp::<bool>(ui.id().with(("key-down", slot)))
+                    .unwrap_or(false)
+            });
             ui.add(
                 TextEdit::singleline(key)
-                    .password(true)
+                    .password(!show)
                     .hint_text("API Key")
-                    .desired_width(ui.available_width() - 64.0),
+                    .desired_width(ui.available_width() - if slot > 0 { 98. } else { 62. }),
             );
+            let eye = tool(
+                ui,
+                if show { Icon::EyeOff } else { Icon::Eye },
+                tr("按住查看密钥", "Hold to show key"),
+            );
+            let down = eye.is_pointer_button_down_on() && eye.contains_pointer();
+            if show != down {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(ui.id().with(("key-down", slot)), down));
+                ui.ctx().request_repaint();
+            }
             if slot > 0 && tool(ui, Icon::Trash, crate::i18n::text("移除")).clicked() {
                 remove = Some(slot);
             }
@@ -151,6 +184,12 @@ fn connection(ui: &mut Ui, provider: &mut Provider, weighted: bool) {
         {
             provider.keys.push(String::new());
         }
+        ui.separator();
+        ui.label(icon(Icon::Lock, 15.).color(if ui.visuals().dark_mode {
+            Color32::from_rgb(255, 196, 70)
+        } else {
+            Color32::from_rgb(148, 92, 0)
+        }));
         ui.weak(tr(
             "使用 Windows DPAPI 加密保存",
             "Encrypted with Windows DPAPI",
@@ -313,7 +352,7 @@ impl App {
             return;
         };
         let mut close = false;
-        let dialog = Modal::new(Id::new("import-models")).show(ctx, |ui| {
+        let dialog = crate::app::overlay(ctx, Id::new("import-models")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading(tr("批量添加模型", "Add models in bulk"));
             ui.label(crate::i18n::text("模型 ID 或 别名=上游模型，每行一个"));
@@ -402,6 +441,7 @@ impl App {
 
     fn save_providers(&mut self, activate: Option<&str>) {
         if self.chat.busy && self.chat.pool
+            || self.chat.background.iter().any(|s| s.busy && s.pool)
             || self.tools.running.is_some()
             || self
                 .side
@@ -435,6 +475,7 @@ impl App {
     pub(super) fn apply_providers(&mut self, next: Settings) {
         self.cache_models = next.models();
         self.gateway.configure(next.clone());
+        self.chat.worker_request("configure");
         self.edit.providers.clone_from(&next.providers);
         self.edit.strategy = next.strategy.clone();
         self.edit.pool = next.pool;
@@ -460,14 +501,32 @@ impl App {
     }
 
     pub(super) fn providers(&mut self, ui: &mut Ui) {
-        Self::title(
-            ui,
-            Icon::Waypoints,
-            tr("供应商与模型", "Providers & models"),
-        );
-        self.provider_ui
-            .transfer
-            .controls(ui, &self.settings.providers, self.discovery.is_some());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(icon(Icon::Waypoints, 28.).color(accent(ui)));
+            ui.label(
+                RichText::new(tr("供应商与模型", "Providers & models"))
+                    .size(25.)
+                    .strong(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.pixel_menu_button(
+                    format!(
+                        "{}  {}",
+                        tr("导入与备份", "Import & backup"),
+                        char::from(Icon::ChevronDown)
+                    ),
+                    |ui| {
+                        ui.set_min_width(204.);
+                        self.provider_ui.transfer.controls(
+                            ui,
+                            &self.settings.providers,
+                            self.discovery.is_some(),
+                        );
+                    },
+                );
+            });
+        });
+        ui.add_space(12.);
         if self.settings.recovered {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -477,107 +536,101 @@ impl App {
                 ),
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr("新对话", "New chats"));
-            ui.pixel_selectable_value(&mut self.edit.pool, false, tr("Codex 直连", "Codex direct"));
-            ui.pixel_selectable_value(&mut self.edit.pool, true, tr("聚合", "Aggregate"));
-            ui.separator();
-            ui.pixel_menu_button(
-                match &self.edit.strategy {
-                    Strategy::Priority => crate::i18n::text("优先级").to_owned(),
-                    Strategy::RoundRobin => crate::i18n::text("轮询").to_owned(),
-                    Strategy::WeightedRoundRobin => {
-                        tr("加权轮询", "Weighted round robin").to_owned()
-                    }
-                    Strategy::Pinned(id) => format!(
-                        "{} · {}",
-                        tr("固定", "Pinned"),
-                        self.edit
-                            .providers
-                            .iter()
-                            .find(|provider| &provider.id == id)
-                            .map(|provider| short(&label(provider), 16))
-                            .unwrap_or_default()
+        ui.separator();
+        ui.add_space(6.);
+        ui.scope(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr("新对话路由", "New chats"))
+                        .size(16.)
+                        .strong(),
+                );
+                ui.add_space(
+                    (ui.available_width() - if crate::i18n::english() { 440. } else { 385. })
+                        .max(0.),
+                );
+                controls::segments(
+                    ui,
+                    "route",
+                    &mut self.edit.pool,
+                    [tr("Codex 直连", "Codex direct"), tr("聚合", "Aggregate")],
+                    false,
+                );
+                ui.add_space(4.);
+                ui.pixel_menu_button(
+                    format!(
+                        "{}  {}",
+                        match &self.edit.strategy {
+                            Strategy::Priority => crate::i18n::text("优先级").to_owned(),
+                            Strategy::RoundRobin => crate::i18n::text("轮询").to_owned(),
+                            Strategy::WeightedRoundRobin => {
+                                tr("加权轮询", "Weighted round robin").to_owned()
+                            }
+                            Strategy::Pinned(id) => format!(
+                                "{} · {}",
+                                tr("固定", "Pinned"),
+                                self.edit
+                                    .providers
+                                    .iter()
+                                    .find(|provider| &provider.id == id)
+                                    .map(|provider| short(&label(provider), 16))
+                                    .unwrap_or_default()
+                            ),
+                        },
+                        char::from(Icon::ChevronDown)
                     ),
-                },
-                |ui| {
-                    ui.pixel_selectable_value(
-                        &mut self.edit.strategy,
-                        Strategy::Priority,
-                        crate::i18n::text("优先级"),
-                    )
-                    .on_hover_text(crate::i18n::text("按供应商顺序，失败时切换"));
-                    ui.pixel_selectable_value(
-                        &mut self.edit.strategy,
-                        Strategy::RoundRobin,
-                        crate::i18n::text("轮询"),
-                    )
-                    .on_hover_text(crate::i18n::text("供应商与 Key 均匀分配"));
-                    ui.pixel_selectable_value(
-                        &mut self.edit.strategy,
-                        Strategy::WeightedRoundRobin,
-                        tr("加权轮询", "Weighted round robin"),
-                    )
-                    .on_hover_text(tr(
-                        "在连接设置中为每家供应商指定权重",
-                        "Set each weight under Connection",
-                    ));
-                    for provider in &self.edit.providers {
+                    |ui| {
                         ui.pixel_selectable_value(
                             &mut self.edit.strategy,
-                            Strategy::Pinned(provider.id.clone()),
-                            format!(
-                                "{} · {}",
-                                tr("仅使用", "Only use"),
-                                short(&label(provider), 26)
-                            ),
-                        );
-                    }
-                },
-            );
+                            Strategy::Priority,
+                            crate::i18n::text("优先级"),
+                        )
+                        .on_hover_text(crate::i18n::text("按供应商顺序，失败时切换"));
+                        ui.pixel_selectable_value(
+                            &mut self.edit.strategy,
+                            Strategy::RoundRobin,
+                            crate::i18n::text("轮询"),
+                        )
+                        .on_hover_text(crate::i18n::text("供应商与 Key 均匀分配"));
+                        ui.pixel_selectable_value(
+                            &mut self.edit.strategy,
+                            Strategy::WeightedRoundRobin,
+                            tr("加权轮询", "Weighted round robin"),
+                        )
+                        .on_hover_text(tr(
+                            "在连接设置中为每家供应商指定权重",
+                            "Set each weight under Connection",
+                        ));
+                        for provider in &self.edit.providers {
+                            ui.pixel_selectable_value(
+                                &mut self.edit.strategy,
+                                Strategy::Pinned(provider.id.clone()),
+                                format!(
+                                    "{} · {}",
+                                    tr("仅使用", "Only use"),
+                                    short(&label(provider), 26)
+                                ),
+                            );
+                        }
+                    },
+                );
+            });
+            if matches!(self.edit.strategy, Strategy::Pinned(_)) {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr(
+                        "固定路由只显示并使用指定供应商的模型。",
+                        "Only the pinned provider's models appear and receive requests.",
+                    ),
+                );
+            }
         });
-        if matches!(self.edit.strategy, Strategy::Pinned(_)) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                tr(
-                    "固定路由只显示并使用指定供应商的模型。",
-                    "Only the pinned provider's models appear and receive requests.",
-                ),
-            );
-        }
-        ui.add_space(6.0);
+        ui.add_space(5.);
         ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(12.);
         let editor = &mut self.provider_ui;
         let providers = &mut self.edit.providers;
-        ui.horizontal_wrapped(|ui| {
-            for (index, provider) in providers.iter().enumerate() {
-                let count = if provider.enabled {
-                    provider.mappings().count().to_string()
-                } else {
-                    tr("已停用", "Off").into()
-                };
-                if ui
-                    .pixel_selectable_label(
-                        editor.index == index,
-                        format!("{} · {count}", short(&label(provider), 20)),
-                    )
-                    .clicked()
-                {
-                    editor.index = index;
-                    editor.search.clear();
-                }
-            }
-            if ui
-                .pixel_button(tr("+ 添加供应商", "+ Add provider"))
-                .clicked()
-            {
-                editor.index = providers.len();
-                providers.push(Default::default());
-                editor.search.clear();
-                editor.mappings = false;
-            }
-        });
+        controls::folders(ui, providers, editor);
         if providers.is_empty() {
             ui.add_space(12.0);
             ui.weak(tr(
@@ -589,37 +642,58 @@ impl App {
         editor.index = editor.index.min(providers.len() - 1);
         let index = editor.index;
         let mut remove = false;
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.pixel_selectable_value(&mut editor.mappings, false, tr("连接设置", "Connection"));
-            ui.pixel_selectable_value(&mut editor.mappings, true, crate::i18n::text("模型映射"));
-            ui.separator();
-            ui.pixel_checkbox(&mut providers[index].enabled, tr("启用", "Enabled"));
-            if index > 0 && tool(ui, Icon::ChevronsUp, tr("上移", "Move up")).clicked() {
-                editor.index -= 1;
+        let fetch = preferences::settings_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                controls::segments(
+                    ui,
+                    "provider-page",
+                    &mut editor.mappings,
+                    [tr("连接设置", "Connection"), crate::i18n::text("模型映射")],
+                    true,
+                );
+                let icons = 1 + usize::from(index > 0) + usize::from(index + 1 < providers.len());
+                let toolbar =
+                    (if crate::i18n::english() { 121. } else { 97. }) + icons as f32 * 39.;
+                let gap = ui.available_rect_before_wrap().width() - toolbar;
+                if gap > 0. {
+                    ui.add_space(gap);
+                }
+                ui.allocate_ui_with_layout(
+                    vec2(toolbar - 8., 36.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        controls::switch(ui, &mut providers[index].enabled);
+                        if index > 0 && tool(ui, Icon::ChevronsUp, tr("上移", "Move up")).clicked()
+                        {
+                            editor.index -= 1;
+                        }
+                        if index + 1 < providers.len()
+                            && tool(ui, Icon::ChevronsDown, tr("下移", "Move down")).clicked()
+                        {
+                            editor.index += 1;
+                        }
+                        remove =
+                            tool(ui, Icon::Trash2, tr("移除供应商", "Remove provider")).clicked();
+                    },
+                );
+            });
+            if remove {
+                let id = providers.remove(index).id;
+                editor.snapshots.remove(&id);
+                editor.index = index.saturating_sub(1);
+                editor.search.clear();
+                if matches!(&self.edit.strategy, Strategy::Pinned(value) if value == &id) {
+                    self.edit.strategy = Strategy::Priority;
+                }
+                return false;
             }
-            if index + 1 < providers.len()
-                && tool(ui, Icon::ChevronsDown, tr("下移", "Move down")).clicked()
-            {
-                editor.index += 1;
+            if index != editor.index {
+                editor.reveal_tab = true;
             }
-            remove = tool(ui, Icon::Trash2, tr("移除供应商", "Remove provider")).clicked();
-        });
-        if remove {
-            let id = providers.remove(index).id;
-            editor.snapshots.remove(&id);
-            editor.index = index.saturating_sub(1);
-            editor.search.clear();
-            if matches!(&self.edit.strategy, Strategy::Pinned(value) if value == &id) {
-                self.edit.strategy = Strategy::Priority;
-            }
-            return;
-        }
-        providers.swap(index, editor.index);
-        let provider = &mut providers[editor.index];
-        ui.add_space(8.0);
-        let fetch = ui
-            .push_id(provider.id.clone(), |ui| {
+            providers.swap(index, editor.index);
+            let provider = &mut providers[editor.index];
+            ui.add_space(10.);
+            ui.push_id(provider.id.clone(), |ui| {
                 if !editor.mappings {
                     connection(
                         ui,
@@ -658,8 +732,10 @@ impl App {
                 }
                 fetch
             })
-            .inner;
+            .inner
+        });
         if fetch {
+            let provider = &providers[editor.index];
             let mut request = provider.clone();
             request.keys.truncate(1);
             if let Some(key) = request.keys.first_mut() {

@@ -102,7 +102,7 @@ fn counts(ui: &mut Ui, stats: Counts) {
     });
 }
 
-pub(super) fn show(ui: &mut Ui, gateway: &Gateway) {
+pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
     let Some(snapshot) = gateway.route_stats() else {
         ui.ctx().request_repaint_after(Duration::from_millis(50));
         ui.weak(tr("正在更新路由统计…", "Updating route statistics…"));
@@ -121,6 +121,7 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway) {
                 .clicked()
         {
             gateway.clear_route_stats();
+            chat.worker_request("clearStats");
             ui.ctx().request_repaint();
         }
     });

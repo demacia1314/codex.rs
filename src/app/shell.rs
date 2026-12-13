@@ -2,11 +2,15 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+mod actions;
 mod library;
+mod panes;
 pub(super) use library::Scope;
 
 #[derive(Default)]
 pub(super) struct Navigation {
+    pub manage: Option<actions::Manage>,
+    avatar_login: bool,
     pub search_scope: Scope,
     search_time: Option<Instant>,
     pub searching: bool,
@@ -18,7 +22,27 @@ pub(super) struct Navigation {
     pub git: bool,
 }
 
-fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<i64>) -> Response {
+pub(super) fn status_badge(ui: &Ui, state: crate::chat::Outcome) -> (&'static str, Color32) {
+    use crate::chat::Outcome::*;
+    let (label, dark, light) = match state {
+        Running => (tr("运行中", "Running"), [255, 207, 73], [143, 91, 0]),
+        Review => (tr("待确认", "Review"), [255, 170, 66], [152, 70, 0]),
+        Error => (tr("出错", "Error"), [255, 103, 118], [192, 36, 58]),
+        Finished => (tr("已完成", "Finished"), [76, 232, 154], [0, 118, 71]),
+        Queued => (tr("排队中", "Queued"), [136, 190, 255], [26, 93, 170]),
+        Stopped => return (tr("已停止", "Stopped"), muted(ui)),
+    };
+    let [r, g, b] = if ui.visuals().dark_mode { dark } else { light };
+    (label, Color32::from_rgb(r, g, b))
+}
+
+fn row(
+    ui: &mut Ui,
+    art: Art,
+    label: &str,
+    selected: bool,
+    stamp: Option<(i64, Option<crate::chat::Outcome>, bool)>,
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
@@ -33,14 +57,34 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<i64>) -
         .ctx()
         .animate_bool(response.id.with("hover"), response.hovered());
     let on = ui.ctx().animate_bool(response.id.with("active"), selected);
-    let background = ui.visuals().selection.bg_fill;
+    let tab = stamp.is_none();
+    let background = if tab {
+        accent(ui)
+    } else {
+        ui.visuals().selection.bg_fill
+    };
     crate::widgets::panel(
         ui.painter(),
         rect,
-        background.gamma_multiply(hover * 0.32 + on * 0.62),
-        Stroke::NONE,
+        background.gamma_multiply(if tab {
+            hover * 0.055 + on * 0.115
+        } else {
+            hover * 0.32 + on * 0.62
+        }),
+        if tab {
+            Stroke::new(1.25_f32, accent(ui).gamma_multiply(on * 0.78))
+        } else {
+            Stroke::NONE
+        },
     );
-    if on > 0.0 {
+    if tab && on > 0.0 {
+        let at = rect.right_center() - vec2(16. - on * 4., 0.);
+        ui.painter().add(Shape::convex_polygon(
+            vec![at - vec2(3., 5.), at + vec2(3., 0.), at + vec2(-3., 5.)],
+            accent(ui).gamma_multiply(on),
+            Stroke::NONE,
+        ));
+    } else if on > 0.0 {
         ui.painter().rect_filled(
             Rect::from_center_size(rect.left_center() + vec2(1.0, 0.0), vec2(2.0, on * 17.0)),
             0,
@@ -55,8 +99,35 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<i64>) -
         if stamp.is_some() { 22.0 } else { 25.0 },
         hover,
     );
-    let mut right = rect.right() - 6.0;
-    if let Some(time) = stamp {
+    let mut right = rect.right() - if tab { 23.0 } else { 6.0 };
+    if let Some((_, Some(status), locked)) = stamp {
+        let (caption, tint) = status_badge(ui, status);
+        let hover = ui.rect_contains_pointer(rect) && !locked;
+        if hover {
+            right -= 30.;
+        }
+        let p = ui.painter();
+        if !hover || rect.width() > 236. {
+            let text = p.layout_no_wrap(caption.into(), FontId::proportional(12.), tint);
+            let size = text.size();
+            let origin = pos2(right - size.x - 5., rect.center().y - size.y * 0.5);
+            p.rect_filled(
+                Rect::from_min_size(origin, size).expand2(vec2(5., 2.)),
+                3,
+                tint.gamma_multiply(0.10),
+            );
+            p.galley(origin, text, tint);
+            right = origin.x - 12.;
+        }
+        p.circle_filled(
+            pos2(left + 8., rect.center().y + 7.),
+            4.5,
+            ui.visuals().panel_fill,
+        );
+        p.circle_filled(pos2(left + 8., rect.center().y + 7.), 3., tint);
+    } else if stamp.is_some() && ui.rect_contains_pointer(rect) {
+        right -= 30.;
+    } else if let Some((time, _, _)) = stamp {
         let clock = chrono::DateTime::from_timestamp(time, 0)
             .map(|date| {
                 date.with_timezone(&chrono::Local)
@@ -108,6 +179,49 @@ fn thread_art(title: &str) -> Art {
     }
 }
 
+fn sidebar_toggle(ui: &mut Ui, expanded: bool) -> Response {
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
+    let hint = if expanded {
+        tr("收起侧栏 · Ctrl+B", "Collapse sidebar · Ctrl+B")
+    } else {
+        tr("展开侧栏 · Ctrl+B", "Expand sidebar · Ctrl+B")
+    };
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+    let hover = ui.ctx().animate_bool(
+        response.id.with("highlight"),
+        response.hovered() || response.has_focus(),
+    );
+    let p = ui.painter();
+    p.rect_filled(r, 5, ink(ui).gamma_multiply(0.09 * hover));
+    let panel = Rect::from_center_size(r.center(), vec2(21., 17.));
+    let stroke = Stroke::new(1.45_f32, ink(ui));
+    p.rect_stroke(panel, 3, stroke, StrokeKind::Inside);
+    let rail = Rect::from_min_size(panel.min + vec2(1.5, 1.5), vec2(5., 14.));
+    p.rect_filled(
+        rail,
+        1,
+        accent(ui).gamma_multiply(if expanded {
+            0.42 + hover * 0.25
+        } else {
+            0.12 + hover * 0.15
+        }),
+    );
+    p.vline(panel.left() + 7., panel.y_range().shrink(1.), stroke);
+    let side = if expanded { 1. } else { -1. };
+    let point = panel.center() + vec2(3.5 - side * hover, 0.);
+    p.add(Shape::line(
+        vec![
+            point + vec2(side * 1.5, -3.2),
+            point - vec2(side * 1.7, 0.),
+            point + vec2(side * 1.5, 3.2),
+        ],
+        stroke,
+    ));
+    response
+        .on_hover_text(hint)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn workspace_choices<'a>(
     current: &'a str,
     saved: &'a [String],
@@ -127,8 +241,21 @@ fn remember_workspace(projects: &mut Vec<String>, cwd: &str) {
 }
 
 impl App {
+    pub(super) fn navigate_keys(&mut self, ctx: &Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
+            && let Some(target) = self.nav.history.pop()
+        {
+            self.nav.forward.push(self.chat.active.clone());
+            self.jump(target);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowRight))
+            && let Some(target) = self.nav.forward.pop()
+        {
+            self.nav.history.push(self.chat.active.clone());
+            self.jump(target);
+        }
+    }
     pub(super) fn project(&mut self) {
-        if !self.chat.busy
+        if (!self.chat.busy || !self.chat.turn.is_empty())
             && let Some(folder) = rfd::FileDialog::new()
                 .set_title(crate::i18n::text("选择工作目录"))
                 .pick_folder()
@@ -138,7 +265,7 @@ impl App {
     }
 
     fn select_workspace(&mut self, cwd: String) {
-        if self.chat.busy {
+        if self.chat.busy && self.chat.turn.is_empty() {
             return;
         }
         let folder = Path::new(&cwd);
@@ -165,6 +292,10 @@ impl App {
         }
         self.nav.forward.clear();
 
+        if self.chat.busy {
+            self.new_chat(cwd);
+            return;
+        }
         // Keep unsent input and model choices, but start a fresh thread so
         // permissions, tools and conversation state belong to this workspace.
         let draft = std::mem::take(&mut self.chat.draft);
@@ -190,35 +321,70 @@ impl App {
         self.workspace_menu(
             ui,
             (ui.available_width() - if self.chat.busy { 292.0 } else { 238.0 }).clamp(36.0, 172.0),
+            false,
         );
     }
 
-    fn workspace_menu(&mut self, ui: &mut Ui, max_width: f32) {
+    fn workspace_menu(&mut self, ui: &mut Ui, max_width: f32, sidebar: bool) {
         let cwd = &self.chat.active.cwd;
         let name = if cwd.is_empty() {
             crate::i18n::text("选择项目")
         } else {
             file_name(cwd)
         };
-        let icon = char::from(Icon::FolderOpen);
-        let label = if max_width < 112.0 {
-            icon.to_string()
-        } else if max_width < 145.0 {
-            format!("{icon}  {name}")
+        let enabled = !self.chat.busy || !self.chat.turn.is_empty();
+        let response = if sidebar {
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(max_width, 38.),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let hover = ui
+                .ctx()
+                .animate_bool(response.id, enabled && response.hovered());
+            ui.painter()
+                .rect_filled(rect, 4, accent(ui).gamma_multiply(0.11 * hover));
+            let mut job = text::LayoutJob::simple(
+                name.into(),
+                FontId::proportional(if cwd.is_empty() { 12.5 } else { 13.5 }),
+                if enabled { ink(ui) } else { muted(ui) },
+                (max_width - 6.).max(24.),
+            );
+            job.wrap.max_rows = 2;
+            job.wrap.break_anywhere = !name.contains(char::is_whitespace);
+            let galley = ui.painter().layout_job(job);
+            let pos = rect.left_center() + vec2(3., -0.5 * galley.size().y);
+            ui.painter()
+                .with_clip_rect(rect)
+                .galley(pos, galley, ink(ui));
+            response.on_hover_cursor(if enabled {
+                CursorIcon::PointingHand
+            } else {
+                CursorIcon::Default
+            })
         } else {
-            format!("{icon}  {name}  {}", char::from(Icon::ChevronDown))
-        };
-        let response = ui
-            .scope(|ui| {
+            let icon = char::from(Icon::FolderOpen);
+            let label = if max_width < 112.0 {
+                icon.to_string()
+            } else if max_width < 145.0 {
+                format!("{icon}  {name}")
+            } else {
+                format!("{icon}  {name}  {}", char::from(Icon::ChevronDown))
+            };
+            ui.scope(|ui| {
                 ui.set_max_width(max_width);
                 ui.add_enabled(
-                    !self.chat.busy,
+                    enabled,
                     crate::widgets::Button::new(RichText::new(label).size(14.0))
                         .frame_when_inactive(false),
                 )
             })
-            .inner;
-        if self.chat.busy {
+            .inner
+        };
+        if self.chat.busy && self.chat.turn.is_empty() {
             response.on_disabled_hover_text(tr(
                 "任务结束后可切换工作区",
                 "Switch workspaces after the turn finishes",
@@ -231,7 +397,12 @@ impl App {
         Popup::menu(&response).show(|ui| {
             ui.set_width((ui.ctx().content_rect().width() - 40.0).clamp(160.0, 360.0));
             ui.strong(tip);
-            if !self.chat.active.id.is_empty() {
+            if self.chat.busy {
+                ui.weak(tr(
+                    "切换后当前任务将在后台继续。",
+                    "Work continues in the background.",
+                ));
+            } else if !self.chat.active.id.is_empty() {
                 ui.weak(tr(
                     "切换工作区将新建对话并保留草稿。",
                     "Switching starts a new chat with your draft.",
@@ -269,23 +440,31 @@ impl App {
     }
 
     fn jump(&mut self, target: Thread) {
-        if self.chat.busy {
-            return;
-        }
         if target.id.is_empty() {
             self.new_chat(target.cwd);
         } else {
-            self.chat.open(target);
+            if self.chat.active.id == target.id {
+                self.chat.cancel_navigation();
+                self.page = Page::Chat;
+                return;
+            }
+            self.chat.navigate(target);
+            if self.chat.loading.is_none() {
+                self.reset_view();
+            }
             self.page = Page::Chat;
         }
         self.entered = Instant::now();
     }
 
     pub(super) fn sidebar(&mut self, ctx: &Context) {
-        let width = (ctx.content_rect().width() * 0.226).clamp(236.0, 292.0);
+        let both = self.details && self.page == Page::Chat;
+        let full = ctx.content_rect().width();
+        let allow = !both || full >= split::BOTH;
+        let width = split::panel_width(self.settings.panel_widths[0], full, false, both);
         let shown = ease(ctx.animate_bool_with_time(
             Id::new("nav_motion"),
-            self.sidebar || self.page.is_settings(),
+            self.sidebar && allow || self.page.is_settings(),
             ctx.style().animation_time * 1.25,
         ));
         if shown <= 0.0 {
@@ -309,8 +488,7 @@ impl App {
                 inner.set_clip_rect(bounds);
                 inner.multiply_opacity(shown.sqrt());
                 self.sidebar_inner(&mut inner);
-                ui.painter()
-                    .vline(bounds.right() - 0.5, bounds.y_range(), line(ui));
+                self.panel_edge(ui, false, width, shown, full, both);
             });
     }
 
@@ -405,85 +583,79 @@ impl App {
             ui.painter()
                 .text(word.right_center(), Align2::LEFT_CENTER, ".rs", font, rust);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(ui, Icon::ArrowRight, crate::i18n::text("前进")).clicked()
-                    && !self.chat.busy
-                    && let Some(target) = self.nav.forward.pop()
-                {
-                    self.nav.history.push(self.chat.active.clone());
-                    self.jump(target);
-                }
-                if tool(ui, Icon::ArrowLeft, crate::i18n::text("后退")).clicked() && !self.chat.busy
-                {
-                    if self.page != Page::Chat {
-                        self.page = Page::Chat;
-                    } else if let Some(target) = self.nav.history.pop() {
-                        self.nav.forward.push(self.chat.active.clone());
-                        self.jump(target);
-                    }
-                }
-                if tool(ui, Icon::Menu, crate::i18n::text("收起侧栏")).clicked() {
+                if sidebar_toggle(ui, true).clicked() {
                     self.sidebar = false;
                 }
             });
         });
         ui.painter()
             .hline(full.x_range().expand(10.0), full.top() + 38.0, line(ui));
-        ui.add_space(9.0);
-        if row(ui, Art::Write, crate::i18n::text("新建对话"), false, None).clicked()
-            && !self.chat.busy
-        {
-            self.nav.history.push(self.chat.active.clone());
-            self.nav.forward.clear();
-            self.new_chat(self.chat.active.cwd.clone());
-        }
-        if row(
+        ui.add_space(3.);
+        let mut panes = panes::Sections::new(&self.settings);
+        let pins = !self.settings.pinned.is_empty();
+        let reserve = if self.nav.searching { 88. } else { 0. };
+        let after = if pins { 3 } else { 2 };
+        let max = panes.space(ui, 0, after, reserve);
+        panes.panel(
             ui,
-            Art::Search,
-            crate::i18n::text("搜索"),
-            self.nav.searching,
-            None,
-        )
-        .clicked()
-        {
-            self.nav.searching = !self.nav.searching;
-            self.focus_search = self.nav.searching;
-        }
-        if row(
+            0,
+            (max, 110.),
+            0,
+            |_| {},
+            |ui| {
+                if row(ui, Art::Write, crate::i18n::text("新建对话"), false, None).clicked() {
+                    self.nav.history.push(self.chat.active.clone());
+                    self.nav.forward.clear();
+                    self.new_chat(self.chat.active.cwd.clone());
+                }
+                if row(
+                    ui,
+                    Art::Search,
+                    crate::i18n::text("搜索"),
+                    self.nav.searching,
+                    None,
+                )
+                .clicked()
+                {
+                    self.nav.searching = !self.nav.searching;
+                    self.focus_search = self.nav.searching;
+                }
+                if row(
+                    ui,
+                    Art::Bot,
+                    crate::i18n::text("自动化"),
+                    self.page == Page::Routines,
+                    None,
+                )
+                .clicked()
+                {
+                    self.page = Page::Routines;
+                }
+            },
+        );
+        let n = self
+            .chat
+            .background
+            .iter()
+            .filter(|s| s.busy || !s.approvals.is_empty())
+            .count()
+            + usize::from(self.chat.busy);
+        let count = self
+            .chat
+            .background
+            .iter()
+            .filter(|s| !s.cached || s.tracked)
+            .count()
+            + usize::from(self.chat.tracked || self.chat.busy);
+        let max = panes.space(ui, 1, after - 1, reserve);
+        panes.panel(
             ui,
-            Art::Plugin,
-            crate::i18n::text("插件"),
-            self.page == Page::Plugins,
-            None,
-        )
-        .clicked()
-        {
-            self.page = Page::Plugins;
-            self.extensions_ui = Default::default();
-            self.extensions();
-        }
-        if row(
-            ui,
-            Art::Bot,
-            crate::i18n::text("自动化"),
-            self.page == Page::Routines,
-            None,
-        )
-        .clicked()
-        {
-            self.page = Page::Routines;
-        }
-        if row(
-            ui,
-            Art::Network,
-            crate::i18n::text("供应商"),
-            matches!(self.page, Page::Providers | Page::Log),
-            None,
-        )
-        .clicked()
-        {
-            self.page = Page::Providers;
-        }
-        ui.separator();
+            1,
+            (max, 33. * count.clamp(1, 3) as f32),
+            n,
+            |_| {},
+            |ui| self.background_rows(ui),
+        );
         if self.nav.searching {
             ui.horizontal(|ui| {
                 let field = ui.add(
@@ -513,7 +685,7 @@ impl App {
         let library = self.history_modes(ui);
         let available = (ui.available_height() - 61.0).max(70.0);
         let mut open = None;
-        let mut pin = None;
+        let mut action = None;
         let mut project = None;
         let mut refresh = false;
         let query = if self.nav.searching {
@@ -524,78 +696,67 @@ impl App {
         if library {
             open = self.history_results(ui, available);
         } else {
-            ScrollArea::vertical()
-                .id_salt("tree")
-                .auto_shrink([false, false])
-                .max_height(available)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let mut groups: Vec<(String, Vec<&Thread>)> = self
-                        .settings
-                        .projects
-                        .iter()
-                        .map(|path| (path.clone(), Vec::new()))
-                        .collect();
-                    let mut pinned = Vec::new();
-                    for thread in &self.chat.history {
-                        if !query.is_empty()
-                            && !thread.title.to_lowercase().contains(&query)
-                            && !thread.cwd.to_lowercase().contains(&query)
-                        {
-                            continue;
-                        }
-                        if self.settings.pinned.contains(&thread.id) {
-                            pinned.push(thread);
-                            continue;
-                        }
-                        if let Some((_, entries)) =
-                            groups.iter_mut().find(|group| group.0 == thread.cwd)
-                        {
-                            entries.push(thread);
-                        } else {
-                            groups.push((thread.cwd.clone(), vec![thread]));
-                        }
-                    }
-                    if !pinned.is_empty() {
-                        ui.label(
-                            RichText::new(crate::i18n::text("  已置顶"))
-                                .color(muted(ui))
-                                .size(15.0),
-                        );
+            let mut groups: Vec<(String, Vec<&Thread>)> = self
+                .settings
+                .projects
+                .iter()
+                .map(|path| (path.clone(), Vec::new()))
+                .collect();
+            let mut pinned = Vec::new();
+            for thread in &self.chat.history {
+                if !query.is_empty()
+                    && !thread.title.to_lowercase().contains(&query)
+                    && !thread.cwd.to_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                if self.settings.pinned.contains(&thread.id) {
+                    pinned.push(thread);
+                    continue;
+                }
+                if let Some((_, entries)) = groups.iter_mut().find(|group| group.0 == thread.cwd) {
+                    entries.push(thread);
+                } else {
+                    groups.push((thread.cwd.clone(), vec![thread]));
+                }
+            }
+            if !pinned.is_empty() {
+                let max = panes.space(ui, 2, 1, 0.);
+                panes.panel(
+                    ui,
+                    2,
+                    (max, 33. * pinned.len().min(3) as f32),
+                    pinned.len(),
+                    |_| {},
+                    |ui| {
                         for thread in pinned {
-                            let response = row(
-                                ui,
-                                Art::Star,
-                                &thread.title,
-                                self.chat.active.id == thread.id,
-                                None,
-                            );
-                            if response.clicked() {
-                                open = Some(thread.clone());
+                            if let Some(choice) = actions::history_row(ui, &self.chat, thread, true)
+                            {
+                                action = Some((thread.clone(), choice));
                             }
-                            response.context_menu(|ui| {
-                                if ui.pixel_button(crate::i18n::text("取消置顶")).clicked() {
-                                    pin = Some(thread.id.clone());
-                                    ui.close();
-                                }
-                            });
                         }
-                        ui.separator();
+                    },
+                );
+            }
+            let max = panes.space(ui, 3, 0, 0.);
+            let mut add = false;
+            let ready = self.chat.ready;
+            let mut more = false;
+            panes.panel(
+                ui,
+                3,
+                (max, max),
+                groups.len(),
+                |ui| {
+                    if tool(ui, Icon::FolderPlus, crate::i18n::text("添加项目")).clicked() {
+                        add = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::i18n::text("  项目")).size(15.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if tool(ui, Icon::FolderPlus, crate::i18n::text("添加项目")).clicked()
-                            {
-                                project = Some(String::new());
-                            }
-                            if tool(ui, Icon::RefreshCw, crate::i18n::text("刷新会话")).clicked()
-                                && self.chat.ready
-                            {
-                                refresh = true;
-                            }
-                        });
-                    });
+                    if tool(ui, Icon::RefreshCw, crate::i18n::text("刷新会话")).clicked() && ready
+                    {
+                        refresh = true;
+                    }
+                },
+                |ui| {
                     if groups.is_empty()
                         && query.is_empty()
                         && row(ui, Art::Folder, crate::i18n::text("打开项目"), false, None)
@@ -669,34 +830,10 @@ impl App {
                                 tree.set_clip_rect(ui.clip_rect().intersect(rect));
                                 tree.multiply_opacity(amount);
                                 for thread in threads {
-                                    let response = row(
-                                        &mut tree,
-                                        thread_art(&thread.title),
-                                        &thread.title,
-                                        self.chat.active.id == thread.id && self.page == Page::Chat,
-                                        Some(thread.updated),
-                                    );
-                                    if response.clicked() {
-                                        open = Some(thread.clone());
-                                    }
-                                    response.context_menu(|ui| {
-                                        if ui.pixel_button(crate::i18n::text("置顶会话")).clicked()
-                                        {
-                                            pin = Some(thread.id.clone());
-                                            ui.close();
-                                        }
-                                        if ui.pixel_button(crate::i18n::text("复制目录")).clicked()
-                                        {
-                                            ui.ctx().copy_text(thread.cwd.clone());
-                                            ui.close();
-                                        }
-                                    });
-                                    if response.hovered() {
-                                        response.on_hover_text(format!(
-                                            "{}\n{}",
-                                            thread.title,
-                                            age(thread.updated)
-                                        ));
+                                    if let Some(choice) =
+                                        actions::history_row(&mut tree, &self.chat, thread, false)
+                                    {
+                                        action = Some((thread.clone(), choice));
                                     }
                                 }
                             }
@@ -705,20 +842,31 @@ impl App {
                     if self.chat.cursor.is_some()
                         && ui.pixel_button(crate::i18n::text("加载更多")).clicked()
                     {
-                        self.chat.list(true);
+                        more = true;
                     }
-                });
+                },
+            );
+            if more {
+                self.chat.list(true);
+            }
+            if add {
+                project = Some(String::new());
+            }
+        }
+        if panes.save {
+            self.settings.sidebar_sizes = panes.sizes;
+            self.settings.sidebar_folded = panes.folded;
+            self.edit.sidebar_sizes = panes.sizes;
+            self.edit.sidebar_folded = panes.folded;
+            self.persist();
+        } else if panes.drag {
+            self.settings.sidebar_sizes = panes.sizes;
         }
         if refresh {
             self.chat.list(false);
         }
-        if let Some(id) = pin {
-            if self.settings.pinned.contains(&id) {
-                self.settings.pinned.retain(|item| *item != id);
-            } else {
-                self.settings.pinned.push(id);
-            }
-            self.persist();
+        if let Some((thread, choice)) = action {
+            self.history_action(thread, choice);
         }
         if let Some(cwd) = project {
             if cwd.is_empty() {
@@ -727,24 +875,21 @@ impl App {
                 self.new_chat(cwd);
             }
         }
-        if let Some(thread) = open
-            && !self.chat.busy
-        {
+        if let Some(thread) = open {
             self.nav.history.push(self.chat.active.clone());
             self.nav.forward.clear();
             self.jump(thread);
-            if library && !self.search.trim().is_empty() {
+            if library && self.chat.loading.is_none() && !self.search.trim().is_empty() {
                 self.find.open(self.search.trim());
             }
         }
+        ui.add_space((ui.available_height() - 58.).max(0.));
         ui.separator();
         ui.horizontal_centered_height(46.0, |ui| {
-            if pixel::button(ui, Art::Avatar, crate::i18n::text("本地设置")).clicked() {
-                self.page = Page::Settings;
-            }
-            // The project name is also visible above the composer. In a narrow
-            // sidebar, keep a distinct folder button with the full path on hover.
-            self.workspace_menu(ui, (ui.available_width() - 95.0).max(36.0));
+            ui.spacing_mut().item_spacing.x = 4.;
+            self.avatar(ui);
+            // Keep two rows for the project, even with an unbroken directory name.
+            self.workspace_menu(ui, (ui.available_width() - 92.).max(36.), true);
             let (dot, status) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             status.on_hover_text(self.engine_status());
             ui.painter().circle_filled(
@@ -807,6 +952,11 @@ impl Bar for Ui {
 }
 
 impl App {
+    #[cfg(feature = "ui-smoke")]
+    pub(super) fn preview_rename(&mut self) {
+        self.history_action(self.chat.active.clone(), actions::Action::Rename);
+    }
+
     pub(super) fn header(&mut self, ctx: &Context) {
         let max = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         TopBottomPanel::top("titlebar")
@@ -817,10 +967,13 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered_height(38.0, |ui| {
                     ui.add_space(9.0);
-                    if !self.sidebar
+                    if (!self.sidebar || self.details && ctx.content_rect().width() < split::BOTH)
                         && !self.page.is_settings()
-                        && tool(ui, Icon::Menu, crate::i18n::text("展开侧栏")).clicked()
+                        && sidebar_toggle(ui, false).clicked()
                     {
+                        if ctx.content_rect().width() < split::BOTH {
+                            self.details = false;
+                        }
                         self.sidebar = true;
                     }
                     if self.page != Page::Chat
@@ -829,10 +982,25 @@ impl App {
                     {
                         self.page = Page::Chat;
                     }
-                    if !self.page.is_settings()
-                        && pixel::button(ui, Art::Folder, crate::i18n::text("打开项目")).clicked()
-                    {
-                        self.project();
+                    let mut open_project = false;
+                    if !self.page.is_settings() {
+                        let empty = self.chat.active.cwd.is_empty();
+                        let folder = pixel::button(
+                            ui,
+                            Art::Folder,
+                            crate::i18n::text(if empty {
+                                "打开项目"
+                            } else {
+                                "在资源管理器中打开"
+                            }),
+                        );
+                        open_project = folder.clicked();
+                        folder.context_menu(|ui| {
+                            if ui.pixel_button(crate::i18n::text("打开项目")).clicked() {
+                                ui.close();
+                                self.project();
+                            }
+                        });
                     }
                     let wide = ui.available_width() > 670.0;
                     let title = match self.page {
@@ -842,131 +1010,117 @@ impl App {
                         _ => crate::i18n::text("设置"),
                     };
                     let name = file_name(&self.chat.active.cwd);
-                    let space = (ui.available_width() - if wide { 387.0 } else { 278.0 })
-                        .clamp(44.0, 420.0);
-                    let (rect, drag) =
-                        ui.allocate_exact_size(vec2(space, 33.0), Sense::click_and_drag());
-                    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    let project = !name.is_empty() && self.page == Page::Chat && space > 205.0;
-                    let width = if project { space * 0.66 } else { space };
+                    let space =
+                        (ui.available_width() - if wide { 351.0 } else { 274.0 }).clamp(44., 640.);
+                    let (rect, _) = ui.allocate_exact_size(vec2(space, 33.), Sense::hover());
+                    let mut start = rect.left();
+                    if !name.is_empty() && self.page == Page::Chat && space > 158. {
+                        let label = WidgetText::from(RichText::new(name).size(14.0)).into_galley(
+                            ui,
+                            Some(TextWrapMode::Truncate),
+                            (space * 0.42).min(238.),
+                            TextStyle::Body,
+                        );
+                        let area =
+                            Rect::from_min_size(rect.min, vec2(label.size().x, rect.height()));
+                        let response = ui
+                            .interact(area, ui.id().with("project-name"), Sense::click_and_drag())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(&self.chat.active.cwd);
+                        if response.drag_started() {
+                            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                        open_project |= response.clicked();
+                        ui.painter().galley(
+                            area.left_center() - vec2(0., label.size().y * 0.5),
+                            label,
+                            if response.hovered() {
+                                accent(ui)
+                            } else {
+                                muted(ui)
+                            },
+                        );
+                        ui.painter().text(
+                            area.right_center() + vec2(11., 0.),
+                            Align2::CENTER_CENTER,
+                            "/",
+                            FontId::proportional(14.),
+                            muted(ui),
+                        );
+                        start = area.right() + 22.;
+                    }
                     let label = WidgetText::from(RichText::new(title).size(16.0)).into_galley(
                         ui,
                         Some(TextWrapMode::Truncate),
-                        width,
+                        rect.right() - start,
                         TextStyle::Body,
                     );
-                    let offset = label.size().x + 10.0;
-                    painter.galley(
-                        rect.left_center() - vec2(0.0, label.size().y * 0.5),
-                        label,
-                        ink(ui),
+                    let area = Rect::from_min_size(
+                        pos2(start, rect.top()),
+                        vec2(label.size().x, rect.height()),
                     );
-                    if project {
-                        let project =
-                            WidgetText::from(RichText::new(format!("/  {name}")).size(14.0))
-                                .into_galley(
-                                    ui,
-                                    Some(TextWrapMode::Truncate),
-                                    space - offset,
-                                    TextStyle::Body,
-                                );
-                        painter.galley(
-                            rect.left_center() + vec2(offset, -project.size().y * 0.5),
-                            project,
-                            muted(ui),
-                        );
-                    }
-                    if drag.drag_started() {
+                    let can_rename = self.page == Page::Chat
+                        && !self.chat.active.id.is_empty()
+                        && self.chat.loading.is_none();
+                    let hit = ui.interact(
+                        area,
+                        ui.id().with("conversation-name"),
+                        Sense::click_and_drag(),
+                    );
+                    let hot = can_rename && (hit.hovered() || hit.has_focus());
+                    ui.painter().galley(
+                        area.left_center() - vec2(0., label.size().y * 0.5),
+                        label,
+                        if hot { accent(ui) } else { ink(ui) },
+                    );
+                    let drag = ui.interact(
+                        Rect::from_min_max(area.right_top(), rect.max),
+                        ui.id().with("title-space"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag.drag_started() || hit.drag_started() {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
-                    if drag.double_clicked() {
+                    if drag.double_clicked() || (!can_rename && hit.double_clicked()) {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!max));
                     }
-                    if !self.page.is_settings() {
-                        ui.pixel_menu_button(icon(Icon::Ellipsis, 17.0), |ui| {
-                            if ui
-                                .pixel_button(tr("已归档会话", "Archived chats"))
-                                .clicked()
-                            {
-                                self.browse_archive("");
-                                ui.close();
-                            }
-                            if ui
-                                .pixel_button(tr("项目文件  Ctrl+P", "Project files  Ctrl+P"))
-                                .clicked()
-                            {
-                                self.open_files(false, "");
-                                ui.close();
-                            }
-                            if ui
-                                .pixel_button(tr(
-                                    "搜索项目内容  Ctrl+Shift+F",
-                                    "Find in files  Ctrl+Shift+F",
-                                ))
-                                .clicked()
-                            {
-                                self.open_files(true, "");
-                                ui.close();
-                            }
-                            if ui
-                                .pixel_button(tr(
-                                    "Git 文件变更  Ctrl+Shift+G",
-                                    "Git changes  Ctrl+Shift+G",
-                                ))
-                                .clicked()
-                            {
-                                self.changes.open(ui.ctx(), &self.chat.active.cwd);
-                                ui.close();
-                            }
-                            if ui
-                                .pixel_button(tr("草稿  Ctrl+Shift+D", "Drafts  Ctrl+Shift+D"))
-                                .clicked()
-                            {
-                                self.shelf.show(ui.ctx());
-                                ui.close();
-                            }
-                            if ui
-                                .pixel_button(tr("保存当前草稿  Ctrl+S", "Save draft  Ctrl+S"))
-                                .clicked()
-                            {
-                                self.save_draft();
-                                ui.close();
-                            }
-                            ui.add_enabled_ui(
-                                !self.chat.busy && !self.chat.active.id.is_empty(),
-                                |ui| {
-                                    if ui.pixel_button(crate::i18n::text("重命名会话")).clicked()
-                                    {
-                                        self.nav.rename = Some(self.chat.active.title.clone());
-                                        ui.close();
-                                    }
-                                    if ui.pixel_button(crate::i18n::text("分支对话")).clicked()
-                                    {
-                                        self.chat.fork(&self.chat.active.id.clone(), false);
-                                        self.page = Page::Chat;
-                                        ui.close();
-                                    }
-                                    if ui.pixel_button(crate::i18n::text("归档会话")).clicked()
-                                    {
-                                        self.nav.archive = true;
-                                        ui.close();
-                                    }
-                                },
-                            );
-                            if ui.pixel_button(crate::i18n::text("切换主题")).clicked() {
-                                self.switch_mode();
-                                ui.close();
-                            }
-                            if ui.pixel_button(crate::i18n::text("供应商与路由")).clicked() {
-                                self.page = Page::Providers;
-                                ui.close();
-                            }
-                        });
+                    if can_rename
+                        && hit
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{}\n{}",
+                                title,
+                                tr("单击重命名会话", "Click to rename conversation")
+                            ))
+                            .clicked()
+                    {
+                        self.history_action(self.chat.active.clone(), actions::Action::Rename);
+                    }
+                    if open_project {
+                        if self.chat.active.cwd.is_empty() {
+                            self.project();
+                        } else if let Err(error) = std::process::Command::new("explorer.exe")
+                            .arg(&self.chat.active.cwd)
+                            .spawn()
+                        {
+                            self.notice = error.to_string();
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(3.0);
-                        if tool(ui, Icon::X, crate::i18n::text("关闭窗口")).clicked() {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        let (rect, x) = ui.allocate_exact_size(vec2(42., 38.), Sense::click());
+                        self.close_area = Some((rect, ui.layer_id()));
+                        let heat = ui.ctx().animate_bool(x.id, x.hovered() || x.has_focus());
+                        let red = Color32::from_rgb(215, 48, 72);
+                        ui.painter().rect_filled(rect, 0, red.gamma_multiply(heat));
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            char::from(Icon::X),
+                            FontId::new(16., FontFamily::Name("icons".into())),
+                            ink(ui).lerp_to_gamma(Color32::WHITE, heat),
+                        );
+                        if x.on_hover_text(crate::i18n::text("关闭窗口")).clicked() {
+                            close_window(ctx);
                         }
                         if tool(
                             ui,
@@ -1028,18 +1182,6 @@ impl App {
                                 self.open_git();
                             }
                             ui.label(icon(Icon::GitBranch, 17.0).color(accent(ui)));
-                            if pixel::button(
-                                ui,
-                                Art::Monitor,
-                                crate::i18n::text("在资源管理器中打开"),
-                            )
-                            .clicked()
-                                && !self.chat.active.cwd.is_empty()
-                            {
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg(&self.chat.active.cwd)
-                                    .spawn();
-                            }
                         } else if tool(ui, Icon::GitBranch, "Git").clicked() {
                             self.open_git();
                         }
@@ -1071,6 +1213,10 @@ impl App {
             return;
         };
         let area = ctx.content_rect();
+        // Keep the entire top-right close target clickable, including the corner.
+        if pos.y < area.top() + 38. && pos.x >= area.right() - 42. {
+            return;
+        }
         use ResizeDirection::*;
         let edge = match (
             pos.x < 5.0,

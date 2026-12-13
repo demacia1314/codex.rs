@@ -217,8 +217,9 @@ pub fn apply(ctx: &Context, dark: bool, colors: Palette, typography: Typography)
     visuals.widgets.active.weak_bg_fill = colors.selection.color();
     visuals.widgets.noninteractive.fg_stroke.color = colors.text.color();
     visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
-    visuals.window_corner_radius = CornerRadius::ZERO;
-    visuals.menu_corner_radius = CornerRadius::ZERO;
+    visuals.window_corner_radius = CornerRadius::same(5);
+    visuals.menu_corner_radius = CornerRadius::same(4);
+    visuals.window_stroke = Stroke::new(1.0_f32, border.lerp_to_gamma(colors.accent.color(), 0.22));
     for state in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,

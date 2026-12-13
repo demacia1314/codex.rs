@@ -1,0 +1,603 @@
+use super::*;
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Action {
+    Open,
+    Pin,
+    Fork,
+    Rename,
+    Archive,
+    Delete,
+}
+pub(in crate::app) struct Manage {
+    thread: Thread,
+    action: Action,
+    name: String,
+    focus: bool,
+}
+
+impl Navigation {
+    pub(in crate::app) fn forget(&mut self, id: &str) {
+        self.history.retain(|s| s.id != id);
+        self.forward.retain(|s| s.id != id);
+    }
+}
+
+fn symbol(ui: &Ui, at: Pos2, icon: Icon, color: Color32) {
+    ui.painter().text(
+        at,
+        Align2::CENTER_CENTER,
+        char::from(icon),
+        FontId::new(16., FontFamily::Name("icons".into())),
+        color,
+    );
+}
+pub(in crate::app) fn item(ui: &mut Ui, icon: Icon, title: &str, key: &str, danger: bool) -> bool {
+    let (r, res) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(210.), 31.), Sense::click());
+    let color = if danger {
+        ui.visuals().error_fg_color
+    } else {
+        ink(ui)
+    };
+    let hot = ui.ctx().animate_bool(
+        res.id.with("action-hover"),
+        res.hovered() || res.has_focus(),
+    );
+    let accent = if danger { color } else { accent(ui) };
+    if hot > 0. {
+        crate::widgets::panel(
+            ui.painter(),
+            r,
+            accent.gamma_multiply(0.12 * hot),
+            Stroke::new(1.0_f32, accent.gamma_multiply(hot * 0.44)),
+        );
+    }
+    let pos = r.left_center() + vec2(16., 0.);
+    let art = match icon {
+        Icon::Pin => Some(Art::Star),
+        Icon::Pencil => Some(Art::Write),
+        Icon::GitBranch => Some(Art::Network),
+        Icon::Copy => Some(Art::Files),
+        Icon::FolderOpen => Some(Art::Folder),
+        _ => None,
+    };
+    if let Some(art) = art {
+        pixel::paint(ui, art, pos, 18., hot);
+    } else {
+        symbol(ui, pos, icon, if danger { color } else { muted(ui) });
+    }
+    ui.painter().text(
+        r.left_center() + vec2(34., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.),
+        color,
+    );
+    ui.painter().text(
+        r.right_center() - vec2(10., 0.),
+        Align2::RIGHT_CENTER,
+        key,
+        FontId::proportional(12.),
+        muted(ui),
+    );
+    if res.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        ui.close();
+        true
+    } else {
+        false
+    }
+}
+pub(super) fn menu(ui: &mut Ui, thread: &Thread, pinned: bool, locked: bool) -> Option<Action> {
+    ui.set_width(248.);
+    ui.spacing_mut().item_spacing.y = 1.;
+    let mut selected = None;
+    ui.horizontal(|ui| {
+        ui.add_space(7.);
+        let time = age(thread.updated);
+        let time_width = ui
+            .painter()
+            .layout_no_wrap(
+                time.clone(),
+                TextStyle::Small.resolve(ui.style()),
+                muted(ui),
+            )
+            .size()
+            .x;
+        let w = (ui.available_width() - time_width - 18.).max(36.);
+        ui.add_sized(
+            vec2(w, 22.),
+            Label::new(RichText::new(&thread.title).strong().size(14.)).truncate(),
+        )
+        .on_hover_text(&thread.title);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.);
+            ui.small(time);
+        });
+    });
+    ui.separator();
+    if item(
+        ui,
+        Icon::Pin,
+        if pinned {
+            tr("取消置顶", "Unpin")
+        } else {
+            tr("置顶会话", "Pin conversation")
+        },
+        "",
+        false,
+    ) {
+        selected = Some(Action::Pin)
+    }
+    if item(ui, Icon::Pencil, tr("重命名", "Rename"), "", false) {
+        selected = Some(Action::Rename)
+    }
+    if item(
+        ui,
+        Icon::GitBranch,
+        tr("创建分支", "Fork conversation"),
+        if crate::i18n::english() { "" } else { "Fork" },
+        false,
+    ) {
+        selected = Some(Action::Fork)
+    }
+    ui.separator();
+    if item(
+        ui,
+        Icon::Copy,
+        tr("复制会话 ID", "Copy conversation ID"),
+        "",
+        false,
+    ) {
+        ui.ctx().copy_text(thread.id.clone())
+    }
+    if item(
+        ui,
+        Icon::Folder,
+        tr("复制目录", "Copy directory"),
+        "",
+        false,
+    ) {
+        ui.ctx().copy_text(thread.cwd.clone())
+    }
+    ui.separator();
+    ui.add_enabled_ui(!locked, |ui| {
+        if item(ui, Icon::Archive, tr("归档", "Archive"), "", false) {
+            selected = Some(Action::Archive)
+        }
+        if item(
+            ui,
+            Icon::Trash2,
+            tr("永久删除…", "Delete permanently…"),
+            "Del",
+            true,
+        ) {
+            selected = Some(Action::Delete)
+        }
+    })
+    .response
+    .on_disabled_hover_text(tr(
+        "请等待这个会话结束",
+        "Wait for this conversation to finish",
+    ));
+    selected
+}
+pub(super) fn history_row(
+    ui: &mut Ui,
+    chat: &Chat,
+    thread: &Thread,
+    pinned: bool,
+) -> Option<Action> {
+    ui.push_id(&thread.id, |ui| {
+        let locked = chat.running(&thread.id) || chat.managing(&thread.id);
+        let art = if pinned {
+            Art::Star
+        } else {
+            thread_art(&thread.title)
+        };
+        let res = row(
+            ui,
+            art,
+            &thread.title,
+            chat.active.id == thread.id,
+            Some((thread.updated, chat.outcome(&thread.id), locked)),
+        );
+        if !ui.is_rect_visible(res.rect) {
+            return None;
+        }
+        if chat
+            .loading
+            .as_ref()
+            .is_some_and(|(_, t)| t.id == thread.id)
+        {
+            ui.painter().rect_filled(
+                Rect::from_min_size(res.rect.left_top(), vec2(2., res.rect.height())),
+                1,
+                accent(ui),
+            );
+        }
+        let mut choice = None;
+        let hover = ui.rect_contains_pointer(res.rect);
+        if hover && !locked {
+            let r =
+                Rect::from_center_size(res.rect.right_center() - vec2(17., 0.), Vec2::splat(26.));
+            let trash = ui.interact(r, res.id.with("delete"), Sense::click());
+            symbol(
+                ui,
+                r.center(),
+                Icon::Trash2,
+                if trash.hovered() {
+                    ui.visuals().error_fg_color
+                } else {
+                    muted(ui)
+                },
+            );
+            if trash
+                .on_hover_text(tr("删除会话 · Del", "Delete conversation · Del"))
+                .clicked()
+                || ((!ui.ctx().wants_keyboard_input()
+                    || (chat.draft.is_empty() && ui.memory(|m| m.has_focus(Id::new("draft")))))
+                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)))
+            {
+                choice = Some(Action::Delete)
+            }
+        }
+        if res.clicked() && choice.is_none() {
+            choice = Some(Action::Open)
+        }
+        res.context_menu(|ui| {
+            choice = menu(ui, thread, pinned, locked);
+        });
+        if res.hovered() {
+            res.on_hover_text(format!(
+                "{}\n{} · {}\n{}",
+                thread.title,
+                file_name(&thread.cwd),
+                age(thread.updated),
+                thread.id
+            ));
+        }
+        choice
+    })
+    .inner
+}
+
+impl App {
+    #[cfg(feature = "ui-smoke")]
+    pub(in crate::app) fn menu_preview(&self, ctx: &Context) {
+        if let Some(thread) = self.chat.history.first() {
+            Area::new(Id::new("menu-preview"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(152., 230.))
+                .show(ctx, |ui| {
+                    Frame::popup(ui.style()).show(ui, |ui| {
+                        menu(ui, thread, false, false);
+                    });
+                });
+        }
+    }
+    pub(in crate::app) fn reset_view(&mut self) {
+        self.expanded_draft = false;
+        self.focus_draft = true;
+        self.entered = Instant::now();
+        self.details = false;
+        self.find = Default::default();
+        self.heights = Default::default();
+        self.ctx
+            .data_mut(|d| d.remove::<eframe::egui::text_edit::TextEditState>(Id::new("draft")));
+        self.ctx
+            .request_discard("measure switched thread before painting");
+        self.extensions_ui = Default::default();
+        self.page = Page::Chat;
+    }
+    pub(super) fn background_rows(&mut self, ui: &mut Ui) {
+        // Preserve the row's position when ownership moves to the foreground.
+        // A cached history lookup alone must not add a task to this strip.
+        let mut rows: Vec<_> = self
+            .chat
+            .background
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.cached || s.tracked)
+            .map(|(index, s)| (s.since, Some(index), &s.active, &s.submitted, s.busy))
+            .collect();
+        if self.chat.tracked || self.chat.busy && !self.chat.turn.is_empty() {
+            rows.push((
+                self.chat.since,
+                None,
+                &self.chat.active,
+                &self.chat.submitted,
+                self.chat.busy,
+            ));
+        }
+        if rows.is_empty() {
+            ui.horizontal_centered_height(31., |ui| {
+                ui.add_space(8.);
+                ui.weak(tr("暂无运行中的任务", "No active tasks"));
+            });
+            return;
+        }
+        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
+        let mut chosen = None;
+        for (_, index, thread, submitted, busy) in rows {
+            let current = index.is_none();
+            let state = self.chat.outcome(&thread.id).unwrap_or(if busy {
+                crate::chat::Outcome::Running
+            } else {
+                crate::chat::Outcome::Finished
+            });
+            let (status, color) = status_badge(ui, state);
+            let label = status;
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                5,
+                color.gamma_multiply(if r.hovered() {
+                    0.18
+                } else if current {
+                    0.12
+                } else {
+                    0.07
+                }),
+            );
+            ui.painter()
+                .circle_filled(rect.left_center() + vec2(10., 0.), 3., color);
+            let edge = ui.painter().text(
+                rect.right_center() - vec2(6., 0.),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(12.),
+                color,
+            );
+            let title = if thread.id.is_empty() && !submitted.is_empty() {
+                submitted
+            } else {
+                &thread.title
+            };
+            let galley = WidgetText::from(title.as_str()).into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                (edge.left() - rect.left() - 26.).max(1.),
+                TextStyle::Body,
+            );
+            ui.painter().galley(
+                rect.left_center() + vec2(20., -galley.size().y * 0.5),
+                galley,
+                ink(ui),
+            );
+            if r.on_hover_text(format!("{title}\n{status} · {}", thread.cwd))
+                .on_hover_cursor(if current {
+                    CursorIcon::Default
+                } else {
+                    CursorIcon::PointingHand
+                })
+                .clicked()
+                && !current
+            {
+                chosen = index;
+            }
+        }
+        if let Some(i) = chosen {
+            self.nav.history.push(self.chat.active.clone());
+            self.nav.forward.clear();
+            self.chat.activate(i);
+            self.reset_view();
+        }
+    }
+    pub(super) fn avatar(&mut self, ui: &mut Ui) {
+        let logged = !self.chat.account.is_empty() || self.chat.external_auth.active().is_some();
+        let res = pixel::icon_button(ui, Art::Avatar);
+        let show = res.hovered()
+            || res.has_focus()
+            || (cfg!(feature = "ui-smoke")
+                && std::env::var("VIEW").as_deref() == Ok("account-card"));
+        if show {
+            self.chat.sync_quota(false, false);
+            let mut tip = Tooltip::for_widget(&res).gap(8.).width(305.);
+            tip.popup = tip.popup.frame(
+                Frame::popup(ui.style())
+                    .corner_radius(5)
+                    .inner_margin(13)
+                    .fill(ui.visuals().panel_fill.lerp_to_gamma(accent(ui), 0.038))
+                    .stroke(Stroke::new(1.0_f32, accent(ui).gamma_multiply(0.52))),
+            );
+            tip.show(|ui| {
+                ui.set_width(278.);
+                crate::app::quota::account_card(ui, &self.chat, logged);
+            });
+        }
+        if logged {
+            ui.painter()
+                .circle_filled(res.rect.right_bottom() - vec2(3., 3.), 3., accent(ui));
+        }
+        if !res.clicked() {
+            return;
+        }
+        if logged {
+            self.page = Page::Account;
+        } else if let Some(login) = &self.chat.login {
+            if login.code.is_some() {
+                self.page = Page::Account;
+            }
+            ui.ctx().open_url(OpenUrl::new_tab(login.url.clone()));
+        } else if self.chat.any_busy() || self.side.as_ref().is_some_and(|s| s.busy) {
+            self.notice = tr(
+                "任务结束后可登录 ChatGPT。",
+                "Finish active tasks before signing in.",
+            )
+            .into();
+        } else if !self.nav.avatar_login && !self.chat.waiting("account/login/start") {
+            self.nav.avatar_login = true;
+            self.chat.error.clear();
+            self.poll_avatar(ui.ctx());
+        }
+    }
+    pub(in crate::app) fn poll_avatar(&mut self, ctx: &Context) {
+        if !self.nav.avatar_login {
+            return;
+        }
+        if let Some(login) = &self.chat.login {
+            ctx.open_url(OpenUrl::new_tab(login.url.clone()));
+            self.nav.avatar_login = false;
+        } else if self.chat.waiting("initialize")
+            || self.chat.waiting("account/read")
+            || self.chat.waiting("account/login/start")
+            || self.chat.waiting("account/logout")
+            || self.chat.waiting("account/login/cancel")
+        {
+        } else if !self.chat.ready
+            || !self.chat.error.is_empty()
+            || !self.chat.account.is_empty()
+            || self.chat.external_auth.active().is_some()
+            || self.chat.any_busy()
+        {
+            self.nav.avatar_login = false;
+            self.page = Page::Account;
+        } else {
+            self.chat
+                .rpc("account/login/start", json!({"type":"chatgpt"}));
+        }
+    }
+    pub(in crate::app) fn request_delete(&mut self) {
+        self.history_action(self.chat.active.clone(), Action::Delete);
+    }
+    pub(super) fn history_action(&mut self, thread: Thread, action: Action) {
+        if thread.id.is_empty() {
+            return;
+        }
+        match action {
+            Action::Open | Action::Fork => {
+                self.nav.history.push(self.chat.active.clone());
+                self.nav.forward.clear();
+                if action == Action::Open {
+                    self.jump(thread)
+                } else if self.chat.ready {
+                    self.new_chat(thread.cwd);
+                    self.chat.pool = thread.provider == crate::engine::POOL;
+                    self.chat.active.provider = thread.provider;
+                    self.chat.model.clear();
+                    self.chat.fork(&thread.id, false);
+                }
+            }
+            Action::Pin => {
+                if self.settings.pinned.contains(&thread.id) {
+                    self.settings.pinned.retain(|v| v != &thread.id);
+                } else {
+                    self.settings.pinned.push(thread.id);
+                }
+                self.persist();
+            }
+            _ => {
+                if self.chat.running(&thread.id) && action != Action::Rename {
+                    self.notice = tr(
+                        "请先结束此会话的任务。",
+                        "Finish this conversation's turn first.",
+                    )
+                    .into();
+                } else {
+                    self.nav.manage = Some(Manage {
+                        name: thread.title.clone(),
+                        thread,
+                        action,
+                        focus: true,
+                    });
+                }
+            }
+        }
+    }
+    pub(in crate::app) fn history_dialog(&mut self, ctx: &Context) {
+        let Some(m) = &mut self.nav.manage else {
+            return;
+        };
+        let mut done = false;
+        let modal = crate::app::overlay(ctx,Id::new("history-action")).show(ctx, |ui| {
+            ui.set_width(368.);
+            let rename = m.action == Action::Rename;
+            let delete = m.action == Action::Delete;
+            let (verb, heading) = if rename {
+                (tr("保存", "Save"), tr("重命名会话", "Rename conversation"))
+            } else if delete {
+                (
+                    tr("永久删除", "Delete permanently"),
+                    tr("永久删除此会话？", "Delete this conversation permanently?"),
+                )
+            } else {
+                (
+                    tr("归档", "Archive"),
+                    tr("归档此会话？", "Archive this conversation?"),
+                )
+            };
+            crate::app::dialog_title(ui, if rename {Art::Write} else {Art::Folder}, heading);
+            ui.add_space(6.);
+            let mut enter = false;
+            if rename {
+                let edit = ui.add(
+                    crate::widgets::TextEdit::singleline(&mut m.name).desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut m.focus) {
+                    edit.request_focus();
+                }
+                enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            } else {
+                ui.strong(&m.thread.title);
+            }
+            ui.weak(format!("{} · {}", m.thread.cwd, age(m.thread.updated)));
+            ui.small(&m.thread.id);
+            if delete {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tr(
+                        "删除会话及其子会话后无法恢复。希望保留记录时请使用归档。",
+                        "This also removes child threads and cannot be undone. Archive to keep the messages.",
+                    ),
+                );
+            }
+            ui.add_space(8.);
+            ui.horizontal(|ui| {
+                if ui.pixel_button(tr("取消", "Cancel")).clicked() {
+                    done = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = self.chat.ready
+                        && (rename || !self.chat.running(&m.thread.id))
+                        && (!rename || !m.name.trim().is_empty())
+                        && !self.chat.history_pending();
+                    let color = if delete {
+                        Color32::from_rgb(189, 45, 61)
+                    } else {
+                        Color32::from_rgb(27, 115, 88)
+                    };
+                    if enabled
+                        && (ui
+                            .add(
+                                crate::widgets::Button::new(
+                                    RichText::new(verb).color(Color32::WHITE),
+                                )
+                                .fill(color),
+                            )
+                            .clicked()
+                            || enter)
+                    {
+                        let method = if rename {
+                            "thread/name/set"
+                        } else if delete {
+                            "thread/delete"
+                        } else {
+                            "thread/archive"
+                        };
+                        self.chat
+                            .change_history(&m.thread.id, method, m.name.trim());
+                        done = true;
+                    }
+                    if !enabled {
+                        ui.weak(tr("暂不可用", "Unavailable"));
+                    }
+                });
+            });
+        });
+        if done || modal.should_close() {
+            self.nav.manage = None;
+        }
+    }
+}

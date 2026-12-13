@@ -151,6 +151,7 @@ impl Vault {
 }
 
 struct Login {
+    until: Option<i64>,
     key: String,
     token_hash: [u8; 32],
 }
@@ -180,6 +181,9 @@ impl Session {
         self.active.as_ref().map(|login| login.key.as_str())
     }
 
+    pub fn membership_until(&self) -> Option<i64> {
+        self.active.as_ref().and_then(|l| l.until)
+    }
     pub fn pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -301,6 +305,7 @@ impl Session {
     fn prepare(&mut self, account: &Account) -> Value {
         self.pending = Some(Login {
             key: account.key.clone(),
+            until: subscription_hint(&account.access, Some(&account.workspace), None),
             token_hash: revision(account.access.as_bytes()),
         });
         let mut params = account.payload();
@@ -371,6 +376,11 @@ impl Session {
         };
         let reply = if let (Some(result), Some(login)) = (result, &mut self.active) {
             login.token_hash = revision(result["accessToken"].as_str()?.as_bytes());
+            login.until = subscription_hint(
+                result["accessToken"].as_str()?,
+                result["chatgptAccountId"].as_str(),
+                None,
+            );
             json!({"id":id,"result":result})
         } else {
             refresh_error(id)
@@ -509,4 +519,90 @@ mod tests {
         assert_eq!(account.refresh, "updated");
         Ok(())
     }
+}
+
+// A display hint only, never authentication. In particular JWT exp is a token
+// lifetime, not a subscription date. Ignore missing or mismatched identities.
+fn subscription_hint(jwt: &str, account: Option<&str>, email: Option<&str>) -> Option<i64> {
+    if jwt.len() > MAX_TOKEN {
+        return None;
+    }
+    let claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?).ok()?;
+    let auth = &claims["https://api.openai.com/auth"];
+    let owner = auth["chatgpt_account_id"].as_str();
+    let address = claims["email"]
+        .as_str()
+        .or_else(|| claims["https://api.openai.com/profile"]["email"].as_str());
+    if account.is_some() && account != owner
+        || email
+            .zip(address)
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    if account.is_none()
+        && !email
+            .zip(address)
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+    {
+        return None;
+    }
+    let until = &auth["chatgpt_subscription_active_until"];
+    until
+        .as_i64()
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(until.as_str()?)
+                .ok()
+                .map(|date| date.timestamp())
+        })
+        .filter(|s| *s > 0 && *s < 32_503_680_000)
+}
+
+pub fn local_membership(account: Option<&str>, email: Option<&str>) -> Option<i64> {
+    // Read only this application's isolated Codex home. No browser profile,
+    // keychain export, token refresh or request to an external service.
+    #[derive(Deserialize)]
+    struct Local {
+        tokens: Tokens,
+    }
+    #[derive(Deserialize)]
+    struct Tokens {
+        id_token: String,
+        access_token: String,
+    }
+    let file = crate::runtime::home().ok()?.join("auth.json");
+    let meta = file.symlink_metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_FILE {
+        return None;
+    }
+    let local: Local =
+        serde_json::from_reader(std::fs::File::open(file).ok()?.take(MAX_FILE)).ok()?;
+    subscription_hint(&local.tokens.id_token, account, email)
+        .or_else(|| subscription_hint(&local.tokens.access_token, account, email))
+}
+#[test]
+fn token_lifetime_is_not_the_subscription_date() {
+    let fake = |extra: Value| {
+        format!(
+            "a.{}.b",
+            URL_SAFE_NO_PAD.encode(
+                json!({"email":"a@example.test","exp":12345,"https://api.openai.com/auth":extra})
+                    .to_string()
+            )
+        )
+    };
+    assert_eq!(
+        subscription_hint(&fake(json!({"chatgpt_account_id":"A"})), Some("A"), None),
+        None
+    );
+    let jwt = fake(
+        json!({"chatgpt_account_id":"A","chatgpt_subscription_active_until":"2030-01-01T00:00:00Z"}),
+    );
+    assert_eq!(subscription_hint(&jwt, Some("B"), None), None);
+    assert_eq!(
+        subscription_hint(&jwt, Some("A"), Some("b@example.test")),
+        None
+    );
+    assert_eq!(subscription_hint(&jwt, Some("A"), None), Some(1893456000));
 }

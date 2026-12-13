@@ -2,6 +2,77 @@ use super::*;
 use crate::engine::Access;
 use std::path::Path;
 
+#[derive(Default)]
+pub struct Tuning {
+    pending: Option<u64>,
+    dirty: bool,
+    pub synced: Option<bool>,
+}
+
+impl Chat {
+    pub fn adjustable(&self) -> bool {
+        self.loading.is_none()
+            && (!self.busy || (!self.turn.is_empty() && !self.active.id.is_empty()))
+    }
+
+    pub fn tuning_pending(&self) -> bool {
+        self.tuning.pending.is_some()
+    }
+
+    // A slider can cross several stops before a reply arrives. Only send the
+    // final snapshot after each acknowledgement, with one request per session.
+    pub fn adjust_live(&mut self) {
+        if !self.busy || !self.adjustable() || !self.ready {
+            return;
+        }
+        if self.tuning.pending.is_some() {
+            self.tuning.dirty = true;
+            return;
+        }
+        let mut params = json!({"threadId": self.active.id});
+        self.apply_turn_settings(&mut params);
+        params.as_object_mut().unwrap().remove("cwd");
+        params["serviceTier"] = json!(self.tier);
+        let model = self.effective_model();
+        if !model.is_empty() {
+            let effort = if self.effort.is_empty() {
+                self.default_efforts
+                    .get(model)
+                    .map(String::as_str)
+                    .unwrap_or_default()
+            } else {
+                &self.effort
+            };
+            params["model"] = json!(model);
+            params["collaborationMode"] = engine::collaboration(self.plan_mode, model, effort);
+        }
+        self.rpc("thread/settings/update", params);
+        if let Some(method) = self.pending.get_mut(&self.serial) {
+            // Normal settings acknowledgements resume a pending submission.
+            // This one must never dispatch a second turn or finish this one.
+            *method = "thread/live-settings";
+            self.tuning.pending = Some(self.serial);
+            self.tuning.synced = None;
+        }
+    }
+
+    pub(super) fn complete_tuning(&mut self, id: u64, packet: &Value) {
+        if self.tuning.pending != Some(id) {
+            return;
+        }
+        self.tuning.pending = None;
+        if std::mem::take(&mut self.tuning.dirty) {
+            self.adjust_live();
+        } else {
+            let ok = packet["error"].is_null() && packet["result"].is_object();
+            self.tuning.synced = Some(ok);
+            if !ok {
+                self.error = error_message(&packet["error"]);
+            }
+        }
+    }
+}
+
 fn project_key(cwd: &str) -> Option<String> {
     let path = Path::new(cwd);
     if !path.is_absolute() || !path.is_dir() {
@@ -39,6 +110,11 @@ impl Chat {
 
     pub fn forget_permission(&mut self, key: &str) {
         self.remembered.remove(key);
+        for s in &mut self.background {
+            if project_key(&s.active.cwd).as_deref() == Some(key) {
+                s.access = Access::ReadOnly;
+            }
+        }
         if project_key(&self.active.cwd).as_deref() == Some(key) {
             self.access = Access::ReadOnly;
         }
@@ -130,7 +206,7 @@ mod tests {
             "item/reasoning/textDelta",
             json!({"delta":"private"}),
         ));
-        assert!(chat.entries[0].body.is_empty());
+        assert!(chat.entries.is_empty());
         chat.notify(event(
             "error",
             json!({"willRetry":true,"error":{"message":"temporarily unavailable"}}),
@@ -240,4 +316,49 @@ mod tests {
         restored.reset(cwd);
         assert_eq!(restored.access, Access::ReadOnly);
     }
+}
+
+#[tokio::test]
+async fn live_tuning_coalesces_per_session_and_never_resubmits() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    chat.ready = true;
+    chat.active.id = "a".into();
+    chat.busy = true;
+    chat.model = "demo".into();
+    chat.turn = "one".into();
+    chat.access = Access::Workspace;
+    chat.tier = Some("priority".into());
+    chat.adjust_live();
+    let first = wire.try_recv().unwrap();
+    assert_eq!(first["method"], "thread/settings/update");
+    assert_eq!(first["params"]["serviceTier"], "priority");
+    assert_eq!(first["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+    chat.plan_mode = true;
+    chat.effort = "low".into();
+    chat.adjust_live();
+    chat.effort = "high".into();
+    chat.tier = None;
+    chat.adjust_live();
+    assert!(wire.try_recv().is_err());
+    let ctx = Context::default();
+    chat.park();
+    chat.active.id = "b".into();
+    chat.dispatch_packet(&ctx, json!({"id":first["id"], "result":{}}));
+    let last = wire.try_recv().unwrap();
+    assert_eq!(last["params"]["threadId"], "a");
+    assert_eq!(last["params"]["effort"], "high");
+    assert_eq!(last["params"]["collaborationMode"]["mode"], "plan");
+    assert!(last["params"]["serviceTier"].is_null());
+    chat.dispatch_packet(&ctx, json!({"id":last["id"],"result":{}}));
+    assert_eq!(chat.background[0].tuning.synced, Some(true));
+    assert_eq!(chat.active.id, "b");
+    assert!(wire.try_recv().is_err());
+    chat.activate(0);
+    chat.adjust_live();
+    let id = chat.serial;
+    chat.receive_packet(&ctx, json!({"id":id,"error":{"message":"rejected"}}));
+    assert_eq!(chat.tuning.synced, Some(false));
+    assert!(chat.busy);
+    assert_eq!(chat.turn, "one");
 }
