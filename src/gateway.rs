@@ -266,13 +266,15 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
         for route in group {
             body["model"] = json!(route.model);
             let mut request = gateway.client.post(&route.url);
+            let mut tool_names = None;
             if route.chat_api {
-                let Ok(payload) = crate::compat::request(&body) else {
+                let Ok((payload, names)) = crate::compat::request(&body) else {
                     return error(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         crate::i18n::text("当前输入需要 Responses 协议"),
                     );
                 };
+                tool_names = Some(names);
                 request = request.json(&payload);
             } else {
                 request = request.json(&body);
@@ -323,8 +325,8 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                     crate::i18n::text("上游拒绝请求，请检查模型、协议及请求参数"),
                 );
             }
-            if route.chat_api {
-                return crate::compat::stream(response);
+            if let Some(names) = tool_names {
+                return crate::compat::stream(response, names);
             }
             let mut outgoing = Response::builder().status(status);
             for name in [

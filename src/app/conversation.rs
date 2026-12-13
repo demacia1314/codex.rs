@@ -293,44 +293,33 @@ impl App {
         let request = self.chat.approvals.front().cloned().unwrap_or_default();
         if request["method"] == "mcpServer/elicitation/request" {
             let params = &request["params"];
-            Modal::new(Id::new("mcp-form")).show(ctx, |ui| {
+            Modal::new(Id::new(("mcp-form", request["id"].to_string()))).show(ctx, |ui| {
                 ui.set_width(440.0_f32.min(ctx.content_rect().width() * 0.8));
                 ui.heading(format!(
                     "MCP · {}",
                     params["serverName"].as_str().unwrap_or_default()
                 ));
-                ui.label(params["message"].as_str().unwrap_or_default());
-                let mut valid = params["mode"] == "url";
-                if valid {
-                    extensions::web_link(
-                        ui,
-                        params["url"].as_str().unwrap_or_default(),
-                        tr("打开链接", "Open link"),
-                    );
-                } else {
-                    let schema = &params["requestedSchema"];
-                    ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        ui.monospace(serde_json::to_string_pretty(schema).unwrap_or_default());
-                    });
-                    ui.add(
-                        crate::widgets::TextEdit::multiline(&mut self.chat.mcp_reply)
-                            .desired_rows(3)
-                            .hint_text(tr(
-                                "按上面的字段填写 JSON 对象",
-                                "Enter a JSON object matching the schema",
-                            )),
-                    );
-                    valid = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-                        &self.chat.mcp_reply,
-                    )
-                    .is_ok_and(|values| {
-                        schema["required"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .all(|key| key.as_str().is_some_and(|key| values.contains_key(key)))
-                    });
-                }
+                let valid = ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.55)
+                    .show(ui, |ui| {
+                        ui.label(
+                            params["message"]
+                                .as_str()
+                                .or(params["description"].as_str())
+                                .unwrap_or_default(),
+                        );
+                        if params["mode"] != "url" {
+                            return interactions::mcp_form(ui, &mut self.chat.mcp_reply, params);
+                        }
+                        extensions::web_link(
+                            ui,
+                            params["url"].as_str().unwrap_or_default(),
+                            tr("打开链接", "Open link"),
+                        );
+                        reqwest::Url::parse(params["url"].as_str().unwrap_or_default())
+                            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+                    })
+                    .inner;
                 ui.horizontal(|ui| {
                     if ui.pixel_button(tr("拒绝", "Decline")).clicked() {
                         self.chat.answer_mcp(false);
@@ -374,8 +363,11 @@ impl App {
                 ui.add_space(8.0);
                 let params = &request["params"];
                 let mut detail = serde_json::to_string_pretty(params).unwrap_or_default();
-                if let Some(entry) = self.chat.entries.iter().find(|entry| {
+                if let Some(entry) = self.chat.entries.iter().rev().find(|entry| {
                     params["itemId"] == entry.id
+                        && params["turnId"]
+                            .as_str()
+                            .is_none_or(|turn| turn == entry.turn_id)
                         && (entry.label.starts_with("文件变更")
                             || entry.label.starts_with("File changes"))
                 }) {
@@ -425,7 +417,7 @@ fn message(ui: &mut Ui, entry: &mut Entry, cache: &mut CommonMarkCache, raw: boo
         ui.allocate_space(vec2(width, height));
         return;
     }
-    let response = ui.push_id(&entry.id, |ui| {
+    let response = ui.push_id((&entry.turn_id, &entry.id), |ui| {
         ui.set_width(width);
         let amount = entry.born.map_or(1.0, |instant| reveal(ui.ctx(), instant));
         ui.multiply_opacity(amount);
@@ -997,7 +989,10 @@ impl App {
             {
                 self.page = Page::Providers;
             }
-            if !self.tools.branch.is_empty() && ui.available_width() > 442.0 {
+            if !self.settings.hide_branch
+                && !self.tools.branch.is_empty()
+                && ui.available_width() > 442.0
+            {
                 ui.separator();
                 ui.label(icon(Icon::GitBranch, 17.0).color(accent(ui)));
                 if ui
@@ -1049,13 +1044,16 @@ impl App {
                             accent(ui).gamma_multiply(0.7 + 0.3 * phase),
                         );
                     }
-                } else if self.chat.window > 0 && ui.available_width() < 200.0 {
+                } else if !self.settings.hide_usage
+                    && self.chat.window > 0
+                    && ui.available_width() < 200.0
+                {
                     ui.small(format!(
                         "{}%",
                         self.chat.usage.saturating_mul(100) / self.chat.window
                     ))
                     .on_hover_text(format!("{} / {} tokens", self.chat.usage, self.chat.window));
-                } else if self.chat.window > 0 {
+                } else if !self.settings.hide_usage && self.chat.window > 0 {
                     ui.label(
                         RichText::new(format!(
                             "{} {:.1}K / {}K  ({}%)",
@@ -1067,7 +1065,7 @@ impl App {
                         .size(14.0)
                         .color(muted(ui)),
                     );
-                } else if self.chat.usage > 0 {
+                } else if !self.settings.hide_usage && self.chat.usage > 0 {
                     ui.small(format!("{} tokens", self.chat.usage));
                 }
             });

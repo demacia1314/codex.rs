@@ -15,7 +15,7 @@ use std::{
 
 const LATEST: &str = "https://api.github.com/repos/demacia1314/codex.rs/releases/latest";
 const FILE: &str = "codex-rs-windows-x64.exe";
-const MAX_SIZE: u64 = 128 * 1024 * 1024;
+const MAX_SIZE: u64 = 384 * 1024 * 1024;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]

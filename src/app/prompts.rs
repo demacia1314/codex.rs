@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::fs;
 
 pub(super) struct Prompt {
     pub command: String,
@@ -7,10 +7,7 @@ pub(super) struct Prompt {
 }
 
 pub(super) fn load() -> Vec<Prompt> {
-    let Some(home) = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("USERPROFILE").map(|root| PathBuf::from(root).join(".codex")))
-    else {
+    let Ok(home) = crate::runtime::home() else {
         return vec![];
     };
     let Ok(files) = fs::read_dir(home.join("prompts")) else {

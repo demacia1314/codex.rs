@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "codex-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -591,6 +591,7 @@ dependencies = [
  "eframe",
  "egui_commonmark",
  "eventsource-stream",
+ "flate2",
  "futures-util",
  "image",
  "lucide-icons",

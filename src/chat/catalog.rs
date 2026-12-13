@@ -3,6 +3,11 @@ use super::*;
 #[derive(Default)]
 pub struct Catalog {
     pub plugins: Vec<Plugin>,
+    pub layers: Vec<(String, String, bool)>,
+    pub sources: Vec<(String, String)>,
+    pub search: String,
+    pub matches: Vec<Plugin>,
+    pub next_cursor: Option<String>,
     pub disabled: Vec<(String, String, String)>,
     pub apps: Vec<Value>,
     pub apps_loaded: bool,
@@ -28,6 +33,13 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    pub fn allowed(summary: &Value) -> bool {
+        summary["installPolicy"] != "NOT_AVAILABLE"
+            && summary["availability"] != "DISABLED_BY_ADMIN"
+            && summary["disabledReason"].is_null()
+            && summary["mustShowInstallationInterstitial"] != true
+    }
+
     pub fn activation(&self) -> Option<Value> {
         if !self.installed
             || !self.available
@@ -59,9 +71,7 @@ impl Plugin {
             description: text(&plugin["interface"]["shortDescription"]),
             installed: plugin["installed"] == true,
             enabled: plugin["enabled"] == true,
-            available: plugin["installPolicy"] != "NOT_AVAILABLE"
-                && plugin["availability"] != "DISABLED_BY_ADMIN"
-                && plugin["disabledReason"].is_null(),
+            available: Self::allowed(plugin),
         }
     }
 }
@@ -69,7 +79,10 @@ impl Plugin {
 pub fn is_scoped(method: &str) -> bool {
     matches!(
         method,
-        "plugin/list"
+        "config/read"
+            | "configRequirements/read"
+            | "plugin/list"
+            | "plugin/search"
             | "plugin/installed"
             | "plugin/read"
             | "app/list"
@@ -105,16 +118,58 @@ impl Chat {
         self.catalog.servers.clear();
         self.pending
             .retain(|_, method| *method != "mcpServerStatus/list");
-        self.rpc("mcpServerStatus/list", json!({"limit":100}));
+        self.server_page(None);
+    }
+
+    fn server_page(&mut self, cursor: Option<&str>) {
+        let thread = self.loaded.then_some(&self.active.id);
+        self.rpc(
+            "mcpServerStatus/list",
+            json!({"limit":100,"threadId":thread,"cursor":cursor}),
+        );
+    }
+
+    pub fn read_layers(&mut self) {
+        self.pending.retain(|_, method| *method != "config/read");
+        self.catalog.layers.clear();
+        self.catalog.sources.clear();
+        let cwd = (!self.active.cwd.is_empty()).then_some(&self.active.cwd);
+        self.rpc("config/read", json!({"includeLayers":true,"cwd":cwd}));
+    }
+
+    pub fn search_plugins(&mut self, query: &str, more: bool) {
+        if more
+            && (self.catalog.search != query
+                || self.catalog.next_cursor.is_none()
+                || self.waiting("plugin/search"))
+        {
+            return;
+        }
+        if !more {
+            self.pending.retain(|_, method| *method != "plugin/search");
+            self.catalog.matches.clear();
+            self.catalog.search = query.into();
+            self.catalog.next_cursor = None;
+        }
+        if !query.is_empty() {
+            self.rpc("plugin/search", json!({"cwds":self.cwds(),"searchTerm":query,"limit":50,"cursor":self.catalog.next_cursor}));
+        }
     }
 
     pub fn refresh_catalog(&mut self) {
         self.catalog.warnings.clear();
+        self.catalog.plugins.clear();
+        self.catalog.search.clear();
+        self.catalog.matches.clear();
+        self.catalog.next_cursor = None;
         self.catalog.detail = Value::Null;
         self.catalog.apps.clear();
         self.catalog.apps_loaded = false;
-        self.pending
-            .retain(|_, method| !is_scoped(method) || *method == "mcpServer/oauth/login");
+        self.pending.retain(|_, method| {
+            !is_scoped(method)
+                || matches!(*method, "mcpServer/oauth/login" | "configRequirements/read")
+        });
+        self.read_layers();
         self.load_skills(true);
         self.reload_servers();
         self.rpc("plugin/list", json!({"cwds":self.cwds()}));
@@ -126,6 +181,53 @@ impl Chat {
         let data = result["data"].as_array().into_iter().flatten();
         let catalog = &mut self.catalog;
         match method {
+            "config/read" => {
+                for layer in result["layers"].as_array().into_iter().flatten() {
+                    let source = &layer["name"];
+                    catalog.layers.push((
+                        text(&source["type"]),
+                        text(&source["file"]),
+                        layer["disabledReason"].is_null(),
+                    ));
+                    if source["type"] == "user" && layer["disabledReason"].is_null() {
+                        for (name, entry) in layer["config"]["marketplaces"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                        {
+                            catalog
+                                .sources
+                                .push((name.clone(), text(&entry["source_type"])));
+                        }
+                    }
+                }
+            }
+            "plugin/search" => {
+                for hit in data {
+                    let market =
+                        json!({"name":hit["marketplaceName"],"path":hit["marketplacePath"]});
+                    let plugin = Plugin::parse(&market, &hit["plugin"]);
+                    if !plugin.id.is_empty()
+                        && !catalog.matches.iter().any(|item| item.id == plugin.id)
+                    {
+                        catalog.matches.push(plugin);
+                    }
+                }
+                catalog.next_cursor = result["nextCursor"]
+                    .as_str()
+                    .filter(|cursor| !cursor.is_empty())
+                    .map(str::to_owned);
+            }
+            "marketplace/add" | "marketplace/remove" | "marketplace/upgrade" => {
+                self.refresh_catalog();
+                self.catalog.warnings.extend(
+                    result["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|item| text(&item["message"])),
+                );
+            }
             "skills/list" => {
                 self.skills.clear();
                 catalog.disabled.clear();
@@ -192,7 +294,6 @@ impl Chat {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                catalog.plugins.clear();
                 self.rpc("config/mcpServer/reload", json!({}));
                 self.refresh_catalog();
             }
@@ -204,9 +305,14 @@ impl Chat {
                     .collect()
             }
             "mcpServer/oauth/login" => catalog.oauth = text(&result["authorizationUrl"]),
-            "mcpServer/tool/call" => {
-                catalog.tool_result = serde_json::to_string_pretty(result).unwrap_or_default();
-                self.busy = false;
+            "mcpServer/tool/call" | "mcpServer/resource/read" => {
+                let mut output = serde_json::to_string_pretty(result).unwrap_or_default();
+                if let Some((boundary, _)) = output.char_indices().nth(65536) {
+                    output.truncate(boundary);
+                    output.push_str(crate::i18n::text("\n… 输出已截断"));
+                }
+                catalog.tool_result = output;
+                self.busy = !self.turn.is_empty();
             }
             "config/mcpServer/reload" => self.reload_servers(),
             "app/list" | "mcpServerStatus/list" => {
@@ -220,7 +326,11 @@ impl Chat {
                     .as_str()
                     .filter(|value| !value.is_empty())
                 {
-                    self.rpc(name, json!({"cursor":cursor,"limit":100}));
+                    if name == "mcpServerStatus/list" {
+                        self.server_page(Some(cursor));
+                    } else {
+                        self.rpc(name, json!({"cursor":cursor,"limit":100}));
+                    }
                 }
             }
             _ => return false,
@@ -241,6 +351,12 @@ mod tests {
             json!({"pluginName":"docs","marketplacePath":"C:/one"})
         );
         assert!(!local.available);
+        assert!(!Plugin::allowed(
+            &json!({"mustShowInstallationInterstitial":true})
+        ));
+        assert!(!Plugin::allowed(
+            &json!({"disabledReason":"plan_not_eligible"})
+        ));
         let remote = Plugin::parse(&json!({"name":"two"}), &item);
         assert_eq!(
             remote.params,

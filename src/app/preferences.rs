@@ -65,7 +65,7 @@ impl App {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary(ui, crate::i18n::text("保存设置")).clicked() {
-                    self.save_edit(ui.ctx());
+                    self.save_edit();
                 }
                 if tool(ui, Icon::Undo2, crate::i18n::text("撤销未保存修改")).clicked() {
                     self.edit = self.settings.clone();
@@ -311,8 +311,96 @@ impl App {
         });
     }
 
+    fn engine_settings(&mut self, ui: &mut Ui) {
+        section(
+            ui,
+            tr("内置引擎与账号", "Built-in engine & account"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("Rust  0.177.1  ·  {}", self.engine_status()));
+                    if !self.chat.account.is_empty() {
+                        ui.label(&self.chat.account);
+                    }
+                });
+                if !self.chat.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &self.chat.error);
+                }
+                if self.chat.waiting("initialize")
+                    || self.chat.waiting("account/login/start")
+                    || self.chat.waiting("account/login/cancel")
+                    || self.chat.waiting("account/read")
+                {
+                    ui.spinner();
+                } else if let Some(login) = &self.chat.login {
+                    if let Some(code) = &login.code {
+                        ui.monospace(code);
+                        ui.small(tr("仅在自己打开的 OpenAI 登录页输入此码，请勿分享。", "Enter this code only on the OpenAI sign-in page you opened. Do not share it."));
+                    }
+                    let cancel = ui
+                        .horizontal_wrapped(|ui| {
+                            if ui
+                                .pixel_button(tr("打开浏览器登录", "Continue in browser"))
+                                .clicked()
+                            {
+                                ui.ctx().open_url(OpenUrl::new_tab(login.url.clone()));
+                            }
+                            ui.pixel_button(tr("取消登录", "Cancel sign-in")).clicked()
+                        })
+                        .inner;
+                    if cancel {
+                        self.chat.rpc(
+                            "account/login/cancel",
+                            serde_json::json!({"loginId":login.id}),
+                        );
+                    }
+                } else if self.chat.ready && self.chat.account.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.chat.busy,
+                                crate::widgets::Button::new(tr(
+                                    "登录 ChatGPT",
+                                    "Sign in with ChatGPT",
+                                )),
+                            )
+                            .clicked()
+                        {
+                            self.chat.error.clear();
+                            self.chat
+                                .rpc("account/login/start", serde_json::json!({"type":"chatgpt"}));
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.chat.busy,
+                                crate::widgets::Button::new(tr("设备码登录", "Use device code")),
+                            )
+                            .clicked()
+                        {
+                            self.chat.error.clear();
+                            self.chat.rpc(
+                                "account/login/start",
+                                serde_json::json!({"type":"chatgptDeviceCode"}),
+                            );
+                        }
+                    });
+                    ui.small(tr(
+                        "使用聚合供应商无需登录。",
+                        "No sign-in required for pooled providers.",
+                    ));
+                } else if self.chat.ready
+                    && !self.chat.busy
+                    && ui.pixel_button(tr("退出登录", "Sign out")).clicked()
+                {
+                    self.show_command("logout");
+                }
+                ui.small(r"%LOCALAPPDATA%\codex.rs\home");
+            },
+        );
+    }
+
     fn settings_page(&mut self, ui: &mut Ui) {
         Self::title(ui, Icon::Settings, crate::i18n::text("应用设置"));
+        self.engine_settings(ui);
         section(ui, crate::i18n::text("界面语言"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (language, name) in [
@@ -336,29 +424,6 @@ impl App {
         self.appearance(ui);
         ui.separator();
         self.update_settings(ui);
-        section(ui, crate::i18n::text("Codex 引擎"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::text("可执行文件"));
-                ui.add(
-                    crate::widgets::TextEdit::singleline(&mut self.edit.engine)
-                        .hint_text(crate::i18n::text("留空自动查找"))
-                        .desired_width(ui.available_width() - 105.0),
-                );
-                if tool(ui, Icon::FolderOpen, crate::i18n::text("选择 codex.exe")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("codex.exe", &["exe"])
-                        .pick_file()
-                {
-                    self.edit.engine = path.display().to_string();
-                }
-            });
-            ui.add_space(5.0);
-            ui.small(if self.chat.ready {
-                crate::i18n::text("app-server 已连接")
-            } else {
-                crate::i18n::text("app-server 未连接")
-            });
-        });
         section(ui, crate::i18n::text("项目列表"), |ui| {
             for cwd in self.edit.projects.clone() {
                 ui.horizontal(|ui| {
@@ -385,11 +450,11 @@ impl App {
             }
         });
         if primary(ui, crate::i18n::text("保存设置")).clicked() {
-            self.save_edit(ui.ctx());
+            self.save_edit();
         }
         if ui
             .add_enabled(
-                !self.chat.busy,
+                !self.chat.busy && !self.chat.waiting("initialize"),
                 crate::widgets::Button::new(crate::i18n::text("重新连接引擎")),
             )
             .clicked()
@@ -424,7 +489,7 @@ impl App {
         }
     }
 
-    fn save_edit(&mut self, ctx: &Context) {
+    fn save_edit(&mut self) {
         let mut next = self.settings.clone();
         if self.page == Page::Providers {
             if self.chat.busy && self.chat.pool || self.tools.running.is_some() {
@@ -454,7 +519,6 @@ impl App {
             next.custom_theme = self.edit.custom_theme;
             next.reduced_motion = self.edit.reduced_motion;
             next.projects = self.edit.projects.clone();
-            next.engine = self.edit.engine.trim().to_owned();
         }
         if let Err(error) = next.save() {
             self.notice = error.to_string();
@@ -468,11 +532,7 @@ impl App {
                 self.chat.model = next.model.clone();
             }
         }
-        let reconnect = next.engine != self.settings.engine;
         self.settings = next;
-        if reconnect && !self.chat.busy {
-            self.reconnect(ctx);
-        }
         self.notice = crate::i18n::text("设置已保存").into();
     }
 

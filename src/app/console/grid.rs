@@ -290,7 +290,7 @@ impl View {
     }
 }
 
-pub(super) fn clean_paste(text: &str) -> String {
+fn clean_paste(text: &str) -> String {
     text.chars()
         .map(|ch| {
             if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {

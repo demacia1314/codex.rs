@@ -8,11 +8,15 @@ pub(super) struct Palette {
     hidden: bool,
     pub dialog: String,
     pub raw: bool,
-    original: String,
+    pub(super) worktree: String,
+    import_selection: Vec<usize>,
+    import_cursor: bool,
     side_source: String,
     side_prompt: String,
     review_kind: usize,
     review_input: String,
+    preset_slot: usize,
+    preset_body: String,
 }
 
 const NATIVE: &[(&str, &str, &str)] = &[
@@ -24,6 +28,23 @@ const NATIVE: &[(&str, &str, &str)] = &[
         "Review workspace, branch or commit",
     ),
     ("compact", "压缩上下文", "Compact context"),
+    (
+        "recap",
+        "在临时会话总结当前对话",
+        "Summarize in a side chat",
+    ),
+    (
+        "debug-config",
+        "配置来源与策略限制",
+        "Configuration layers and policies",
+    ),
+    (
+        "presets",
+        "管理常用提示词和命令",
+        "Manage prompt and command presets",
+    ),
+    ("exit", "退出 codex.rs", "Exit codex.rs"),
+    ("quit", "退出 codex.rs", "Exit codex.rs"),
     ("plugins", "查看和安装插件", "Browse and install plugins"),
     ("skills", "管理技能", "Manage skills"),
     ("mcp", "查看工具与授权", "MCP tools and authorization"),
@@ -33,6 +54,11 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("reasoning", "推理强度", "Reasoning effort"),
     ("fast", "切换快速服务层级", "Toggle fast tier"),
     ("permissions", "调整沙箱权限", "Change permissions"),
+    (
+        "setup-default-sandbox",
+        "检查和配置 Windows 沙箱",
+        "Check and set up the Windows sandbox",
+    ),
     ("status", "会话与配额", "Session and rate limits"),
     ("usage", "账号用量", "Account usage"),
     ("memories", "记忆设置与摘要", "Memory settings and summary"),
@@ -60,7 +86,17 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("theme", "切换深浅主题", "Switch theme"),
     ("config", "客户端设置", "Client settings"),
     ("terminal", "打开或收起终端", "Toggle terminal"),
-    ("cli", "打开官方 Codex CLI", "Open Codex CLI"),
+    ("app", "查看当前应用和引擎", "About this app and engine"),
+    ("login", "登录 ChatGPT", "Sign in with ChatGPT"),
+    ("worktree", "创建 Git 工作树", "Create a Git worktree"),
+    ("keymap", "查看快捷键", "View keyboard shortcuts"),
+    ("statusline", "自定义状态栏", "Customize the status bar"),
+    ("title", "设置窗口标题", "Customize the window title"),
+    (
+        "import",
+        "导入其他工具的配置",
+        "Import settings from other tools",
+    ),
     ("agents", "切换会话", "Switch chats"),
     ("subagents", "查看子代理会话", "Browse subagents"),
     ("delete", "永久删除会话", "Delete chat permanently"),
@@ -72,29 +108,15 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("cd", "切换会话目录", "Change working directory"),
 ];
 
-const CLI: &[&str] = &[
+const UNAVAILABLE: &[&str] = &[
     "ide",
-    "keymap",
     "vim",
-    "setup-default-sandbox",
-    "exit",
     "approve",
-    "import",
-    "presets",
     "daybreak",
     "voice",
-    "app",
-    "quit",
-    "debug-config",
-    "statusline",
-    "title",
     "pets",
     "tui",
-    "recap",
-    "worktree",
     "daemon",
-];
-const HOST: &[&str] = &[
     "cloud",
     "cloud-environment",
     "ide-context",
@@ -121,13 +143,8 @@ fn options(query: &str, skills: &[(String, String, String)]) -> Vec<(String, Str
                 items.push((format!("/{name}"), tr(zh, en).to_owned()));
             }
         }
-        for (commands, where_to) in [
-            (CLI, "Codex CLI"),
-            (HOST, tr("需要原版桌面应用", "Requires desktop app")),
-        ] {
-            for name in commands.iter().filter(|name| name.starts_with(&filter)) {
-                items.push((format!("/{name}"), where_to.to_owned()));
-            }
+        for name in UNAVAILABLE.iter().filter(|name| name.starts_with(&filter)) {
+            items.push((format!("/{name}"), tr("暂不可用", "Unavailable").into()));
         }
     }
     for (name, _, path) in skills {
@@ -183,78 +200,181 @@ impl App {
                 ((ui.available_width() - 250.0) / 15.0).max(8.0) as usize,
             ))
             .on_hover_text(&objective);
+            let status_label = match status.as_str() {
+                "active" => tr("进行中", "Active"),
+                "paused" => tr("已暂停", "Paused"),
+                "complete" => tr("已完成", "Complete"),
+                "blocked" => tr("受阻", "Blocked"),
+                "usageLimited" => tr("达到用量限制", "Usage limit"),
+                "budgetLimited" => tr("达到预算限制", "Budget limit"),
+                other => other,
+            };
             ui.small(format!(
-                "{status} · {} tokens",
+                "{status_label} · {} tokens",
                 self.chat.goal["tokensUsed"].as_u64().unwrap_or_default()
             ));
-            ui.add_enabled_ui(!self.chat.goal_pending, |ui| {
-                if status != "complete"
-                    && ui
-                        .pixel_button(if active {
-                            tr("暂停", "Pause")
-                        } else {
-                            tr("恢复", "Resume")
-                        })
-                        .clicked()
-                {
-                    self.chat
-                        .goal_action(if active { "pause" } else { "resume" });
-                }
-                if !self.chat.busy
-                    && self.chat.draft.is_empty()
-                    && ui.pixel_button(tr("编辑", "Edit")).clicked()
-                {
-                    self.chat.draft = format!("/goal {objective}");
-                    self.focus_draft = true;
-                }
-                if ui.pixel_button(tr("清除", "Clear")).clicked() {
-                    self.chat.goal_action("clear");
-                }
-            });
+            ui.add_enabled_ui(
+                self.chat.ready
+                    && !self.chat.goal_pending
+                    && (!self.chat.busy || !self.chat.turn.is_empty()),
+                |ui| {
+                    if status != "complete"
+                        && ui
+                            .pixel_button(if active {
+                                tr("暂停", "Pause")
+                            } else {
+                                tr("恢复", "Resume")
+                            })
+                            .clicked()
+                    {
+                        self.chat
+                            .goal_action(if active { "pause" } else { "resume" });
+                    }
+                    if !self.chat.busy
+                        && self.chat.draft.is_empty()
+                        && ui.pixel_button(tr("编辑", "Edit")).clicked()
+                    {
+                        self.chat.draft = format!("/goal {objective}");
+                        self.focus_draft = true;
+                    }
+                    if ui.pixel_button(tr("清除", "Clear")).clicked() {
+                        self.chat.goal_action("clear");
+                    }
+                },
+            );
         });
     }
 
-    fn handoff(&mut self, ui: &mut Ui, name: &str) -> bool {
-        if HOST.contains(&name) {
-            ui.label(tr("此功能依赖原版桌面应用或账号能力。可将指令带到原版新对话中，确认后再发送。","This requires desktop or account support. Review the command in a new desktop chat before sending."));
-            if ui
-                .pixel_button(tr("在原版应用打开", "Open desktop app"))
-                .clicked()
-            {
-                let mut url = reqwest::Url::parse("codex://threads/new").unwrap();
-                url.query_pairs_mut()
-                    .append_pair("prompt", &self.slash.original);
-                if !self.chat.active.cwd.is_empty() {
-                    url.query_pairs_mut()
-                        .append_pair("path", &self.chat.active.cwd);
-                }
-                ui.ctx().open_url(OpenUrl::new_tab(url.to_string()));
-                return true;
-            }
-            if name == "persistent"
-                && ui
-                    .pixel_button(tr("改用本地 /goal", "Use local /goal instead"))
-                    .clicked()
-            {
-                self.chat.draft = self.slash.original.replacen("/persistent", "/goal", 1);
-                return true;
-            }
-        } else {
-            ui.label(tr("等待官方 CLI 就绪，再点击终端上的「填入」并按回车。CLI 使用自己的模型和权限设置。","When Codex CLI is ready, click Insert in the terminal and press Enter. The CLI uses its own model and permissions."));
-            let resume = !self.chat.pool && !self.chat.active.id.is_empty() && !self.chat.busy;
-            if ui
-                .pixel_button(if resume {
-                    tr("在 CLI 继续当前会话", "Resume in CLI")
-                } else {
-                    tr("打开新 CLI 会话", "Open new CLI session")
-                })
-                .clicked()
-            {
-                self.open_cli(resume, &self.slash.original.clone());
-                return true;
-            }
+    fn worktree_panel(&mut self, ui: &mut Ui) -> bool {
+        if self.chat.active.cwd.is_empty() {
+            ui.label(tr("请先选择 Git 项目。", "Select a Git project first."));
+            return false;
+        }
+        ui.label(&self.chat.active.cwd);
+        ui.label(tr("从 HEAD 创建独立工作树，使用分离头指针。不会复制未提交的更改。完成后在新目录开始只读对话。", "Create a detached worktree from HEAD without uncommitted changes. Start a read-only chat there when ready."));
+        ui.add(
+            crate::widgets::TextEdit::singleline(&mut self.slash.worktree)
+                .desired_width(f32::INFINITY),
+        );
+        let path = std::path::Path::new(self.slash.worktree.trim());
+        if !path.is_absolute() || !matches!(path.try_exists(), Ok(false)) {
+            ui.small(tr(
+                "请填写尚不存在的绝对路径。",
+                "Enter an absolute path that does not exist.",
+            ));
+            return false;
+        }
+        if ui
+            .add_enabled(
+                self.tools.job.is_none() && !self.chat.busy,
+                crate::widgets::Button::new(tr("确认创建", "Create worktree")),
+            )
+            .clicked()
+        {
+            self.run_command("worktree");
+            return true;
         }
         false
+    }
+
+    fn import_panel(&mut self, ui: &mut Ui) {
+        if self.chat.waiting("externalAgentConfig/detect")
+            || self.chat.waiting("externalAgentConfig/import")
+            || self.chat.import_id.is_some()
+        {
+            ui.spinner();
+            return;
+        }
+        ui.label(tr("检测本机用户目录和当前项目中的配置。导入前请确认来源可信，钩子和 MCP 可能执行程序。", "Scan your home and current project. Only import trusted settings. Hooks and MCP servers can run programs."));
+        ui.horizontal(|ui| {
+            for (cursor, label) in [(false, "Claude Code"), (true, "Cursor")] {
+                if ui
+                    .pixel_selectable_label(self.slash.import_cursor == cursor, label)
+                    .clicked()
+                {
+                    self.slash.import_cursor = cursor;
+                    self.slash.import_selection.clear();
+                    self.chat.import_result = serde_json::Value::Null;
+                }
+            }
+        });
+        let source = if self.slash.import_cursor {
+            "cursor"
+        } else {
+            "claude"
+        };
+        if ui
+            .pixel_button(tr("检测可导入项", "Detect settings"))
+            .clicked()
+        {
+            self.slash.import_selection.clear();
+            self.chat.import_result = serde_json::Value::Null;
+            let cwds: Vec<_> = std::iter::once(&self.chat.active.cwd)
+                .filter(|cwd| !cwd.is_empty())
+                .collect();
+            self.chat.rpc(
+                "externalAgentConfig/detect",
+                json!({"includeHome":true,"cwds":cwds,"migrationSource":source}),
+            );
+            return;
+        }
+        if let Some(results) = self.chat.import_result["itemTypeResults"].as_array() {
+            for result in results {
+                ui.label(format!(
+                    "{}  ·  {} {}",
+                    result["itemType"].as_str().unwrap_or_default(),
+                    result["successes"].as_array().map_or(0, Vec::len),
+                    tr("项成功", "imported")
+                ));
+                for failure in result["failures"].as_array().into_iter().flatten() {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        failure["message"].as_str().unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        let Some(items) = self.chat.import_result["items"].as_array() else {
+            return;
+        };
+        if items.is_empty() {
+            ui.small(tr("没有可导入项。", "Nothing to import."));
+        }
+        for (index, item) in items.iter().enumerate() {
+            let selected = self.slash.import_selection.contains(&index);
+            let label = format!(
+                "{} · {}",
+                item["itemType"].as_str().unwrap_or_default(),
+                item["description"].as_str().unwrap_or_default()
+            );
+            if ui.pixel_selectable_label(selected, label).clicked() {
+                if selected {
+                    self.slash.import_selection.retain(|value| *value != index);
+                } else {
+                    self.slash.import_selection.push(index);
+                }
+            }
+            if let Some(cwd) = item["cwd"].as_str() {
+                ui.small(cwd);
+            }
+        }
+        if !self.slash.import_selection.is_empty()
+            && ui
+                .pixel_button(tr("确认导入选中项", "Import selected items"))
+                .clicked()
+        {
+            let selected: Vec<_> = self
+                .slash
+                .import_selection
+                .iter()
+                .filter_map(|index| items.get(*index))
+                .collect();
+            self.chat.rpc(
+                "externalAgentConfig/import",
+                json!({"migrationItems":selected,"migrationSource":source}),
+            );
+            self.slash.import_selection.clear();
+        }
     }
 
     fn report_view(&mut self, ui: &mut Ui, name: &str) {
@@ -361,8 +481,242 @@ impl App {
         });
     }
 
+    fn preset_panel(&mut self, ui: &mut Ui) -> bool {
+        ui.label(tr("选择编号。填入后按回车执行，权限变更仍需按原流程确认。", "Choose a slot. Press Enter after inserting to run it. Permission confirmations still apply."));
+        ui.horizontal_wrapped(|ui| {
+            for (index, preset) in self.settings.presets.iter().enumerate() {
+                let title = format!("{}{}", index + 1, if preset.is_empty() { "" } else { " ·" });
+                if ui
+                    .pixel_selectable_label(self.slash.preset_slot == index, title)
+                    .on_hover_text(preset)
+                    .clicked()
+                {
+                    self.slash.preset_slot = index;
+                    self.slash.preset_body.clone_from(preset);
+                }
+            }
+        });
+        ui.add(
+            crate::widgets::TextEdit::multiline(&mut self.slash.preset_body)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.pixel_button(tr("当前模型", "Current model")).clicked() {
+                self.slash.preset_body = format!("/model {}", self.chat.effective_model());
+            }
+            if ui
+                .pixel_button(tr("当前权限", "Current permissions"))
+                .clicked()
+            {
+                self.slash.preset_body = format!("/permissions {}", self.chat.access.sandbox());
+            }
+        });
+        let index = self.slash.preset_slot;
+        ui.horizontal_wrapped(|ui| {
+            let value = self.slash.preset_body.trim();
+            if ui
+                .add_enabled(
+                    self.settings.presets[index] != value,
+                    crate::widgets::Button::new(if value.is_empty() {
+                        tr("清空此项", "Clear slot")
+                    } else {
+                        tr("保存到此项", "Save slot")
+                    }),
+                )
+                .clicked()
+            {
+                self.settings.presets[index] = value.to_owned();
+                self.persist();
+            }
+            if ui
+                .add_enabled(
+                    !self.slash.preset_body.trim().is_empty(),
+                    crate::widgets::Button::new(tr("填入对话", "Insert in chat")),
+                )
+                .clicked()
+            {
+                self.chat.draft = self.slash.preset_body.trim().to_owned();
+                return true;
+            }
+            false
+        })
+        .inner
+    }
+
     fn command_panel(&mut self, ui: &mut Ui, name: &str) -> bool {
         match name {
+            "app" => {
+                ui.strong(format!("codex.rs  v{}", crate::update::VERSION));
+                ui.label(format!(
+                    "{} · {}",
+                    tr("内置 Rust 引擎", "Built-in Rust engine"),
+                    self.engine_status()
+                ));
+                if ui.pixel_button(tr("打开设置", "Open settings")).clicked() {
+                    self.edit = self.settings.clone();
+                    self.page = Page::Settings;
+                    return true;
+                }
+            }
+            "import" => self.import_panel(ui),
+            "worktree" => return self.worktree_panel(ui),
+            "keymap" => {
+                for (key, label) in [
+                    ("Ctrl + N", tr("新建对话", "New chat")),
+                    ("Ctrl + K", tr("搜索对话", "Search chats")),
+                    ("Ctrl + `", tr("切换终端", "Toggle terminal")),
+                    ("Shift + Enter", tr("换行", "New line")),
+                    ("Tab", tr("补全指令", "Complete command")),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.monospace(key);
+                        ui.label(label);
+                    });
+                }
+            }
+            "statusline" => {
+                if ui
+                    .pixel_selectable_label(
+                        !self.settings.hide_branch,
+                        tr("Git 分支", "Git branch"),
+                    )
+                    .clicked()
+                {
+                    self.settings.hide_branch = !self.settings.hide_branch;
+                    self.persist();
+                }
+                if ui
+                    .pixel_selectable_label(
+                        !self.settings.hide_usage,
+                        tr("上下文用量", "Context usage"),
+                    )
+                    .clicked()
+                {
+                    self.settings.hide_usage = !self.settings.hide_usage;
+                    self.persist();
+                }
+            }
+            "title" => {
+                if ui
+                    .pixel_selectable_label(!self.settings.show_chat_title, "codex.rs")
+                    .clicked()
+                {
+                    self.settings.show_chat_title = false;
+                    self.persist();
+                }
+                if ui
+                    .pixel_selectable_label(
+                        self.settings.show_chat_title,
+                        tr("对话标题 · codex.rs", "Chat title · codex.rs"),
+                    )
+                    .clicked()
+                {
+                    self.settings.show_chat_title = true;
+                    self.persist();
+                }
+            }
+            "setup-default-sandbox" => {
+                if self.chat.waiting("windowsSandbox/readiness")
+                    || self.chat.sandbox_status == "starting"
+                {
+                    ui.spinner();
+                    ui.label(tr(
+                        "正在等待引擎确认沙箱状态。",
+                        "Waiting for the engine to confirm sandbox status.",
+                    ));
+                } else if self.chat.sandbox_status == "ready" {
+                    ui.label(tr("Windows 沙箱已就绪。", "The Windows sandbox is ready."));
+                } else if matches!(
+                    self.chat.sandbox_status.as_str(),
+                    "notConfigured" | "updateRequired"
+                ) {
+                    ui.strong(if self.chat.sandbox_status == "updateRequired" {
+                        tr("沙箱需要更新", "Sandbox update required")
+                    } else {
+                        tr("尚未配置沙箱", "Sandbox not configured")
+                    });
+                    ui.label(tr("将调用官方引擎配置系统沙箱。Windows 可能请求管理员批准，聊天权限保持不变。", "The engine will configure the system sandbox. Windows may request administrator approval. Chat permissions stay unchanged."));
+                    if ui
+                        .add_enabled(
+                            self.chat.ready && !self.chat.busy,
+                            crate::widgets::Button::new(tr(
+                                "确认配置 Windows 沙箱",
+                                "Confirm Windows sandbox setup",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.chat.sandbox_status = "starting".into();
+                        let cwd =
+                            (!self.chat.active.cwd.is_empty()).then_some(&self.chat.active.cwd);
+                        self.chat.rpc(
+                            "windowsSandbox/setupStart",
+                            json!({"mode":"elevated","cwd":cwd}),
+                        );
+                    }
+                } else if self.chat.ready
+                    && ui.pixel_button(tr("重新检查", "Check again")).clicked()
+                {
+                    self.chat.error.clear();
+                    self.chat
+                        .rpc("windowsSandbox/readiness", serde_json::Value::Null);
+                }
+            }
+            "presets" => return self.preset_panel(ui),
+            "quit" | "exit" => {
+                ui.label(tr(
+                    "退出将关闭所有内置终端，并中止本地运行中的工作。",
+                    "Exiting closes all embedded terminals and interrupts local tasks.",
+                ));
+                if ui.pixel_button(tr("确认退出", "Confirm exit")).clicked() {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    return true;
+                }
+            }
+            "debug-config" => {
+                ui.label(tr(
+                    "按优先级从低到高排列。隐藏配置值和凭据。",
+                    "Lowest precedence first. Configuration values and credentials are hidden.",
+                ));
+                if self.chat.waiting("config/read") || self.chat.waiting("configRequirements/read")
+                {
+                    ui.spinner();
+                }
+                for (name, path, enabled) in self.chat.catalog.layers.iter().rev() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(name);
+                        ui.small(if *enabled {
+                            tr("已启用", "Enabled")
+                        } else {
+                            tr("已停用", "Disabled")
+                        });
+                    });
+                    if !path.is_empty() {
+                        ui.label(path);
+                    }
+                }
+                ui.separator();
+                ui.strong(tr("托管策略", "Managed policy"));
+                if self
+                    .chat
+                    .report
+                    .as_object()
+                    .is_some_and(|report| !report.is_empty())
+                {
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                serde_json::to_string_pretty(&self.chat.report).unwrap_or_default(),
+                            )
+                            .monospace(),
+                        )
+                        .wrap(),
+                    );
+                } else if self.chat.report.is_object() {
+                    ui.label(tr("无已配置的限制。", "No configured restrictions."));
+                }
+            }
             "review" => {
                 let choices = [
                     tr("未提交的更改", "Uncommitted changes"),
@@ -520,8 +874,8 @@ impl App {
             }
             "logout" => {
                 ui.label(tr(
-                    "退出共享的 Codex 账号也会影响使用同一配置的其他客户端。",
-                    "Signing out affects other clients using the same Codex home.",
+                    "退出 codex.rs 的直连账号，保留聚合供应商设置。",
+                    "Sign out of codex.rs and keep your pooled provider settings.",
                 ));
                 if self.chat.report.is_object() {
                     ui.label(tr("已退出登录。", "Signed out."));
@@ -548,7 +902,9 @@ impl App {
                 }
             }
             "status" | "usage" | "memories" | "ps" | "stop" => self.report_view(ui, name),
-            _ => return self.handoff(ui, name),
+            _ => {
+                ui.label(tr("暂不可用", "Unavailable"));
+            }
         }
         false
     }
@@ -769,10 +1125,9 @@ impl App {
         true
     }
 
-    fn show_command(&mut self, name: &str) {
+    pub(super) fn show_command(&mut self, name: &str) {
         self.chat.error.clear();
         self.slash.dialog = name.to_owned();
-        self.slash.original = self.chat.draft.clone();
         self.chat.clear_report_requests();
     }
 
@@ -831,6 +1186,7 @@ impl App {
                         | "side"
                         | "btw"
                         | "compact"
+                        | "recap"
                         | "ps"
                         | "stop"
                         | "memories"
@@ -848,7 +1204,77 @@ impl App {
                 return;
             }
             let mut send = false;
+            if matches!(
+                name,
+                "app"
+                    | "debug-config"
+                    | "quit"
+                    | "exit"
+                    | "recap"
+                    | "setup-default-sandbox"
+                    | "login"
+                    | "keymap"
+                    | "statusline"
+                    | "title"
+                    | "import"
+                    | "worktree"
+            ) && !args.is_empty()
+            {
+                self.notice = tr("此命令无需参数。", "This command takes no arguments.").into();
+                return;
+            }
             match name {
+                "quit" | "exit" | "app" | "keymap" | "statusline" | "title" => {
+                    self.show_command(name)
+                }
+                "worktree" => {
+                    self.slash.worktree = crate::runtime::home()
+                        .map(|home| {
+                            home.with_file_name("worktrees")
+                                .join(uuid::Uuid::new_v4().to_string())
+                                .display()
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    self.show_command(name);
+                }
+                "import" => {
+                    self.slash.import_selection.clear();
+                    self.show_command(name);
+                }
+                "setup-default-sandbox" => {
+                    self.show_command(name);
+                    if self.chat.sandbox_status != "starting"
+                        && !self.chat.waiting("windowsSandbox/readiness")
+                    {
+                        self.chat.sandbox_status.clear();
+                        self.chat
+                            .rpc("windowsSandbox/readiness", serde_json::Value::Null);
+                    }
+                }
+                "debug-config" => {
+                    self.show_command(name);
+                    self.chat.read_layers();
+                    self.chat
+                        .rpc("configRequirements/read", serde_json::Value::Null);
+                }
+                "presets" => {
+                    let slot = if args.is_empty() {
+                        Some(1)
+                    } else {
+                        args.parse::<usize>().ok()
+                    };
+                    let Some(slot @ 1..=9) = slot else {
+                        self.notice =
+                            tr("请选择 1 至 9 的编号。", "Use a slot from 1 to 9.").into();
+                        return;
+                    };
+                    self.slash.preset_slot = slot - 1;
+                    self.slash
+                        .preset_body
+                        .clone_from(&self.settings.presets[slot - 1]);
+                    self.show_command(name);
+                }
                 "review" if args.is_empty() => {
                     self.slash.review_kind = 0;
                     self.slash.review_input.clear();
@@ -964,7 +1390,7 @@ impl App {
                     self.persist();
                 }
                 "fork" => self.chat.fork(&id, false),
-                "side" | "btw" => {
+                "side" | "btw" | "recap" => {
                     if self.side.is_some() {
                         self.notice = tr(
                             "请先关闭已有的临时会话。",
@@ -979,7 +1405,9 @@ impl App {
                     side.pool = self.chat.pool;
                     side.active.provider = self.chat.active.provider.clone();
                     self.slash.side_source = id;
-                    self.slash.side_prompt = args.into();
+                    self.slash.side_prompt = if name == "recap" {
+                        tr("只根据已有对话简要总结目标、进展、重要决定和待办事项。不要使用工具或修改文件。", "Briefly recap the goal, progress, key decisions, and remaining work from the conversation alone. Do not use tools or change files.")
+                    } else { args }.into();
                     self.side = Some(side);
                 }
                 "plugins" | "skills" | "mcp" | "apps" | "hooks" => {
@@ -1092,7 +1520,7 @@ impl App {
                     self.chat.draft=tr("检查当前仓库的构建、测试和编码规范，创建简洁准确的 AGENTS.md。若已有文件，先保留现有约束，再提出修改建议。","Inspect this repository and create a concise AGENTS.md covering build, tests and style. If it exists, preserve its rules and propose edits first.").into();
                     send = true;
                 }
-                "config" => {
+                "config" | "login" => {
                     self.edit = self.settings.clone();
                     self.page = Page::Settings;
                 }
@@ -1140,7 +1568,6 @@ impl App {
                     }
                 }
                 "pwd" | "cwd" => self.notice = self.chat.active.cwd.clone(),
-                "cli" => self.open_cli(false, ""),
                 "warnings" => self.show_command(name),
                 "raw" => {
                     self.slash.raw = !self.slash.raw;
@@ -1203,7 +1630,16 @@ impl App {
                         }
                     }
                 }
-                _ if CLI.contains(&name) || HOST.contains(&name) => self.show_command(name),
+                _ if UNAVAILABLE.contains(&name) || name == "cli" => {
+                    self.notice = format!(
+                        "/{name} · {}",
+                        tr(
+                            "暂不可用，已保留输入内容。",
+                            "Unavailable. Your draft was kept."
+                        )
+                    );
+                    return;
+                }
                 _ => {
                     let found: Vec<_> = self
                         .chat
@@ -1262,10 +1698,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_guards_permissions_and_unknown_commands() {
         use crate::engine::Access;
-        let settings = Settings {
-            engine: "unused-test-binary".into(),
-            ..Default::default()
-        };
+        let settings = Settings::default();
         let gateway = Gateway::new(settings.clone()).unwrap();
         let mut app = App::new(&Context::default(), settings, gateway);
         app.chat.ready = true;
@@ -1295,7 +1728,29 @@ mod tests {
         assert_eq!(app.slash.dialog, "worktree");
         app.chat.draft = "/persistent goal text".into();
         app.submit_draft();
-        assert_eq!(app.slash.original, "/persistent goal text");
+        assert_eq!(app.chat.draft, "/persistent goal text");
+        for name in UNAVAILABLE.iter().chain([&"cli"]) {
+            app.chat.draft = format!("/{name}");
+            app.submit_draft();
+            assert_eq!(app.chat.draft, format!("/{name}"));
+            assert!(!app.console.open && !app.chat.busy);
+        }
+        app.settings.presets[2] = "/permissions full".into();
+        app.chat.draft = "/presets 3".into();
+        app.submit_draft();
+        assert_eq!(app.slash.dialog, "presets");
+        assert_eq!(app.slash.preset_body, "/permissions full");
+        assert!(!app.chat.confirm_full_access);
+        assert_eq!(app.chat.access, Access::ReadOnly);
+        app.chat.draft = "/presets 10".into();
+        app.submit_draft();
+        assert_eq!(app.chat.draft, "/presets 10");
+        app.chat.draft = "/quit".into();
+        app.submit_draft();
+        assert_eq!(app.slash.dialog, "quit");
+        app.chat.draft = "/app".into();
+        app.submit_draft();
+        assert_eq!(app.slash.dialog, "app");
         assert!(!app.chat.busy);
     }
     #[test]
@@ -1312,9 +1767,9 @@ mod tests {
             assert_eq!(options(&slash, &[])[0].0, slash);
         }
         assert_eq!(all.len(), documented.split_whitespace().count() + 2);
-        assert_eq!(NATIVE.len() - 2, 48);
-        assert_eq!(CLI.len(), 20);
-        assert_eq!(HOST.len(), 5);
+        assert_eq!(NATIVE.len() - 2, 60);
+        assert_eq!(UNAVAILABLE.len(), 13);
+        assert!(options("/cli", &[]).is_empty());
     }
 
     #[test]

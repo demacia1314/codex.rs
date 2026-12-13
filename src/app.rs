@@ -60,7 +60,10 @@ pub struct App {
     side: Option<Chat>,
     prompts: Vec<prompts::Prompt>,
     previous: Page,
+    window_title: String,
     entered: Instant,
+    #[cfg(feature = "ui-smoke")]
+    capture_frame: Option<u64>,
 }
 
 impl App {
@@ -80,7 +83,10 @@ impl App {
             nav: Default::default(),
             tools: Default::default(),
             previous: Page::Chat,
+            window_title: String::new(),
             entered: Instant::now(),
+            #[cfg(feature = "ui-smoke")]
+            capture_frame: None,
             edit: settings.clone(),
             transition,
             settings,
@@ -103,6 +109,7 @@ impl App {
         self.edit.projects = self.settings.projects.clone();
         self.edit.pool = self.settings.pool;
         self.edit.pinned.clone_from(&self.settings.pinned);
+        self.edit.presets.clone_from(&self.settings.presets);
         self.edit.model.clone_from(&self.settings.model);
         if let Err(error) = self.settings.save() {
             self.notice = if crate::i18n::english() {
@@ -144,12 +151,24 @@ impl App {
         self.chat.pool = self.settings.pool;
     }
 
+    fn engine_status(&self) -> &'static str {
+        if self.chat.ready {
+            tr("已连接", "Connected")
+        } else if self.chat.waiting("initialize") {
+            tr("正在启动…", "Starting…")
+        } else {
+            tr("未连接", "Disconnected")
+        }
+    }
+
     fn reconnect(&mut self, ctx: &Context) {
         let draft = std::mem::take(&mut self.chat.draft);
+        let images = std::mem::take(&mut self.chat.images);
         let cwd = self.chat.active.cwd.clone();
         self.chat = Chat::new(ctx, self.gateway.clone(), &self.settings);
         self.chat.active.cwd = cwd;
         self.chat.draft = draft;
+        self.chat.images = images;
     }
 }
 
@@ -187,10 +206,30 @@ impl eframe::App for App {
         if ctx.style().animation_time != duration {
             ctx.style_mut(|style| style.animation_time = duration);
         }
-        if !cfg!(feature = "ui-smoke") || ctx.cumulative_frame_nr() < 6 {
+        if !cfg!(feature = "ui-smoke")
+            || ctx.cumulative_frame_nr() < 6
+            || matches!(self.page, Page::Settings | Page::Plugins)
+        {
+            let starting = self.chat.waiting("initialize");
             self.chat.poll(ctx);
+            if starting && self.chat.ready && self.page == Page::Plugins {
+                self.extensions();
+            }
         }
         self.update_tools(ctx);
+        let title = if self.settings.show_chat_title {
+            self.chat.active.title.as_str()
+        } else {
+            ""
+        };
+        if self.window_title != title {
+            title.clone_into(&mut self.window_title);
+            ctx.send_viewport_cmd(ViewportCommand::Title(if title.is_empty() {
+                crate::APP_NAME.into()
+            } else {
+                format!("{title} · {}", crate::APP_NAME)
+            }));
+        }
         self.poll_discovery();
         let can_type = self.chat.approvals.is_empty()
             && self.slash.dialog.is_empty()
@@ -238,7 +277,9 @@ impl eframe::App for App {
                                 self.notice.clear();
                             }
                         }
-                        if !self.chat.ready && ui.pixel_button(crate::i18n::text("重连")).clicked()
+                        if !self.chat.ready
+                            && !self.chat.waiting("initialize")
+                            && ui.pixel_button(crate::i18n::text("重连")).clicked()
                         {
                             self.reconnect(ctx);
                         }
@@ -329,6 +370,34 @@ impl App {
                 Ok("plugins") => {
                     self.page = Page::Plugins;
                     self.extensions_ui.tab = "market";
+                    self.extensions();
+                }
+                Ok("presets") => {
+                    self.settings.presets[0] = "/review base main".into();
+                    self.chat.draft = "/presets".into();
+                    self.submit_draft();
+                }
+                Ok("mcp-form") => {
+                    self.chat.approvals.push_back(serde_json::json!({"id":701,"method":"mcpServer/elicitation/request","params":{
+                        "serverName":"demo", "mode":"form", "message":tr("选择要导出的会话记录。","Choose the conversation history to export."),
+                        "requestedSchema":{"type":"object","required":["format","limit"],"properties":{
+                            "format":{"type":"string","title":tr("文件格式","File format"),"enum":["Markdown","JSON"]},
+                            "limit":{"type":"integer","title":tr("最近的消息条数","Recent messages"),"minimum":1,"maximum":100},
+                            "tools":{"type":"boolean","title":tr("包括工具输出","Include tool output")}
+                        }}
+                    }}));
+                    self.chat
+                        .mcp_reply
+                        .fields
+                        .insert("format".into(), "Markdown".into());
+                    self.chat
+                        .mcp_reply
+                        .fields
+                        .insert("limit".into(), "20".into());
+                    self.chat
+                        .mcp_reply
+                        .fields
+                        .insert("tools".into(), "false".into());
                 }
                 Ok("providers" | "providers-narrow") => {
                     if std::env::var("VIEW").as_deref() == Ok("providers-narrow") {
@@ -428,17 +497,14 @@ impl App {
                 _ => {}
             }
         }
-        if std::env::var("VIEW").as_deref() == Ok("plugins") && frame >= 6 {
-            self.chat.poll(ctx);
-            if self.chat.ready
-                && self.chat.catalog.plugins.is_empty()
-                && !self.chat.waiting("plugin/list")
-            {
-                self.extensions();
-            }
-        }
         ctx.request_repaint_after(Duration::from_millis(70));
-        if frame == 68 {
+        let waiting = match self.page {
+            Page::Settings => self.chat.waiting("initialize") || self.chat.waiting("account/read"),
+            Page::Plugins => self.chat.waiting("initialize") || self.chat.waiting("plugin/list"),
+            _ => false,
+        };
+        if frame >= 68 && self.capture_frame.is_none() && !waiting {
+            self.capture_frame = Some(frame);
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
         }
         let screenshot = ctx.input(|input| {
@@ -463,7 +529,9 @@ impl App {
             .unwrap();
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if frame > 100 {
+        if self.capture_frame.is_some_and(|start| frame > start + 32)
+            || self.entered.elapsed() > Duration::from_secs(25)
+        {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }

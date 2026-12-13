@@ -155,6 +155,17 @@ impl Chat {
         if self.active.id.is_empty() || self.goal_pending {
             return;
         }
+        if action == "resume" && !self.busy {
+            let draft = std::mem::replace(&mut self.draft, "/goal resume".into());
+            let images = std::mem::take(&mut self.images);
+            self.submit(true);
+            self.draft = draft;
+            self.images = images;
+            return;
+        }
+        if action == "resume" && self.turn.is_empty() {
+            return;
+        }
         let (method, params) = goal_command(&self.active.id, action);
         self.goal_pending = true;
         self.rpc(method, params);
@@ -259,21 +270,16 @@ impl Chat {
             return;
         };
         let mut result = json!({"action":if accept {"accept"} else {"decline"}});
-        if accept
-            && matches!(
-                request["params"]["mode"].as_str(),
-                Some("form" | "openaiForm")
-            )
-        {
-            let Ok(Value::Object(fields)) = serde_json::from_str(&self.mcp_reply) else {
+        if accept && request["params"]["mode"] != "url" {
+            let Some(fields) = self.mcp_reply.content(&request["params"]) else {
                 return;
             };
-            result["content"] = Value::Object(fields);
+            result["content"] = fields;
         }
         self.engine
             .send(json!({"id":request["id"],"result":result}));
         self.approvals.pop_front();
-        self.mcp_reply.clear();
+        self.mcp_reply = Default::default();
     }
 }
 

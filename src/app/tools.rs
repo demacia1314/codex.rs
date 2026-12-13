@@ -52,6 +52,9 @@ async fn execute(cwd: &str, exe: &str, args: &[&str]) -> String {
 
 impl App {
     pub(super) fn extensions(&mut self) {
+        if self.chat.waiting("initialize") {
+            return;
+        }
         if !self.chat.ready {
             self.notice = crate::i18n::text("引擎尚未连接").into();
             return;
@@ -307,17 +310,37 @@ impl App {
         self.run_command("status");
     }
 
-    fn run_command(&mut self, action: &'static str) {
+    pub(super) fn run_command(&mut self, action: &'static str) {
         let cwd = self.chat.active.cwd.clone();
         if cwd.is_empty() || self.tools.job.is_some() {
             return;
         }
         let message = self.tools.commit.trim().to_owned();
+        let worktree = self.slash.worktree.trim().to_owned();
         let ctx = self.ctx.clone();
         let (sender, receiver) = mpsc::channel();
         self.tools.result = Some(receiver);
         self.tools.job = Some(tokio::spawn(async move {
             let result = match action {
+                "worktree" => {
+                    let result = Command::new("git.exe")
+                        .current_dir(&cwd)
+                        .args(["worktree", "add", "--detach", "--", &worktree, "HEAD"])
+                        .creation_flags(0x08000000)
+                        .kill_on_drop(true)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .await;
+                    match result {
+                        Ok(output) if output.status.success() => {
+                            let _ = sender.send(("worktree-created".into(), worktree));
+                            ctx.request_repaint();
+                            return;
+                        }
+                        Ok(output) => String::from_utf8_lossy(&output.stderr).into_owned(),
+                        Err(error) => error.to_string(),
+                    }
+                }
                 "commit" => execute(&cwd, "git.exe", &["commit", "-m", &message]).await,
                 "branch" => {
                     let query = Command::new("git.exe")
@@ -395,6 +418,20 @@ impl App {
             self.tools.result = None;
             self.tools.job = None;
             match action.as_str() {
+                "worktree" => self.notice = result,
+                "worktree-created" => {
+                    if !self.settings.projects.contains(&result) {
+                        self.settings.projects.insert(0, result.clone());
+                        self.persist();
+                    }
+                    if !self.chat.busy && self.chat.draft.is_empty() && self.chat.images.is_empty()
+                    {
+                        self.new_chat(result);
+                    } else {
+                        self.notice =
+                            format!("{} · {result}", tr("工作树已创建", "Worktree created"));
+                    }
+                }
                 "branch" => self.tools.branch = result,
                 "status" => {
                     if let Some(branch) = result

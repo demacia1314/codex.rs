@@ -6,8 +6,97 @@ use serde_json::{Value, json};
 pub(super) struct Browser {
     pub tab: &'static str,
     confirm: Option<Plugin>,
-    tool: Option<(String, String)>,
+    tool: Option<(String, String, String)>,
     arguments: String,
+    source: String,
+    source_action: Option<(&'static str, String)>,
+}
+
+fn valid_source(source: &str) -> bool {
+    let path = std::path::Path::new(source);
+    if path.is_absolute() {
+        return !source.starts_with(['\\', '/']);
+    }
+    reqwest::Url::parse(source).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path().trim_matches('/').contains('/')
+    })
+}
+
+impl Browser {
+    fn source_panel(
+        &mut self,
+        ui: &mut Ui,
+        sources: &[(String, String)],
+    ) -> Option<(&'static str, Value)> {
+        ui.weak(tr(
+            "仅添加可信来源。修改将影响共享当前 Codex 配置的客户端。",
+            "Only add trusted sources. Changes apply to clients sharing this Codex configuration.",
+        ));
+        let mut request = None;
+        if let Some((method, target)) = &self.source_action {
+            ui.strong(match *method {
+                "marketplace/remove" => tr("确认移除此来源？", "Remove this source?"),
+                "marketplace/upgrade" => tr(
+                    "确认从 Git 更新此市场？",
+                    "Update this marketplace from Git?",
+                ),
+                _ => tr("确认添加此来源？", "Add this source?"),
+            });
+            ui.add(Label::new(target.as_str()).wrap());
+            let confirmed = ui.pixel_button(tr("确认", "Confirm")).clicked();
+            if confirmed {
+                let params = if *method == "marketplace/add" {
+                    json!({"source":target})
+                } else {
+                    json!({"marketplaceName":target})
+                };
+                request = Some((*method, params));
+            }
+            if confirmed || ui.pixel_button(tr("取消", "Cancel")).clicked() {
+                self.source_action = None;
+            }
+            return request;
+        }
+        ui.add(
+            crate::widgets::TextEdit::singleline(&mut self.source)
+                .hint_text(tr(
+                    "本地目录或 HTTPS Git 仓库地址",
+                    "Local directory or HTTPS Git repository URL",
+                ))
+                .desired_width(f32::INFINITY),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.pixel_button(tr("选择文件夹", "Choose folder")).clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() {
+                self.source = path.display().to_string();
+            }
+            let source = self.source.trim();
+            if ui.add_enabled(valid_source(source),crate::widgets::Button::new(tr("添加来源", "Add source"))).clicked() {
+                self.source_action = Some(("marketplace/add",source.to_owned()));
+            }
+            if !source.is_empty() && !valid_source(source) {
+                ui.weak(tr("请选择本机绝对路径或不含凭据与查询参数的 HTTPS 仓库地址。", "Use an absolute local path or an HTTPS repository URL without credentials or query parameters."));
+            }
+        });
+        for (name, kind) in sources {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(name);
+                ui.small(kind);
+                if kind == "git" && ui.pixel_button(tr("更新", "Update")).clicked() {
+                    self.source_action = Some(("marketplace/upgrade", name.clone()));
+                }
+                if ui.pixel_button(tr("移除", "Remove")).clicked() {
+                    self.source_action = Some(("marketplace/remove", name.clone()));
+                }
+            });
+        }
+        request
+    }
 }
 
 fn label(value: &Value) -> &str {
@@ -25,6 +114,13 @@ pub(super) fn web_link(ui: &mut Ui, url: &str, caption: &str) {
 
 impl App {
     pub(super) fn extension_panel(&mut self, ui: &mut Ui) {
+        if self.chat.waiting("initialize") {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(self.engine_status());
+            });
+            return;
+        }
         let browser = &mut self.extensions_ui;
         if browser.tab.is_empty() {
             browser.tab = "plugins";
@@ -45,6 +141,7 @@ impl App {
                 {
                     browser.tab = key;
                     browser.confirm = None;
+                    browser.source_action = None;
                 }
             }
         });
@@ -65,10 +162,14 @@ impl App {
         let pending = self.chat.waiting("plugin/install")
             || self.chat.waiting("config/value/write")
             || self.chat.waiting("plugin/uninstall")
+            || self.chat.waiting("marketplace/add")
+            || self.chat.waiting("marketplace/remove")
+            || self.chat.waiting("marketplace/upgrade")
             || self.chat.waiting("plugin/read")
             || self.chat.waiting("skills/config/write")
             || self.chat.waiting("mcpServer/oauth/login");
-        let calling = self.chat.waiting("mcpServer/tool/call");
+        let calling = self.chat.waiting("mcpServer/tool/call")
+            || self.chat.waiting("mcpServer/resource/read");
         let loading = self.chat.waiting(match tab {
             "skills" => "skills/list",
             "mcp" => "mcpServerStatus/list",
@@ -77,8 +178,51 @@ impl App {
             "market" => "plugin/list",
             _ => "plugin/installed",
         });
-        if pending || loading {
+        let searching = self.chat.waiting("plugin/search");
+        if pending || loading || searching {
             ui.spinner();
+        }
+        if tab == "market" {
+            let term = self.tools.filter.trim();
+            if !term.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !pending && (!searching || term != self.chat.catalog.search),
+                            crate::widgets::Button::new(tr(
+                                "通过引擎搜索市场",
+                                "Search marketplace via engine",
+                            )),
+                        )
+                        .clicked()
+                    {
+                        browser.confirm = None;
+                        self.chat.error.clear();
+                        self.chat.search_plugins(term, false);
+                    }
+                    if term == self.chat.catalog.search
+                        && ui
+                            .pixel_button(tr("返回本地筛选", "Filter locally"))
+                            .clicked()
+                    {
+                        browser.confirm = None;
+                        self.chat.search_plugins("", false);
+                    }
+                });
+            }
+            let locked =
+                pending || self.chat.waiting("config/read") || !self.chat.ready || self.chat.busy;
+            ui.collapsing(
+                tr("管理市场来源", "Manage marketplace sources"),
+                |ui| {
+                    ui.add_enabled_ui(!locked, |ui| {
+                        rpc = browser.source_panel(ui, &self.chat.catalog.sources);
+                    });
+                },
+            );
+            if rpc.is_some() {
+                browser.confirm = None;
+            }
         }
         let catalog = &self.chat.catalog;
         for warning in &catalog.warnings {
@@ -142,13 +286,16 @@ impl App {
                     ui.spinner();
                 }
                 if !catalog.tool_result.is_empty() {
-                    ui.collapsing(tr("上次调用结果", "Last tool result"), |ui| {
-                        ui.add(
-                            Label::new(RichText::new(&catalog.tool_result).monospace())
-                                .wrap()
-                                .selectable(true),
-                        );
-                    });
+                    ui.collapsing(
+                        tr("上次调用或读取结果", "Last tool or resource result"),
+                        |ui| {
+                            ui.add(
+                                Label::new(RichText::new(&catalog.tool_result).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        },
+                    );
                 }
                 if ui
                     .pixel_button(tr("重新载入 MCP 配置", "Reload MCP configuration"))
@@ -163,18 +310,45 @@ impl App {
                 );
                 for server in &catalog.servers {
                     let name = label(&server["name"]);
+                    let environment = label(&server["environmentId"]);
                     let tools = server["tools"].as_object();
                     let show_all = matches(name);
                     let visible = tools.into_iter().flatten().filter(|(key, tool)| {
                         show_all || matches(key) || matches(label(&tool["description"]))
                     });
-                    if !show_all && visible.clone().next().is_none() {
+                    let resources =
+                        server["resources"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|item| {
+                                show_all
+                                    || matches(label(&item["name"]))
+                                    || matches(label(&item["uri"]))
+                            });
+                    let templates = server["resourceTemplates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| {
+                            show_all
+                                || matches(label(&item["name"]))
+                                || matches(label(&item["uriTemplate"]))
+                        });
+                    if !show_all
+                        && visible.clone().next().is_none()
+                        && resources.clone().next().is_none()
+                        && templates.clone().next().is_none()
+                    {
                         continue;
                     }
                     count += 1;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(icon(Icon::Network, 16.0));
                         ui.strong(name);
+                        if !environment.is_empty() {
+                            ui.small(environment);
+                        }
                         ui.small(label(&server["authStatus"]));
                         if server["authStatus"] == "notLoggedIn"
                             && !pending
@@ -185,6 +359,28 @@ impl App {
                     });
                     if let Some(error) = server["toolsError"].as_str() {
                         ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    let resource_count = resources.clone().count() + templates.clone().count();
+                    if resource_count > 0 {
+                        CollapsingHeader::new(format!("{} · {resource_count}",tr("资源与模板", "Resources and templates")))
+                            .id_salt((name,environment,"resources")).default_open(!query.is_empty()).show(ui,|ui| {
+                                for item in resources {
+                                    let uri = label(&item["uri"]);
+                                    ui.strong(label(&item["name"]));
+                                    ui.add(Label::new(uri).wrap());
+                                    let can_read = self.chat.loaded && !self.chat.busy && !calling && !uri.is_empty();
+                                    if ui.add_enabled(can_read,crate::widgets::Button::new(tr("读取资源", "Read resource"))).clicked() {
+                                        let mut params = json!({"server":name,"uri":uri,"threadId":self.chat.active.id});
+                                        if !environment.is_empty() {params["environmentId"]=json!(environment);}
+                                        rpc = Some(("mcpServer/resource/read",params));
+                                        details_anchor.scroll_to_me(Some(Align::Min));
+                                    }
+                                }
+                                for item in templates {
+                                    ui.strong(label(&item["name"]));
+                                    ui.add(Label::new(label(&item["uriTemplate"])).wrap());
+                                }
+                            });
                     }
                     CollapsingHeader::new(format!(
                         "{} · {}",
@@ -198,11 +394,11 @@ impl App {
                             ui.horizontal_wrapped(|ui|{
                                 ui.strong(key);
                                 if self.chat.loaded&&!self.chat.busy&&!calling&&ui.pixel_button(tr("查看参数","Inspect arguments")).clicked(){
-                                    browser.tool=Some((name.into(),key.clone()));browser.arguments="{}".into();
+                                    browser.tool=Some((name.into(),environment.into(),key.clone()));browser.arguments="{}".into();
                                 }
                             });
                             ui.add(Label::new(label(&tool["description"])).wrap());
-                            if browser.tool.as_ref().is_some_and(|(server,selected)|server==name&&selected==key){
+                            if browser.tool.as_ref().is_some_and(|(server,scope,selected)|server==name&&scope==environment&&selected==key){
                                 ui.monospace(serde_json::to_string_pretty(&tool["inputSchema"]).unwrap_or_default());
                                 ui.add(crate::widgets::TextEdit::multiline(&mut browser.arguments).desired_rows(3).desired_width(f32::INFINITY));
                                 ui.label(tr("直接调用可能修改外部数据，使用该服务已授予的权限。","Direct calls use the service’s granted permissions and may change external data."));
@@ -280,7 +476,39 @@ impl App {
                             ui.label(format!("{key} · {}", names.join(", ")));
                         }
                     }
-                    let verified = detail["summary"]["id"] == plugin.id;
+                    let verified = !plugin.id.is_empty()
+                        && detail["summary"]["id"] == plugin.id
+                        && detail["marketplaceName"] == plugin.market
+                        && detail["summary"]["installed"] == plugin.installed
+                        && detail["summary"]["enabled"] == plugin.enabled;
+                    let allowed = plugin.available && Plugin::allowed(&detail["summary"]);
+                    if verified {
+                        let summary = &detail["summary"];
+                        if let Some(version) = summary["localVersion"]
+                            .as_str()
+                            .or(summary["version"].as_str())
+                        {
+                            ui.small(format!("{} · {version}", tr("版本", "Version")));
+                        }
+                        if let Some(path) = plugin.params["marketplacePath"].as_str() {
+                            ui.add(Label::new(path).wrap());
+                        }
+                        if let Some(reason) = summary["disabledReason"].as_str() {
+                            ui.colored_label(ui.visuals().warn_fg_color, reason);
+                        }
+                        if !plugin.installed && summary["mustShowInstallationInterstitial"] == true
+                        {
+                            ui.label(tr("暂不支持此插件要求的额外确认，已阻止安装。", "Installation blocked because this plugin requires an unsupported confirmation step."));
+                        }
+                        for app in detail["apps"].as_array().into_iter().flatten() {
+                            web_link(ui, label(&app["installUrl"]), label(&app["name"]));
+                        }
+                    } else if !pending {
+                        ui.weak(tr(
+                            "详情已过期，请刷新后重试。",
+                            "Details are out of date. Refresh and try again.",
+                        ));
+                    }
                     ui.label(tr(
                         "插件可能包含可执行的工具和钩子，请确认来源可信。",
                         "Plugins may run tools and hooks. Check the source before installing.",
@@ -298,7 +526,10 @@ impl App {
                             tr("启用此插件", "Enable plugin")
                         };
                         if ui
-                            .add_enabled(verified && !pending, crate::widgets::Button::new(caption))
+                            .add_enabled(
+                                verified && !pending && allowed && !self.chat.busy,
+                                crate::widgets::Button::new(caption),
+                            )
                             .on_hover_text(tr(
                                 "修改 Codex 用户配置",
                                 "Update your Codex user configuration",
@@ -312,7 +543,10 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
-                                verified && !pending && (plugin.installed || plugin.available),
+                                verified
+                                    && !pending
+                                    && !self.chat.busy
+                                    && (plugin.installed || allowed),
                                 crate::widgets::Button::new(caption),
                             )
                             .clicked()
@@ -331,9 +565,18 @@ impl App {
                     }
                     ui.separator();
                 }
-                for plugin in &catalog.plugins {
+                let remote = tab == "market"
+                    && !query.is_empty()
+                    && catalog.search == self.tools.filter.trim();
+                let plugins = if remote {
+                    &catalog.matches
+                } else {
+                    &catalog.plugins
+                };
+                for plugin in plugins {
                     if (tab == "plugins" && !plugin.installed)
-                        || !(matches(&plugin.name)
+                        || !(remote
+                            || matches(&plugin.name)
                             || matches(&plugin.description)
                             || matches(&plugin.market))
                     {
@@ -349,7 +592,7 @@ impl App {
                         }
                         if ui
                             .add_enabled(
-                                !pending,
+                                !pending && rpc.is_none(),
                                 crate::widgets::Button::new(tr("详情", "Details")),
                             )
                             .clicked()
@@ -376,13 +619,22 @@ impl App {
                     }
                     ui.separator();
                 }
+                if remote
+                    && catalog.next_cursor.is_some()
+                    && !searching
+                    && !pending
+                    && ui.pixel_button(tr("加载更多", "Load more")).clicked()
+                {
+                    self.chat.search_plugins(self.tools.filter.trim(), true);
+                }
             }
         }
-        if count == 0 && !loading {
+        if count == 0 && !loading && !searching {
             ui.weak(tr("没有匹配的项目", "No matching items"));
         }
         if let Some((method, params)) = rpc {
-            if method == "mcpServer/tool/call" {
+            self.chat.error.clear();
+            if matches!(method, "mcpServer/tool/call" | "mcpServer/resource/read") {
                 self.chat.busy = true;
                 self.chat.since = Instant::now();
                 self.chat.catalog.tool_result.clear();
@@ -396,6 +648,28 @@ impl App {
             self.chat.draft.push_str(&value);
             self.page = Page::Chat;
             self.focus_draft = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_local_paths_and_clean_https_sources() {
+        assert!(valid_source(r"C:\Example\Demo"));
+        assert!(valid_source("https://example.org/test/market.git"));
+        for source in [
+            "",
+            "../demo",
+            "file:///folder",
+            "http://example.org/test/market",
+            "https://user@example.org/test/market",
+            "https://example.org/test/market?key=test",
+            r"\\host\share\dir",
+        ] {
+            assert!(!valid_source(source), "{source}");
         }
     }
 }

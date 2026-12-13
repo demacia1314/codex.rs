@@ -1,14 +1,14 @@
 # codex.rs
 
-> A native Rust desktop client for the local Codex app-server.
+> A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.2.0 · 非官方客户端
+Windows x64 · 0.3.0 · 非官方客户端
 
-独立的 Rust 桌面客户端。界面使用 egui 与 wgpu（Direct3D 12），路由服务使用 Tokio、Axum 和 reqwest。本机 `codex.exe app-server` 负责模型会话、上下文、沙箱、工具执行与审批。客户端不需要 Electron、Node.js 或 WebView，也不打包 Codex 引擎。
+界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.1 开源 Rust 库构建的专用引擎。引擎通过匿名管道与界面通信，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
 ## 运行
 
-1. 双击 `codex-rs-windows-x64.exe`。从源码构建时，程序位于 `target\release\codex-rs.exe`。首次运行默认使用现有的 Codex 配置。客户端尝试定位桌面版、npm 安装的原生引擎或 PATH 中的 `codex.exe`。失败时，打开「设置」选择本机可信的 `codex.exe`，不能选择 `.cmd` 或 `.ps1`。直连使用已有登录或配置，不内置登录界面。
+1. 双击 `codex-rs-windows-x64.exe`。首次启动自动校验并解包本地运行组件，无需在线安装引擎。在「设置 → 内置引擎与账号」点击「登录 ChatGPT」，再点击「打开浏览器登录」。如果系统保留了回调端口，可选择「设备码登录」。也可以直接配置聚合供应商。输入 `/login` 可打开设置。
 2. 选择项目目录。默认沙箱为只读，需要改文件时在输入区切换到「工作区写入」。审批由本机引擎按需发起；请核对命令、目录和权限后再允许。一次处理一个活动任务，运行期间可以查看设置和日志。
 3. `Enter` 发送，`Shift+Enter` 换行，`Ctrl+N` 新对话，`Ctrl+K` 搜索已加载的历史。右键会话可置顶或复制目录。左侧历史首批加载 75 条，可继续加载。打开旧会话只读取历史，发送时才恢复执行。勿在多个客户端同时写入同一会话。
 4. 使用「+」添加本地图片。模型需要支持图像输入。工具输出可折叠，右侧面板显示本轮计划和变更。面板中的 diff 是引擎通知，不是完整的 Git 客户端。
@@ -19,7 +19,7 @@ Windows x64 · 0.2.0 · 非官方客户端
 
 - 项目树支持展开、折叠、搜索和置顶。顶部箭头前进或后退，标题右侧菜单支持重命名、分支和归档。聊天支持流式 Markdown、代码块、图片、计划、用量、停止和权限审批。
 - 点击 Git 图标查看当前工作区状态和相对 HEAD 的已跟踪更改。未跟踪文件仅列名称。Git 面板提交已暂存的变更，不会自动暂存或推送。需要系统已安装 Git。
-- 「插件」提供已安装列表、插件市场、技能、MCP、连接器和 Hooks。可以查看来源和声明的组件，确认安装或卸载，并启停支持的本地插件及技能。操作会影响共用同一 `CODEX_HOME` 的客户端。仅安装可信来源的插件。手动调用 MCP 工具会使用该服务的实际权限，可能改变外部数据。
+- 「插件」提供已安装列表、插件市场、技能、MCP、连接器和 Hooks。可以管理市场来源、分页搜索、查看组件、确认安装或卸载，并启停支持的本地插件及技能。插件配置由 codex.rs 单独保存。仅安装可信来源的插件。MCP 支持读取资源和填写交互表单，手动调用工具会使用该服务的实际权限，可能改变外部数据。
 - 「自动化」为本客户端的本地定时功能，应用运行时按间隔触发，使用单独的只读会话，拒绝权限申请。最多同时执行一个自动化任务，不会在退出后唤醒电脑。运行可能产生模型费用；结果显示在本页，历史由引擎管理。
 
 ## 主题与动画
@@ -39,7 +39,7 @@ Windows x64 · 0.2.0 · 非官方客户端
 
 1. 「供应商」→「添加供应商」，选择 Responses 或 Chat Completions，填写名称、API 基础地址及 Key。通常地址以 `/v1` 结尾，不要附加 `/responses`、`/chat/completions` 或 `/models`。仅允许本机使用 HTTP。无须授权的本地服务可保留唯一的 Key 为空。
 2. 可手动填入模型，或用第一把 Key 请求 `GET /models`。拉取结果会合并到编辑区，保存前请移除不希望参与聚合的模型。模型一行一个，允许使用 `别名=实际模型ID`。例如为两家分别填写 `coding=upstream-a` 和 `coding=upstream-b`，即可按 `coding` 路由。
-3. 选择「聚合」和路由策略，保存，回到新对话，从模型菜单选择聚合模型。「Codex 直连」指使用用户的 Codex 配置，可能是官方服务，也可能是已配置的其他服务。既有会话不跨直连与聚合路线切换。聚合会话每次请求均使用**当前**供应商配置和路由策略。
+3. 选择「聚合」和路由策略，保存，回到新对话，从模型菜单选择聚合模型。「Codex 直连」指使用本应用独立的引擎配置，可能是官方服务，也可能是已配置的其他服务。既有会话不跨直连与聚合路线切换。聚合会话每次请求均使用**当前**供应商配置和路由策略。
 4. 优先级从上往下，轮询按模型轮转，固定一家只在该供应商内轮换 Key。HTTP 401、402、403、429 触发单 Key 冷却，默认 45 秒；支持以秒表示的 `Retry-After`，范围 1 至 3600 秒。连接异常、408 或 5xx 会暂停该上游 15 秒，尝试下一家。其他 4xx 不自动重试，已开始的流不跨家重放。首部等待超时 45 秒。超时切换不能排除上游已计费的可能。
 5. 顶部日志图标显示最近 100 次转发尝试，记录供应商、上游模型、Key 序号、HTTP 状态以及收到响应头所用的时间。HTTP 成功不代表整条流已完成。日志只驻留内存。
 
@@ -47,19 +47,22 @@ Windows x64 · 0.2.0 · 非官方客户端
 
 - 上游能看到路由给它的请求，包括提示词、上下文、工具结果和附件。仅启用可信的供应商。多个上游共用别名时，应确认它们的模型能力、隐私条款和费用都能接受。
 - 设置写入 `%LOCALAPPDATA%\codex.rs\settings.dpapi`，由 Windows DPAPI 按当前用户加密，原子替换。此保护不隔离同一 Windows 账号下有权限运行的其他程序。临时网关 `codex-relay` 只监听随机的 `127.0.0.1` 端口，生成临时 Bearer 令牌，通过子进程配置传入，不向上游转发本机 Codex 的登录头。
-- 不修改原应用安装文件，不向全局 `config.toml` 写入供应商。引擎仍会在原有 `CODEX_HOME` 读写正常的会话和运行数据。卸载时删除可执行文件和独立设置即可；不要删除共享的 Codex 会话目录。
-- Responses 路径原样转发流，优先使用此协议。Chat Completions 兼容模式需要 SSE 和标准函数调用，覆盖文本、图片、普通函数工具与结果回传；不等同于 Responses 全部能力，不转换自定义工具、服务端内建工具或专有推理格式。供应商兼容性需要按实际模型确认。
-- 仍有功能需要官方 CLI、桌面宿主或特定账号。部分依赖原版内嵌浏览器、电脑操作、交互式插件界面或专有工具的插件可能无法运行。测试环境为 Windows x64、Rust 1.100.1 和 Codex CLI 0.177.1。自动化测试使用临时目录和本机模拟模型 API。未完成所有线上账号、第三方插件、付费模型及在线升级场景的验证。二进制未签名。
+- 使用 `%LOCALAPPDATA%\codex.rs\home` 存储会话、登录、插件、技能、`prompts` 和 `config.toml`。旧版的引擎路径设置已失效，聚合供应商和外观设置继续沿用。不会自动迁移原版账号、聊天和插件。旧的 `.codex` 目录保持原样。备份时注意 `home` 可能包含敏感信息。
+- `%LOCALAPPDATA%\codex.rs\runtime` 包含按内容摘要分目录的引擎、Code Mode、Windows 沙箱组件、ripgrep 和许可文件。应用退出后可以删除这个缓存，下次运行会从 EXE 恢复。
+- Responses 路径原样转发流，优先使用此协议。Chat Completions 兼容模式需要 SSE 和标准函数调用，覆盖文本、图片、普通函数、命名空间中的 MCP 函数与结果回传。兼容层会为同名、超长或含特殊字符的函数分配独立别名，回传时恢复命名空间和原名。自定义工具、服务端内建工具和专有推理格式仍有差异。供应商兼容性需要按实际模型确认。
+- 13 个暂不可用的命令会保留草稿，不触发模型或外部客户端。桌面专有工具、交互式插件界面、云工作流和某些验证方式尚未支持。系统浏览器用于用户主动发起的登录和授权。未完成真实线上账号、全部第三方插件、付费模型及在线升级场景的验证。二进制未签名。
 
 ## 构建和验证
 
-需 Rust stable MSVC、Visual Studio C++ 生成工具及 Windows SDK。在源码目录运行：
+在 Windows x64 上准备 Rust stable MSVC、Visual Studio C++ 生成工具、Windows SDK、Git、CMake 和 PowerShell。建议用较短的源码路径。首次编译会从固定的 Git 提交获取开源引擎和 V8 绑定，按 SHA-256 核验 V8 构建产物和 ripgrep，并编译运行组件，耗时和磁盘占用高于单独编译界面。程序输出为 `target\release\codex-rs.exe`。
 
 ```powershell
 cargo build --locked --release
 cargo test --locked --release --workspace
-cargo test --locked --release --workspace -- --include-ignored --nocapture
 cargo clippy --locked --release --workspace --all-targets --all-features -- -D warnings
+./tools/test-standalone.ps1
 ```
 
-带 `--include-ignored` 的测试需要已安装的 Codex 引擎。长对话测试使用 egui 无窗口画布，模拟 1,000 条消息、120 次滚动，输出 CPU 布局耗时，不等于整机帧率。`ui-smoke` 仅用于开发时检查窗口渲染，常规发布不要启用。
+`tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `68bee04c62461278e97c4b88a9b04770aaa8539b`。`build.rs` 将运行组件压缩嵌入发行文件。
+
+测试使用临时目录、本机模拟模型 API 和 PowerShell MCP 服务。`ui-smoke` 仅用于开发时检查窗口渲染，常规发布不要启用。长对话测试测量 CPU 布局耗时，不代表整机帧率。

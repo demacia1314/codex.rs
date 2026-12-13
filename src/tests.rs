@@ -13,9 +13,86 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 #[test]
+fn legacy_engine_override_is_discarded() {
+    let old = json!({"engine":"C:\\not-an-engine.exe","dark":true,"model":"example"});
+    let settings: Settings = serde_json::from_value(old).unwrap();
+    assert!(settings.dark);
+    assert_eq!(settings.model, "example");
+    assert!(
+        serde_json::to_value(settings)
+            .unwrap()
+            .get("engine")
+            .is_none()
+    );
+}
+
+#[test]
+fn browser_sign_in_only_accepts_the_expected_origin() {
+    assert!(crate::chat::valid_login_url(
+        "https://auth.openai.com/oauth/authorize"
+    ));
+    for url in [
+        "http://auth.openai.com/",
+        "https://auth.openai.com.example.org/",
+        "https://auth.openai.com:8080/",
+        "https://other.example@auth.openai.com/",
+        "file:///untrusted",
+    ] {
+        assert!(!crate::chat::valid_login_url(url));
+    }
+}
+
+#[tokio::test]
+async fn isolated_login_handles_reserved_ports_or_cancels_browser_flow() {
+    let (_, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
+        &Settings::default(),
+    );
+    assert!(chat.waiting("initialize") && !chat.ready);
+    settle(&mut chat, |chat| chat.ready).await;
+    assert!(!chat.waiting("initialize"));
+    let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    chat.rpc("account/login/start", json!({"type":"chatgpt"}));
+    let ctx = eframe::egui::Context::default();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while chat.waiting("account/login/start") {
+            chat.poll(&ctx);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    if reserved {
+        assert_eq!(
+            chat.error,
+            crate::i18n::text("登录回调端口不可用，请改用设备码登录。")
+        );
+        assert!(chat.login.is_none() && chat.ready);
+    } else {
+        let login = chat.login.as_ref().expect("browser login is available");
+        chat.rpc("account/login/cancel", json!({"loginId":login.id}));
+        settle(&mut chat, |chat| !chat.waiting("account/login/cancel")).await;
+        assert!(chat.login.is_none());
+    }
+}
+
+#[test]
+fn device_sign_in_keeps_the_code_separate_from_the_link() {
+    let mut response = json!({"type":"chatgptDeviceCode","loginId":"test","userCode":"fixture","verificationUrl":"https://auth.openai.com/codex/device"});
+    let login = crate::chat::Login::parse(&response).unwrap();
+    assert_eq!(login.code.as_deref(), Some("fixture"));
+    assert!(!login.url.contains("fixture"));
+    response["verificationUrl"] = json!("https://example.org/");
+    assert!(crate::chat::Login::parse(&response).is_none());
+}
+
+#[test]
 fn compatible_route_keeps_tool_and_reasoning_controls() {
     let mut body = json!({"model":"example","input":"test","tools":[{"type":"function","name":"lookup","strict":true,"parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"lookup"},"parallel_tool_calls":false,"reasoning":{"effort":"ultra"},"max_output_tokens":512,"text":{"format":{"type":"json_schema","name":"status","schema":{"type":"object"}}}});
-    let converted = crate::compat::request(&body).unwrap();
+    let (converted, _) = crate::compat::request(&body).unwrap();
     assert_eq!(converted["tool_choice"]["function"]["name"], "lookup");
     assert_eq!(converted["tools"][0]["function"]["strict"], true);
     assert_eq!(converted["parallel_tool_calls"], false);
@@ -44,6 +121,40 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     }
     if body["stream"] != true {
         return Json(json!({"key":headers["authorization"].to_str().unwrap()})).into_response();
+    }
+    if body["input"].to_string().contains("fixture-model-call") {
+        let completed = body["input"].as_array().unwrap().iter().find(|item| {
+            item["type"] == "function_call_output" && item["call_id"] == "call_fixture"
+        });
+        if let Some(item) = completed {
+            assert!(
+                item["output"].to_string().contains("echo-model-roundtrip"),
+                "{item}"
+            );
+        } else {
+            assert!(
+                body["tools"].as_array().unwrap().iter().any(
+                    |item| item["name"] == "mcp__fixture" && item["tools"][0]["name"] == "echo"
+                )
+            );
+            let call = json!({"type":"function_call","id":"fc_fixture","call_id":"call_fixture","namespace":"mcp__fixture","name":"echo","arguments":r#"{"message":"echo-model-roundtrip"}"#});
+            let chunks = [
+                json!({"type":"response.created","response":{"id":"resp_fixture","status":"in_progress"}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":call}),
+                json!({"type":"response.output_item.done","output_index":0,"item":call}),
+                json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[call]}}),
+            ];
+            let stream = chunks
+                .iter()
+                .map(|item| {
+                    format!(
+                        "event: {}\ndata: {item}\n\n",
+                        item["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            return ([("content-type", "text/event-stream")], stream).into_response();
+        }
     }
     let item = json!({"id":"msg_mock","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello native"}]});
     let events = [
@@ -105,10 +216,36 @@ async fn mock_chat(Json(payload): Json<Value>) -> Response {
         .unwrap()
         .iter()
         .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_test");
+    let mcp = payload["messages"]
+        .to_string()
+        .contains("fixture-model-call");
     let chunks = if completed {
+        if mcp {
+            let messages = payload["messages"].as_array().unwrap();
+            assert!(messages.iter().any(
+                |message| message["tool_calls"][0]["function"]["name"] == "mcp__fixture__echo"
+            ));
+            assert!(messages.iter().any(|message| {
+                message["role"] == "tool"
+                    && message["content"]
+                        .to_string()
+                        .contains("echo-model-roundtrip")
+            }));
+        }
         vec![
             json!({"delta":{"content":"测试"}}),
             json!({"delta":{"content":"成功"},"finish_reason":"stop"}),
+        ]
+    } else if mcp {
+        assert!(
+            payload["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "mcp__fixture__echo")
+        );
+        vec![
+            json!({"delta":{"tool_calls":[{"index":0,"id":"call_test","type":"function","function":{"name":"mcp__fixture__echo","arguments":r#"{"message":"echo-model-roundtrip"}"#}}]},"finish_reason":"tool_calls"}),
         ]
     } else {
         let tools = payload["tools"].as_array().unwrap();
@@ -132,7 +269,6 @@ async fn mock_chat(Json(payload): Json<Value>) -> Response {
 }
 
 #[tokio::test]
-#[ignore = "requires the local Codex app-server binary"]
 async fn chat_completions_tool_roundtrip() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
@@ -145,7 +281,6 @@ async fn chat_completions_tool_roundtrip() {
         Engine::launch(
             Default::default(),
             gateway.clone(),
-            String::new(),
             Some(home.path().to_owned()),
         ),
         &settings,
@@ -251,7 +386,19 @@ async fn wait(engine: &mut Engine, filter: impl Fn(&Value) -> bool) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires the local Codex app-server binary"]
+async fn requests_wait_for_the_bundled_engine_handshake() {
+    let (_, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut engine = Engine::launch(Default::default(), gateway, Some(home.path().into()));
+    let request = json!({"id":1,"method":"account/read","params":{"refreshToken":false}});
+    assert!(engine.send(request));
+    let first = wait(&mut engine, |message| message["id"].is_number()).await;
+    assert_eq!(first["id"], 0);
+    let account = wait(&mut engine, |message| message["id"] == 1).await;
+    assert!(account["result"]["account"].is_null());
+}
+
+#[tokio::test]
 async fn codex_round_trip() {
     let (_, gateway) = fixture(&[&["cold"], &["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
@@ -259,7 +406,6 @@ async fn codex_round_trip() {
     let mut engine = Engine::launch(
         Default::default(),
         gateway.clone(),
-        String::new(),
         Some(home.path().to_owned()),
     );
     wait(&mut engine, |msg| msg["id"] == 0).await;
@@ -301,9 +447,19 @@ async fn settle(chat: &mut crate::chat::Chat, condition: impl Fn(&crate::chat::C
 }
 
 #[tokio::test]
-#[ignore = "requires local Codex app-server and Windows PowerShell"]
 async fn isolated_mcp_and_skills() {
+    mcp_round_trip(false).await;
+}
+
+#[tokio::test]
+async fn isolated_mcp_chat_completions() {
+    mcp_round_trip(true).await;
+}
+
+async fn mcp_round_trip(chat_api: bool) {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    settings.providers[0].chat_api = chat_api;
+    gateway.configure(settings.clone());
     let home = tempfile::tempdir().unwrap();
     let skill = home.path().join("skills/sample/SKILL.md");
     std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
@@ -318,9 +474,21 @@ while ($line=[Console]::ReadLine()) {
     $request=ConvertFrom-Json -InputObject $line
     if ($null -eq $request.id) {continue}
     $result=switch ($request.method) {
-        'initialize' {@{protocolVersion=$request.params.protocolVersion;capabilities=@{tools=@{}};serverInfo=@{name='fixture';version='1'}}}
+        'initialize' {@{protocolVersion=$request.params.protocolVersion;capabilities=@{tools=@{};resources=@{}};serverInfo=@{name='fixture';version='1'}}}
+        'resources/list' {@{resources=@(@{name='Sample';uri='demo://sample';mimeType='text/plain'})}}
+        'resources/templates/list' {@{resourceTemplates=@(@{name='Record';uriTemplate='demo://records/{id}'})}}
+        'resources/read' {@{contents=@(@{uri=$request.params.uri;mimeType='text/plain';text='resource-roundtrip'})}}
         'tools/list' {@{tools=@(@{name='echo';description='Local echo';inputSchema=@{type='object';properties=@{message=@{type='string'}}}})}}
-        'tools/call' {@{content=@(@{type='text';text=$request.params.arguments.message})}}
+        'tools/call' {
+            $message=$request.params.arguments.message
+            if ($message -eq 'request-form') {
+                $form=@{jsonrpc='2.0';id=701;method='elicitation/create';params=@{mode='form';message='Choose count';requestedSchema=@{type='object';properties=@{count=@{type='integer';minimum=1;maximum=5}};required=@('count')}}}
+                [Console]::WriteLine((ConvertTo-Json -Compress -Depth 12 -InputObject $form))
+                do { $reply=ConvertFrom-Json -InputObject ([Console]::ReadLine()) } until ($reply.id -eq 701)
+                $message='reply-' + $reply.result.action + '-' + $reply.result.content.count
+            }
+            @{content=@(@{type='text';text=$message})}
+        }
         default {@{}}
     }
     [Console]::WriteLine((ConvertTo-Json -Compress -Depth 12 -InputObject @{jsonrpc='2.0';id=$request.id;result=$result}))
@@ -335,12 +503,7 @@ while ($line=[Console]::ReadLine()) {
     settings.pool = true;
     settings.model = "native-test".into();
     let mut chat = crate::chat::Chat::with_engine(
-        Engine::launch(
-            Default::default(),
-            gateway,
-            String::new(),
-            Some(home.path().into()),
-        ),
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
         &settings,
     );
     settle(&mut chat, |chat| chat.ready && !chat.waiting("skills/list")).await;
@@ -360,6 +523,10 @@ while ($line=[Console]::ReadLine()) {
             !enabled
         );
     }
+    if chat_api {
+        assert_model_call(&mut chat, "测试成功").await;
+        return;
+    }
     chat.draft = "local fixture".into();
     chat.send();
     settle(&mut chat, |chat| !chat.busy).await;
@@ -372,13 +539,86 @@ while ($line=[Console]::ReadLine()) {
             .any(|server| server["name"] == "fixture"
                 && server["tools"]["echo"]["inputSchema"].is_object())
     );
+    let server = chat
+        .catalog
+        .servers
+        .iter()
+        .find(|server| server["name"] == "fixture")
+        .unwrap();
+    assert_eq!(server["resources"][0]["uri"], "demo://sample");
+    assert_eq!(
+        server["resourceTemplates"][0]["uriTemplate"],
+        "demo://records/{id}"
+    );
+    chat.rpc(
+        "mcpServer/resource/read",
+        json!({"server":"fixture","uri":"demo://sample","threadId":chat.active.id}),
+    );
+    settle(&mut chat, |chat| !chat.waiting("mcpServer/resource/read")).await;
+    assert!(chat.catalog.tool_result.contains("resource-roundtrip"));
     chat.rpc("mcpServer/tool/call",json!({"threadId":chat.active.id,"server":"fixture","tool":"echo","arguments":{"message":"roundtrip-ok"}}));
     settle(&mut chat, |chat| !chat.waiting("mcpServer/tool/call")).await;
     assert!(chat.catalog.tool_result.contains("roundtrip-ok"));
+    for accept in [true, false] {
+        chat.catalog.tool_result.clear();
+        chat.busy = true;
+        chat.rpc("mcpServer/tool/call",json!({"threadId":chat.active.id,"server":"fixture","tool":"echo","arguments":{"message":"request-form"}}));
+        settle(&mut chat, |chat| {
+            !chat.approvals.is_empty() || !chat.waiting("mcpServer/tool/call")
+        })
+        .await;
+        let request = chat
+            .approvals
+            .front()
+            .unwrap_or_else(|| panic!("No form: {}", chat.catalog.tool_result));
+        assert_eq!(request["method"], "mcpServer/elicitation/request");
+        assert!(chat.mcp_reply.fields.is_empty());
+        chat.mcp_reply.fields.insert("count".into(), "9".into());
+        chat.answer_mcp(true);
+        assert!(!chat.approvals.is_empty());
+        chat.mcp_reply.fields.insert("count".into(), "3".into());
+        chat.answer_mcp(accept);
+        settle(&mut chat, |chat| !chat.waiting("mcpServer/tool/call")).await;
+        assert!(
+            chat.catalog.tool_result.contains(if accept {
+                "reply-accept-3"
+            } else {
+                "reply-decline-"
+            }),
+            "{}",
+            chat.catalog.tool_result
+        );
+        assert!(!chat.busy && chat.approvals.is_empty());
+    }
+    assert_model_call(&mut chat, "Hello native").await;
+}
+
+async fn assert_model_call(chat: &mut crate::chat::Chat, expected: &str) {
+    chat.draft = "fixture-model-call".into();
+    chat.send();
+    settle(chat, |chat| !chat.busy || !chat.approvals.is_empty()).await;
+    if let Some(request) = chat.approvals.front() {
+        assert_eq!(request["params"]["serverName"], "fixture", "{request}");
+        assert_eq!(
+            request["method"], "mcpServer/elicitation/request",
+            "{request}"
+        );
+        assert!(
+            chat.mcp_reply.content(&request["params"]).is_some(),
+            "{request}"
+        );
+        chat.answer_mcp(true);
+        settle(chat, |chat| !chat.busy).await;
+    }
+    assert!(
+        chat.entries.iter().any(
+            |item| item.label.contains("fixture") && item.body.contains("echo-model-roundtrip")
+        )
+    );
+    assert_eq!(chat.entries.last().unwrap().body, expected);
 }
 
 #[tokio::test]
-#[ignore = "requires local Codex app-server"]
 async fn isolated_plugin_lifecycle() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let root = tempfile::tempdir().unwrap();
@@ -398,17 +638,47 @@ async fn isolated_plugin_lifecycle() {
         json!({"name":"fixture","version":"1.0.0","description":"isolated test"}).to_string(),
     )
     .unwrap();
-    settings.projects.push(repo.display().to_string());
+    settings.projects.push(home.display().to_string());
+    std::fs::write(
+        home.join("config.toml"),
+        "[shell_environment_policy.set]\nPRIVATE_VALUE = 'private-test-marker'\n",
+    )
+    .unwrap();
     let mut chat = crate::chat::Chat::with_engine(
-        Engine::launch(Default::default(), gateway, String::new(), Some(home)),
+        Engine::launch(Default::default(), gateway, Some(home)),
         &settings,
     );
     settle(&mut chat, |chat| chat.ready).await;
-    chat.rpc(
-        "plugin/list",
-        json!({"cwds":[repo],"marketplaceKinds":["local"]}),
+    chat.rpc("marketplace/add", json!({"source":repo}));
+    settle(&mut chat, |chat| {
+        !chat.waiting("marketplace/add")
+            && !chat.waiting("plugin/list")
+            && !chat.waiting("config/read")
+            && !chat.waiting("plugin/installed")
+    })
+    .await;
+    assert!(
+        chat.catalog
+            .sources
+            .iter()
+            .any(|(name, kind)| name == "fixture-only" && kind == "local")
     );
-    settle(&mut chat, |chat| !chat.waiting("plugin/list")).await;
+    assert!(
+        chat.catalog
+            .layers
+            .iter()
+            .any(|(kind, _, enabled)| kind == "user" && *enabled)
+    );
+    assert!(!format!("{:?}", chat.catalog.layers).contains("private-test-marker"));
+    chat.rpc("configRequirements/read", Value::Null);
+    chat.search_plugins("missing", false);
+    chat.search_plugins("fixture", false);
+    settle(&mut chat, |chat| {
+        !chat.waiting("plugin/search") && !chat.waiting("configRequirements/read")
+    })
+    .await;
+    assert!(chat.report.is_object());
+    assert!(!chat.report.to_string().contains("private-test-marker"));
     let plugin = chat
         .catalog
         .plugins
@@ -417,9 +687,22 @@ async fn isolated_plugin_lifecycle() {
         .unwrap_or_else(|| panic!("catalog errors: {:?}", chat.catalog.warnings))
         .clone();
     assert!(plugin.available && !plugin.installed);
+    let found = chat
+        .catalog
+        .matches
+        .iter()
+        .find(|item| item.id == plugin.id)
+        .unwrap();
+    assert_eq!(found.params, plugin.params);
+    assert_eq!(chat.catalog.search, "fixture");
     chat.rpc("plugin/read", plugin.params.clone());
     settle(&mut chat, |chat| !chat.waiting("plugin/read")).await;
     assert_eq!(chat.catalog.detail["summary"]["id"], plugin.id);
+    assert_eq!(chat.catalog.detail["marketplaceName"], plugin.market);
+    assert_eq!(
+        chat.catalog.detail["summary"]["installed"],
+        plugin.installed
+    );
     chat.rpc("plugin/install", plugin.params);
     settle(&mut chat, |chat| {
         !chat.waiting("plugin/install")
@@ -469,10 +752,56 @@ async fn isolated_plugin_lifecycle() {
             .iter()
             .any(|item| item.id == plugin.id && item.installed)
     );
+    chat.rpc(
+        "marketplace/remove",
+        json!({"marketplaceName":plugin.market}),
+    );
+    settle(&mut chat, |chat| {
+        !chat.waiting("marketplace/remove")
+            && !chat.waiting("config/read")
+            && !chat.waiting("plugin/list")
+            && !chat.waiting("plugin/installed")
+    })
+    .await;
+    assert!(!chat.catalog.plugins.iter().any(|item| item.id == plugin.id));
+    assert!(
+        !chat
+            .catalog
+            .sources
+            .iter()
+            .any(|(name, _)| name == "fixture-only")
+    );
+    assert!(repo.join(".agents/plugins/marketplace.json").exists());
 }
 
 #[tokio::test]
-#[ignore = "requires local Codex app-server"]
+async fn compaction_holds_submission_until_turn_completed() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
+        &settings,
+    );
+    settle(&mut chat, |chat| chat.ready).await;
+    chat.draft = "queue-delay-fixture".into();
+    chat.send();
+    settle(&mut chat, |chat| !chat.busy).await;
+    chat.draft = "/compact".into();
+    chat.submit(true);
+    settle(&mut chat, |chat| chat.draft.is_empty()).await;
+    assert!(chat.busy);
+    chat.draft = "keep this draft".into();
+    chat.send();
+    assert!(!chat.waiting("thread/resume"));
+    settle(&mut chat, |chat| !chat.busy).await;
+    assert!(chat.turn.is_empty());
+    assert_eq!(chat.draft, "keep this draft");
+}
+
+#[tokio::test]
 async fn isolated_side_and_goal() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let root = tempfile::tempdir().unwrap();
@@ -484,7 +813,6 @@ async fn isolated_side_and_goal() {
             Engine::launch(
                 Default::default(),
                 gateway.clone(),
-                String::new(),
                 Some(root.path().to_owned()),
             ),
             &settings,
@@ -561,13 +889,25 @@ async fn isolated_side_and_goal() {
     chat.goal_action("pause");
     settle(&mut chat, |chat| !chat.goal_pending).await;
     assert_eq!(chat.goal["status"], "paused");
+    settle(&mut chat, |chat| !chat.busy).await;
+    chat.draft = "independent draft".into();
+    chat.images.push("not-sent.png".into());
+    chat.access = crate::engine::Access::Workspace;
+    chat.goal_action("resume");
+    assert!(chat.waiting("thread/resume"));
+    assert!(!chat.waiting("thread/goal/set"));
+    settle(&mut chat, |chat| {
+        chat.goal["status"] == "active" && !chat.goal_pending
+    })
+    .await;
+    assert_eq!(chat.draft, "independent draft");
+    assert_eq!(chat.images, ["not-sent.png"]);
     chat.goal_action("clear");
     settle(&mut chat, |chat| !chat.goal_pending).await;
     assert!(chat.goal.is_null());
 }
 
 #[tokio::test]
-#[ignore = "requires the local Codex app-server binary"]
 async fn two_turns_and_reload() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
@@ -579,7 +919,6 @@ async fn two_turns_and_reload() {
             Engine::launch(
                 Default::default(),
                 gateway.clone(),
-                String::new(),
                 Some(home.path().to_owned()),
             ),
             &settings,
@@ -602,6 +941,13 @@ async fn two_turns_and_reload() {
                 .any(|entry| !entry.user && entry.body == "Hello native")
         );
     }
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|entry| entry.body == "Hello native")
+            .count(),
+        2
+    );
     let thread_id = chat.active.id.clone();
     assert!(!thread_id.is_empty());
     drop(chat);
@@ -659,20 +1005,23 @@ async fn two_turns_and_reload() {
 }
 
 #[tokio::test]
-#[ignore = "requires the local Codex app-server binary"]
 async fn engine_accepts_all_access_modes() {
     let (_, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
-    let mut engine = Engine::launch(
-        Default::default(),
-        gateway,
-        String::new(),
-        Some(home.path().to_owned()),
-    );
+    let mut engine = Engine::launch(Default::default(), gateway, Some(home.path().to_owned()));
     wait(&mut engine, |message| {
         message["id"] == 0 && message["result"].is_object()
     })
     .await;
+    engine.send(json!({"method":"windowsSandbox/readiness","id":90,"params":null}));
+    let readiness = wait(&mut engine, |message| message["id"] == 90).await;
+    engine.send(json!({"method":"account/read","id":91,"params":{"refreshToken":false}}));
+    let account = wait(&mut engine, |message| message["id"] == 91).await;
+    assert!(account["result"].get("account").is_some());
+    assert!(matches!(
+        readiness["result"]["status"].as_str(),
+        Some("ready" | "notConfigured" | "updateRequired")
+    ));
     for (index, access) in [
         crate::engine::Access::ReadOnly,
         crate::engine::Access::Workspace,

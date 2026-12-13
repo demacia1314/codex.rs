@@ -1,8 +1,9 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, convert::Infallible};
 
 fn content(value: &Value) -> Result<Value> {
@@ -33,8 +34,82 @@ fn content(value: &Value) -> Result<Value> {
     Ok(Value::Array(parts))
 }
 
-pub fn request(body: &Value) -> Result<Value> {
+#[derive(Default)]
+pub struct ToolNames {
+    exported: BTreeMap<String, (String, String)>,
+    aliases: BTreeMap<(String, String), String>,
+}
+
+impl ToolNames {
+    fn alias(&mut self, namespace: &str, name: &str) -> Result<String> {
+        ensure!(!name.is_empty());
+        let key = (namespace.to_owned(), name.to_owned());
+        if let Some(previous) = self.aliases.get(&key) {
+            return Ok(previous.clone());
+        }
+        let mut alias = if namespace.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{namespace}__{name}")
+        };
+        if alias.len() > 64
+            || !alias
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            || self.exported.contains_key(&alias)
+        {
+            let digest = Sha256::digest(serde_json::to_vec(&key)?);
+            let suffix = format!("{digest:x}");
+            let prefix: String = alias
+                .chars()
+                .take(39)
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect();
+            alias = format!("{prefix}_{}", &suffix[..24]);
+        }
+        ensure!(!self.exported.contains_key(&alias));
+        self.exported.insert(alias.clone(), key.clone());
+        self.aliases.insert(key, alias.clone());
+        Ok(alias)
+    }
+
+    fn function(&mut self, namespace: &str, tool: &Value) -> Result<Value> {
+        let alias = self.alias(
+            namespace,
+            tool["name"].as_str().context("missing tool name")?,
+        )?;
+        let mut function =
+            json!({"name":alias,"description":tool["description"],"parameters":tool["parameters"]});
+        if let Some(strict) = tool["strict"].as_bool() {
+            function["strict"] = json!(strict);
+        }
+        Ok(json!({"type":"function","function":function}))
+    }
+}
+
+pub fn request(body: &Value) -> Result<(Value, ToolNames)> {
     ensure!(body["previous_response_id"].is_null());
+    let mut names = ToolNames::default();
+    let mut tools = Vec::new();
+    let declared = body["tools"].as_array().into_iter().flatten();
+    for tool in declared.clone().filter(|tool| tool["type"] == "function") {
+        tools.push(names.function("", tool)?);
+    }
+    for group in declared.filter(|tool| tool["type"] == "namespace") {
+        let namespace = group["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .context("missing namespace")?;
+        for tool in group["tools"]
+            .as_array()
+            .context("missing namespace tools")?
+        {
+            ensure!(tool["type"] == "function", "unsupported namespace tool");
+            tools.push(names.function(namespace, tool)?);
+        }
+    }
+    let exported = names.exported.len();
+    ensure!(exported == tools.len(), "duplicate function declaration");
     let mut messages = Vec::new();
     if let Some(instructions) = body["instructions"]
         .as_str()
@@ -51,7 +126,11 @@ pub fn request(body: &Value) -> Result<Value> {
         match item["type"].as_str() {
             Some("reasoning") => continue,
             Some("function_call") => {
-                calls.push(json!({"type":"function","id":item["call_id"],"function":{"name":item["name"],"arguments":item["arguments"]}}));
+                let alias = names.alias(
+                    item["namespace"].as_str().unwrap_or_default(),
+                    item["name"].as_str().context("missing call name")?,
+                )?;
+                calls.push(json!({"type":"function","id":item["call_id"],"function":{"name":alias,"arguments":item["arguments"]}}));
                 continue;
             }
             Some("function_call_output") => {
@@ -75,19 +154,6 @@ pub fn request(body: &Value) -> Result<Value> {
         messages.push(json!({"role":role,"content":content(&item["content"])?}));
     }
     ensure!(calls.is_empty() && results.is_empty());
-    let mut tools = Vec::new();
-    for tool in body["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|tool| tool["type"] == "function")
-    {
-        let mut function = json!({"name":tool["name"],"description":tool["description"],"parameters":tool["parameters"]});
-        if let Some(strict) = tool["strict"].as_bool() {
-            function["strict"] = json!(strict);
-        }
-        tools.push(json!({"type":"function","function":function}));
-    }
     let mut payload = json!({"model":body["model"],"messages":messages,"stream":true});
     if !tools.is_empty() {
         payload["tools"] = Value::Array(tools);
@@ -97,12 +163,18 @@ pub fn request(body: &Value) -> Result<Value> {
     }
     let choice = &body["tool_choice"];
     if choice["type"] == "function" {
-        ensure!(payload["tools"].as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == choice["name"])
-        }));
-        payload["tool_choice"] = json!({"type":"function","function":{"name":choice["name"]}});
+        let alias = names.alias(
+            choice["namespace"].as_str().unwrap_or_default(),
+            choice["name"]
+                .as_str()
+                .context("missing selected function")?,
+        )?;
+        ensure!(
+            payload["tools"].as_array().is_some_and(|tools| {
+                tools.iter().any(|tool| tool["function"]["name"] == alias)
+            })
+        );
+        payload["tool_choice"] = json!({"type":"function","function":{"name":alias}});
     } else if matches!(choice.as_str(), Some("auto" | "none" | "required")) {
         ensure!(choice != "required" || payload["tools"].is_array());
         if payload["tools"].is_array() {
@@ -125,7 +197,15 @@ pub fn request(body: &Value) -> Result<Value> {
     if let Some(effort) = body["reasoning"]["effort"].as_str() {
         payload["reasoning_effort"] = json!(effort);
     }
-    Ok(payload)
+    if names.exported.len() != exported {
+        names.exported.retain(|alias, _| {
+            payload["tools"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|tool| tool["function"]["name"].as_str() == Some(alias))
+            })
+        });
+    }
+    Ok((payload, names))
 }
 
 fn event(value: Value) -> Result<Event, Infallible> {
@@ -141,7 +221,7 @@ struct Tool {
     arguments: String,
 }
 
-pub fn stream(response: reqwest::Response) -> Response {
+pub fn stream(response: reqwest::Response, names: ToolNames) -> Response {
     let stream = async_stream::stream! {
         let mut upstream=response.bytes_stream().eventsource();
         let id=uuid::Uuid::new_v4().simple().to_string();
@@ -173,7 +253,7 @@ pub fn stream(response: reqwest::Response) -> Response {
                 if let Some(delta)=part["function"]["arguments"].as_str(){call.arguments.push_str(delta);}
             }
         }
-        if failed || !matches!(finish.as_str(),"stop"|"tool_calls") || (text.is_empty() && calls.is_empty()) || calls.values().any(|call|call.id.is_empty() || call.name.is_empty() || serde_json::from_str::<Value>(&call.arguments).is_err()) {
+        if failed || !matches!(finish.as_str(),"stop"|"tool_calls") || (text.is_empty() && calls.is_empty()) || calls.values().any(|call|call.id.is_empty() || !names.exported.contains_key(&call.name) || serde_json::from_str::<Value>(&call.arguments).is_err()) {
             yield event(json!({"type":"response.failed","response":{"id":response_id,"status":"failed","error":{"code":"invalid_response","message":crate::i18n::text("Chat Completions 流中断或输出不完整")}}}));
             return;
         }
@@ -184,7 +264,9 @@ pub fn stream(response: reqwest::Response) -> Response {
             output.push(item);
         }
         for call in calls.into_values(){
-            let mut item=json!({"type":"function_call","id":format!("fc_{}",call.id),"call_id":call.id,"name":call.name,"arguments":""});
+            let (namespace,name) = &names.exported[&call.name];
+            let mut item=json!({"type":"function_call","id":format!("fc_{}",call.id),"call_id":call.id,"name":name,"arguments":""});
+            if !namespace.is_empty() {item["namespace"]=json!(namespace);}
             yield event(json!({"type":"response.output_item.added","output_index":output.len(),"item":item}));
             item["arguments"]=json!(call.arguments);
             yield event(json!({"type":"response.output_item.done","output_index":output.len(),"item":item}));
@@ -193,4 +275,40 @@ pub fn stream(response: reqwest::Response) -> Response {
         yield event(json!({"type":"response.completed","response":{"id":response_id,"status":"completed","output":output,"usage":usage}}));
     };
     Sse::new(stream).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_aliases_are_unique_and_reversible() {
+        let long_name = "工具".repeat(48);
+        let body = json!({"model":"mock","tools":[
+            {"type":"function","name":"alpha__lookup"},
+            {"type":"namespace","name":"alpha","tools":[{"type":"function","name":"lookup"}]},
+            {"type":"namespace","name":"beta","tools":[{"type":"function","name":"lookup"},{"type":"function","name":long_name}]}
+        ], "tool_choice":{"type":"function","namespace":"alpha","name":"lookup"},"input":[
+            {"type":"function_call","call_id":"one","namespace":"alpha","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"one","output":"ok"},
+            {"type":"function_call","call_id":"two","namespace":"removed","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"two","output":"previous"}
+        ]});
+        let (payload, names) = request(&body).unwrap();
+        assert_eq!(names.exported.len(), 4);
+        assert!(!names.exported.contains_key("removed__lookup"));
+        let chosen = payload["tool_choice"]["function"]["name"].as_str().unwrap();
+        assert_eq!(
+            payload["messages"][0]["tool_calls"][0]["function"]["name"],
+            chosen
+        );
+        assert_ne!(chosen, "alpha__lookup");
+        assert_eq!(names.exported[chosen], ("alpha".into(), "lookup".into()));
+        assert!(
+            names
+                .exported
+                .keys()
+                .all(|name| name.is_ascii() && name.len() <= 64)
+        );
+    }
 }

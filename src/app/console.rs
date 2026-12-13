@@ -17,38 +17,6 @@ pub(super) struct Dock {
 }
 
 impl App {
-    pub(super) fn open_cli(&mut self, resume: bool, command: &str) {
-        if self.chat.active.cwd.is_empty() {
-            self.project();
-        }
-        let cwd = &self.chat.active.cwd;
-        if cwd.is_empty() {
-            return;
-        }
-        if self.console.tabs.len() >= 10 {
-            self.notice = crate::i18n::text("最多同时打开 10 个终端，请先结束一个会话").into();
-            return;
-        }
-        let backend = crate::terminal::CodexCli {
-            engine: self.settings.engine.clone(),
-            runtime: tokio::runtime::Handle::current(),
-            resume: resume.then(|| self.chat.active.id.clone()),
-        };
-        self.console.tabs.push(Session::start(
-            backend,
-            cwd.into(),
-            Size::new(26, 105),
-            self.ctx.clone(),
-        ));
-        self.console.select(self.console.tabs.len() - 1);
-        self.console.tabs[self.console.selected].draft = grid::clean_paste(command);
-        self.console.project = cwd.clone();
-        self.console.open = true;
-        self.console.maximized = true;
-        self.page = Page::Chat;
-        self.focus_draft = false;
-    }
-
     pub(super) fn toggle_console(&mut self) {
         if self.page == Page::Chat && self.console.open {
             self.console.open = false;
@@ -212,24 +180,7 @@ impl Dock {
                             }
                         },
                     );
-                    if !tab.draft.is_empty() {
-                        if ui
-                            .add_enabled(
-                                can_type && tab.exit.is_none(),
-                                crate::widgets::Button::new(format!(
-                                    "{} {}",
-                                    tr("填入", "Insert"),
-                                    short(&tab.draft, 16)
-                                )),
-                            )
-                            .on_hover_text(&tab.draft)
-                            .clicked()
-                            && tab.input(tab.draft.as_bytes().to_vec())
-                        {
-                            self.tabs[self.selected].draft.clear();
-                            self.focus = true;
-                        }
-                    } else if ui.available_width() > 295.0 {
+                    if ui.available_width() > 295.0 {
                         let path = tab.cwd.to_string_lossy();
                         let status = tab
                             .exit

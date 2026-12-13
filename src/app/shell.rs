@@ -493,7 +493,8 @@ impl App {
             let name =
                 std::env::var("USERNAME").unwrap_or_else(|_| crate::i18n::text("本地").into());
             ui.label(RichText::new(short(&name, 12)).size(16.0));
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            let (dot, status) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            status.on_hover_text(self.engine_status());
             ui.painter().circle_filled(
                 dot.center(),
                 3.0,

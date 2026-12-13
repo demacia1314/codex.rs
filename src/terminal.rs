@@ -60,43 +60,6 @@ pub trait TerminalBackend: Send + 'static {
 
 pub struct PowerShell;
 
-pub struct CodexCli {
-    pub engine: String,
-    pub runtime: tokio::runtime::Handle,
-    pub resume: Option<String>,
-}
-
-impl TerminalBackend for CodexCli {
-    fn name(&self) -> &'static str {
-        "Codex CLI"
-    }
-
-    fn run(
-        self,
-        cwd: &Path,
-        size: Size,
-        input: mpsc::Receiver<Input>,
-        output: Output,
-    ) -> Result<u32> {
-        let program = self.runtime.block_on(crate::engine::binary(&self.engine))?;
-        let mut command = CommandBuilder::new(program);
-        #[cfg(test)]
-        command.env("CODEX_HOME", cwd);
-        command.arg("--no-alt-screen");
-        if let Some(id) = self.resume {
-            command.args(["resume", &id]);
-        }
-        for key in [
-            "CODEX_THREAD_ID",
-            "CODEX_SESSION_ID",
-            "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
-        ] {
-            command.env_remove(key);
-        }
-        run_pty(command, cwd, size, input, output)
-    }
-}
-
 impl TerminalBackend for PowerShell {
     fn name(&self) -> &'static str {
         "PowerShell"
@@ -281,7 +244,6 @@ pub struct Screen {
 }
 
 pub struct Session {
-    pub draft: String,
     pub name: &'static str,
     pub cwd: PathBuf,
     pub screen: Screen,
@@ -320,7 +282,6 @@ impl Session {
         });
         Self {
             name,
-            draft: String::new(),
             cwd,
             size,
             screen: Screen::default(),
@@ -426,26 +387,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local Codex CLI"]
-    fn codex_cli_conpty() {
-        let home = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let backend = CodexCli {
-            engine: String::new(),
-            runtime: runtime.handle().clone(),
-            resume: None,
-        };
-        let mut session = Session::start(
-            backend,
-            home.path().to_owned(),
-            Size::new(28, 112),
-            Default::default(),
-        );
-        wait_for(&mut session, "Codex");
-        assert!(session.input(vec![3]));
-    }
 
-    #[test]
     fn powershell_persistent_session() {
         let project = tempfile::tempdir().unwrap();
         let mut session = Session::start(
@@ -476,12 +418,10 @@ mod tests {
         assert!(session.input(b"Write-Host ('ready' + 2)\r".to_vec()));
         wait_for(&mut session, "ready2");
         assert!(session.input(b"exit 12\r".to_vec()));
-        for _ in 0..100 {
-            thread::sleep(Duration::from_millis(30));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.exit.is_none() && Instant::now() < deadline {
             session.update();
-            if session.exit.is_some() {
-                break;
-            }
+            thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(session.exit.as_deref(), Some("已退出 · 12"));
     }

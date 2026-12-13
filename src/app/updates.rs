@@ -7,6 +7,9 @@ use crate::{
 impl App {
     fn restart_blocker(&self) -> Option<&'static str> {
         if self.chat.busy
+            || self.chat.login.is_some()
+            || self.chat.import_id.is_some()
+            || self.chat.waiting("externalAgentConfig/import")
             || self.side.is_some()
             || self.chat.waiting("plugin/install")
             || self.chat.waiting("plugin/uninstall")
@@ -35,7 +38,6 @@ impl App {
             || edit.custom_theme != saved.custom_theme
             || edit.theme != saved.theme
             || edit.reduced_motion != saved.reduced_motion
-            || edit.engine.trim() != saved.engine
             || edit.providers != saved.providers
             || edit.strategy != saved.strategy
             || edit.pool != saved.pool

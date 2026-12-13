@@ -8,6 +8,7 @@ mod engine;
 mod gateway;
 mod i18n;
 mod pixel;
+mod runtime;
 mod terminal;
 mod theme;
 mod update;

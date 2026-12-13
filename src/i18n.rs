@@ -102,14 +102,12 @@ fn translate(original: &str) -> &str {
         "Codex 请求修改文件" => "Codex requests file changes",
         "Codex 请求执行命令" => "Codex requests command execution",
         "Codex 请求额外权限" => "Codex requests additional permissions",
-        "Codex 进程已退出，请检查引擎路径和配置" => {
-            "Codex exited. Check the engine path and configuration"
+        "内置引擎已退出，请检查配置并重连" => {
+            "The built-in engine stopped. Check settings and reconnect."
         }
         "Codex 配置" => "Codex configuration",
         "DPAPI 返回空数据" => "DPAPI returned empty data",
         "\n… 输出已截断" => "\n… Output truncated",
-        "app-server 已连接" => "app-server connected",
-        "app-server 未连接" => "app-server disconnected",
         "上下文" => "Context",
         "上次运行" => "Last run",
         "上游拒绝请求，请检查模型、协议及请求参数" => {
@@ -172,9 +170,8 @@ fn translate(original: &str) -> &str {
         "取消置顶" => "Unpin",
         "变更预览" => "Change preview",
         "只读" => "Read-only",
-        "可执行文件" => "Executable",
         "后退" => "Back",
-        "启动 Codex 失败" => "Failed to launch Codex",
+        "启动内置引擎失败" => "Could not start the built-in engine",
         "启动器更新" => "Launcher update",
         "启用完全访问" => "Enable full access",
         "启用完全访问？" => "Enable full access?",
@@ -216,6 +213,9 @@ fn translate(original: &str) -> &str {
         "应用设置" => "Application settings",
         "应用运行期间 · 只读" => "While app is running · read-only",
         "引擎尚未连接" => "Engine is not connected",
+        "内置引擎启动超时，请重新连接" => {
+            "Built-in engine startup timed out. Reconnect to retry."
+        }
         "引擎已断开，请重新连接" => "Engine disconnected. Reconnect to continue",
         "引擎没有返回会话 ID" => "The engine returned no conversation ID",
         "强调色" => "Accent",
@@ -227,7 +227,6 @@ fn translate(original: &str) -> &str {
         "执行超时" => "Execution timed out",
         "找不到本机应用数据目录" => "Local application data directory is unavailable",
         "拒绝" => "Deny",
-        "指定的 codex.exe 不存在" => "The selected codex.exe does not exist",
         "按供应商顺序，失败时切换" => {
             "Try providers in order, switching after a failure"
         }
@@ -257,9 +256,6 @@ fn translate(original: &str) -> &str {
         "最大化 / 还原" => "Maximize / restore",
         "最小化" => "Minimize",
         "未启用" => "Disabled",
-        "未找到 Codex 引擎，请在设置中选择 codex.exe" => {
-            "Codex engine not found. Select codex.exe in settings"
-        }
         "未找到 PowerShell" => "PowerShell not found",
         "未指定模型" => "No model selected",
         "未返回模型 ID，可手动填写" => "No model IDs returned. Enter them manually",
@@ -295,7 +291,6 @@ fn translate(original: &str) -> &str {
         "清空日志" => "Clear logs",
         "理解代码" => "Understand code",
         "界面语言" => "Interface language",
-        "留空自动查找" => "Leave empty to detect automatically",
         "移除" => "Remove",
         "移除图片" => "Remove image",
         "移除项目" => "Remove project",
@@ -366,7 +361,6 @@ fn translate(original: &str) -> &str {
         }
         "退出搜索" => "Exit search",
         "选区" => "Selection",
-        "选择 codex.exe" => "Select codex.exe",
         "选择工作目录" => "Select working directory",
         "选择项目" => "Select project",
         "配置数据为空" => "Configuration is empty",
@@ -386,6 +380,11 @@ fn translate(original: &str) -> &str {
         "高" => "High",
         "默认" => "Default",
         "默认模型" => "Default model",
+        "无法验证登录链接" => "Could not verify the sign-in URL",
+        "登录未完成" => "Sign-in did not complete",
+        "登录回调端口不可用，请改用设备码登录。" => {
+            "The sign-in callback port is unavailable. Use device code sign-in."
+        }
         _ => original,
     }
 }

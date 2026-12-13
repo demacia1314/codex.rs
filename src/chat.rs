@@ -12,10 +12,50 @@ use std::{
 
 mod catalog;
 mod commands;
+mod form;
 pub use catalog::Plugin;
+pub use form::McpForm;
 
 fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+pub(crate) fn valid_login_url(value: &str) -> bool {
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("auth.openai.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+    })
+}
+
+pub struct Login {
+    pub id: String,
+    pub url: String,
+    pub code: Option<String>,
+}
+
+impl Login {
+    pub fn parse(result: &Value) -> Option<Self> {
+        let id = result["loginId"].as_str()?.to_owned();
+        let (url, code) = match result["type"].as_str()? {
+            "chatgpt" => (result["authUrl"].as_str()?, None),
+            "chatgptDeviceCode" => {
+                let code = result["userCode"].as_str()?.trim();
+                if code.is_empty() {
+                    return None;
+                }
+                (result["verificationUrl"].as_str()?, Some(code.to_owned()))
+            }
+            _ => return None,
+        };
+        (!id.is_empty() && valid_login_url(url)).then(|| Self {
+            id,
+            url: url.to_owned(),
+            code,
+        })
+    }
 }
 
 #[derive(Clone, Default)]
@@ -54,6 +94,7 @@ impl Thread {
 
 #[derive(Default)]
 pub struct Entry {
+    pub turn_id: String,
     pub born: Option<Instant>,
     pub elapsed: Option<u64>,
     pub id: String,
@@ -65,8 +106,9 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn parse(item: &Value) -> Option<Self> {
+    fn parse(item: &Value, turn_id: &str) -> Option<Self> {
         let mut entry = Self {
+            turn_id: turn_id.to_owned(),
             id: text(&item["id"]),
             failed: item["status"] == "failed",
             ..Default::default()
@@ -199,6 +241,10 @@ pub struct Chat {
     serial: u64,
     pending: HashMap<u64, &'static str>,
     pub ready: bool,
+    pub account: String,
+    pub login: Option<Login>,
+    pub import_result: Value,
+    pub import_id: Option<String>,
     pub error: String,
     pub warnings: VecDeque<String>,
     pub history: Vec<Thread>,
@@ -221,7 +267,7 @@ pub struct Chat {
     pub temporary: bool,
     pub loaded: bool,
     pub goal: Value,
-    pub mcp_reply: String,
+    pub mcp_reply: McpForm,
     pub goal_pending: bool,
     submitted: String,
     submitted_command: bool,
@@ -230,6 +276,7 @@ pub struct Chat {
     pub pool: bool,
     pub access: engine::Access,
     pub confirm_full_access: bool,
+    pub sandbox_status: String,
     pub plan_mode: bool,
     pub effort: String,
     pub draft: String,
@@ -245,18 +292,19 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(ctx: &Context, gateway: Gateway, settings: &Settings) -> Self {
-        Self::with_engine(
-            Engine::launch(ctx.clone(), gateway, settings.engine.clone(), None),
-            settings,
-        )
+        Self::with_engine(Engine::launch(ctx.clone(), gateway, None), settings)
     }
 
     pub fn with_engine(engine: Engine, settings: &Settings) -> Self {
         let mut chat = Self {
             engine,
             serial: 0,
-            pending: HashMap::new(),
+            pending: HashMap::from([(0, "initialize")]),
             ready: false,
+            account: String::new(),
+            login: None,
+            import_result: Value::Null,
+            import_id: None,
             error: String::new(),
             warnings: VecDeque::new(),
             history: Vec::new(),
@@ -279,7 +327,7 @@ impl Chat {
             loaded: false,
             goal: Value::Null,
             goal_pending: false,
-            mcp_reply: String::new(),
+            mcp_reply: McpForm::default(),
             submitted: String::new(),
             submitted_command: false,
             submitted_images: Vec::new(),
@@ -287,6 +335,7 @@ impl Chat {
             pool: settings.pool,
             access: engine::Access::ReadOnly,
             confirm_full_access: false,
+            sandbox_status: String::new(),
             plan_mode: false,
             question_answers: HashMap::new(),
             effort: String::new(),
@@ -314,7 +363,7 @@ impl Chat {
         self.pending.retain(|_, method| {
             !catalog::is_scoped(method)
                 && !method.starts_with("thread/goal/")
-                && !method.starts_with("account/")
+                && !matches!(*method, "account/usage/read" | "account/rateLimits/read")
                 && !method.starts_with("thread/queue/")
                 && *method != "thread/archive"
         });
@@ -323,7 +372,7 @@ impl Chat {
         self.plan_mode = false;
         self.goal = Value::Null;
         self.goal_pending = false;
-        self.mcp_reply.clear();
+        self.mcp_reply = McpForm::default();
         self.submitted.clear();
         self.submitted_command = false;
         self.submitted_images.clear();
@@ -441,8 +490,10 @@ impl Chat {
         self.submitted_images.clone_from(&self.images);
         self.busy = true;
         self.since = Instant::now();
-        self.diff.clear();
-        self.plan.clear();
+        if !command || self.submitted.starts_with("/review") {
+            self.diff.clear();
+            self.plan.clear();
+        }
         let mut params =
             engine::thread_params(&self.active.cwd, self.access, self.pool, &self.model);
         if let Some(tier) = &self.tier {
@@ -479,11 +530,14 @@ impl Chat {
         self.busy = false;
         self.approvals.clear();
         self.question_answers.clear();
-        self.mcp_reply.clear();
+        self.mcp_reply = McpForm::default();
     }
 
     fn disconnected(&mut self, message: String) {
         self.pending.clear();
+        self.login = None;
+        self.import_id = None;
+        self.account.clear();
         self.goal_pending = false;
         self.loaded = false;
         self.ready = false;
@@ -497,6 +551,7 @@ impl Chat {
             !matches!(
                 *method,
                 "account/rateLimits/read"
+                    | "configRequirements/read"
                     | "account/usage/read"
                     | "experimentalFeature/list"
                     | "feedback/save"
@@ -511,11 +566,13 @@ impl Chat {
                 self.notify(message);
             } else if let Some(id) = message["id"].as_u64() {
                 if id == 0 {
+                    self.pending.remove(&id);
                     if !message["error"].is_null() {
                         self.disconnected(text(&message["error"]["message"]));
                         continue;
                     }
                     self.ready = true;
+                    self.rpc("account/read", json!({"refreshToken":false}));
                     self.list(false);
                     self.rpc("model/list", json!({"limit":100}));
                     self.load_skills(false);
@@ -526,6 +583,15 @@ impl Chat {
                     }
                     if !message["error"].is_null() {
                         self.error = text(&message["error"]["message"]);
+                        if method == "account/login/start"
+                            && self.error.contains("failed to start login server")
+                        {
+                            self.error =
+                                crate::i18n::text("登录回调端口不可用，请改用设备码登录。").into();
+                        }
+                        if method.starts_with("windowsSandbox/") {
+                            self.sandbox_status.clear();
+                        }
                         if method.starts_with("thread/goal/") {
                             self.goal_pending = false;
                             if self.submitted_command
@@ -553,6 +619,7 @@ impl Chat {
                                 | "thread/delete"
                                 | "thread/archive"
                                 | "mcpServer/tool/call"
+                                | "mcpServer/resource/read"
                         ) {
                             self.finish();
                         }
@@ -580,6 +647,71 @@ impl Chat {
             return;
         }
         match method {
+            "externalAgentConfig/detect" => self.import_result = result.clone(),
+            "externalAgentConfig/import" => {
+                self.import_id = result["importId"].as_str().map(str::to_owned);
+            }
+            "account/read" => {
+                let account = &result["account"];
+                self.account = account["email"]
+                    .as_str()
+                    .or(account["type"].as_str())
+                    .unwrap_or_default()
+                    .into();
+            }
+            "account/login/start" => {
+                self.login = Login::parse(result);
+                if self.login.is_none() {
+                    self.error = crate::i18n::text("无法验证登录链接").into();
+                }
+            }
+            "account/login/cancel" => self.login = None,
+            "account/logout" => {
+                self.report = result.clone();
+                self.login = None;
+                self.account.clear();
+                self.refresh_account();
+            }
+            "windowsSandbox/readiness" => self.sandbox_status = text(&result["status"]),
+            "windowsSandbox/setupStart" => {
+                if result["started"] != true {
+                    self.sandbox_status.clear();
+                    self.error = if crate::i18n::english() {
+                        "Windows sandbox setup did not start."
+                    } else {
+                        "Windows 沙箱配置未启动。"
+                    }
+                    .into();
+                }
+            }
+            "configRequirements/read" => {
+                let requirements = &result["requirements"];
+                self.report = json!({});
+                for key in [
+                    "allowedApprovalPolicies",
+                    "allowedApprovalsReviewers",
+                    "allowedSandboxModes",
+                    "allowedModelProviders",
+                    "allowBrowserAndComputerUse",
+                    "allowManagedHooksOnly",
+                    "allowLocal",
+                    "allowLoginShell",
+                    "allowRemoteControl",
+                ] {
+                    if !requirements[key].is_null() {
+                        self.report[key] = requirements[key].clone();
+                    }
+                }
+                for (key, value) in requirements.as_object().into_iter().flatten() {
+                    if !value.is_null() && self.report[key].is_null() {
+                        self.report[key] = json!(if crate::i18n::english() {
+                            "Configured"
+                        } else {
+                            "已配置"
+                        });
+                    }
+                }
+            }
             "model/list" => {
                 for model in result["data"]
                     .as_array()
@@ -629,7 +761,6 @@ impl Chat {
             }
             "experimentalFeature/list"
             | "feedback/save"
-            | "account/logout"
             | "account/rateLimits/read"
             | "account/usage/read"
             | "thread/backgroundTerminals/list"
@@ -705,7 +836,9 @@ impl Chat {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter_map(Entry::parse)
+                            .filter_map(|item| {
+                                Entry::parse(item, turn["id"].as_str().unwrap_or_default())
+                            })
                             .collect();
                         if let Some(last) = entries
                             .iter_mut()
@@ -785,6 +918,17 @@ impl Chat {
         }
     }
 
+    fn refresh_account(&mut self) {
+        self.pending
+            .retain(|_, method| !matches!(*method, "account/read" | "model/list"));
+        self.rpc("account/read", json!({"refreshToken":false}));
+        self.models.clear();
+        self.efforts.clear();
+        self.fast_tiers.clear();
+        self.default_model.clear();
+        self.rpc("model/list", json!({"limit":100}));
+    }
+
     fn notify(&mut self, message: Value) {
         let params = &message["params"];
         let method = message["method"].as_str().unwrap_or_default();
@@ -814,6 +958,43 @@ impl Chat {
             self.disconnected(text(&params["message"]));
             return;
         }
+        if method == "externalAgentConfig/import/completed" {
+            if self
+                .import_id
+                .as_ref()
+                .is_some_and(|id| params["importId"] == *id)
+            {
+                self.import_id = None;
+                self.import_result = params.clone();
+                self.load_skills(true);
+                self.list(false);
+            }
+            return;
+        }
+        if method == "account/login/completed" {
+            if self
+                .login
+                .as_ref()
+                .is_some_and(|login| params["loginId"] == login.id)
+            {
+                self.login = None;
+                if params["success"] == true {
+                    self.refresh_account();
+                } else if !self.waiting("account/login/cancel") {
+                    self.error = params["error"]
+                        .as_str()
+                        .unwrap_or(crate::i18n::text("登录未完成"))
+                        .into();
+                }
+            }
+            return;
+        }
+        if method == "account/updated" {
+            if !self.waiting("account/logout") && self.login.is_none() {
+                self.refresh_account();
+            }
+            return;
+        }
         if matches!(method, "warning" | "configWarning" | "deprecationNotice")
             && (params["threadId"].is_null() || params["threadId"] == self.active.id)
         {
@@ -827,6 +1008,36 @@ impl Chat {
         }
         if method == "skills/changed" {
             self.load_skills(true);
+            return;
+        }
+        if method == "app/list/updated" {
+            if self.catalog.apps_loaded
+                && let Some(apps) = params["data"].as_array()
+            {
+                self.pending.retain(|_, method| *method != "app/list");
+                self.catalog.apps.clone_from(apps);
+                self.catalog.authorizations.retain(|needed| {
+                    !apps
+                        .iter()
+                        .any(|app| app["id"] == needed["id"] && app["isAccessible"] == true)
+                });
+            }
+            return;
+        }
+        if method == "windowsSandbox/setupCompleted" {
+            self.sandbox_status.clear();
+            if params["success"] == true {
+                self.rpc("windowsSandbox/readiness", Value::Null);
+            } else {
+                self.error = params["error"]
+                    .as_str()
+                    .unwrap_or(if crate::i18n::english() {
+                        "Windows sandbox setup failed."
+                    } else {
+                        "Windows 沙箱配置失败。"
+                    })
+                    .into();
+            }
             return;
         }
         if method == "mcpServer/oauthLogin/completed" {
@@ -894,12 +1105,13 @@ impl Chat {
                 self.error = text(&params["error"]["message"])
             }
             "item/started" | "item/completed" => {
-                if let Some(mut entry) = Entry::parse(&params["item"]) {
+                let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
+                if let Some(mut entry) = Entry::parse(&params["item"], turn_id) {
                     if let Some(previous) = self
                         .entries
                         .iter_mut()
                         .rev()
-                        .find(|prior| prior.id == entry.id)
+                        .find(|prior| prior.id == entry.id && prior.turn_id == turn_id)
                     {
                         if entry.body.is_empty() {
                             entry.body = std::mem::take(&mut previous.body);
@@ -914,13 +1126,20 @@ impl Chat {
             }
             "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
                 let id = text(&params["itemId"]);
+                let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
                 let delta = params["delta"].as_str().unwrap_or_default();
-                if let Some(entry) = self.entries.iter_mut().rev().find(|entry| entry.id == id) {
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .rev()
+                    .find(|entry| entry.id == id && entry.turn_id == turn_id)
+                {
                     entry.body.push_str(delta);
                     entry.size = None;
                 } else {
                     self.entries.push(Entry {
                         id,
+                        turn_id: turn_id.to_owned(),
                         body: delta.into(),
                         ..Default::default()
                     });
