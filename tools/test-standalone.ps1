@@ -65,7 +65,8 @@ try {
 $component = Join-Path $runtime 'rg.exe'
 $digest = (Get-FileHash -LiteralPath $component).Hash
 [IO.File]::WriteAllBytes($component, [byte[]](1,2,3))
-$checks = New-IsolatedProcess $test '--test-threads=3'
+# PATH intentionally omits Git. The two integration tests run in the regular suite.
+$checks = New-IsolatedProcess $test '--test-threads=3 --skip stage_untracked_and_unstage_unborn_as_literal_paths_only --skip rename_inside_subfolder_and_stale_or_wrong_workspace_cannot_change_index'
 $output = $checks.StandardOutput.ReadToEnd()
 $checks.WaitForExit()
 Write-Output $output

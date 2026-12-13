@@ -13,6 +13,8 @@ use std::{
 mod catalog;
 mod commands;
 mod form;
+mod library;
+mod session;
 pub use catalog::Plugin;
 pub use form::McpForm;
 
@@ -28,6 +30,14 @@ pub(crate) fn valid_login_url(value: &str) -> bool {
             && url.password().is_none()
             && url.port().is_none()
     })
+}
+
+fn local_account_error() -> &'static str {
+    if crate::i18n::english() {
+        "Could not load or update local accounts. Check storage and reconnect."
+    } else {
+        "无法读取或更新本机账号，请检查存储后重新连接。"
+    }
 }
 
 pub struct Login {
@@ -65,6 +75,9 @@ pub struct Thread {
     pub cwd: String,
     pub provider: String,
     pub updated: i64,
+    pub agent: String,
+    pub status: String,
+    pub accepts_input: Option<bool>,
 }
 
 impl Thread {
@@ -88,6 +101,18 @@ impl Thread {
             cwd: text(&value["cwd"]),
             provider: text(&value["modelProvider"]),
             updated: value["updatedAt"].as_i64().unwrap_or_default(),
+            agent: [
+                value["agentNickname"].as_str(),
+                value["agentRole"].as_str(),
+                value["model"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+            status: text(&value["status"]["type"]),
+            accepts_input: value["canAcceptDirectInput"].as_bool(),
         }
     }
 }
@@ -102,7 +127,44 @@ pub struct Entry {
     pub label: String,
     pub body: String,
     pub failed: bool,
+    pub summary: bool,
+    pub summary_index: u64,
     pub size: Option<(f32, f32)>,
+}
+
+pub fn diff_stats(diff: &str) -> (usize, usize, usize) {
+    let (mut files, mut added, mut removed) = (0, 0, 0);
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    (files, added, removed)
+}
+
+fn summary_label() -> &'static str {
+    if crate::i18n::english() {
+        "Thinking summary"
+    } else {
+        "思考摘要"
+    }
+}
+
+fn error_message(error: &Value) -> String {
+    error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if crate::i18n::english() {
+            "The turn failed without an error description."
+        } else {
+            "本轮执行失败，引擎未返回详细原因。"
+        })
+        .into()
 }
 
 impl Entry {
@@ -135,6 +197,19 @@ impl Entry {
                     .join("\n");
             }
             "agentMessage" | "plan" => entry.body = text(&item["text"]),
+            "reasoning" => {
+                // Only the provider's public summary belongs in the transcript.
+                entry.summary = true;
+                entry.label = summary_label().into();
+                entry.body = item["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+            }
             "commandExecution" => {
                 entry.label = text(&item["command"]);
                 entry.body = text(&item["aggregatedOutput"]);
@@ -243,16 +318,24 @@ pub struct Chat {
     pub ready: bool,
     pub account: String,
     pub login: Option<Login>,
+    pub external_auth: crate::config::accounts::Session,
     pub import_result: Value,
     pub import_id: Option<String>,
     pub error: String,
     pub warnings: VecDeque<String>,
     pub history: Vec<Thread>,
+    pub library: library::Library,
     pub agents: Vec<Thread>,
     agent_request: Option<u64>,
+    agent_read: Option<u64>,
+    pub preview_agent: String,
+    pub agent_messages: Vec<Entry>,
+    child_threads: std::collections::HashSet<String>,
     pub cursor: Option<String>,
     pub active: Thread,
     pub entries: Vec<Entry>,
+    /// Earliest changed text for incremental search. Appends are visible by length.
+    pub search_dirty_from: usize,
     pub turn: String,
     pub busy: bool,
     pub approvals: VecDeque<Value>,
@@ -275,10 +358,16 @@ pub struct Chat {
     pub model: String,
     pub pool: bool,
     pub access: engine::Access,
+    pub engine_access: Option<engine::Access>,
+    remembered: std::collections::BTreeMap<String, String>,
+    pub retry_status: String,
+    pub ultra_tiers: HashMap<String, String>,
+    default_efforts: HashMap<String, String>,
     pub confirm_full_access: bool,
     pub sandbox_status: String,
     pub plan_mode: bool,
     pub effort: String,
+    pub recent_drafts: Vec<crate::config::drafts::Draft>,
     pub draft: String,
     pub images: Vec<String>,
     pub usage: u64,
@@ -286,13 +375,21 @@ pub struct Chat {
     pub catalog: catalog::Catalog,
     pub skills: Vec<(String, String, String)>,
     pub diff: String,
+    pub diff_stats: (usize, usize, usize),
     pub since: Instant,
     pub plan: Vec<(String, String)>,
 }
 
 impl Chat {
     pub fn new(ctx: &Context, gateway: Gateway, settings: &Settings) -> Self {
-        Self::with_engine(Engine::launch(ctx.clone(), gateway, None), settings)
+        let mut chat = Self::with_engine(Engine::launch(ctx.clone(), gateway, None), settings);
+        if !cfg!(any(test, feature = "ui-smoke")) {
+            match crate::config::accounts::Session::local() {
+                Ok(session) => chat.external_auth = session,
+                Err(_) => chat.error = local_account_error().into(),
+            }
+        }
+        chat
     }
 
     pub fn with_engine(engine: Engine, settings: &Settings) -> Self {
@@ -303,16 +400,23 @@ impl Chat {
             ready: false,
             account: String::new(),
             login: None,
+            external_auth: Default::default(),
             import_result: Value::Null,
             import_id: None,
             error: String::new(),
             warnings: VecDeque::new(),
             history: Vec::new(),
+            library: Default::default(),
             agents: Vec::new(),
             agent_request: None,
+            agent_read: None,
+            preview_agent: String::new(),
+            agent_messages: Vec::new(),
+            child_threads: Default::default(),
             cursor: None,
             active: Thread::default(),
             entries: Vec::new(),
+            search_dirty_from: 0,
             turn: String::new(),
             busy: false,
             approvals: VecDeque::new(),
@@ -334,18 +438,25 @@ impl Chat {
             model: settings.model.clone(),
             pool: settings.pool,
             access: engine::Access::ReadOnly,
+            engine_access: None,
+            remembered: Default::default(),
+            retry_status: String::new(),
+            ultra_tiers: Default::default(),
+            default_efforts: Default::default(),
             confirm_full_access: false,
             sandbox_status: String::new(),
             plan_mode: false,
             question_answers: HashMap::new(),
             effort: String::new(),
             draft: String::new(),
+            recent_drafts: Vec::new(),
             images: Vec::new(),
             usage: 0,
             window: 0,
             catalog: Default::default(),
             skills: Vec::new(),
             diff: String::new(),
+            diff_stats: (0, 0, 0),
             since: Instant::now(),
             plan: Vec::new(),
         };
@@ -353,11 +464,41 @@ impl Chat {
         chat
     }
 
+    fn stash_input(&mut self) {
+        if self.temporary
+            || (self.images.is_empty()
+                && matches!(
+                    self.draft.trim(),
+                    "" | "/new" | "/clear" | "/chat" | "/local" | "/project"
+                ))
+        {
+            return;
+        }
+        let draft = crate::config::drafts::Draft::new(
+            &self.active.id,
+            &self.active.cwd,
+            &self.draft,
+            &self.images,
+        );
+        self.recent_drafts.retain(|d| {
+            if draft.thread.is_empty() {
+                d.text != draft.text || d.images != draft.images || d.cwd != draft.cwd
+            } else {
+                d.thread != draft.thread
+            }
+        });
+        self.recent_drafts.insert(0, draft);
+        self.recent_drafts.truncate(20);
+    }
+
     pub fn reset(&mut self, cwd: String) {
+        self.stash_input();
         if let Some(id) = self.agent_request.take() {
             self.pending.remove(&id);
         }
         self.agents.clear();
+        self.child_threads.clear();
+        self.clear_agent_preview();
         self.skills.clear();
         self.catalog = Default::default();
         self.pending.retain(|_, method| {
@@ -365,9 +506,14 @@ impl Chat {
                 && !method.starts_with("thread/goal/")
                 && !matches!(*method, "account/usage/read" | "account/rateLimits/read")
                 && !method.starts_with("thread/queue/")
-                && *method != "thread/archive"
+                && !matches!(
+                    *method,
+                    "thread/archive" | "process/refresh" | "thread/backgroundTerminals/terminate"
+                )
         });
-        self.access = engine::Access::ReadOnly;
+        self.access = self.access_for(&cwd);
+        self.engine_access = None;
+        self.retry_status.clear();
         self.confirm_full_access = false;
         self.plan_mode = false;
         self.goal = Value::Null;
@@ -389,6 +535,7 @@ impl Chat {
             ..Default::default()
         };
         self.entries.clear();
+        self.search_dirty_from = 0;
         self.diff.clear();
         self.plan.clear();
         self.usage = 0;
@@ -415,7 +562,11 @@ impl Chat {
     }
 
     pub fn list(&mut self, more: bool) {
-        if self.pending.values().any(|method| *method == "thread/list") {
+        if self.pending.iter().any(|(id, method)| {
+            *method == "thread/list"
+                && Some(*id) != self.agent_request
+                && Some(*id) != self.library.request
+        }) {
             return;
         }
         if !more {
@@ -427,7 +578,26 @@ impl Chat {
         );
     }
 
+    pub fn clear_agent_preview(&mut self) {
+        if let Some(id) = self.agent_read.take() {
+            self.pending.remove(&id);
+        }
+        self.preview_agent.clear();
+        self.agent_messages.clear();
+    }
+
+    pub fn read_agent(&mut self, id: &str) {
+        if !self.agents.iter().any(|a| a.id == id) {
+            return;
+        }
+        self.clear_agent_preview();
+        self.preview_agent = id.into();
+        self.rpc("thread/read", json!({"threadId": id,"includeTurns":true}));
+        self.agent_read = Some(self.serial);
+    }
+
     pub fn list_agents(&mut self, subagents: bool) {
+        self.clear_agent_preview();
         let mut params = json!({"limit":100,"modelProviders":[]});
         if subagents {
             params["ancestorThreadId"] = json!(self.active.id);
@@ -452,6 +622,16 @@ impl Chat {
             return;
         }
         self.reset(thread.cwd.clone());
+        if !thread.id.is_empty()
+            && let Some(idx) = self
+                .recent_drafts
+                .iter()
+                .position(|d| d.thread == thread.id && d.cwd == thread.cwd)
+        {
+            let d = self.recent_drafts.remove(idx);
+            self.draft = d.text;
+            self.images = d.images;
+        }
         self.pool = thread.provider == POOL;
         self.model.clear();
         self.active = thread;
@@ -474,6 +654,15 @@ impl Chat {
             || self.waiting("turn/steer")
             || self.waiting("thread/queue/add")
         {
+            return;
+        }
+        if self.active.accepts_input == Some(false) {
+            self.error = if crate::i18n::english() {
+                "Send instructions from the parent thread."
+            } else {
+                "此子代理不接受直接输入，请在父会话中发送指令。"
+            }
+            .into();
             return;
         }
         if self.active.cwd.is_empty() {
@@ -502,7 +691,7 @@ impl Chat {
         if !self.effort.is_empty() {
             params["config"] = json!({"model_reasoning_effort": self.effort});
         }
-        if self.temporary {
+        if self.temporary || self.loaded && !command && !self.active.id.is_empty() {
             self.start_input(&Value::Null);
         } else if self.active.id.is_empty() {
             self.rpc("thread/start", params);
@@ -529,12 +718,14 @@ impl Chat {
         self.turn.clear();
         self.busy = false;
         self.approvals.clear();
+        self.retry_status.clear();
         self.question_answers.clear();
         self.mcp_reply = McpForm::default();
     }
 
     fn disconnected(&mut self, message: String) {
         self.pending.clear();
+        self.library = Default::default();
         self.login = None;
         self.import_id = None;
         self.account.clear();
@@ -545,12 +736,31 @@ impl Chat {
         self.finish();
     }
 
+    pub fn list_processes(&mut self) {
+        if self.active.id.is_empty()
+            || self.waiting("thread/backgroundTerminals/list")
+            || self.waiting("process/refresh")
+        {
+            return;
+        }
+        self.rpc(
+            "thread/backgroundTerminals/list",
+            json!({"threadId":self.active.id}),
+        );
+        if self.ready {
+            // A status query must not end a running turn or consume a pending prompt.
+            self.pending.insert(self.serial, "process/refresh");
+        }
+    }
+
     pub fn clear_report_requests(&mut self) {
         self.report = Value::Null;
         self.pending.retain(|_, method| {
             !matches!(
                 *method,
                 "account/rateLimits/read"
+                    | "process/refresh"
+                    | "thread/backgroundTerminals/terminate"
                     | "configRequirements/read"
                     | "account/usage/read"
                     | "experimentalFeature/list"
@@ -559,24 +769,92 @@ impl Chat {
         });
     }
 
+    fn initialized(&mut self) {
+        self.pending.remove(&0);
+        self.ready = true;
+        self.rpc("account/read", json!({"refreshToken":false}));
+        self.list(false);
+        self.rpc("model/list", json!({"limit":100}));
+        self.load_skills(false);
+    }
+
     pub fn poll(&mut self, ctx: &Context) {
         let started = Instant::now();
+        if let Some(reply) = self.external_auth.poll_refresh() {
+            self.engine.send(reply);
+        }
         while let Ok(message) = self.engine.events.try_recv() {
-            if message.get("method").is_some() {
+            if message["method"] == "account/chatgptAuthTokens/refresh"
+                && message.get("id").is_some()
+            {
+                if self.external_auth.request_refresh(ctx, &message).is_err() {
+                    self.engine
+                        .send(crate::config::accounts::refresh_error(&message["id"]));
+                }
+            } else if message.get("method").is_some() {
                 self.notify(message);
             } else if let Some(id) = message["id"].as_u64() {
                 if id == 0 {
-                    self.pending.remove(&id);
                     if !message["error"].is_null() {
                         self.disconnected(text(&message["error"]["message"]));
                         continue;
                     }
-                    self.ready = true;
-                    self.rpc("account/read", json!({"refreshToken":false}));
-                    self.list(false);
-                    self.rpc("model/list", json!({"limit":100}));
-                    self.load_skills(false);
+                    match self.external_auth.resume() {
+                        Ok(Some(params)) => self.rpc("account/login/start", params),
+                        Ok(None) => self.initialized(),
+                        Err(_) => {
+                            self.error = local_account_error().into();
+                            self.initialized();
+                        }
+                    }
                 } else if let Some(method) = self.pending.remove(&id) {
+                    if self.library_response(id, &message) {
+                        continue;
+                    }
+                    if method == "account/login/start" && self.external_auth.pending() {
+                        // External-token login returns a result directly, without a browser URL.
+                        // Never render an engine error here, as it can echo a workspace ID.
+                        let restoring = self.pending.contains_key(&0);
+                        let accepted = message["error"].is_null()
+                            && message["result"]["type"] == "chatgptAuthTokens";
+                        if self.external_auth.finish(accepted, restoring).is_err() {
+                            self.error = local_account_error().into();
+                        } else if !accepted {
+                            self.error = if crate::i18n::english() {
+                                "Sign-in failed. Check the token and account ID."
+                            } else {
+                                "登录失败，请检查令牌和账号 ID。"
+                            }
+                            .into();
+                        }
+                        if restoring {
+                            self.initialized();
+                        } else if accepted {
+                            self.refresh_account();
+                        }
+                        continue;
+                    }
+                    if self.agent_read == Some(id) {
+                        self.agent_read = None;
+                        let child = &message["result"]["thread"];
+                        if !message["error"].is_null() {
+                            self.error = error_message(&message["error"]);
+                        } else if child["id"] == self.preview_agent {
+                            self.agent_messages = child["turns"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .flat_map(|turn| {
+                                    turn["items"].as_array().into_iter().flatten().filter_map(
+                                        |item| {
+                                            Entry::parse(item, turn["id"].as_str().unwrap_or(""))
+                                        },
+                                    )
+                                })
+                                .collect();
+                        }
+                        continue;
+                    }
                     let agent_list = self.agent_request == Some(id);
                     if agent_list {
                         self.agent_request = None;
@@ -608,6 +886,7 @@ impl Chat {
                                 | "thread/start"
                                 | "thread/resume"
                                 | "turn/start"
+                                | "thread/settings/update"
                                 | "thread/fork"
                                 | "thread/compact/start"
                                 | "review/start"
@@ -667,6 +946,9 @@ impl Chat {
             }
             "account/login/cancel" => self.login = None,
             "account/logout" => {
+                if self.external_auth.sign_out().is_err() {
+                    self.error = local_account_error().into();
+                }
                 self.report = result.clone();
                 self.login = None;
                 self.account.clear();
@@ -725,7 +1007,13 @@ impl Chat {
                     if model["isDefault"] == true {
                         self.default_model = name.into();
                     }
-                    if let Some(tier) = commands::fast_tier(model) {
+                    if let Some(value) = model["defaultReasoningEffort"].as_str() {
+                        self.default_efforts.insert(name.into(), value.into());
+                    }
+                    if let Some(tier) = commands::speed_tier(model, true) {
+                        self.ultra_tiers.insert(name.into(), tier);
+                    }
+                    if let Some(tier) = commands::speed_tier(model, false) {
                         self.fast_tiers.insert(name.into(), tier);
                     }
                     let levels = model["supportedReasoningEfforts"]
@@ -756,6 +1044,8 @@ impl Chat {
                 self.cursor = result["nextCursor"].as_str().map(str::to_owned);
             }
 
+            "process/refresh" => self.report = result.clone(),
+            "thread/backgroundTerminals/terminate" => self.list_processes(),
             "experimentalFeature/enablement/set" => {
                 self.rpc("experimentalFeature/list", json!({"limit":500}))
             }
@@ -782,6 +1072,7 @@ impl Chat {
                 }
             }
             "thread/archive" | "thread/delete" => {
+                self.invalidate_search();
                 self.finish();
                 self.reset(self.active.cwd.clone());
                 self.list(false);
@@ -794,15 +1085,23 @@ impl Chat {
                 self.consume_submission();
                 self.refresh_queue();
             }
-            "thread/queue/delete" => self.refresh_queue(),
+            "thread/queue/delete" | "thread/queue/reorder" | "thread/queue/update" => {
+                self.refresh_queue()
+            }
             "thread/queue/start" => {
                 self.turn = text(&result["turn"]["id"]);
                 self.refresh_queue();
             }
             "thread/read" | "thread/fork" => {
+                if method == "thread/fork" && !self.temporary {
+                    self.stash_input();
+                    self.draft.clear();
+                    self.images.clear();
+                }
                 self.loaded = method == "thread/fork";
                 let thread = &result["thread"];
                 self.active = Thread::from(thread);
+                self.access = self.access_for(&self.active.cwd);
                 self.pool = self.active.provider == POOL;
                 self.temporary = thread["ephemeral"] == true;
                 self.effort = thread["reasoningEffort"]
@@ -819,6 +1118,7 @@ impl Chat {
                     self.usage = 0;
                     self.goal = Value::Null;
                     self.access = engine::Access::ReadOnly;
+                    self.engine_access = None;
                     self.confirm_full_access = false;
                     self.list(false);
                 }
@@ -827,6 +1127,7 @@ impl Chat {
                     .or_else(|| result["model"].as_str())
                     .unwrap_or_default()
                     .into();
+                self.search_dirty_from = 0;
                 self.entries = thread["turns"]
                     .as_array()
                     .into_iter()
@@ -847,6 +1148,15 @@ impl Chat {
                         {
                             last.elapsed = turn["durationMs"].as_u64().map(|ms| ms / 1000);
                         }
+                        if turn["status"] == "failed" {
+                            entries.push(Entry {
+                                failed: true,
+                                turn_id: text(&turn["id"]),
+                                id: "turn-error".into(),
+                                label: error_message(&turn["error"]),
+                                ..Default::default()
+                            });
+                        }
                         entries
                     })
                     .collect();
@@ -856,11 +1166,14 @@ impl Chat {
                 }
             }
             "thread/start" | "thread/resume" => {
-                self.loaded = true;
+                self.loaded = false;
                 let previous_title = std::mem::take(&mut self.active.title);
+                let requested_cwd = std::mem::take(&mut self.active.cwd);
                 self.active = Thread::from(&result["thread"]);
                 if method == "thread/resume" {
                     self.active.title = previous_title;
+                    // Rejoining a loaded thread returns the original cwd, even after /cd.
+                    self.active.cwd = requested_cwd;
                 }
                 if self.pool != (result["modelProvider"] == POOL) {
                     self.error = crate::i18n::text("路由与预期不符，已停止发送").into();
@@ -872,6 +1185,7 @@ impl Chat {
                     self.finish();
                     return;
                 }
+                self.loaded = true;
                 if method == "thread/start" {
                     self.active.title = self.submitted.chars().take(72).collect();
                 }
@@ -881,8 +1195,17 @@ impl Chat {
                 if self.tier.is_none() {
                     self.tier = result["serviceTier"].as_str().map(str::to_owned);
                 }
-                self.start_input(result);
+                // A resumed live thread can ignore resume overrides. Commands such as
+                // review and goal do not have their own turn/start parameters.
+                if self.submitted_command && method == "thread/resume" {
+                    let mut settings = json!({"threadId": self.active.id});
+                    self.apply_turn_settings(&mut settings);
+                    self.rpc("thread/settings/update", settings);
+                } else {
+                    self.start_input(result);
+                }
             }
+            "thread/settings/update" => self.start_input(result),
             "turn/start" | "review/start" => {
                 self.turn = text(&result["turn"]["id"]);
                 self.consume_submission();
@@ -925,6 +1248,8 @@ impl Chat {
         self.models.clear();
         self.efforts.clear();
         self.fast_tiers.clear();
+        self.ultra_tiers.clear();
+        self.default_efforts.clear();
         self.default_model.clear();
         self.rpc("model/list", json!({"limit":100}));
     }
@@ -940,7 +1265,10 @@ impl Chat {
                     | "item/permissions/requestApproval"
                     | "item/tool/requestUserInput"
                     | "mcpServer/elicitation/request"
-            ) && params["threadId"] == self.active.id
+            ) && (params["threadId"] == self.active.id
+                || params["threadId"]
+                    .as_str()
+                    .is_some_and(|id| self.child_threads.contains(id)))
                 && (self.busy || method == "mcpServer/elicitation/request")
             {
                 self.approvals.push_back(message);
@@ -1049,10 +1377,34 @@ impl Chat {
             }
             return;
         }
+        if method == "thread/started"
+            && !self.active.id.is_empty()
+            && params["thread"]["parentThreadId"] == self.active.id
+            && let Some(id) = params["thread"]["id"].as_str()
+        {
+            self.child_threads.insert(id.to_owned());
+        }
+        if method == "thread/status/changed"
+            && let Some(agent) = self.agents.iter_mut().find(|a| params["threadId"] == a.id)
+        {
+            agent.status = text(&params["status"]["type"]);
+        }
         if self.active.id.is_empty() || params["threadId"] != self.active.id {
             return;
         }
         match method {
+            "thread/settings/updated" => {
+                use engine::Access;
+                let settings = &params["threadSettings"];
+                self.engine_access = match settings["sandboxPolicy"]["type"].as_str() {
+                    Some("dangerFullAccess") if settings["approvalPolicy"] == "never" => {
+                        Some(Access::Full)
+                    }
+                    Some("workspaceWrite") => Some(Access::Workspace),
+                    Some("readOnly") => Some(Access::ReadOnly),
+                    _ => None,
+                };
+            }
             "thread/queue/changed" => self.refresh_queue(),
             "thread/goal/updated" => self.goal = params["goal"].clone(),
             "thread/goal/cleared" => self.goal = Value::Null,
@@ -1078,12 +1430,24 @@ impl Chat {
                     last.size = None;
                 }
                 if params["turn"]["status"] == "failed" {
-                    self.error = text(&params["turn"]["error"]["message"]);
+                    if !params["turn"]["error"].is_null() || self.error.is_empty() {
+                        self.error = error_message(&params["turn"]["error"]);
+                    }
+                    self.entries.push(Entry {
+                        failed: true,
+                        turn_id: text(&params["turn"]["id"]),
+                        id: "turn-error".into(),
+                        label: self.error.clone(),
+                        ..Default::default()
+                    });
                 }
                 self.finish();
                 self.list(false);
             }
-            "turn/diff/updated" => self.diff = text(&params["diff"]),
+            "turn/diff/updated" => {
+                self.diff = text(&params["diff"]);
+                self.diff_stats = diff_stats(&self.diff);
+            }
             "turn/plan/updated" => {
                 self.plan = params["plan"]
                     .as_array()
@@ -1101,21 +1465,49 @@ impl Chat {
                     .unwrap_or_default()
             }
             "thread/name/updated" => self.active.title = text(&params["threadName"]),
-            "error" if params["willRetry"] != true => {
-                self.error = text(&params["error"]["message"])
+            "error" => {
+                if !self.turn.is_empty()
+                    && params["turnId"].as_str().is_some_and(|s| s != self.turn)
+                {
+                    return;
+                }
+                if params["willRetry"] == true {
+                    self.retry_status = error_message(&params["error"]);
+                } else {
+                    self.retry_status.clear();
+                    self.error = error_message(&params["error"]);
+                }
             }
             "item/started" | "item/completed" => {
+                self.retry_status.clear();
                 let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
-                if let Some(mut entry) = Entry::parse(&params["item"], turn_id) {
-                    if let Some(previous) = self
+                let item = &params["item"];
+                if item["type"] == "collabAgentToolCall" && item["tool"] == "spawnAgent" {
+                    self.child_threads.extend(
+                        item["receiverThreadIds"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned),
+                    );
+                } else if item["type"] == "subAgentActivity"
+                    && let Some(id) = item["agentThreadId"].as_str()
+                {
+                    self.child_threads.insert(id.to_owned());
+                }
+                if let Some(mut entry) = Entry::parse(item, turn_id) {
+                    if let Some(slot) = self
                         .entries
-                        .iter_mut()
-                        .rev()
-                        .find(|prior| prior.id == entry.id && prior.turn_id == turn_id)
+                        .iter()
+                        .rposition(|prior| prior.id == entry.id && prior.turn_id == turn_id)
                     {
+                        self.search_dirty_from = self.search_dirty_from.min(slot);
+                        let previous = &mut self.entries[slot];
                         if entry.body.is_empty() {
                             entry.body = std::mem::take(&mut previous.body);
                         }
+                        entry.summary_index = previous.summary_index;
                         entry.born = previous.born;
                         *previous = entry;
                     } else {
@@ -1124,26 +1516,47 @@ impl Chat {
                     }
                 }
             }
-            "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta" => {
-                let id = text(&params["itemId"]);
-                let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
-                let delta = params["delta"].as_str().unwrap_or_default();
-                if let Some(entry) = self
+            "item/agentMessage/delta"
+            | "item/plan/delta"
+            | "item/commandExecution/outputDelta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded" => {
+                self.retry_status.clear();
+                let Some(id) = params["itemId"].as_str() else {
+                    return;
+                };
+                let turn = params["turnId"].as_str().unwrap_or(&self.turn);
+                let summary = method.starts_with("item/reasoning/");
+                let slot = self
                     .entries
-                    .iter_mut()
-                    .rev()
-                    .find(|entry| entry.id == id && entry.turn_id == turn_id)
-                {
-                    entry.body.push_str(delta);
-                    entry.size = None;
-                } else {
-                    self.entries.push(Entry {
-                        id,
-                        turn_id: turn_id.to_owned(),
-                        body: delta.into(),
-                        ..Default::default()
+                    .iter()
+                    .rposition(|e| e.id == id && e.turn_id == turn)
+                    .unwrap_or_else(|| {
+                        self.entries.push(Entry {
+                            id: id.to_owned(),
+                            turn_id: turn.to_owned(),
+                            summary,
+                            label: if summary {
+                                summary_label().into()
+                            } else {
+                                String::new()
+                            },
+                            ..Default::default()
+                        });
+                        self.entries.len() - 1
                     });
+                self.search_dirty_from = self.search_dirty_from.min(slot);
+                let entry = &mut self.entries[slot];
+                if summary && let Some(index) = params["summaryIndex"].as_u64() {
+                    if entry.summary_index < index && !entry.body.is_empty() {
+                        entry.body.push_str("\n\n");
+                    }
+                    entry.summary_index = index;
                 }
+                if let Some(delta) = params["delta"].as_str() {
+                    entry.body.push_str(delta);
+                }
+                entry.size = None;
             }
             _ => {}
         }

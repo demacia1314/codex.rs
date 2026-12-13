@@ -1,11 +1,30 @@
 use super::*;
 
-pub(super) fn fast_tier(model: &Value) -> Option<String> {
-    model["serviceTiers"].as_array()?.iter().find_map(|tier| {
-        let id = tier["id"].as_str()?;
-        (matches!(id, "fast" | "priority") || text(&tier["name"]).eq_ignore_ascii_case("fast"))
+pub(super) fn speed_tier(model: &Value, ultra: bool) -> Option<String> {
+    let matches_tier = |s: &str| {
+        if ultra {
+            s.eq_ignore_ascii_case("ultrafast")
+        } else {
+            s.eq_ignore_ascii_case("fast") || s.eq_ignore_ascii_case("priority")
+        }
+    };
+    if let Some(choices) = model["serviceTiers"]
+        .as_array()
+        .filter(|tiers| !tiers.is_empty())
+    {
+        return choices.iter().find_map(|tier| {
+            let id = tier["id"].as_str()?.trim();
+            (!id.is_empty()
+                && (matches_tier(id) || tier["name"].as_str().is_some_and(matches_tier)))
             .then(|| id.to_owned())
-    })
+        });
+    }
+    model["additionalSpeedTiers"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|s| matches_tier(s))
+        .map(str::to_owned)
 }
 
 fn review_target(args: &str) -> Value {
@@ -138,16 +157,22 @@ impl Chat {
         attach_mentions(&mut params, &self.submitted);
         if !self.model.is_empty() {
             let effort = if self.effort.is_empty() {
-                result["reasoningEffort"].as_str().unwrap_or_default()
+                self.default_efforts
+                    .get(&self.model)
+                    .map(String::as_str)
+                    .or_else(|| {
+                        result["reasoningEffort"]
+                            .as_str()
+                            .filter(|s| *s != "persistent")
+                    })
+                    .unwrap_or_default()
             } else {
                 &self.effort
             };
             params["collaborationMode"] =
                 engine::collaboration(self.plan_mode, &self.model, effort);
         }
-        if let Some(tier) = &self.tier {
-            params["serviceTier"] = json!(tier);
-        }
+        self.apply_turn_settings(&mut params);
         self.rpc("turn/start", params);
     }
 
@@ -297,10 +322,14 @@ mod tests {
         assert_eq!(review_target("commit 1abc")["sha"], "1abc");
         assert_eq!(review_target("inspect changes")["type"], "custom");
         assert_eq!(
-            fast_tier(&json!({"serviceTiers":[{"id":"priority","name":"Fast"}]})).as_deref(),
+            speed_tier(
+                &json!({"serviceTiers":[{"id":"priority","name":"Fast"}]}),
+                false
+            )
+            .as_deref(),
             Some("priority")
         );
-        assert!(fast_tier(&json!({"serviceTiers":[]})).is_none());
+        assert!(speed_tier(&json!({"serviceTiers":[]}), false).is_none());
     }
 
     #[test]

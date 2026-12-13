@@ -11,13 +11,18 @@ use std::time::Instant;
 use std::{sync::mpsc, time::Duration};
 
 mod appearance;
+mod changes;
 mod console;
 mod conversation;
+mod drafts;
 mod extensions;
+mod files;
 mod interactions;
 mod preferences;
 mod prompts;
 mod providers;
+mod queue;
+mod route_stats;
 mod shell;
 mod slash;
 mod tools;
@@ -55,9 +60,16 @@ pub struct App {
     sidebar: bool,
     details: bool,
     search: String,
+    find: conversation::Find,
+    heights: conversation::Heights,
+    shelf: drafts::Shelf,
+    files: files::Browser,
+    changes: changes::Changes,
+    queue: Option<queue::Editor>,
     focus_search: bool,
     focus_draft: bool,
     expanded_draft: bool,
+    remember_full: bool,
     cache: CommonMarkCache,
     notice: String,
     discovery: Option<providers::Discovery>,
@@ -81,7 +93,8 @@ impl App {
     pub fn new(ctx: &Context, settings: Settings, gateway: Gateway) -> Self {
         fonts(ctx);
         let transition = Transition::new(ctx, &settings);
-        let chat = Chat::new(ctx, gateway.clone(), &settings);
+        let mut chat = Chat::new(ctx, gateway.clone(), &settings);
+        chat.restore_permissions(&settings);
         let cache_models = settings.models();
         Self {
             extensions_ui: Default::default(),
@@ -107,9 +120,16 @@ impl App {
             sidebar: true,
             details: false,
             search: String::new(),
+            find: Default::default(),
+            heights: Default::default(),
+            shelf: Default::default(),
+            files: Default::default(),
+            changes: Default::default(),
+            queue: None,
             focus_search: false,
             focus_draft: true,
             expanded_draft: false,
+            remember_full: true,
             cache: CommonMarkCache::default(),
             notice: String::new(),
             discovery: None,
@@ -130,26 +150,6 @@ impl App {
         }
     }
 
-    fn project(&mut self) {
-        if self.chat.busy {
-            return;
-        }
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title(crate::i18n::text("选择工作目录"))
-            .pick_folder()
-        {
-            let cwd = folder.display().to_string();
-            self.settings.projects.retain(|item| item != &cwd);
-            self.settings.projects.insert(0, cwd.clone());
-            self.settings.projects.truncate(12);
-            self.edit.projects.retain(|item| item != &cwd);
-            self.edit.projects.insert(0, cwd.clone());
-            self.edit.projects.truncate(12);
-            self.persist();
-            self.new_chat(cwd);
-        }
-    }
-
     fn new_chat(&mut self, cwd: String) {
         if self.chat.busy {
             return;
@@ -163,6 +163,28 @@ impl App {
         self.focus_draft = true;
         self.chat.model = self.settings.model.clone();
         self.chat.pool = self.settings.pool;
+    }
+
+    fn choose_access(&mut self, access: crate::engine::Access) {
+        if access == crate::engine::Access::Full {
+            if self.chat.access != access {
+                self.remember_full = true;
+                self.chat.confirm_full_access = true;
+            }
+            return;
+        }
+        self.set_access(access, true);
+    }
+
+    fn set_access(&mut self, access: crate::engine::Access, remember: bool) {
+        self.chat.access = access;
+        self.chat.confirm_full_access = false;
+        if self.chat.remember_permission(&mut self.settings, remember) {
+            self.edit
+                .workspace_access
+                .clone_from(&self.settings.workspace_access);
+            self.persist();
+        }
     }
 
     fn engine_status(&self) -> &'static str {
@@ -179,8 +201,11 @@ impl App {
         let draft = std::mem::take(&mut self.chat.draft);
         let images = std::mem::take(&mut self.chat.images);
         let cwd = self.chat.active.cwd.clone();
+        let recent = std::mem::take(&mut self.chat.recent_drafts);
         self.chat = Chat::new(ctx, self.gateway.clone(), &self.settings);
         self.chat.active.cwd = cwd;
+        self.chat.recent_drafts = recent;
+        self.chat.restore_permissions(&self.settings);
         self.chat.draft = draft;
         self.chat.images = images;
     }
@@ -245,12 +270,17 @@ impl eframe::App for App {
             }));
         }
         self.poll_discovery();
-        let can_open_settings = self.chat.approvals.is_empty()
+        let can_open_settings = !self.files.open
+            && !self.changes.visible()
+            && !self.shelf.open
+            && self.queue.is_none()
+            && !self.provider_ui.transfer_busy()
+            && self.chat.approvals.is_empty()
             && self.provider_ui.import.is_none()
             && self.nav.rename.is_none()
             && !self.nav.archive
             && !self.chat.confirm_full_access;
-        let can_type = can_open_settings && self.slash.dialog.is_empty();
+        let can_type = can_open_settings && self.slash.dialog.is_empty() && self.queue.is_none();
         if can_type && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Backtick)) {
             self.toggle_console();
         }
@@ -273,8 +303,42 @@ impl eframe::App for App {
         {
             self.sidebar = true;
             self.nav.searching = true;
+            self.nav.search_scope = shell::Scope::Content;
             self.page = Page::Chat;
             self.focus_search = true;
+        }
+        if can_type && !terminal_focus && self.page == Page::Chat {
+            let chord = Modifiers::CTRL | Modifiers::SHIFT;
+            self.dropped_files(ctx);
+            if ctx.input_mut(|i| i.consume_key(chord, Key::G)) {
+                self.changes.open(ctx, &self.chat.active.cwd);
+            }
+            if ctx.input_mut(|i| i.consume_key(chord, Key::F)) {
+                self.open_files(true, "");
+            }
+            if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::CTRL, Key::P) || i.consume_key(chord, Key::E)
+            }) {
+                self.open_files(false, "");
+            }
+            if !self.chat.busy
+                && !self.chat.active.id.is_empty()
+                && ctx.input_mut(|i| i.consume_key(chord, Key::A))
+            {
+                self.nav.archive = true;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
+                self.save_draft();
+            }
+            if ctx.input_mut(|i| i.consume_key(chord, Key::D)) {
+                self.shelf.show(ctx);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::B)) {
+                self.sidebar = !self.sidebar;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Slash)) {
+                self.show_command("keymap");
+            }
         }
         if self.chat.busy {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -330,6 +394,15 @@ impl eframe::App for App {
         self.dialogs(ctx);
         self.import_mappings(ctx);
         self.command_dialog(ctx);
+        self.queue_editor(ctx);
+        self.drafts_dialog(ctx);
+        self.files_dialog(ctx);
+        if self.chat.approvals.is_empty()
+            && self.changes.show(ctx, &self.chat.active.cwd)
+            && self.nav.git
+        {
+            self.run_command("status");
+        }
         self.side_chat(ctx);
         self.resize(ctx);
         if !self.chat.approvals.is_empty() {
@@ -410,6 +483,11 @@ impl App {
                     self.chat.draft = "/".into();
                     self.focus_draft = true;
                 }
+                Ok("account") => self.page = Page::Account,
+                Ok("stats") => {
+                    self.page = Page::Log;
+                    self.gateway.example_stats();
+                }
                 Ok("plugins") => {
                     self.page = Page::Plugins;
                     self.extensions_ui.tab = "market";
@@ -460,6 +538,10 @@ impl App {
                     example.models[0].preferred = true;
                     self.edit.providers.push(example);
                     self.provider_ui.mappings = view != "connection";
+                    if view == "connection" {
+                        self.edit.strategy = crate::config::Strategy::WeightedRoundRobin;
+                        self.edit.providers[0].weight = 3;
+                    }
                     if view == "model-picker" {
                         let saved = self.settings.provider_changes(&self.edit, None).unwrap();
                         self.apply_providers(saved);
@@ -484,11 +566,18 @@ impl App {
                         self.edit.custom_theme = true;
                     }
                 }
-                Ok("thread" | "terminal" | "narrow" | "light") => {
+                Ok(
+                    "thread" | "terminal" | "narrow" | "light" | "summary" | "access" | "agents"
+                    | "find" | "files" | "files-narrow" | "git" | "git-narrow" | "archive"
+                    | "drafts" | "queue",
+                ) => {
                     if std::env::var("VIEW").as_deref() == Ok("light") {
                         self.settings.dark = false;
                     }
-                    if std::env::var("VIEW").as_deref() == Ok("narrow") {
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("narrow" | "files-narrow" | "git-narrow")
+                    ) {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
                     self.details = false;
@@ -516,6 +605,7 @@ impl App {
                         .into(),
                         provider: "openai".into(),
                         updated: chrono::Local::now().timestamp() - index as i64 * 2560,
+                        ..Default::default()
                     })
                     .collect();
                     self.settings.pinned = vec!["5".into(), "6".into()];
@@ -544,6 +634,100 @@ impl App {
                             ..Default::default()
                         },
                     ];
+                    if let Ok(view) = std::env::var("VIEW") {
+                        match view.as_str() {
+                            "find" => self.find.open("预览"),
+                            "files" | "files-narrow" | "git" | "git-narrow" => {
+                                self.chat.active.cwd = std::env::current_dir()
+                                    .unwrap()
+                                    .join("Warmpix")
+                                    .display()
+                                    .to_string();
+                                if view.starts_with("git") {
+                                    self.changes.open(ctx, &self.chat.active.cwd);
+                                } else {
+                                    self.open_files(false, "");
+                                }
+                            }
+                            "archive" => {
+                                self.browse_archive("");
+                                self.chat.library.query = Some((String::new(), true));
+                                self.chat.library.hits = self
+                                    .chat
+                                    .history
+                                    .iter()
+                                    .skip(1)
+                                    .take(4)
+                                    .cloned()
+                                    .map(|t| (t, String::new()))
+                                    .collect();
+                            }
+                            "drafts" => {
+                                self.shelf.open = true;
+                                self.chat
+                                    .recent_drafts
+                                    .push(crate::config::drafts::Draft::new(
+                                        "2",
+                                        "Warmpix",
+                                        "接着检查切换车漆时显存有没有持续增长。",
+                                        &[],
+                                    ));
+                                self.chat
+                                    .recent_drafts
+                                    .push(crate::config::drafts::Draft::new(
+                                        "3",
+                                        "Launcher",
+                                        "整理更新日志，把修复项按模块分组。",
+                                        &[],
+                                    ));
+                            }
+                            "queue" => {
+                                self.chat.queued = vec![
+                                    serde_json::json!({"id":"demo","input":[{"type":"text","text":"再测试一次快速切换模型的情况。"}]}),
+                                ];
+                                self.preview_queue();
+                            }
+                            "access" => self.chat.confirm_full_access = true,
+                            "summary" | "agents" => {
+                                self.chat.model = "Demo".into();
+                                self.chat
+                                    .ultra_tiers
+                                    .insert("Demo".into(), "ultrafast".into());
+                                self.chat.efforts.insert(
+                                    "Demo".into(),
+                                    vec!["high".into(), "persistent".into()],
+                                );
+                                self.chat.tier = Some("ultrafast".into());
+                                self.chat.effort = "persistent".into();
+                                self.chat.entries.insert(
+                                    3,
+                                    crate::chat::Entry {
+                                        id: "summary".into(),
+                                        summary: true,
+                                        label: tr("思考摘要", "Thinking summary").into(),
+                                        body: tr(
+                                            "检查资源缓存与重复加载次数",
+                                            "Checking cache and repeated loads",
+                                        )
+                                        .into(),
+                                        ..Default::default()
+                                    },
+                                );
+                                if view == "agents" {
+                                    self.chat.agents = vec![Thread {
+                                        id: "agent-1".into(),
+                                        agent: "worker · Demo".into(),
+                                        status: "idle".into(),
+                                        title: tr("检查材质缓存", "Check texture cache").into(),
+                                        ..Default::default()
+                                    }];
+                                    self.show_command("subagents");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.chat.diff_stats = (2, 2, 1);
                     self.chat.diff = "diff --git a/Car.kt b/Car.kt\n+reuse()\n-load()\ndiff --git a/Test.kt b/Test.kt\n+check()".into();
                     if std::env::var("VIEW").as_deref() == Ok("narrow") {
                         self.chat.draft = (1..=15)
@@ -578,7 +762,15 @@ impl App {
             Page::Plugins => self.chat.waiting("initialize") || self.chat.waiting("plugin/list"),
             _ => false,
         };
-        if frame >= 68 && self.capture_frame.is_none() && !waiting {
+        if self.files.open {
+            self.files.preview_first(ctx);
+        }
+        if frame >= 68
+            && self.capture_frame.is_none()
+            && !waiting
+            && !self.files.loading()
+            && !self.changes.pending()
+        {
             self.capture_frame = Some(frame);
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
         }

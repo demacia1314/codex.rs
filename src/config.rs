@@ -1,14 +1,25 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, env, fs, io::Write, path::PathBuf, ptr, slice};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    ptr, slice,
+};
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+
+pub(crate) mod accounts;
+pub(crate) mod drafts;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum Strategy {
     #[default]
     Priority,
     RoundRobin,
+    WeightedRoundRobin,
     Pinned(String),
 }
 
@@ -60,9 +71,15 @@ pub struct Provider {
     pub base: String,
     #[serde(default)]
     pub chat_api: bool,
+    #[serde(default = "default_weight")]
+    pub weight: u8,
     pub keys: Vec<String>,
     #[serde(default, deserialize_with = "read_models")]
     pub models: Vec<Mapping>,
+}
+
+fn default_weight() -> u8 {
+    1
 }
 
 impl Default for Provider {
@@ -73,6 +90,7 @@ impl Default for Provider {
             enabled: true,
             base: String::new(),
             chat_api: false,
+            weight: default_weight(),
             keys: vec![String::new()],
             models: Vec::new(),
         }
@@ -235,6 +253,10 @@ impl Default for Typography {
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip)]
+    pub disk_revision: Option<[u8; 32]>,
+    #[serde(skip)]
+    pub recovered: bool,
     pub typography: Typography,
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
@@ -251,6 +273,8 @@ pub struct Settings {
     pub projects: Vec<String>,
     pub pinned: Vec<String>,
     pub presets: [String; 9],
+    #[serde(default)]
+    pub workspace_access: std::collections::BTreeMap<String, String>,
     pub model: String,
     pub pool: bool,
 }
@@ -264,6 +288,13 @@ pub struct Routine {
     pub enabled: bool,
     pub model: String,
     pub pool: bool,
+}
+
+// A qualified model is a strict per-chat route. Never fall back to another
+// provider when the specified one is disabled or removed.
+pub fn split_model(model: &str) -> Option<(&str, &str)> {
+    let (id, alias) = model.strip_prefix("cpx-")?.split_once('/')?;
+    (uuid::Uuid::try_parse(id).is_ok() && !alias.is_empty()).then_some((id, alias))
 }
 
 impl Settings {
@@ -283,6 +314,13 @@ impl Settings {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    pub fn scoped_model<'a>(&'a self, model: &'a str) -> Option<(&'a Provider, &'a str)> {
+        let (id, alias) = split_model(model)?;
+        self.active()
+            .find(|p| p.id == id && p.mappings().any(|m| m.0 == alias))
+            .map(|p| (p, alias))
     }
 
     pub fn provider_changes(&self, edit: &Self, activate: Option<&str>) -> Result<Self> {
@@ -305,7 +343,9 @@ impl Settings {
             );
             preferred.map(str::to_owned)
         } else if edit.pool {
-            let keep = self.pool && next.models().contains(&self.model);
+            let keep = self.pool
+                && (next.scoped_model(&self.model).is_some()
+                    || next.models().contains(&self.model));
             if keep {
                 Some(self.model.clone())
             } else {
@@ -430,23 +470,46 @@ impl Settings {
     }
 
     fn path() -> Result<PathBuf> {
-        Ok(PathBuf::from(
-            env::var_os("LOCALAPPDATA").context(crate::i18n::text("找不到本机应用数据目录"))?,
-        )
-        .join(crate::APP_NAME)
-        .join("settings.dpapi"))
+        Ok(data_dir()?.join("settings.dpapi"))
     }
 
     pub fn load() -> Result<Self> {
-        let path = Self::path()?;
-        if !path.try_exists()? {
-            return Ok(Self {
-                dark: true,
-                ..Default::default()
-            });
-        }
-        let clear = crypt(&fs::read(path)?, false)?;
-        let mut settings: Self = serde_json::from_slice(&clear)?;
+        Self::load_from(&Self::path()?)
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
+        let primary = read_optional(path)?;
+        let mut restored = false;
+        let bytes = match primary.as_deref().map(|bytes| crypt(bytes, false)) {
+            Some(Ok(plain)) => plain,
+            other => match read_optional(&path.with_extension("backup.dpapi"))? {
+                Some(backup) => {
+                    restored = true;
+                    crypt(&backup, false)?
+                }
+                None => {
+                    if let Some(Err(error)) = other {
+                        return Err(error);
+                    }
+                    return Ok(Self {
+                        dark: true,
+                        ..Default::default()
+                    });
+                }
+            },
+        };
+        // A readable but incompatible schema must never be overwritten with defaults.
+        ensure!(
+            bytes.iter().find(|ch| !ch.is_ascii_whitespace()) == Some(&b'{'),
+            "Expected a settings object. The encrypted configuration was left untouched."
+        );
+        let mut settings: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid settings format. The encrypted configuration was left untouched."
+            )
+        })?;
+        settings.disk_revision = primary.as_deref().map(revision);
+        settings.recovered = restored;
         let fonts = &mut settings.typography;
         fonts.interface = fonts.interface.clamp(12, 19);
         fonts.chat = fonts.chat.clamp(12, 24);
@@ -457,17 +520,75 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        self.save_to(&Self::path()?)
+    }
+
+    fn save_to(&mut self, path: &Path) -> Result<()> {
         self.validate()?;
-        let path = Self::path()?;
-        let directory = path.parent().unwrap();
-        fs::create_dir_all(directory)?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-        temp.write_all(&crypt(&serde_json::to_vec(self)?, true)?)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
+        let _lock = lock_file(path)?;
+        let previous = read_optional(path)?;
+        let backup = path.with_extension("backup.dpapi");
+        // Reject stale snapshots from another app instance, including pre-update windows.
+        ensure!(
+            previous.as_deref().map(revision) == self.disk_revision
+                && (previous.is_some() || self.recovered || !backup.try_exists()?),
+            "{}",
+            if crate::i18n::english() {
+                "Settings changed in another window. Reopen the app before saving."
+            } else {
+                "设置已在其他窗口更改。请重新打开应用后再保存。"
+            }
+        );
+        let encrypted = crypt(&serde_json::to_vec(self)?, true)?;
+        // Both copies contain the latest snapshot, so deleted keys stay deleted on recovery.
+        atomic_write(&backup, &encrypted)?;
+        atomic_write(path, &encrypted)?;
+        self.disk_revision = Some(revision(&encrypted));
+        self.recovered = false;
         Ok(())
     }
+}
+
+fn data_dir() -> Result<PathBuf> {
+    let local = PathBuf::from(
+        env::var_os("LOCALAPPDATA").context(crate::i18n::text("找不到本机应用数据目录"))?,
+    );
+    ensure!(local.is_absolute(), "LOCALAPPDATA must be absolute");
+    Ok(local.join(crate::APP_NAME))
+}
+
+fn revision(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn lock_file(path: &Path) -> Result<fs::File> {
+    fs::create_dir_all(path.parent().context("Missing data directory")?)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing data directory")?)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
@@ -517,9 +638,394 @@ fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 
+/// A provider-only interchange format. Never serialize Settings here: projects,
+/// workspace permissions, preferences and sign-ins aren't part of a provider file.
+pub(crate) mod provider_archive {
+    use super::*;
+    use std::io::Read;
+
+    const MAGIC: &[u8] = b"codex.rs/provider-backup/v1\0";
+    const TEMPLATE: &str = "codex.rs/provider-template";
+    const BACKUP: &str = "codex.rs/provider-backup";
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Archive {
+        format: String,
+        version: u8,
+        providers: Vec<Row>,
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Row {
+        #[serde(default, rename = "id", skip_serializing)]
+        _id: Option<String>,
+        #[serde(default, rename = "enabled", skip_serializing)]
+        _enabled: Option<bool>,
+        #[serde(default)]
+        name: String,
+        base: String,
+        #[serde(default)]
+        chat_api: bool,
+        #[serde(default = "default_weight")]
+        weight: u8,
+        #[serde(default, deserialize_with = "read_models")]
+        models: Vec<Mapping>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<String>,
+    }
+
+    // Legacy lists accept string mappings ("alias=upstream,other") as well as
+    // structured rows. Reject unknown envelopes rather than guessing versions.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy {
+        providers: Vec<Row>,
+    }
+
+    pub(crate) struct Import {
+        pub encrypted: bool,
+        pub providers: Vec<Provider>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Problem {
+        File,
+        Exists,
+        Size,
+        Invalid,
+        Encryption,
+        Secrets,
+        Row(usize),
+    }
+
+    fn validate(rows: Vec<Row>, encrypted: bool) -> Result<Import, Problem> {
+        if rows.is_empty() || rows.len() > 256 {
+            return Err(Problem::Size);
+        }
+        let mut providers = Vec::with_capacity(rows.len());
+        for (index, row) in rows.into_iter().enumerate() {
+            if !encrypted && row.keys.iter().any(|key| !key.is_empty()) {
+                return Err(Problem::Secrets);
+            }
+            let mut p = Provider {
+                name: row.name.trim().into(),
+                enabled: false,
+                base: row.base.trim().trim_end_matches('/').into(),
+                chat_api: row.chat_api,
+                weight: row.weight,
+                models: row.models,
+                keys: if encrypted {
+                    row.keys
+                } else {
+                    vec![String::new()]
+                },
+                ..Default::default()
+            };
+            p.name = p.display_name();
+            for model in &mut p.models {
+                model.alias = model.alias.trim().into();
+                model.upstream = model.upstream.trim().into();
+            }
+            let invalid = p.name.chars().any(char::is_control)
+                || p.base.contains(['\\', '\r', '\n', '\t', ' '])
+                || !(p.base.starts_with("https://") || p.base.starts_with("http://"))
+                || !(1..=100).contains(&p.weight)
+                || p.keys
+                    .iter()
+                    .any(|k| k.bytes().any(|b| !b.is_ascii_graphic()))
+                || p.models.iter().any(|m| {
+                    m.alias.chars().any(char::is_control)
+                        || m.upstream.chars().any(char::is_control)
+                        || split_model(&m.alias).is_some()
+                        || (m.preferred && !m.enabled)
+                })
+                || p.models.iter().filter(|m| m.preferred).count() > 1;
+            if invalid {
+                return Err(Problem::Row(index + 1));
+            }
+            let mut check = Settings {
+                providers: vec![p],
+                ..Default::default()
+            };
+            // Reuse the same endpoint, duplicate key and mapping checks as Save.
+            check.validate().map_err(|_| Problem::Row(index + 1))?;
+            providers.append(&mut check.providers);
+        }
+        Ok(Import {
+            encrypted,
+            providers,
+        })
+    }
+
+    fn encode(providers: &[Provider], encrypted: bool) -> Result<Vec<u8>, Problem> {
+        if providers.is_empty() || providers.len() > 256 {
+            return Err(Problem::Size);
+        }
+        let mut rows = Vec::with_capacity(providers.len());
+        for (index, p) in providers.iter().enumerate() {
+            p.endpoint("responses")
+                .map_err(|_| Problem::Row(index + 1))?;
+            rows.push(Row {
+                _id: None,
+                _enabled: None,
+                name: p.name.clone(),
+                base: p.base.clone(),
+                chat_api: p.chat_api,
+                weight: p.weight,
+                models: p.models.clone(),
+                keys: if encrypted {
+                    p.keys.clone()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        // Block accidental copies of a saved secret into a name, URL or mapping.
+        if !encrypted
+            && providers
+                .iter()
+                .flat_map(|p| &p.keys)
+                .filter(|k| !k.is_empty())
+                .any(|key| {
+                    rows.iter().any(|row| {
+                        row.base.contains(key)
+                            || row.name.contains(key)
+                            || row
+                                .models
+                                .iter()
+                                .any(|m| m.alias.contains(key) || m.upstream.contains(key))
+                    })
+                })
+        {
+            return Err(Problem::Secrets);
+        }
+        // Check the exact same constraints on both sides before writing a file.
+        let _ = validate(rows.clone(), encrypted)?;
+        let archive = Archive {
+            format: if encrypted { BACKUP } else { TEMPLATE }.into(),
+            version: 1,
+            providers: rows,
+        };
+        let plain = serde_json::to_vec_pretty(&archive).map_err(|_| Problem::Invalid)?;
+        let bytes = if encrypted {
+            let mut data = MAGIC.to_vec();
+            data.extend(crypt(&plain, true).map_err(|_| Problem::Encryption)?);
+            data
+        } else {
+            plain
+        };
+        if bytes.len() > LIMIT {
+            return Err(Problem::Size);
+        }
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Import, Problem> {
+        if bytes.len() > LIMIT {
+            return Err(Problem::Size);
+        }
+        if let Some(data) = bytes.strip_prefix(MAGIC) {
+            let clear = crypt(data, false).map_err(|_| Problem::Encryption)?;
+            let file: Archive = serde_json::from_slice(&clear).map_err(|_| Problem::Invalid)?;
+            if file.version != 1 || file.format != BACKUP {
+                return Err(Problem::Invalid);
+            }
+            return validate(file.providers, true);
+        }
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let rows = if let Ok(file) = serde_json::from_slice::<Archive>(bytes) {
+            if file.version != 1 || file.format != TEMPLATE {
+                return Err(Problem::Invalid);
+            }
+            file.providers
+        } else if let Ok(file) = serde_json::from_slice::<Legacy>(bytes) {
+            file.providers
+        } else {
+            serde_json::from_slice::<Vec<Row>>(bytes).map_err(|_| Problem::Invalid)?
+        };
+        validate(rows, false)
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Import, Problem> {
+        let file = fs::File::open(path).map_err(|_| Problem::File)?;
+        if !file.metadata().map_err(|_| Problem::File)?.is_file() {
+            return Err(Problem::File);
+        }
+        let mut data = Vec::new();
+        file.take(LIMIT as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| Problem::File)?;
+        decode(&data)
+    }
+
+    pub(crate) fn write(
+        path: &Path,
+        providers: &[Provider],
+        encrypted: bool,
+    ) -> Result<(), Problem> {
+        if path.try_exists().map_err(|_| Problem::File)? {
+            return Err(Problem::Exists);
+        }
+        let bytes = encode(providers, encrypted)?;
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or(Problem::File)?)
+            .map_err(|_| Problem::File)?;
+        temp.write_all(&bytes)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| Problem::File)?;
+        temp.persist_noclobber(path).map_err(|e| {
+            if e.error.kind() == ErrorKind::AlreadyExists {
+                Problem::Exists
+            } else {
+                Problem::File
+            }
+        })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        fn fixture() -> Provider {
+            let mut preferred = Mapping::parse("coding=upstream-1");
+            preferred.preferred = true;
+            let mut off = Mapping::parse("preview=upstream-2");
+            off.enabled = false;
+            Provider {
+                name: "Personal".into(),
+                base: "https://example.invalid/v1".into(),
+                keys: vec!["not-a-real-key-A".into(), "not-a-real-key-B".into()],
+                weight: 73,
+                chat_api: true,
+                models: vec![preferred, off],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn template_excludes_secrets_and_ids_and_creates_inactive_copies() {
+            let p = fixture();
+            let bytes = encode(std::slice::from_ref(&p), false).unwrap();
+            let plain = std::str::from_utf8(&bytes).unwrap();
+            assert!(!plain.contains("not-a-real-key") && !plain.contains(&p.id));
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(doc["providers"][0].get("keys").is_none());
+            let a = decode(&bytes).unwrap().providers.remove(0);
+            let b = decode(&bytes).unwrap().providers.remove(0);
+            assert!(!a.enabled && !b.enabled && a.chat_api);
+            assert!(a.id != b.id && a.id != p.id && uuid::Uuid::try_parse(&a.id).is_ok());
+            assert_eq!(a.keys, [""]);
+            assert_eq!(a.weight, p.weight);
+            assert_eq!(a.models, p.models);
+            let mut leaking = p;
+            leaking.name = leaking.keys[1].clone();
+            assert_eq!(encode(&[leaking], false), Err(Problem::Secrets));
+        }
+
+        #[test]
+        fn dpapi_backup_preserves_keys_rejects_damage_and_does_not_overwrite() {
+            let p = fixture();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("fixture.dpapi");
+            write(&path, std::slice::from_ref(&p), true).unwrap();
+            let mut data = fs::read(&path).unwrap();
+            for key in &p.keys {
+                assert!(
+                    !data
+                        .windows(key.len())
+                        .any(|window| window == key.as_bytes())
+                );
+            }
+            let imported = read(&path).unwrap();
+            assert!(imported.encrypted && !imported.providers[0].enabled);
+            assert!(imported.providers[0].keys == p.keys && imported.providers[0].id != p.id);
+            assert_eq!(write(&path, &[p], false), Err(Problem::Exists));
+            assert!(fs::read(&path).unwrap() == data);
+            *data.last_mut().unwrap() ^= 1;
+            assert!(matches!(decode(&data), Err(Problem::Encryption)));
+        }
+
+        #[test]
+        fn legacy_strings_are_supported_but_untrusted_settings_are_rejected() {
+            let row = json!({"base":"http://127.0.0.1:7001/v1/", "models":"local=m1,other=m2", "enabled":true, "id":"stored"});
+            let valid = json!({"providers":[row]});
+            let p = decode(valid.to_string().as_bytes())
+                .unwrap()
+                .providers
+                .remove(0);
+            assert!(p.id != "stored" && !p.enabled && p.weight == 1);
+            assert_eq!(p.mappings().next(), Some(("local", "m1")));
+            assert_eq!(p.display_name(), "127.0.0.1");
+            let mut unsupported = valid.clone();
+            unsupported["version"] = json!(99);
+            assert!(matches!(
+                decode(unsupported.to_string().as_bytes()),
+                Err(Problem::Invalid)
+            ));
+            for (name, value) in [
+                ("base", json!("http://remote.invalid/v1")),
+                ("base", json!("https://test:pass@example.invalid/v1")),
+                ("base", json!("https://example.invalid/?q=sensitive")),
+                ("base", json!("https://example.invalid/v1/responses")),
+                ("models", json!("same=m1,same=m2")),
+                ("models", json!("missing=")),
+                ("weight", json!(0)),
+                ("weight", json!(101)),
+                ("keys", json!(["fake-plaintext-secret"])),
+                ("api_key", json!("unexpected")),
+            ] {
+                let mut bad = row.clone();
+                bad[name] = value;
+                let data = json!([row, bad]).to_string();
+                assert!(
+                    decode(data.as_bytes()).is_err(),
+                    "Unexpectedly accepted {name}"
+                );
+            }
+            assert!(matches!(decode(&vec![0; LIMIT + 1]), Err(Problem::Size)));
+            assert!(matches!(decode(b"[]"), Err(Problem::Size)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_survives_updates_and_rejects_stale_writers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.dpapi");
+        let mut current = Settings::load_from(&path)?;
+        let mut stale = current.clone();
+        current
+            .providers
+            .push(serde_json::from_value(serde_json::json!({
+                "id":"old", "enabled":true, "name":"Legacy", "base":"https://example.org",
+                "keys":[""], "models":"coding=upstream"
+            }))?);
+        current.save_to(&path)?;
+        assert!(stale.save_to(&path).is_err());
+        let mut stale = Settings::load_from(&path)?;
+        current.providers[0].name = "Updated".into();
+        current.save_to(&path)?;
+        assert!(stale.save_to(&path).is_err());
+        std::fs::write(&path, b"broken")?;
+        let mut recovered = Settings::load_from(&path)?;
+        assert!(recovered.recovered);
+        assert_eq!(recovered.providers[0].name, "Updated");
+        recovered.save_to(&path)?;
+        assert!(!Settings::load_from(&path)?.recovered);
+        let incompatible = crypt(b"[]", true)?;
+        std::fs::write(&path, &incompatible)?;
+        assert!(Settings::load_from(&path).is_err());
+        assert_eq!(std::fs::read(path)?, incompatible);
+        Ok(())
+    }
 
     #[test]
     fn legacy_mappings_and_typography_survive_encrypted_migration() {

@@ -2,7 +2,7 @@
 name = "codex-rs"
 description = "An unofficial Codex desktop client rewritten in native Rust."
 repository = "https://github.com/demacia1314/codex.rs"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
@@ -17,6 +17,7 @@ ui-smoke = ["dep:image"]
 [dependencies]
 codex-theme = { path = "theme-api" }
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 async-stream = "0.3"
 eventsource-stream = "0.2"

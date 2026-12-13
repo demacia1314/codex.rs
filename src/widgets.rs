@@ -265,8 +265,33 @@ pub struct TextEdit<'text> {
 impl<'text> TextEdit<'text> {
     pub fn singleline(text: &'text mut dyn TextBuffer) -> Self {
         Self {
-            inner: eframe::egui::TextEdit::singleline(text),
+            // Windows IMEs may emit Enter in the same frame as Commit or the
+            // next one. A form field should not relinquish focus on either.
+            inner: eframe::egui::TextEdit::singleline(text).return_key(None),
         }
+    }
+    pub fn submit_on_enter(mut self, ctx: &Context) -> Self {
+        // Only a prompt which explicitly submits on Enter opts back in.
+        // Keep preedit active across frames with no IME events.
+        let focus = ctx.memory(|memory| memory.focused());
+        let key = Id::new(("prompt-ime", focus));
+        let mut composing = ctx.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+        let mut skip = composing;
+        ctx.input(|input| {
+            for event in &input.events {
+                if let Event::Ime(ime) = event {
+                    skip = true;
+                    composing = matches!(ime, ImeEvent::Enabled | ImeEvent::Preedit(_));
+                }
+            }
+        });
+        ctx.data_mut(|data| data.insert_temp(key, composing));
+        if !skip {
+            self.inner = self
+                .inner
+                .return_key(KeyboardShortcut::new(Modifiers::NONE, Key::Enter));
+        }
+        self
     }
     pub fn multiline(text: &'text mut dyn TextBuffer) -> Self {
         Self {
@@ -337,4 +362,95 @@ pub fn color(ui: &mut Ui, rgb: &mut [u8; 3]) {
             *rgb = [value.r(), value.g(), value.b()];
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enter() -> Event {
+        Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn edit_frame(ctx: &Context, value: &mut String, events: Vec<Event>, submit: bool) -> bool {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut focused = false;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut field = TextEdit::singleline(value);
+                if submit {
+                    field = field.submit_on_enter(ctx);
+                }
+                let response = ui.add(field);
+                if ctx.cumulative_frame_nr() == 0 {
+                    response.request_focus();
+                }
+                focused = response.has_focus();
+            });
+        });
+        focused
+    }
+
+    #[test]
+    fn chinese_commit_and_enter_keep_settings_field_ready_for_english() {
+        for delayed_enter in [false, true] {
+            let ctx = Context::default();
+            let mut value = String::new();
+            edit_frame(&ctx, &mut value, vec![], false);
+            edit_frame(&ctx, &mut value, vec![], false);
+            let composing = vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("zhong".into())),
+            ];
+            assert!(edit_frame(&ctx, &mut value, composing, false));
+            let mut commit = vec![
+                Event::Ime(ImeEvent::Commit("中".into())),
+                Event::Ime(ImeEvent::Disabled),
+            ];
+            if !delayed_enter {
+                commit.push(enter());
+            }
+            assert!(edit_frame(&ctx, &mut value, commit, false));
+            if delayed_enter {
+                assert!(edit_frame(&ctx, &mut value, vec![enter()], false));
+            }
+            assert!(edit_frame(
+                &ctx,
+                &mut value,
+                vec![Event::Text("Rust".into())],
+                false
+            ));
+            assert_eq!(value, "中Rust");
+        }
+    }
+
+    #[test]
+    fn prompt_enter_only_submits_outside_ime_composition() {
+        let ctx = Context::default();
+        let mut value = String::new();
+        edit_frame(&ctx, &mut value, vec![], true);
+        edit_frame(&ctx, &mut value, vec![], true);
+        let composing = vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("han".into())),
+        ];
+        assert!(edit_frame(&ctx, &mut value, composing, true));
+        assert!(edit_frame(&ctx, &mut value, vec![enter()], true));
+        let commit = vec![
+            Event::Ime(ImeEvent::Commit("汉".into())),
+            Event::Ime(ImeEvent::Disabled),
+        ];
+        assert!(edit_frame(&ctx, &mut value, commit, true));
+        assert_eq!(value, "汉");
+        assert!(!edit_frame(&ctx, &mut value, vec![enter()], true));
+    }
 }

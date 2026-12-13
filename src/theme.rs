@@ -39,13 +39,15 @@ pub fn fonts(ctx: &Context) {
         fonts
             .font_data
             .insert(name.into(), FontData::from_owned(data).into());
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts
-                .families
-                .get_mut(&family)
-                .unwrap()
-                .insert(0, name.into());
-        }
+        // Keep Latin code glyphs in egui's bundled monospace font. A CJK
+        // font in slot zero also takes over ASCII and misaligns the columns.
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, name.into());
+        let mono = fonts.families.get_mut(&FontFamily::Monospace).unwrap();
+        mono.insert(1.min(mono.len()), name.into());
     }
     fonts.font_data.insert(
         "lucide".into(),
@@ -334,10 +336,9 @@ pub fn primary(ui: &mut Ui, label: &str) -> Response {
     )
 }
 pub fn short(value: &str, count: usize) -> String {
-    if value.chars().count() > count {
-        format!("{}…", value.chars().take(count).collect::<String>())
-    } else {
-        value.to_owned()
+    match value.char_indices().nth(count) {
+        Some((end, _)) => format!("{}…", &value[..end]),
+        None => value.to_owned(),
     }
 }
 pub fn file_name(path: &str) -> &str {

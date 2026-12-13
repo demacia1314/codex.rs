@@ -1,5 +1,37 @@
 use super::*;
 
+pub(super) fn shortcuts(ui: &mut Ui) {
+    for (name, key) in [
+        (tr("新建对话", "New chat"), "Ctrl + N"),
+        (tr("搜索对话", "Search chats"), "Ctrl + K"),
+        (tr("聊天内查找", "Find in chat"), "Ctrl + F"),
+        (
+            tr("项目文件", "Project files"),
+            "Ctrl + P / Ctrl + Shift + E",
+        ),
+        (tr("搜索项目内容", "Find in files"), "Ctrl + Shift + F"),
+        (tr("加密保存草稿", "Save encrypted draft"), "Ctrl + S"),
+        (tr("Git 文件变更", "Git changes"), "Ctrl + Shift + G"),
+        (tr("打开草稿", "Open drafts"), "Ctrl + Shift + D"),
+        (
+            tr("聊天开头或末尾", "First or last message"),
+            "Ctrl + Home / End",
+        ),
+        (tr("切换侧栏", "Toggle sidebar"), "Ctrl + B"),
+        (tr("归档当前会话", "Archive chat"), "Ctrl + Shift + A"),
+        (tr("查看快捷键", "Show shortcuts"), "Ctrl + /"),
+        (tr("打开设置", "Open settings"), "Ctrl + ,"),
+        (tr("切换终端", "Toggle terminal"), "Ctrl + `"),
+        (tr("输入换行", "Insert newline"), "Shift + Enter"),
+        (tr("补全或排队", "Complete or queue"), "Tab"),
+    ] {
+        ui.horizontal(|ui| {
+            ui.label(name);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(key));
+        });
+    }
+}
+
 impl App {
     pub fn preferences(&mut self, ctx: &Context) {
         self.settings_footer(ctx);
@@ -210,6 +242,8 @@ impl App {
                 if self.chat.waiting("initialize")
                     || self.chat.waiting("account/login/start")
                     || self.chat.waiting("account/login/cancel")
+                    || self.chat.waiting("account/logout")
+                    || self.chat.external_auth.refreshing()
                     || self.chat.waiting("account/read")
                 {
                     ui.spinner();
@@ -235,7 +269,10 @@ impl App {
                             serde_json::json!({"loginId":login.id}),
                         );
                     }
-                } else if self.chat.ready && self.chat.account.is_empty() {
+                } else if self.chat.ready
+                    && self.chat.account.is_empty()
+                    && self.chat.external_auth.active().is_none()
+                {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -331,22 +368,60 @@ impl App {
             },
         );
         section(ui, tr("快捷键", "Shortcuts"), |ui| {
-            for (name, key) in [
-                (tr("新建对话", "New chat"), "Ctrl + N"),
-                (tr("搜索对话", "Search chats"), "Ctrl + K"),
-                (tr("打开设置", "Open settings"), "Ctrl + ,"),
-                (tr("切换终端", "Toggle terminal"), "Ctrl + `"),
-                (tr("输入换行", "Insert newline"), "Shift + Enter"),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(name);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(key));
-                });
-            }
+            shortcuts(ui);
         });
     }
 
     fn projects_page(&mut self, ui: &mut Ui) {
+        if !self.settings.workspace_access.is_empty() {
+            section(
+                ui,
+                tr("已记住的工作区权限", "Remembered workspace permissions"),
+                |ui| {
+                    ui.weak(tr(
+                        "撤销后，该目录的新对话将以只读权限启动。",
+                        "Revoking a grant returns new chats in that directory to read-only.",
+                    ));
+                    let mut revoke = None;
+                    for (path, mode) in &self.settings.workspace_access {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.chat.busy,
+                                    crate::widgets::Button::new(tr("撤销", "Revoke")),
+                                )
+                                .clicked()
+                            {
+                                revoke = Some(path.clone());
+                            }
+                            ui.strong(match mode.as_str() {
+                                "danger-full-access" => crate::i18n::text("完全访问"),
+                                "workspace-write" => crate::i18n::text("工作区写入"),
+                                _ => crate::i18n::text("只读"),
+                            });
+                            ui.label(path.strip_prefix(r"\\?\").unwrap_or(path));
+                        });
+                    }
+                    if let Some(key) = revoke {
+                        let mut next = self.settings.clone();
+                        next.workspace_access.remove(&key);
+                        match next.save() {
+                            Ok(()) => {
+                                self.chat.forget_permission(&key);
+                                self.edit
+                                    .workspace_access
+                                    .clone_from(&next.workspace_access);
+                                self.settings = next;
+                                self.notice =
+                                    tr("已撤销工作区权限。", "Workspace permission revoked.")
+                                        .into();
+                            }
+                            Err(error) => self.notice = error.to_string(),
+                        }
+                    }
+                },
+            );
+        }
         section(ui, crate::i18n::text("项目列表"), |ui| {
             for cwd in self.edit.projects.clone() {
                 ui.horizontal(|ui| {
@@ -376,9 +451,14 @@ impl App {
 
     fn account_page(&mut self, ui: &mut Ui) {
         self.engine_settings(ui);
+        self.imported_accounts(ui);
         if ui
             .add_enabled(
-                !self.chat.busy && !self.chat.waiting("initialize"),
+                !self.chat.busy
+                    && !self.chat.waiting("initialize")
+                    && !self.chat.waiting("account/login/start")
+                    && !self.chat.waiting("account/logout")
+                    && !self.chat.external_auth.refreshing(),
                 crate::widgets::Button::new(crate::i18n::text("重新连接引擎")),
             )
             .clicked()
@@ -398,6 +478,7 @@ impl App {
             }
         });
         ui.add_space(10.0);
+        route_stats::show(ui, &self.gateway);
         let events = self.gateway.events();
         if events.is_empty() {
             ui.centered_and_justified(|ui| {

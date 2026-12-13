@@ -9,9 +9,22 @@ from PIL import Image, ImageDraw, ImageFont
 root = pathlib.Path(__file__).resolve().parents[1]
 package = pathlib.Path(sys.argv[1])
 source = '\n'.join(path.read_text(encoding='utf8') for path in (root / 'src').rglob('*.rs'))
-names = set(re.findall(r'Icon::(\w+)', source))
+names = set(re.findall(r'\bIcon::(\w+)', source))
 definitions = (package / 'src/icon.rs').read_text(encoding='utf8')
 mapping = {name: int(code, 16) for name, code in re.findall(r"Icon::(\w+) => '\\u\{([0-9a-f]+)\}'", definitions) if name in names}
+if missing := names - mapping.keys():
+    raise SystemExit(f"Unknown Lucide icons: {sorted(missing)}")
+if '--check' in sys.argv[2:]:
+    from fontTools.ttLib import TTFont
+
+    with TTFont(root / 'assets/pixel-controls.ttf') as installed:
+        cmap = installed.getBestCmap()
+        missing = [name for name, code in mapping.items()
+                   if code not in cmap or installed['glyf'][cmap[code]].numberOfContours == 0]
+    if missing:
+        raise SystemExit(f"Missing glyphs: {sorted(missing)}")
+    print(f"Verified {len(mapping)} pixel icons")
+    sys.exit(0)
 font = ImageFont.truetype(str(package / 'lucide.ttf'), 16)
 glyphs = {'.notdef': TTGlyphPen(None).glyph()}
 for name, code in sorted(mapping.items()):

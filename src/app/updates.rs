@@ -7,7 +7,13 @@ use crate::{
 impl App {
     fn restart_blocker(&self) -> Option<&'static str> {
         if self.chat.busy
+            || self.shelf.pending()
+            || self.changes.pending()
+            || self.provider_ui.transfer_busy()
             || self.chat.login.is_some()
+            || self.chat.external_auth.pending()
+            || self.chat.external_auth.refreshing()
+            || self.chat.waiting("account/logout")
             || self.chat.import_id.is_some()
             || self.chat.waiting("externalAgentConfig/import")
             || self.side.is_some()

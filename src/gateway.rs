@@ -17,9 +17,12 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+pub(crate) mod stats;
+
 #[derive(Clone)]
 pub struct Gateway {
     inner: Arc<Mutex<RouterState>>,
+    stats: Arc<Mutex<stats::Book>>,
     client: Client,
     pub token: String,
 }
@@ -28,6 +31,7 @@ pub struct Gateway {
 struct RouterState {
     settings: Settings,
     cursor: HashMap<String, usize>,
+    scores: HashMap<String, HashMap<String, i64>>,
     cooldown: HashMap<(String, usize), Instant>,
     down: HashMap<String, Instant>,
     recent: VecDeque<String>,
@@ -58,8 +62,12 @@ impl RouterState {
         self.cooldown.retain(|_, until| *until > now);
         self.down.retain(|_, until| *until > now);
         let mut groups = Vec::new();
+        let (pinned, alias) =
+            crate::config::split_model(alias).map_or((None, alias), |(id, name)| (Some(id), name));
+        let weighted = self.settings.strategy == Strategy::WeightedRoundRobin;
+        let mut weights = Vec::new();
         for provider in self.settings.active() {
-            if self.down.contains_key(&provider.id) {
+            if pinned.is_some_and(|id| provider.id != id) || self.down.contains_key(&provider.id) {
                 continue;
             }
             let Some((_, model)) = provider.mappings().find(|mapping| mapping.0 == alias) else {
@@ -90,12 +98,30 @@ impl RouterState {
                 })
                 .collect();
             if !keys.is_empty() {
+                if weighted {
+                    weights.push(i64::from(provider.weight.clamp(1, 100)));
+                }
                 groups.push(keys);
             }
         }
         if self.settings.strategy == Strategy::RoundRobin && groups.len() > 1 {
             let start = self.next(&format!("model:{alias}"), groups.len());
             groups.rotate_left(start);
+        } else if weighted && groups.len() > 1 {
+            // Smooth weighted round robin. Key count does not affect provider share.
+            let scores = self.scores.entry(alias.to_owned()).or_default();
+            let mut best = (0, i64::MIN);
+            for (idx, (group, weight)) in groups.iter().zip(&weights).enumerate() {
+                let score = scores.entry(group[0].id.clone()).or_default();
+                *score += weight;
+                if *score > best.1 {
+                    best = (idx, *score);
+                }
+            }
+            if let Some(score) = scores.get_mut(&groups[best.0][0].id) {
+                *score -= weights.iter().sum::<i64>();
+            }
+            groups.rotate_left(best.0);
         }
         groups
     }
@@ -132,6 +158,7 @@ impl Gateway {
                 settings,
                 ..Default::default()
             })),
+            stats: Arc::default(),
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(8))
@@ -269,10 +296,9 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             let mut tool_names = None;
             if route.chat_api {
                 let Ok((payload, names)) = crate::compat::request(&body) else {
-                    return error(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        crate::i18n::text("当前输入需要 Responses 协议"),
-                    );
+                    // Other providers mapped to this alias may support Responses.
+                    last_status = StatusCode::UNPROCESSABLE_ENTITY;
+                    break;
                 };
                 tool_names = Some(names);
                 request = request.json(&payload);
@@ -285,11 +311,13 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             if let Some(accept) = headers.get(header::ACCEPT) {
                 request = request.header(header::ACCEPT, accept);
             }
+            let mut attempt = stats::Attempt::start(&gateway, &route);
             let started = Instant::now();
             let upstream = tokio::time::timeout(Duration::from_secs(45), request.send()).await;
             let response = match upstream {
                 Ok(Ok(response)) => response,
                 _ => {
+                    attempt.fail();
                     last_status = StatusCode::BAD_GATEWAY;
                     gateway.inner.lock().unwrap().record(
                         &route,
@@ -301,6 +329,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 }
             };
             let status = response.status();
+            attempt.headers(started.elapsed(), status);
             let retry = response
                 .headers()
                 .get(header::RETRY_AFTER)
@@ -326,7 +355,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 );
             }
             if let Some(names) = tool_names {
-                return crate::compat::stream(response, names);
+                return attempt.observe(crate::compat::stream(response, names), true);
             }
             let mut outgoing = Response::builder().status(status);
             for name in [
@@ -338,13 +367,63 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                     outgoing = outgoing.header(name, value);
                 }
             }
-            return outgoing
+            let outgoing = outgoing
                 .body(Body::from_stream(response.bytes_stream()))
                 .unwrap();
+            return attempt.observe(outgoing, body["stream"] == true);
         }
+    }
+    if last_status == StatusCode::UNPROCESSABLE_ENTITY {
+        return error(
+            last_status,
+            crate::i18n::text("当前输入需要 Responses 协议"),
+        );
     }
     error(
         last_status,
         crate::i18n::text("匹配的供应商均不可用或正在冷却，请检查路由记录及模型配置"),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn weighted_rotation_is_per_alias_and_skips_unavailable_providers() {
+    use crate::config::{Mapping, Provider};
+    let mut state = RouterState::default();
+    state.settings.strategy = Strategy::WeightedRoundRobin;
+    for (name, weight, key_count) in [("a", 3, 1), ("b", 1, 3)] {
+        state.settings.providers.push(Provider {
+            id: name.into(),
+            name: name.into(),
+            base: "https://example.com/v1".into(),
+            weight,
+            models: vec![Mapping::parse("one"), Mapping::parse("two")],
+            keys: vec![String::new(); key_count],
+            ..Default::default()
+        });
+    }
+    let mut count = 0;
+    for _ in 0..20 {
+        let groups = state.routes("one");
+        assert_eq!(groups.len(), 2);
+        if groups[0][0].id == "a" {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 15);
+    assert_eq!(state.routes("two")[0][0].id, "a");
+    state
+        .down
+        .insert("a".into(), Instant::now() + Duration::from_secs(10));
+    assert_eq!(state.routes("one")[0][0].id, "b");
+    let id = uuid::Uuid::new_v4().to_string();
+    state.settings.providers[0].id.clone_from(&id);
+    let qualified = format!("cpx-{id}/one");
+    let routes = state.routes(&qualified);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0][0].id, id);
+    assert_eq!(routes[0][0].model, "one");
+    state.settings.providers[0].enabled = false;
+    assert!(state.routes(&qualified).is_empty());
+    assert_eq!(state.routes("one")[0][0].id, "b");
 }

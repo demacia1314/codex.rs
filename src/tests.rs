@@ -108,7 +108,7 @@ fn compatible_route_keeps_tool_and_reasoning_controls() {
 
 async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if body["input"].to_string().contains("queue-delay-fixture") {
-        tokio::time::sleep(Duration::from_millis(850)).await;
+        tokio::time::sleep(Duration::from_millis(1700)).await;
     }
     if headers["authorization"] == "Bearer cold" {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -121,6 +121,53 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     }
     if body["stream"] != true {
         return Json(json!({"key":headers["authorization"].to_str().unwrap()})).into_response();
+    }
+    let input = body["input"].as_array().unwrap();
+    let user_text = input
+        .iter()
+        .rev()
+        .find(|v| v["role"] == "user")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    if user_text.contains("spawn-fixture-worker")
+        && !input.iter().any(|v| v["call_id"] == "agent_fixture")
+    {
+        let tools = body["tools"].as_array().unwrap();
+        let namespace = tools.iter().find(|v| {
+            v["tools"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|tool| tool["name"] == "spawn_agent"))
+        });
+        let mut call = json!({"type":"function_call","id":"fc_spawn","call_id":"agent_fixture",
+            "name":"spawn_agent","arguments":json!({"task_name":"example","message":"child-fixture-task","fork_turns":"none"}).to_string()});
+        if let Some(ns) = namespace {
+            call["namespace"] = ns["name"].clone();
+        } else {
+            assert!(
+                tools.iter().any(|tool| tool["name"] == "spawn_agent"),
+                "missing built-in spawn_agent"
+            );
+        }
+        return mock_sse(&[
+            json!({"type":"response.created","response":{"id":"resp_spawn","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":call}),
+            json!({"type":"response.output_item.done","output_index":0,"item":call}),
+            json!({"type":"response.completed","response":{"id":"resp_spawn","status":"completed","output":[call]}}),
+        ]);
+    }
+    if user_text.contains("summary-fixture") {
+        let item = json!({"id":"rs_public","type":"reasoning","summary":[{"type":"summary_text","text":"Inspecting files"}]});
+        let answer = json!({"id":"msg_done","type":"message","role":"assistant","content":[{"type":"output_text","text":"Complete"}]});
+        return mock_sse(&[
+            json!({"type":"response.created","response":{"id":"resp_summary","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"rs_public","type":"reasoning","summary":[]}}),
+            json!({"type":"response.reasoning_summary_part.added","item_id":"rs_public","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_public","output_index":0,"summary_index":0,"delta":"Inspecting files"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.output_item.added","output_index":1,"item":answer}),
+            json!({"type":"response.output_item.done","output_index":1,"item":answer}),
+            json!({"type":"response.completed","response":{"id":"resp_summary","status":"completed","output":[item,answer]}}),
+        ]);
     }
     if body["input"].to_string().contains("fixture-model-call") {
         let completed = body["input"].as_array().unwrap().iter().find(|item| {
@@ -144,16 +191,7 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
                 json!({"type":"response.output_item.done","output_index":0,"item":call}),
                 json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[call]}}),
             ];
-            let stream = chunks
-                .iter()
-                .map(|item| {
-                    format!(
-                        "event: {}\ndata: {item}\n\n",
-                        item["type"].as_str().unwrap()
-                    )
-                })
-                .collect::<String>();
-            return ([("content-type", "text/event-stream")], stream).into_response();
+            return mock_sse(&chunks);
         }
     }
     let item = json!({"id":"msg_mock","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello native"}]});
@@ -164,6 +202,10 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
         json!({"type":"response.completed","response":{"id":"resp_local","status":"completed","output":[item],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
     ];
+    mock_sse(&events)
+}
+
+fn mock_sse(events: &[Value]) -> Response {
     let sse: String = events
         .iter()
         .map(|event| {
@@ -339,6 +381,34 @@ async fn gateway_auth_discovery_failover_and_cooldown() {
     }
     assert_eq!(gateway.events().len(), 4);
     assert!(!gateway.events().join("").contains("live"));
+}
+
+#[tokio::test]
+async fn unsupported_chat_input_uses_responses_only_when_not_pinned() {
+    let (mut settings, gateway) = fixture(&[&["first"], &["second"]], Strategy::Priority).await;
+    settings.providers[0].chat_api = true;
+    let id = uuid::Uuid::new_v4().to_string();
+    settings.providers[0].id.clone_from(&id);
+    gateway.configure(settings);
+    let (address, _server) = gateway.serve().await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |model: &str| {
+        client
+            .post(format!("{address}/responses"))
+            .bearer_auth(&gateway.token)
+            .json(&json!({"model":model,"input":[{"type":"computer_call_output"}]}))
+            .send()
+    };
+    let response = request(&format!("cpx-{id}/native-test")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(gateway.events().is_empty());
+    let response = request("native-test").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["key"],
+        "Bearer second"
+    );
+    assert_eq!(gateway.events().len(), 1);
 }
 
 #[tokio::test]
@@ -846,18 +916,36 @@ async fn isolated_side_and_goal() {
         .await;
     }
     assert_eq!(chat.queued.len(), 2);
+    let first = chat.queued[0]["id"].clone();
+    let second = chat.queued[1]["id"].clone();
+    chat.rpc(
+        "thread/queue/update",
+        json!({"threadId":chat.active.id,"queuedSubmissionId":second,
+        "input":[{"type":"text","text":"edited 队列","text_elements":[]}]}),
+    );
+    settle(&mut chat, |chat| {
+        !chat.waiting("thread/queue/update") && !chat.waiting("thread/queue/list")
+    })
+    .await;
+    assert_eq!(chat.queued[1]["input"][0]["text"], "edited 队列");
+    chat.rpc(
+        "thread/queue/reorder",
+        json!({"threadId":chat.active.id,"queuedSubmissionIds":[second,first]}),
+    );
+    settle(&mut chat, |chat| {
+        !chat.waiting("thread/queue/reorder") && !chat.waiting("thread/queue/list")
+    })
+    .await;
+    assert_eq!(chat.queued[0]["id"], second);
     chat.rpc(
         "thread/queue/delete",
-        json!({"threadId":chat.active.id,"queuedSubmissionId":chat.queued[1]["id"]}),
+        json!({"threadId":chat.active.id,"queuedSubmissionId":first}),
     );
     settle(&mut chat, |chat| chat.queued.len() == 1).await;
     settle(&mut chat, |chat| {
         chat.queued.is_empty()
             && !chat.busy
-            && chat
-                .entries
-                .iter()
-                .any(|entry| entry.body == "queued message")
+            && chat.entries.iter().any(|entry| entry.body == "edited 队列")
     })
     .await;
     let mut side = create();
@@ -905,6 +993,130 @@ async fn isolated_side_and_goal() {
     chat.goal_action("clear");
     settle(&mut chat, |chat| !chat.goal_pending).await;
     assert!(chat.goal.is_null());
+}
+
+#[tokio::test]
+async fn subagent_preview_keeps_parent_and_summary_across_access_changes() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(
+            Default::default(),
+            gateway.clone(),
+            Some(home.path().to_owned()),
+        ),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "summary-fixture".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(
+        chat.entries
+            .iter()
+            .any(|e| e.summary && e.body == "Inspecting files")
+    );
+    let parent = chat.active.id.clone();
+    for access in [crate::engine::Access::Full, crate::engine::Access::ReadOnly] {
+        chat.access = access;
+        chat.draft = "local turn".into();
+        chat.send();
+        settle(&mut chat, |c| !c.busy).await;
+        assert_eq!(chat.active.id, parent);
+        assert_eq!(chat.engine_access, Some(access));
+    }
+    chat.draft = "spawn-fixture-worker".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    chat.list_agents(true);
+    settle(&mut chat, |c| !c.waiting("thread/list")).await;
+    assert!(
+        !chat.agents.is_empty(),
+        "{}",
+        chat.entries
+            .iter()
+            .map(|e| &e.body)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let child = chat.agents[0].id.clone();
+    assert_ne!(parent, child);
+    chat.draft = "draft for parent".into();
+    chat.read_agent(&child);
+    settle(&mut chat, |c| !c.waiting("thread/read")).await;
+    assert_eq!(chat.active.id, parent);
+    assert_eq!(chat.draft, "draft for parent");
+    assert_eq!(chat.preview_agent, child);
+    assert!(
+        chat.agent_messages
+            .iter()
+            .any(|entry| entry.body.contains("child-fixture-task"))
+    );
+}
+
+#[tokio::test]
+async fn full_text_search_and_archive_restore_use_local_history() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().to_owned())),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    for prompt in ["simple title", "library-zircon-8127 检索"] {
+        chat.draft = prompt.into();
+        chat.send();
+        settle(&mut chat, |c| !c.busy && !c.waiting("thread/list")).await;
+    }
+    let id = chat.active.id.clone();
+    chat.draft = "preserved".into();
+    chat.images.push("temporary.png".into());
+    let thread = chat.active.clone();
+    chat.reset(thread.cwd.clone());
+    assert_eq!(chat.recent_drafts.len(), 1);
+    assert!(chat.draft.is_empty());
+    chat.open(thread);
+    settle(&mut chat, |c| !c.busy && !c.goal_pending).await;
+    assert_eq!(chat.images, ["temporary.png"]);
+    assert!(chat.recent_drafts.is_empty());
+    chat.images.clear();
+    chat.list_processes();
+    settle(&mut chat, |c| !c.waiting("process/refresh")).await;
+    assert!(chat.report["data"].is_array());
+    chat.search_history("nonmatching", false, false);
+    chat.search_history("zircon", false, false);
+    settle(&mut chat, |c| c.library.request.is_none()).await;
+    assert!(chat.library.error.is_empty(), "{}", chat.library.error);
+    assert!(
+        chat.library
+            .hits
+            .iter()
+            .any(|h| h.0.id == id && h.1.contains("zircon"))
+    );
+    assert_eq!(chat.draft, "preserved");
+    chat.rpc("thread/archive", json!({"threadId":id}));
+    settle(&mut chat, |c| {
+        !c.waiting("thread/archive") && !c.waiting("thread/list")
+    })
+    .await;
+    chat.search_history("", true, false);
+    settle(&mut chat, |c| c.library.request.is_none()).await;
+    assert!(chat.library.hits.iter().any(|h| h.0.id == id));
+    assert!(!chat.history.iter().any(|item| item.id == id));
+    chat.restore_archived(&id);
+    settle(&mut chat, |c| {
+        c.library.restoring.is_none() && !c.waiting("thread/list")
+    })
+    .await;
+    assert!(chat.library.restored);
+    assert!(chat.history.iter().any(|item| item.id == id));
 }
 
 #[tokio::test]

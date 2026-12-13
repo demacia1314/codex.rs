@@ -513,8 +513,14 @@ impl App {
             });
         });
         ui.separator();
+        if ui
+            .pixel_button(tr("按文件查看与暂存", "Review and stage files"))
+            .clicked()
+        {
+            self.changes.open(ui.ctx(), &self.chat.active.cwd);
+        }
         ScrollArea::both()
-            .max_height(ui.available_height() * 0.55)
+            .max_height(ui.available_height() * 0.50)
             .show(ui, |ui| {
                 ui.monospace(&self.tools.status);
             });

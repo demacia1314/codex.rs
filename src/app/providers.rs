@@ -4,6 +4,9 @@ use crate::config::{Mapping, Provider, Strategy};
 use crate::widgets::TextEdit;
 use std::collections::{HashMap, HashSet};
 
+mod accounts;
+mod transfer;
+
 pub(super) type Discovery = mpsc::Receiver<(Provider, Result<Vec<String>, String>)>;
 
 #[cfg(test)]
@@ -64,6 +67,8 @@ async fn discovery_refreshes_the_menu_and_gateway_only_after_save() {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    accounts: accounts::AccountEditor,
+    transfer: transfer::Transfer,
     index: usize,
     pub mappings: bool,
     search: String,
@@ -81,7 +86,17 @@ fn label(provider: &Provider) -> String {
     }
 }
 
-fn connection(ui: &mut Ui, provider: &mut Provider) {
+fn connection(ui: &mut Ui, provider: &mut Provider, weighted: bool) {
+    if weighted {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("轮询权重", "Routing weight"));
+            ui.add(DragValue::new(&mut provider.weight).range(1..=100));
+            ui.weak(tr(
+                "同名模型按权重分配请求，冷却中的供应商不参与。",
+                "Requests for the same alias are shared by weight across available providers.",
+            ));
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         ui.pixel_selectable_value(&mut provider.chat_api, false, "Responses");
         ui.pixel_selectable_value(&mut provider.chat_api, true, "Chat Completions");
@@ -289,6 +304,7 @@ fn mappings(ui: &mut Ui, provider: &mut Provider, editor: &mut Editor) {
 
 impl App {
     pub(super) fn import_mappings(&mut self, ctx: &Context) {
+        self.poll_provider_transfer(ctx);
         let Some(text) = &mut self.provider_ui.import else {
             return;
         };
@@ -402,7 +418,7 @@ impl App {
         let result = self
             .settings
             .provider_changes(&self.edit, activate)
-            .and_then(|next| {
+            .and_then(|mut next| {
                 next.save()?;
                 Ok(next)
             });
@@ -449,6 +465,18 @@ impl App {
             Icon::Waypoints,
             tr("供应商与模型", "Providers & models"),
         );
+        self.provider_ui
+            .transfer
+            .controls(ui, &self.settings.providers, self.discovery.is_some());
+        if self.settings.recovered {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                tr(
+                    "主配置不可用，已从本机加密备份恢复。请检查供应商配置并保存。",
+                    "Recovered from an encrypted backup. Review your providers and save.",
+                ),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("新对话", "New chats"));
             ui.pixel_selectable_value(&mut self.edit.pool, false, tr("Codex 直连", "Codex direct"));
@@ -458,6 +486,9 @@ impl App {
                 match &self.edit.strategy {
                     Strategy::Priority => crate::i18n::text("优先级").to_owned(),
                     Strategy::RoundRobin => crate::i18n::text("轮询").to_owned(),
+                    Strategy::WeightedRoundRobin => {
+                        tr("加权轮询", "Weighted round robin").to_owned()
+                    }
                     Strategy::Pinned(id) => format!(
                         "{} · {}",
                         tr("固定", "Pinned"),
@@ -482,6 +513,15 @@ impl App {
                         crate::i18n::text("轮询"),
                     )
                     .on_hover_text(crate::i18n::text("供应商与 Key 均匀分配"));
+                    ui.pixel_selectable_value(
+                        &mut self.edit.strategy,
+                        Strategy::WeightedRoundRobin,
+                        tr("加权轮询", "Weighted round robin"),
+                    )
+                    .on_hover_text(tr(
+                        "在连接设置中为每家供应商指定权重",
+                        "Set each weight under Connection",
+                    ));
                     for provider in &self.edit.providers {
                         ui.pixel_selectable_value(
                             &mut self.edit.strategy,
@@ -581,7 +621,11 @@ impl App {
         let fetch = ui
             .push_id(provider.id.clone(), |ui| {
                 if !editor.mappings {
-                    connection(ui, provider);
+                    connection(
+                        ui,
+                        provider,
+                        self.edit.strategy == Strategy::WeightedRoundRobin,
+                    );
                 }
                 let mut fetch = false;
                 ui.horizontal_wrapped(|ui| {

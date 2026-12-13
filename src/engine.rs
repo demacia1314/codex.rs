@@ -6,9 +6,10 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
     sync::mpsc,
     task::JoinHandle,
@@ -61,11 +62,251 @@ impl Drop for Engine {
     }
 }
 
+// Keep draining stdout while a large prompt, image or tool result is queued on
+// stdin. The child may itself be waiting for space to send notifications.
+async fn write_requests(
+    mut input: impl AsyncWrite + Unpin,
+    mut recv: mpsc::UnboundedReceiver<Value>,
+) -> Result<()> {
+    input
+        .write_all(b"{\"method\":\"initialized\",\"params\":{}}\n")
+        .await?;
+    let mut buf = Vec::with_capacity(4096);
+    while let Some(packet) = recv.recv().await {
+        serde_json::to_writer(&mut buf, &packet)?;
+        drop(packet);
+        buf.push(b'\n');
+        input.write_all(&buf).await?;
+        recycle(&mut buf);
+    }
+    Ok(())
+}
+
+const DELTA_WINDOW: Duration = Duration::from_millis(4);
+const DELTA_BYTES: usize = 8 * 1024;
+const DELTA_PARTS: usize = 64;
+const BUFFER_KEEP: usize = 64 * 1024;
+
+fn recycle(bytes: &mut Vec<u8>) {
+    if bytes.capacity() > BUFFER_KEEP {
+        *bytes = Vec::new();
+    } else {
+        bytes.clear();
+    }
+}
+
+// Fast path for the exact notification shapes emitted by the embedded engine.
+// New fields, RPC requests and future variants keep their full JSON envelopes.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delta<'a> {
+    method: &'a str,
+    #[serde(borrow)]
+    params: DeltaParams<'a>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeltaParams<'a> {
+    thread_id: &'a str,
+    turn_id: &'a str,
+    item_id: &'a str,
+    #[serde(borrow)]
+    delta: std::borrow::Cow<'a, str>,
+    #[serde(default, deserialize_with = "summary_index")]
+    summary_index: Option<u64>,
+}
+
+// Distinguish a missing index from an unexpected explicit null.
+fn summary_index<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    <u64 as serde::Deserialize>::deserialize(de).map(Some)
+}
+
+#[derive(Default)]
+struct Burst {
+    packet: Option<Value>,
+    parts: usize,
+}
+
+impl Burst {
+    fn take(&mut self) -> Option<Value> {
+        self.parts = 0;
+        self.packet.take()
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> bool {
+        let Some(packet) = self.packet.as_mut() else {
+            return false;
+        };
+        let Ok(delta) = serde_json::from_slice::<Delta<'_>>(bytes) else {
+            return false;
+        };
+        let part = delta.params;
+        if packet["method"] != delta.method {
+            return false;
+        }
+        let params = &mut packet["params"];
+        if params["threadId"] != part.thread_id
+            || params["turnId"] != part.turn_id
+            || params["itemId"] != part.item_id
+            || params["summaryIndex"].as_u64() != part.summary_index
+        {
+            return false;
+        }
+        let Value::String(text) = &mut params["delta"] else {
+            return false;
+        };
+        if text.len() + part.delta.len() > DELTA_BYTES {
+            return false;
+        }
+        text.push_str(&part.delta);
+        self.parts += 1;
+        true
+    }
+
+    fn eligible(message: &Value) -> bool {
+        if message.as_object().is_none_or(|fields| fields.len() != 2) {
+            return false;
+        }
+        let params = &message["params"];
+        let fields = match message["method"].as_str() {
+            Some(
+                "item/agentMessage/delta" | "item/commandExecution/outputDelta" | "item/plan/delta",
+            ) => 4,
+            Some("item/reasoning/summaryTextDelta") if params["summaryIndex"].is_u64() => 5,
+            _ => return false,
+        };
+        params.as_object().is_some_and(|obj| obj.len() == fields)
+            && ["threadId", "turnId", "itemId"]
+                .iter()
+                .all(|&key| params[key].as_str().is_some_and(|s| !s.is_empty()))
+            && params["delta"]
+                .as_str()
+                .is_some_and(|text| text.len() < DELTA_BYTES)
+    }
+
+    // At most two sends: flush earlier text, then deliver the control message.
+    // No allocation for a Vec of events and no reordering across RPC boundaries.
+    fn push(&mut self, line: &[u8]) -> Result<[Option<Value>; 2]> {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Ok([None, None]);
+        }
+        if line.len() <= BUFFER_KEEP && self.append(line) {
+            let full = self.parts >= DELTA_PARTS
+                || self
+                    .packet
+                    .as_ref()
+                    .and_then(|v| v["params"]["delta"].as_str())
+                    .is_some_and(|s| s.len() >= DELTA_BYTES);
+            return Ok([if full { self.take() } else { None }, None]);
+        }
+        let message: Value = serde_json::from_slice(line).context(if crate::i18n::english() {
+            "Invalid engine response"
+        } else {
+            "内置引擎返回了无效消息"
+        })?;
+        if message["method"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("codex/event/"))
+        {
+            return Ok([None, None]);
+        }
+        let previous = self.take();
+        if line.len() <= BUFFER_KEEP && Self::eligible(&message) {
+            self.parts = 1;
+            self.packet = Some(message);
+            Ok([previous, None])
+        } else {
+            Ok([previous, Some(message)])
+        }
+    }
+}
+
+async fn emit(
+    ctx: &UiContext,
+    send: &mpsc::Sender<Value>,
+    packet: Value,
+    batched: bool,
+) -> Result<()> {
+    send.send(packet)
+        .await
+        .map_err(|_| anyhow::anyhow!("UI receiver closed"))?;
+    // A single producer owns this channel. The UI drains it until empty or
+    // explicitly schedules another frame when its per-frame budget expires.
+    if !batched {
+        ctx.request_repaint();
+    } else if send.capacity() >= send.max_capacity() - 1 {
+        ctx.request_repaint_after(DELTA_WINDOW);
+    }
+    Ok(())
+}
+
+async fn pump(
+    ctx: &UiContext,
+    send: &mpsc::Sender<Value>,
+    mut reader: impl AsyncBufRead + Unpin,
+    writer: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    let deadline = tokio::time::sleep(Duration::from_secs(45));
+    let flush = tokio::time::sleep(DELTA_WINDOW);
+    tokio::pin!(writer, deadline, flush);
+    let mut initialized = false;
+    let mut buffer = Vec::with_capacity(4096);
+    let mut burst = Burst::default();
+    let result = async {
+        loop {
+            tokio::select! {
+                _ = &mut deadline, if !initialized => {
+                    bail!("{}", crate::i18n::text("内置引擎启动超时，请重新连接"));
+                }
+                result = &mut writer, if initialized => return result,
+                _ = &mut flush, if burst.packet.is_some() => {
+                    if let Some(text)=burst.take() {
+                        emit(ctx,send,text,true).await?;
+                    }
+                }
+                // read_until is cancellation-safe; a timer firing mid-line
+                // leaves any partial UTF-8 sequence in the reusable buffer.
+                read = reader.read_until(b'\n', &mut buffer) => {
+                    if read? == 0 && buffer.is_empty() {
+                        bail!("{}", crate::i18n::text("内置引擎已退出，请检查配置并重连"));
+                    }
+                    let was_empty = burst.packet.is_none();
+                    let [text, control] = burst.push(&buffer)?;
+                    recycle(&mut buffer);
+                    if burst.packet.is_some() && (was_empty || text.is_some()) {
+                        flush.as_mut().reset(tokio::time::Instant::now() + DELTA_WINDOW);
+                    }
+                    if let Some(text)=text {
+                        emit(ctx,send,text,true).await?;
+                    }
+                    if let Some(message)=control {
+                        if !initialized && message["id"] == 0 && message.get("method").is_none() {
+                            if !message["result"].is_object() {
+                                bail!("{}", message["error"]["message"].as_str().unwrap_or_else(|| crate::i18n::text("启动内置引擎失败")));
+                            }
+                            initialized = true;
+                        }
+                        emit(ctx,send,message,false).await?;
+                    }
+                }
+            }
+        }
+    }.await;
+    // Preserve the final fragments before reporting EOF or malformed input.
+    if let Some(text) = burst.take() {
+        emit(ctx, send, text, true).await?;
+    }
+    result
+}
+
 async fn run(
     ctx: &UiContext,
     gateway: &Gateway,
     home: Option<&Path>,
-    mut recv: mpsc::UnboundedReceiver<Value>,
+    recv: mpsc::UnboundedReceiver<Value>,
     send: &mpsc::Sender<Value>,
 ) -> Result<()> {
     let home = match home {
@@ -114,41 +355,12 @@ async fn run(
         .spawn()
         .context(crate::i18n::text("启动内置引擎失败"))?;
     let mut input = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let reader = BufReader::with_capacity(32 * 1024, child.stdout.take().unwrap());
     let initialize = json!({"id":0,"method":"initialize","params":{"clientInfo":{"name":env!("CARGO_PKG_NAME"),"title":crate::APP_NAME,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}});
     input
         .write_all(format!("{initialize}\n").as_bytes())
         .await?;
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(45));
-    tokio::pin!(deadline);
-    let mut initialized = false;
-    loop {
-        tokio::select! {
-            _ = &mut deadline, if !initialized => {
-                bail!("{}", crate::i18n::text("内置引擎启动超时，请重新连接"));
-            },
-            packet = recv.recv(), if initialized => {
-                let Some(packet) = packet else {return Ok(())};
-                let mut buf = serde_json::to_vec(&packet)?;
-                buf.push(b'\n');
-                input.write_all(&buf).await?;
-            },
-            line = lines.next_line() => {
-                let Some(line) = line? else { bail!("{}", crate::i18n::text("内置引擎已退出，请检查配置并重连")) };
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {continue};
-                if message["id"] == 0 && message.get("method").is_none() && !initialized {
-                    if !message["result"].is_object() {
-                        bail!("{}", message["error"]["message"].as_str().unwrap_or_else(|| crate::i18n::text("启动内置引擎失败")));
-                    }
-                    input.write_all(b"{\"method\":\"initialized\",\"params\":{}}\n").await?;
-                    initialized = true;
-                }
-                if message["method"].as_str().is_some_and(|method| method.starts_with("codex/event/")) {continue;}
-                if send.send(message).await.is_err() { return Ok(()); }
-                ctx.request_repaint();
-            }
-        }
-    }
+    pump(ctx, send, reader, write_requests(input, recv)).await
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -223,6 +435,31 @@ pub fn collaboration(plan: bool, model: &str, effort: &str) -> Value {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn writer_keeps_handshake_and_large_requests_in_order_under_backpressure() {
+    let (writer, reader) = tokio::io::duplex(13);
+    let (send, recv) = mpsc::unbounded_channel();
+    let large = json!({"id":1, "params": {"text":"a\nβ".repeat(2048)}});
+    send.send(large.clone()).unwrap();
+    send.send(json!({"id":2})).unwrap();
+    drop(send);
+    let read = async {
+        let mut lines = BufReader::new(reader).lines();
+        for expected in [
+            json!({"method":"initialized","params":{}}),
+            large,
+            json!({"id":2}),
+        ] {
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+        }
+        assert!(lines.next_line().await.unwrap().is_none());
+    };
+    let (written, ()) = tokio::join!(write_requests(writer, recv), read);
+    written.unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -255,5 +492,155 @@ mod tests {
         let normal = collaboration(false, "coding", "");
         assert_eq!(normal["mode"], "default");
         assert!(normal["settings"]["reasoning_effort"].is_null());
+    }
+
+    fn delta(method: &str, item: &str, text: &str) -> Value {
+        json!({"method":method,"params":{"threadId":"线程","turnId":"第一轮","itemId":item,"delta":text}})
+    }
+
+    fn enqueue(burst: &mut Burst, packet: &Value, delivered: &mut Vec<Value>) {
+        delivered.extend(
+            burst
+                .push(&serde_json::to_vec(packet).unwrap())
+                .unwrap()
+                .into_iter()
+                .flatten(),
+        );
+    }
+
+    #[test]
+    fn dense_chinese_deltas_preserve_every_character_and_reduce_event_count() {
+        let mut burst = Burst::default();
+        let mut delivered = Vec::new();
+        let pieces = ["正", "在", "处理", "。", "\n", "🦀", "\"", "组件\\接口"];
+        let mut expected = String::new();
+        for index in 0..4096 {
+            let text = pieces[index % pieces.len()];
+            expected.push_str(text);
+            enqueue(
+                &mut burst,
+                &delta("item/agentMessage/delta", "消息", text),
+                &mut delivered,
+            );
+        }
+        delivered.extend(burst.take());
+        let actual: String = delivered
+            .iter()
+            .map(|item| item["params"]["delta"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+        eprintln!(
+            "Chinese RPC burst: 4096 deltas -> {} UI events, {} UTF-8 bytes preserved",
+            delivered.len(),
+            actual.len()
+        );
+        assert_eq!(delivered.len(), 64);
+        assert!(
+            delivered
+                .iter()
+                .all(|item| item["params"]["delta"].as_str().unwrap().len() <= DELTA_BYTES)
+        );
+    }
+
+    #[test]
+    fn flushes_before_control_packets_and_never_merges_different_scopes() {
+        let a = delta("item/agentMessage/delta", "a", "甲");
+        let mut turn = a.clone();
+        turn["params"]["turnId"] = json!("第二轮");
+        let mut thread = turn.clone();
+        thread["params"]["threadId"] = json!("线程二");
+        let mut item = thread.clone();
+        item["params"]["itemId"] = json!("b");
+        let mut method = item.clone();
+        method["method"] = json!("item/commandExecution/outputDelta");
+        let mut summary = delta("item/reasoning/summaryTextDelta", "a", "摘要");
+        summary["params"]["summaryIndex"] = json!(0);
+        let mut next = summary.clone();
+        next["params"]["summaryIndex"] = json!(1);
+        let mut extension = next.clone();
+        extension["params"]["additionalField"] = json!(42);
+        let mut request = a.clone();
+        request["id"] = json!(7);
+        let expected = vec![
+            a.clone(),
+            turn,
+            thread,
+            item,
+            method,
+            summary,
+            next,
+            extension.clone(),
+            extension,
+            a.clone(),
+            request,
+            a.clone(),
+            json!({"method":"item/completed","params":{"item":{"id":"a"}}}),
+            a.clone(),
+            json!({"id":7,"result":{}}),
+            a,
+        ];
+        let mut burst = Burst::default();
+        let mut delivered = Vec::new();
+        for msg in &expected {
+            enqueue(&mut burst, msg, &mut delivered);
+        }
+        delivered.extend(burst.take());
+        assert_eq!(delivered, expected);
+    }
+
+    #[test]
+    fn oversized_deltas_are_passed_through_and_never_split_mid_character() {
+        let near = delta("item/plan/delta", "p", &"中".repeat(DELTA_BYTES / 3));
+        let small = delta("item/plan/delta", "p", "文");
+        let large = delta("item/plan/delta", "p", &"测试".repeat(DELTA_BYTES));
+        let mut burst = Burst::default();
+        let mut delivered = Vec::new();
+        for msg in [&near, &small, &large] {
+            enqueue(&mut burst, msg, &mut delivered);
+        }
+        delivered.extend(burst.take());
+        assert_eq!(delivered, [near, small, large]);
+        let mut buffer = vec![0u8; BUFFER_KEEP + 1];
+        recycle(&mut buffer);
+        assert!(buffer.capacity() <= BUFFER_KEEP);
+    }
+
+    #[tokio::test]
+    async fn timer_flushes_sparse_text_and_preserves_partial_lines_and_eof() {
+        let ctx = UiContext::default();
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let (send, mut events) = mpsc::channel(16);
+        let first = delta("item/agentMessage/delta", "item", "先");
+        let last = delta("item/agentMessage/delta", "item", "后");
+        let line = serde_json::to_vec(&last).unwrap();
+        let split = line.iter().position(|&byte| byte >= 0x80).unwrap() + 1;
+        let read = pump(&ctx, &send, BufReader::new(rx), std::future::pending());
+        let feed = async {
+            tx.write_all(format!("{first}\n").as_bytes()).await.unwrap();
+            tx.write_all(&line[..split]).await.unwrap();
+            // No additional bytes are written until the sparse packet arrives.
+            assert_eq!(events.recv().await.unwrap(), first);
+            tx.write_all(&line[split..]).await.unwrap();
+            tx.write_all(b"\n").await.unwrap();
+            drop(tx);
+            assert_eq!(events.recv().await.unwrap(), last);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(read, feed) })
+                .await
+                .unwrap();
+        assert!(result.is_err());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_json_does_not_discard_the_last_valid_delta() {
+        let ctx = UiContext::default();
+        let (send, mut events) = mpsc::channel(4);
+        let first = delta("item/commandExecution/outputDelta", "terminal", "完成");
+        let bytes = format!("{first}\ninvalid-data\n");
+        let result = pump(&ctx, &send, bytes.as_bytes(), std::future::pending()).await;
+        assert!(result.is_err());
+        assert_eq!(events.try_recv().unwrap(), first);
     }
 }

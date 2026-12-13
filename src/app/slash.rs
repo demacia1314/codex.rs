@@ -15,6 +15,7 @@ pub(super) struct Palette {
     side_prompt: String,
     review_kind: usize,
     review_input: String,
+    stop_process: Option<String>,
     preset_slot: usize,
     preset_body: String,
 }
@@ -53,6 +54,8 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("model", "切换模型", "Switch model"),
     ("reasoning", "推理强度", "Reasoning effort"),
     ("fast", "切换快速服务层级", "Toggle fast tier"),
+    ("ultrafast", "切换极速服务层级", "Toggle Ultrafast tier"),
+    ("persistent", "持续执行任务", "Use Persistent mode"),
     ("permissions", "调整沙箱权限", "Change permissions"),
     (
         "setup-default-sandbox",
@@ -74,12 +77,26 @@ const NATIVE: &[(&str, &str, &str)] = &[
     ("pin", "切换置顶", "Toggle pin"),
     ("rename", "重命名会话", "Rename chat"),
     ("archive", "归档会话", "Archive chat"),
+    (
+        "archived",
+        "查找和恢复归档会话",
+        "Search and restore archived chats",
+    ),
+    ("search", "搜索本地会话正文", "Search local chats"),
+    ("find", "在当前聊天中查找", "Find in this chat"),
     ("copy", "复制最近回复", "Copy latest answer"),
     ("diff", "查看工作区更改", "Review workspace diff"),
     ("init", "生成 AGENTS.md", "Generate AGENTS.md"),
     ("mention", "选择文件", "Mention a file"),
     ("export", "导出对话为 Markdown", "Export as Markdown"),
-    ("ps", "查看后台终端", "List background terminals"),
+    ("files", "按文件名打开项目预览", "Browse project files"),
+    ("grep", "搜索项目文件内容", "Search inside project files"),
+    (
+        "drafts",
+        "找回未发送或已保存的内容",
+        "Recover recent or saved drafts",
+    ),
+    ("ps", "管理后台终端", "Manage background terminals"),
     ("stop", "停止后台终端", "Stop background terminals"),
     ("pwd", "当前目录", "Working directory"),
     ("cwd", "当前目录", "Working directory"),
@@ -98,7 +115,11 @@ const NATIVE: &[(&str, &str, &str)] = &[
         "Import settings from other tools",
     ),
     ("agents", "切换会话", "Switch chats"),
-    ("subagents", "查看子代理会话", "Browse subagents"),
+    (
+        "subagents",
+        "查看或请求子代理协作",
+        "Browse or request subagents",
+    ),
     ("delete", "永久删除会话", "Delete chat permanently"),
     ("feedback", "保存本地诊断包", "Save diagnostic ZIP"),
     ("experimental", "实验性功能", "Experimental features"),
@@ -120,7 +141,6 @@ const UNAVAILABLE: &[&str] = &[
     "cloud",
     "cloud-environment",
     "ide-context",
-    "persistent",
     "pet",
 ];
 
@@ -166,21 +186,99 @@ pub(super) fn effort_name(value: &str) -> &str {
         "high" => tr("高", "High"),
         "xhigh" => tr("极高", "Extra high"),
         "ultra" => tr("超高", "Ultra"),
+        "max" => tr("最高", "Max"),
+        "persistent" => tr("持续", "Persistent"),
         other => other,
     }
 }
 
 impl App {
+    fn switch_speed(&mut self, ultra: bool, action: &str) -> bool {
+        let offer = self.chat.offered_tier(ultra);
+        if !matches!(action, "" | "on" | "off") {
+            self.notice = if ultra {
+                "/ultrafast [on|off]"
+            } else {
+                "/fast [on|off]"
+            }
+            .into();
+            return false;
+        }
+        if action == "off"
+            || action.is_empty() && offer.is_some() && self.chat.tier.as_deref() == offer
+        {
+            self.chat.tier = Some("default".into());
+            self.notice = tr("已切换到标准速度。", "Standard speed enabled.").into();
+            return true;
+        }
+        let Some(offer) = offer else {
+            self.notice = tr(
+                "当前账号与模型未提供该速度档位，已保留草稿。",
+                "This tier is unavailable for the current account and model. Draft kept.",
+            )
+            .into();
+            return false;
+        };
+        self.chat.tier = Some(offer.into());
+        self.notice = format!(
+            "{} · {}",
+            if ultra { "Ultrafast" } else { "Fast" },
+            tr("可能增加用量", "May increase usage")
+        );
+        true
+    }
+
+    pub(super) fn speed_picker(&mut self, ui: &mut Ui) {
+        if self.chat.offered_tier(false).is_none() && self.chat.offered_tier(true).is_none() {
+            return;
+        }
+        ui.separator();
+        ui.weak(tr(
+            "速度 · 加速可能增加用量",
+            "Speed · Faster tiers may increase usage",
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .pixel_selectable_label(
+                    matches!(self.chat.tier.as_deref(), None | Some("default")),
+                    tr("标准", "Standard"),
+                )
+                .clicked()
+            {
+                self.switch_speed(false, "off");
+                ui.close();
+            }
+            for (ultra, name) in [(false, "Fast"), (true, "Ultrafast")] {
+                if let Some(id) = self.chat.offered_tier(ultra)
+                    && ui
+                        .pixel_selectable_label(self.chat.tier.as_deref() == Some(id), name)
+                        .clicked()
+                {
+                    self.switch_speed(ultra, "on");
+                    ui.close();
+                }
+            }
+        });
+    }
+
     pub(super) fn effort_picker(&mut self, ui: &mut Ui) {
         for value in std::iter::once(String::new()).chain(self.chat.levels()) {
             if ui
                 .pixel_selectable_label(self.chat.effort == value, effort_name(&value))
                 .clicked()
             {
+                if value == "persistent" {
+                    self.notice = tr(
+                        "持续模式可能消耗更多用量。",
+                        "Persistent mode may increase usage.",
+                    )
+                    .into();
+                }
                 self.chat.effort = value;
                 ui.close();
             }
         }
+        self.speed_picker(ui);
     }
 
     pub(super) fn goal_strip(&mut self, ui: &mut Ui) {
@@ -389,6 +487,13 @@ impl App {
                 self.chat.usage,
                 self.chat.window
             ));
+            if let Some(actual) = self.chat.engine_access {
+                ui.small(format!(
+                    "{} · {}",
+                    tr("引擎上次生效权限", "Last confirmed engine permissions"),
+                    actual.label()
+                ));
+            }
             if let Some(tier) = &self.chat.tier {
                 ui.small(format!("Tier · {tier}"));
             }
@@ -410,6 +515,8 @@ impl App {
             return;
         }
         let report = &self.chat.report;
+        let mut terminate = None;
+        let mut refresh = false;
         if report.is_null() {
             ui.spinner();
             return;
@@ -465,8 +572,54 @@ impl App {
                     "No running background terminals.",
                 ));
             }
+            let locked = self.chat.waiting("process/refresh")
+                || self.chat.waiting("thread/backgroundTerminals/terminate")
+                || self.chat.waiting("thread/backgroundTerminals/list");
             for item in items.into_iter().flatten() {
-                ui.monospace(format!("{} · {}", item["processId"], item["command"]));
+                let Some(id) = item["processId"].as_str() else {
+                    continue;
+                };
+                ui.push_id(id, |ui| {
+                    ui.separator();
+                    ui.monospace(item["command"].as_str().unwrap_or_default());
+                    ui.weak(item["cwd"].as_str().unwrap_or_default());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("ID · {id}"));
+                        if let Some(pid) = item["osPid"].as_u64() {
+                            ui.weak(format!("PID {pid}"));
+                        }
+                        if let Some(cpu) = item["cpuPercent"].as_f64() {
+                            ui.weak(format!("CPU {cpu:.1}%"));
+                        }
+                        if let Some(kb) = item["rssKb"].as_u64() {
+                            ui.weak(format!("{:.1} MiB", kb as f64 / 1024.0));
+                        }
+                        if !locked && self.slash.stop_process.as_deref() == Some(id) {
+                            if ui
+                                .pixel_small_button(tr("确认结束", "Confirm stop"))
+                                .clicked()
+                            {
+                                terminate = Some(id.to_owned());
+                            }
+                            if ui.pixel_small_button(tr("取消", "Cancel")).clicked() {
+                                self.slash.stop_process = None;
+                            }
+                        } else if !locked
+                            && ui
+                                .pixel_small_button(tr("结束此进程", "Stop process"))
+                                .clicked()
+                        {
+                            self.slash.stop_process = Some(id.to_owned());
+                        }
+                    });
+                });
+            }
+            if !locked
+                && ui
+                    .pixel_button(tr("刷新进程", "Refresh processes"))
+                    .clicked()
+            {
+                refresh = true;
             }
         }
         ui.collapsing(tr("引擎返回详情", "Engine details"), |ui| {
@@ -479,6 +632,16 @@ impl App {
                 .selectable(true),
             );
         });
+        if let Some(pid) = terminate {
+            self.slash.stop_process = None;
+            self.chat.rpc(
+                "thread/backgroundTerminals/terminate",
+                json!({"threadId":self.chat.active.id,"processId":pid}),
+            );
+        } else if refresh {
+            self.slash.stop_process = None;
+            self.chat.list_processes();
+        }
     }
 
     fn preset_panel(&mut self, ui: &mut Ui) -> bool {
@@ -560,21 +723,7 @@ impl App {
             }
             "import" => self.import_panel(ui),
             "worktree" => return self.worktree_panel(ui),
-            "keymap" => {
-                for (key, label) in [
-                    ("Ctrl + N", tr("新建对话", "New chat")),
-                    ("Ctrl + K", tr("搜索对话", "Search chats")),
-                    ("Ctrl + ,", tr("打开设置", "Open settings")),
-                    ("Ctrl + `", tr("切换终端", "Toggle terminal")),
-                    ("Shift + Enter", tr("换行", "New line")),
-                    ("Tab", tr("补全指令", "Complete command")),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.monospace(key);
-                        ui.label(label);
-                    });
-                }
-            }
+            "keymap" => preferences::shortcuts(ui),
             "statusline" => {
                 if ui
                     .pixel_selectable_label(
@@ -770,7 +919,7 @@ impl App {
                 }
             }
             "model" => {
-                self.model_picker(ui);
+                self.model_picker(ui, false);
                 ui.separator();
                 self.effort_picker(ui);
             }
@@ -782,33 +931,94 @@ impl App {
                         .pixel_selectable_label(self.chat.access == mode, mode.label())
                         .clicked()
                     {
-                        if mode == Access::Full {
-                            self.chat.confirm_full_access = true;
-                        } else {
-                            self.chat.access = mode;
-                        }
+                        self.choose_access(mode);
                         return true;
                     }
                 }
             }
             "agents" | "subagents" => {
+                let children = name == "subagents";
+                if !self.chat.preview_agent.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui.pixel_button(tr("返回列表", "Back to list")).clicked() {
+                            self.chat.clear_agent_preview();
+                        } else if ui.pixel_button(tr("刷新", "Refresh")).clicked() {
+                            let id = self.chat.preview_agent.clone();
+                            self.chat.read_agent(&id);
+                        }
+                    });
+                    if self.chat.waiting("thread/read") {
+                        ui.spinner();
+                    } else if self.chat.agent_messages.is_empty() {
+                        ui.weak(tr("暂无消息", "No messages yet"));
+                    }
+                    for entry in &self.chat.agent_messages {
+                        ui.separator();
+                        if !entry.label.is_empty() {
+                            ui.collapsing(short(&entry.label, 45), |ui| {
+                                ui.label(&entry.body);
+                            });
+                        } else {
+                            ui.strong(if entry.user {
+                                tr("任务", "Task")
+                            } else {
+                                tr("回复", "Response")
+                            });
+                            ui.label(&entry.body);
+                        }
+                    }
+                    return false;
+                }
+                if children {
+                    ui.weak(tr("用 /subagents 加任务描述请求模型分派工作。预览不会打断主会话。","Use /subagents followed by a task to request delegation. Previews keep the main task running."));
+                    if ui
+                        .pixel_button(tr("刷新子代理", "Refresh subagents"))
+                        .clicked()
+                    {
+                        self.chat.list_agents(true);
+                    }
+                }
                 if self.chat.waiting("thread/list") {
                     ui.spinner();
                 } else if self.chat.agents.is_empty() {
                     ui.label(tr("未找到会话。", "No chats found."));
                 }
                 let mut selected = None;
+                let mut preview = None;
                 for thread in &self.chat.agents {
-                    if ui
-                        .pixel_selectable_label(
-                            thread.id == self.chat.active.id,
-                            short(&thread.title, 43),
-                        )
-                        .on_hover_text(&thread.cwd)
-                        .clicked()
-                    {
-                        selected = Some(thread.clone());
+                    if children {
+                        ui.separator();
+                        let status = match thread.status.as_str() {
+                            "active" => tr("运行中", "Running"),
+                            "idle" => tr("空闲", "Idle"),
+                            "systemError" => tr("错误", "Error"),
+                            _ => tr("未加载", "Unloaded"),
+                        };
+                        ui.weak(format!("{status}  {}", thread.agent));
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        if children && ui.pixel_button(tr("预览", "Preview")).clicked() {
+                            preview = Some(thread.id.clone());
+                        }
+                        ui.add_enabled_ui(
+                            !self.chat.busy && thread.accepts_input != Some(false),
+                            |ui| {
+                                if ui
+                                    .pixel_selectable_label(
+                                        thread.id == self.chat.active.id,
+                                        short(&thread.title, 38),
+                                    )
+                                    .on_hover_text(&thread.cwd)
+                                    .clicked()
+                                {
+                                    selected = Some(thread.clone());
+                                }
+                            },
+                        );
+                    });
+                }
+                if let Some(id) = preview {
+                    self.chat.read_agent(&id);
                 }
                 if let Some(thread) = selected {
                     self.chat.open(thread);
@@ -880,6 +1090,8 @@ impl App {
                 if self.chat.report.is_object() {
                     ui.label(tr("已退出登录。", "Signed out."));
                 } else if !self.chat.waiting("account/logout")
+                    && !self.chat.waiting("account/login/start")
+                    && !self.chat.external_auth.refreshing()
                     && ui
                         .pixel_button(tr("确认退出登录", "Confirm sign out"))
                         .clicked()
@@ -933,7 +1145,10 @@ impl App {
                     close |= self.command_panel(ui, &name);
                 });
         });
-        if close || modal.should_close() {
+        if close || modal.should_close() || !self.chat.approvals.is_empty() {
+            if name == "subagents" {
+                self.chat.clear_agent_preview();
+            }
             self.slash.dialog.clear();
             self.focus_draft = !self.console.open;
         }
@@ -984,6 +1199,7 @@ impl App {
                 if side.temporary && !side.busy {
                     let edit = ui.add(
                         crate::widgets::TextEdit::singleline(&mut side.draft)
+                            .submit_on_enter(ui.ctx())
                             .desired_width(f32::INFINITY),
                     );
                     if ui.pixel_button(tr("发送", "Send")).clicked()
@@ -1116,7 +1332,10 @@ impl App {
         }
         self.chat.draft = key.clone();
         if tab
-            || (matches!(key.as_str(), "/goal" | "/side" | "/btw") || key.starts_with("/prompts:"))
+            || (matches!(
+                key.as_str(),
+                "/goal" | "/side" | "/btw" | "/persistent" | "/subagents" | "/find" | "/search"
+            ) || key.starts_with("/prompts:"))
                 && state.query != *key
         {
             self.chat.draft.push(' ');
@@ -1128,6 +1347,7 @@ impl App {
     pub(super) fn show_command(&mut self, name: &str) {
         self.chat.error.clear();
         self.slash.dialog = name.to_owned();
+        self.slash.stop_process = None;
         self.chat.clear_report_requests();
     }
 
@@ -1152,6 +1372,14 @@ impl App {
                 && !matches!(
                     name,
                     "goal"
+                        | "find"
+                        | "search"
+                        | "archived"
+                        | "files"
+                        | "grep"
+                        | "drafts"
+                        | "ps"
+                        | "subagents"
                         | "side"
                         | "btw"
                         | "status"
@@ -1179,7 +1407,6 @@ impl App {
                     name,
                     "archive"
                         | "delete"
-                        | "subagents"
                         | "rename"
                         | "pin"
                         | "fork"
@@ -1195,7 +1422,14 @@ impl App {
                 self.notice = tr("请先打开一个会话。", "Open a chat first.").into();
                 return;
             }
-            if !self.chat.images.is_empty() && !matches!(name, "plan") {
+            if !self.chat.images.is_empty()
+                && !(name == "plan"
+                    || matches!(name, "goal" | "persistent" | "subagents")
+                        && !matches!(
+                            args,
+                            "" | "on" | "off" | "pause" | "resume" | "clear" | "status"
+                        ))
+            {
                 self.notice = tr(
                     "请先移除附件，或将图片和普通消息一起发送。",
                     "Remove attachments before running this command.",
@@ -1280,6 +1514,39 @@ impl App {
                     self.slash.review_input.clear();
                     self.show_command(name);
                 }
+                "persistent" | "goal"
+                    if !self.chat.busy
+                        && (name == "persistent"
+                            || !matches!(args, "" | "pause" | "resume" | "clear" | "status")
+                                && self.chat.goal.is_null()
+                                && self.chat.levels().iter().any(|v| v == "persistent")) =>
+                {
+                    let active = self.chat.effort == "persistent";
+                    if name == "persistent" && (args == "off" || args.is_empty() && active) {
+                        if active {
+                            self.chat.effort.clear();
+                        }
+                        self.notice = tr("已退出持续模式。", "Persistent mode off.").into();
+                    } else if self.chat.levels().iter().any(|level| level == "persistent") {
+                        self.chat.effort = "persistent".into();
+                        self.notice = tr(
+                            "已启用持续模式，可能增加用量。",
+                            "Persistent mode enabled. Usage may increase.",
+                        )
+                        .into();
+                        if !args.is_empty() && !(name == "persistent" && args == "on") {
+                            self.chat.draft = args.to_owned();
+                            send = true;
+                        }
+                    } else {
+                        self.notice = tr(
+                            "当前模型没有持续模式，可改用 /goal 设置目标。",
+                            "Persistent mode is unavailable. Use /goal to track an objective.",
+                        )
+                        .into();
+                        return;
+                    }
+                }
                 "goal" if self.chat.busy => {
                     if !current
                         || self.chat.goal_pending
@@ -1303,6 +1570,10 @@ impl App {
                     self.notice =
                         tr("在 /goal 后输入目标。", "Enter the objective after /goal.").into();
                     return;
+                }
+                "ps" if (self.chat.loaded || self.chat.busy) && args.is_empty() => {
+                    self.show_command("ps");
+                    self.chat.list_processes();
                 }
                 "goal" | "review" | "compact" | "memories" | "ps" | "stop" => {
                     if (matches!(name, "compact" | "ps" | "stop") && !args.is_empty())
@@ -1356,13 +1627,39 @@ impl App {
                     self.new_chat(cwd.display().to_string());
                 }
                 "project" | "local" => self.project(),
-                "resume" => {
+                "find" => {
+                    self.page = Page::Chat;
+                    self.find.open(args);
+                }
+                "files" | "grep" => self.open_files(name == "grep", args),
+                "drafts" if args.is_empty() => self.shelf.show(&self.ctx),
+                "archived" => self.browse_archive(args),
+                "resume" | "search" => {
+                    self.nav.search_scope = shell::Scope::Content;
+                    self.page = Page::Chat;
                     self.sidebar = true;
                     self.nav.searching = true;
                     self.search = args.to_owned();
                     self.focus_search = true;
                 }
                 "archive" => self.nav.archive = true,
+                "subagents" if !args.is_empty() => {
+                    self.chat.draft = format!(
+                        "{}\n\n{args}",
+                        tr(
+                            "请使用内置子代理工具分派以下任务，等待并汇总结果。若工具不可用，请说明原因。",
+                            "Use the built-in subagent tools to delegate the following task. Wait for the results and summarize them. If delegation is unavailable, explain why."
+                        )
+                    );
+                    send = true;
+                }
+                "subagents" if !current => {
+                    self.chat.draft = "/subagents ".into();
+                    self.focus_draft = true;
+                    self.notice =
+                        tr("输入要交给子代理的任务。", "Enter a task to delegate.").into();
+                    return;
+                }
                 "agents" | "subagents" => {
                     self.show_command(name);
                     self.chat.list_agents(name == "subagents");
@@ -1450,6 +1747,9 @@ impl App {
                 }
                 "model" if !args.is_empty() => {
                     let available = |pool| {
+                        if pool && self.settings.scoped_model(args).is_some() {
+                            return true;
+                        }
                         if pool {
                             &self.cache_models
                         } else {
@@ -1476,10 +1776,10 @@ impl App {
                     use crate::engine::Access;
                     match args {
                         "full" | "full-access" | "danger-full-access" => {
-                            self.chat.confirm_full_access = true
+                            self.choose_access(Access::Full)
                         }
-                        "read-only" => self.chat.access = Access::ReadOnly,
-                        "workspace-write" => self.chat.access = Access::Workspace,
+                        "read-only" => self.choose_access(Access::ReadOnly),
+                        "workspace-write" => self.choose_access(Access::Workspace),
                         _ => {
                             self.notice = "/permissions read-only | workspace-write | full".into();
                             return;
@@ -1487,39 +1787,9 @@ impl App {
                     }
                 }
                 "model" | "reasoning" | "permissions" => self.show_command(name),
-                "fast" => {
-                    let tier = self
-                        .chat
-                        .fast_tiers
-                        .get(self.chat.effective_model())
-                        .filter(|_| !self.chat.pool);
-                    if !matches!(args, "on" | "off" | "") {
-                        self.notice = "/fast [on|off]".into();
+                "fast" | "ultrafast" => {
+                    if !self.switch_speed(name == "ultrafast", args) {
                         return;
-                    }
-                    if let Some(tier) = tier {
-                        let enable = args == "on"
-                            || args.is_empty() && self.chat.tier.as_ref() != Some(tier);
-                        self.chat.tier = Some(if enable {
-                            tier.clone()
-                        } else {
-                            "default".into()
-                        });
-                        self.notice = if enable {
-                            tr(
-                                "已启用快速模式，可能增加用量。",
-                                "Fast mode enabled. Usage may increase.",
-                            )
-                        } else {
-                            tr("已切换到标准速度。", "Standard speed enabled.")
-                        }
-                        .into();
-                    } else {
-                        self.notice = tr(
-                            "当前模型未提供快速模式。",
-                            "Fast mode is unavailable for this model.",
-                        )
-                        .into();
                     }
                 }
                 "init" => {
@@ -1679,21 +1949,7 @@ impl App {
             return;
         }
         if self.chat.active.cwd.is_empty() {
-            let draft = std::mem::take(&mut self.chat.draft);
-            let images = std::mem::take(&mut self.chat.images);
-            let plan = self.chat.plan_mode;
-            let effort = self.chat.effort.clone();
-            let tier = self.chat.tier.clone();
-            let model = self.chat.model.clone();
-            let pool = self.chat.pool;
             self.project();
-            self.chat.draft = draft;
-            self.chat.images = images;
-            self.chat.plan_mode = plan;
-            self.chat.effort = effort;
-            self.chat.tier = tier;
-            self.chat.model = model;
-            self.chat.pool = pool;
         }
         if !self.chat.active.cwd.is_empty() {
             self.chat.submit(thread_command);
@@ -1738,6 +1994,26 @@ mod tests {
         app.chat.draft = "/persistent goal text".into();
         app.submit_draft();
         assert_eq!(app.chat.draft, "/persistent goal text");
+        app.chat
+            .efforts
+            .get_mut("demo")
+            .unwrap()
+            .push("persistent".into());
+        app.chat
+            .ultra_tiers
+            .insert("demo".into(), "ultrafast".into());
+        for (command, effort, tier) in [
+            ("/persistent on", "persistent", None),
+            ("/ultrafast on", "persistent", Some("ultrafast")),
+            ("/persistent off", "", Some("ultrafast")),
+            ("/ultrafast off", "", Some("default")),
+        ] {
+            app.chat.draft = command.into();
+            app.submit_draft();
+            assert_eq!(app.chat.effort, effort);
+            assert_eq!(app.chat.tier.as_deref(), tier);
+            assert!(!app.chat.busy && app.chat.draft.is_empty());
+        }
         for name in UNAVAILABLE.iter().chain([&"cli"]) {
             app.chat.draft = format!("/{name}");
             app.submit_draft();
@@ -1775,9 +2051,27 @@ mod tests {
             );
             assert_eq!(options(&slash, &[])[0].0, slash);
         }
-        assert_eq!(all.len(), documented.split_whitespace().count() + 2);
-        assert_eq!(NATIVE.len() - 2, 60);
-        assert_eq!(UNAVAILABLE.len(), 13);
+        let extras = [
+            "login",
+            "terminal",
+            "ultrafast",
+            "archived",
+            "search",
+            "find",
+            "drafts",
+            "files",
+            "grep",
+        ];
+        for name in extras {
+            assert!(NATIVE.iter().any(|row| row.0 == name));
+        }
+        assert_eq!(
+            all.len(),
+            documented.split_whitespace().count() + extras.len()
+        );
+        assert_eq!(options("/ultrafast", &[])[0].0, "/ultrafast");
+        assert_eq!(NATIVE.len() - extras.len(), 61);
+        assert_eq!(UNAVAILABLE.len(), 12);
         assert!(options("/cli", &[]).is_empty());
     }
 
