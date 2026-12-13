@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "name": "潮汐",
+  "dark": {
+    "background": "#0B1518",
+    "sidebar": "#101F23",
+    "surface": "#17292F",
+    "bubble": "#213740",
+    "text": "#ECFAF7",
+    "muted": "#A6BFBD",
+    "accent": "#5EE4BF",
+    "border": "#365157",
+    "selection": "#234D51",
+    "danger": "#FF8496",
+    "terminal": "#071114",
+    "terminal_text": "#D5F6E8"
+  },
+  "light": {
+    "background": "#FCFFFE",
+    "sidebar": "#EDF6F3",
+    "surface": "#F1F8F5",
+    "bubble": "#D9F1E9",
+    "text": "#152F32",
+    "muted": "#4B686B",
+    "accent": "#00795E",
+    "border": "#C3D8D3",
+    "selection": "#B6E8D8",
+    "danger": "#B63252",
+    "terminal": "#F3FCF8",
+    "terminal_text": "#102E32"
+  }
+}

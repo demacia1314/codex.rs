@@ -1,0 +1,348 @@
+use crate::config::{Provider, Settings, Strategy};
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::net::TcpListener;
+
+#[derive(Clone)]
+pub struct Gateway {
+    inner: Arc<Mutex<RouterState>>,
+    client: Client,
+    pub token: String,
+}
+
+#[derive(Default)]
+struct RouterState {
+    settings: Settings,
+    cursor: HashMap<String, usize>,
+    cooldown: HashMap<(String, usize), Instant>,
+    down: HashMap<String, Instant>,
+    recent: VecDeque<String>,
+    generation: usize,
+}
+
+struct Route {
+    id: String,
+    name: String,
+    model: String,
+    url: String,
+    slot: usize,
+    chat_api: bool,
+    key: String,
+    generation: usize,
+}
+
+impl RouterState {
+    fn next(&mut self, key: &str, count: usize) -> usize {
+        let cursor = self.cursor.entry(key.to_owned()).or_default();
+        let index = *cursor % count;
+        *cursor = (index + 1) % count;
+        index
+    }
+
+    fn routes(&mut self, alias: &str) -> Vec<Vec<Route>> {
+        let now = Instant::now();
+        self.cooldown.retain(|_, until| *until > now);
+        self.down.retain(|_, until| *until > now);
+        let mut groups = Vec::new();
+        for provider in self.settings.active() {
+            if self.down.contains_key(&provider.id) {
+                continue;
+            }
+            let Some((_, model)) = provider.mappings().find(|mapping| mapping.0 == alias) else {
+                continue;
+            };
+            let resource = if provider.chat_api {
+                "chat/completions"
+            } else {
+                "responses"
+            };
+            let Ok(url) = provider.endpoint(resource) else {
+                continue;
+            };
+            let keys: Vec<_> = provider
+                .keys
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| !self.cooldown.contains_key(&(provider.id.clone(), *slot)))
+                .map(|(slot, key)| Route {
+                    id: provider.id.clone(),
+                    name: provider.name.clone(),
+                    model: model.to_owned(),
+                    url: url.clone(),
+                    slot,
+                    chat_api: provider.chat_api,
+                    key: key.clone(),
+                    generation: self.generation,
+                })
+                .collect();
+            if !keys.is_empty() {
+                groups.push(keys);
+            }
+        }
+        if self.settings.strategy == Strategy::RoundRobin && groups.len() > 1 {
+            let start = self.next(&format!("model:{alias}"), groups.len());
+            groups.rotate_left(start);
+        }
+        groups
+    }
+
+    fn record(&mut self, route: &Route, status: StatusCode, elapsed: Duration, retry: u64) {
+        if route.generation != self.generation {
+            return;
+        }
+        self.recent.push_front(format!(
+            "{}  ·  {}  ·  Key {}  ·  {}  ·  {} ms",
+            route.name,
+            route.model,
+            route.slot + 1,
+            status.as_u16(),
+            elapsed.as_millis()
+        ));
+        self.recent.truncate(100);
+        if status.is_server_error() || status.as_u16() == 408 {
+            self.down
+                .insert(route.id.clone(), Instant::now() + Duration::from_secs(15));
+        } else if matches!(status.as_u16(), 401 | 402 | 403 | 429) {
+            self.cooldown.insert(
+                (route.id.clone(), route.slot),
+                Instant::now() + Duration::from_secs(retry.clamp(1, 3600)),
+            );
+        }
+    }
+}
+
+impl Gateway {
+    pub fn new(settings: Settings) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(RouterState {
+                settings,
+                ..Default::default()
+            })),
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(120))
+                .build()?,
+            token: uuid::Uuid::new_v4().simple().to_string(),
+        })
+    }
+
+    pub fn configure(&self, settings: Settings) {
+        let mut state = self.inner.lock().unwrap();
+        *state = RouterState {
+            settings,
+            generation: state.generation + 1,
+            recent: std::mem::take(&mut state.recent),
+            ..Default::default()
+        };
+    }
+
+    pub fn events(&self) -> Vec<String> {
+        self.inner.lock().unwrap().recent.iter().cloned().collect()
+    }
+    pub fn clear_events(&self) {
+        self.inner.lock().unwrap().recent.clear();
+    }
+
+    pub async fn serve(&self) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let router = Router::new()
+            .route("/v1/responses", post(respond))
+            .route("/v1/models", get(models))
+            .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+            .with_state(self.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok((format!("http://{address}/v1"), task))
+    }
+
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            == Some(&self.token)
+    }
+
+    pub async fn discover(&self, provider: Provider) -> Result<Vec<String>> {
+        let mut request = self
+            .client
+            .get(provider.endpoint("models")?)
+            .timeout(Duration::from_secs(15));
+        if let Some(key) = provider.keys.first().filter(|key| !key.is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        let mut response = request.send().await?.error_for_status()?;
+        let mut body = Vec::new();
+        while let Some(bytes) = response.chunk().await? {
+            if crate::i18n::english() {
+                ensure!(
+                    body.len() + bytes.len() < 4 * 1024 * 1024,
+                    "Model list is too large"
+                )
+            } else {
+                ensure!(body.len() + bytes.len() < 4 * 1024 * 1024, "模型列表过大")
+            };
+            body.extend_from_slice(&bytes);
+        }
+        let data: Value = serde_json::from_slice(&body)?;
+        let mut models: Vec<_> = data["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| !id.is_empty() && !id.contains([',', '，', '=', '\n', '\r']))
+            .map(str::to_owned)
+            .collect();
+        models.sort();
+        models.dedup();
+        if crate::i18n::english() {
+            ensure!(
+                !models.is_empty(),
+                "No model IDs returned. Enter them manually"
+            )
+        } else {
+            ensure!(!models.is_empty(), "未返回模型 ID，可手动填写")
+        };
+        Ok(models)
+    }
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({"error":{"message":message,"type":"gateway_error"}})),
+    )
+        .into_response()
+}
+
+async fn models(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
+    if !gateway.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let ids = gateway.inner.lock().unwrap().settings.models();
+    let data: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"id":id,"object":"model"}))
+        .collect();
+    Json(json!({"data":data, "object":"list"})).into_response()
+}
+
+async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if !gateway.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, crate::i18n::text("无效的 JSON"));
+    };
+    let Some(alias) = body["model"].as_str() else {
+        return error(StatusCode::BAD_REQUEST, crate::i18n::text("未指定模型"));
+    };
+    let routes = gateway.inner.lock().unwrap().routes(alias);
+    let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
+    for mut group in routes {
+        let start = gateway
+            .inner
+            .lock()
+            .unwrap()
+            .next(&group[0].id, group.len());
+        group.rotate_left(start);
+        for route in group {
+            body["model"] = json!(route.model);
+            let mut request = gateway.client.post(&route.url);
+            if route.chat_api {
+                let Ok(payload) = crate::compat::request(&body) else {
+                    return error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        crate::i18n::text("当前输入需要 Responses 协议"),
+                    );
+                };
+                request = request.json(&payload);
+            } else {
+                request = request.json(&body);
+            }
+            if !route.key.is_empty() {
+                request = request.bearer_auth(&route.key);
+            }
+            if let Some(accept) = headers.get(header::ACCEPT) {
+                request = request.header(header::ACCEPT, accept);
+            }
+            let started = Instant::now();
+            let upstream = tokio::time::timeout(Duration::from_secs(45), request.send()).await;
+            let response = match upstream {
+                Ok(Ok(response)) => response,
+                _ => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    gateway.inner.lock().unwrap().record(
+                        &route,
+                        last_status,
+                        started.elapsed(),
+                        30,
+                    );
+                    break;
+                }
+            };
+            let status = response.status();
+            let retry = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(45);
+            gateway
+                .inner
+                .lock()
+                .unwrap()
+                .record(&route, status, started.elapsed(), retry);
+            last_status = status;
+            if status.is_server_error() || status.as_u16() == 408 {
+                break;
+            }
+            if matches!(status.as_u16(), 401 | 402 | 403 | 429) {
+                continue;
+            }
+            if !status.is_success() {
+                return error(
+                    status,
+                    crate::i18n::text("上游拒绝请求，请检查模型、协议及请求参数"),
+                );
+            }
+            if route.chat_api {
+                return crate::compat::stream(response);
+            }
+            let mut outgoing = Response::builder().status(status);
+            for name in [
+                header::CONTENT_TYPE,
+                header::CACHE_CONTROL,
+                header::CONTENT_ENCODING,
+            ] {
+                if let Some(value) = response.headers().get(&name) {
+                    outgoing = outgoing.header(name, value);
+                }
+            }
+            return outgoing
+                .body(Body::from_stream(response.bytes_stream()))
+                .unwrap();
+        }
+    }
+    error(
+        last_status,
+        crate::i18n::text("匹配的供应商均不可用或正在冷却，请检查路由记录及模型配置"),
+    )
+}

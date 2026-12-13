@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "codex.rs Theme v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "name", "dark", "light"],
+  "properties": {
+    "version": {"const": 1},
+    "name": {"type": "string", "minLength": 1, "maxLength": 48, "pattern": "\\S"},
+    "dark": {"$ref": "#/$defs/palette"},
+    "light": {"$ref": "#/$defs/palette"}
+  },
+  "$defs": {
+    "rgb": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+    "palette": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["background", "sidebar", "surface", "bubble", "text", "muted", "accent", "border", "selection", "danger", "terminal", "terminal_text"],
+      "properties": {
+        "background": {"$ref": "#/$defs/rgb"},
+        "sidebar": {"$ref": "#/$defs/rgb"},
+        "surface": {"$ref": "#/$defs/rgb"},
+        "bubble": {"$ref": "#/$defs/rgb"},
+        "text": {"$ref": "#/$defs/rgb"},
+        "muted": {"$ref": "#/$defs/rgb"},
+        "accent": {"$ref": "#/$defs/rgb"},
+        "border": {"$ref": "#/$defs/rgb"},
+        "selection": {"$ref": "#/$defs/rgb"},
+        "danger": {"$ref": "#/$defs/rgb"},
+        "terminal": {"$ref": "#/$defs/rgb"},
+        "terminal_text": {"$ref": "#/$defs/rgb"}
+      }
+    }
+  }
+}

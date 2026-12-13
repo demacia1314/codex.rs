@@ -1,0 +1,1082 @@
+use super::*;
+use crate::chat::Entry;
+use egui_commonmark::CommonMarkViewer;
+
+fn centered(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let margin =
+        ((ui.available_width() - 860.0) / 2.0).max((ui.available_width() * 0.064).min(58.0));
+    ui.horizontal_top(|ui| {
+        ui.add_space(margin - 6.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width() - margin, 0.0),
+            Layout::top_down(Align::Min),
+            content,
+        );
+    });
+}
+
+impl App {
+    pub(super) fn permission_dialog(&mut self, ctx: &Context) {
+        if !self.chat.confirm_full_access {
+            return;
+        }
+        Modal::new(Id::new("full-access-confirmation")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(crate::i18n::text("启用完全访问？"));
+            ui.add_space(10.0);
+            ui.label(crate::i18n::text("代理将能够访问工作区之外的文件、执行命令和联网，并跳过操作审批。仅对可信项目启用。"));
+            ui.add_space(8.0);
+            ui.small(crate::i18n::text("此权限仅用于当前对话。新对话会恢复为只读。"));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.pixel_button(crate::i18n::text("取消")).clicked() { self.chat.confirm_full_access = false; }
+                if primary(ui, crate::i18n::text("启用完全访问")).clicked() {
+                    self.chat.access = crate::engine::Access::Full;
+                    self.chat.confirm_full_access = false;
+                }
+            });
+        });
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.chat.confirm_full_access = false;
+        }
+    }
+
+    pub fn conversation(&mut self, ctx: &Context) {
+        if self.details && ctx.available_rect().width() < 710.0 {
+            self.sidebar = false;
+        }
+        self.details(ctx);
+        let empty =
+            self.chat.active.id.is_empty() && self.chat.entries.is_empty() && !self.chat.busy;
+        if !empty {
+            TopBottomPanel::bottom("compose")
+                .show_separator_line(false)
+                .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 10)))
+                .show(ctx, |ui| centered(ui, |ui| self.composer(ui)));
+        }
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            let progress = reveal(ctx, self.entered);
+            ui.multiply_opacity(progress);
+            ui.add_space((1.0 - progress) * 12.0);
+            if empty {
+                let offset = ((ui.available_height() - 320.0) * 0.44).max(6.0);
+                ScrollArea::vertical().id_salt("start").show(ui, |ui| {
+                    ui.add_space(offset);
+                    centered(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(crate::i18n::text("今天想做点什么？"))
+                                    .size(27.0)
+                                    .strong(),
+                            );
+                            let project = if self.chat.active.cwd.is_empty() {
+                                crate::i18n::text("选择项目")
+                            } else {
+                                file_name(&self.chat.active.cwd)
+                            };
+                            let label = format!(
+                                "{}  {}  {}",
+                                char::from(Icon::FolderOpen),
+                                short(project, 28),
+                                char::from(Icon::ChevronDown)
+                            );
+                            if ui
+                                .add(
+                                    crate::widgets::Button::new(
+                                        RichText::new(label).size(16.0).color(muted(ui)),
+                                    )
+                                    .frame_when_inactive(false),
+                                )
+                                .clicked()
+                            {
+                                self.project();
+                            }
+                        });
+                        ui.add_space(20.0);
+                        self.composer(ui);
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(((ui.available_width() - 386.0) / 2.0).max(0.0));
+                            for (symbol, label, text) in [
+                                (
+                                    Icon::FileCode,
+                                    crate::i18n::text("理解代码"),
+                                    crate::i18n::text("请梳理这个项目的结构、关键入口和运行方式。"),
+                                ),
+                                (
+                                    Icon::Hammer,
+                                    crate::i18n::text("修复问题"),
+                                    crate::i18n::text("请定位并修复这个问题："),
+                                ),
+                                (
+                                    Icon::TestTube,
+                                    crate::i18n::text("补测试"),
+                                    crate::i18n::text("请为当前修改补充回归测试。"),
+                                ),
+                                (
+                                    Icon::GitCompare,
+                                    crate::i18n::text("查看改动"),
+                                    crate::i18n::text(
+                                        "请审查工作区尚未提交的改动，重点指出可能的回归。",
+                                    ),
+                                ),
+                            ] {
+                                if ui
+                                    .add(
+                                        crate::widgets::Button::new(
+                                            RichText::new(format!(
+                                                "{}  {label}",
+                                                char::from(symbol)
+                                            ))
+                                            .color(muted(ui)),
+                                        )
+                                        .frame_when_inactive(false),
+                                    )
+                                    .clicked()
+                                {
+                                    if !self.chat.draft.is_empty() {
+                                        self.chat.draft.push('\n');
+                                    }
+                                    self.chat.draft.push_str(text);
+                                    self.focus_draft = true;
+                                }
+                            }
+                        });
+                    });
+                });
+                return;
+            }
+            ScrollArea::vertical()
+                .id_salt(("conversation", &self.chat.active.id))
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    centered(ui, |ui| {
+                        for entry in &mut self.chat.entries {
+                            message(ui, entry, &mut self.cache, self.slash.raw);
+                        }
+                        if !self.chat.diff.is_empty() {
+                            let (mut files, mut added, mut removed) = (0, 0, 0);
+                            for line in self.chat.diff.lines() {
+                                if line.starts_with("diff --git") {
+                                    files += 1;
+                                }
+                                if line.starts_with('+') && !line.starts_with("+++") {
+                                    added += 1;
+                                }
+                                if line.starts_with('-') && !line.starts_with("---") {
+                                    removed += 1;
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                pixel::paint(ui, Art::Files, rect.center(), 25.0, 0.0);
+                                if ui
+                                    .add(
+                                        crate::widgets::Button::new(if crate::i18n::english() {
+                                            format!("Changed {} files", files.max(1))
+                                        } else {
+                                            format!("已更改 {} 个文件", files.max(1))
+                                        })
+                                        .frame_when_inactive(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.details = true;
+                                    self.nav.git = false;
+                                }
+                                ui.colored_label(accent(ui), format!("+{added}"));
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    format!("−{removed}"),
+                                );
+                                if tool(ui, Icon::ChevronRight, crate::i18n::text("查看更改"))
+                                    .clicked()
+                                {
+                                    self.details = true;
+                                    self.nav.git = false;
+                                }
+                            });
+                        }
+                        ui.add_space(16.0);
+                    });
+                });
+        });
+    }
+
+    fn details(&mut self, ctx: &Context) {
+        let amount = ease(ctx.animate_bool(Id::new("detail_motion"), self.details));
+        if amount <= 0.0 {
+            return;
+        }
+        let width = (ctx.available_rect().width() - 410.0).clamp(258.0, 348.0);
+        SidePanel::right("details")
+            .exact_width(width * amount)
+            .resizable(false)
+            .frame(Frame::NONE.fill(ctx.style().visuals.faint_bg_color))
+            .show(ctx, |outer| {
+                let bounds = outer.max_rect();
+                let mut child = outer.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+                    bounds.min + vec2(14.0, 12.0),
+                    vec2(width - 28.0, bounds.height() - 24.0),
+                )));
+                child.set_clip_rect(bounds);
+                child.multiply_opacity(amount);
+                let ui = &mut child;
+                if self.nav.git {
+                    self.git_panel(ui);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.heading(crate::i18n::text("工作详情"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tool(ui, Icon::X, crate::i18n::text("关闭")).clicked() {
+                            self.details = false;
+                        }
+                    });
+                });
+                ui.separator();
+                if self.chat.plan.is_empty() && self.chat.diff.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new(crate::i18n::text("暂无计划或变更")).color(muted(ui)),
+                        )
+                    });
+                } else {
+                    if !self.chat.plan.is_empty() {
+                        ui.collapsing(crate::i18n::text("计划"), |ui| {
+                            for (step, status) in &self.chat.plan {
+                                ui.horizontal(|ui| {
+                                    let symbol = if status == "completed" {
+                                        Icon::CircleCheck
+                                    } else {
+                                        Icon::CircleDot
+                                    };
+                                    ui.label(icon(symbol, 13.0));
+                                    ui.small(step);
+                                });
+                            }
+                        });
+                    }
+                    if !self.chat.diff.is_empty() {
+                        ui.label(RichText::new(crate::i18n::text("变更预览")).strong());
+                        ScrollArea::both().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for line in self.chat.diff.lines() {
+                                let color = if line.starts_with('+') {
+                                    accent(ui)
+                                } else if line.starts_with('-') {
+                                    ui.visuals().error_fg_color
+                                } else if line.starts_with("@@") {
+                                    ui.visuals().hyperlink_color
+                                } else {
+                                    ink(ui)
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(line)
+                                            .font(FontId::monospace(12.0))
+                                            .color(color),
+                                    )
+                                    .selectable(true)
+                                    .extend(),
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+    }
+
+    pub fn approval(&mut self, ctx: &Context) {
+        let request = self.chat.approvals.front().cloned().unwrap_or_default();
+        if request["method"] == "mcpServer/elicitation/request" {
+            let params = &request["params"];
+            Modal::new(Id::new("mcp-form")).show(ctx, |ui| {
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() * 0.8));
+                ui.heading(format!(
+                    "MCP · {}",
+                    params["serverName"].as_str().unwrap_or_default()
+                ));
+                ui.label(params["message"].as_str().unwrap_or_default());
+                let mut valid = params["mode"] == "url";
+                if valid {
+                    extensions::web_link(
+                        ui,
+                        params["url"].as_str().unwrap_or_default(),
+                        tr("打开链接", "Open link"),
+                    );
+                } else {
+                    let schema = &params["requestedSchema"];
+                    ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.monospace(serde_json::to_string_pretty(schema).unwrap_or_default());
+                    });
+                    ui.add(
+                        crate::widgets::TextEdit::multiline(&mut self.chat.mcp_reply)
+                            .desired_rows(3)
+                            .hint_text(tr(
+                                "按上面的字段填写 JSON 对象",
+                                "Enter a JSON object matching the schema",
+                            )),
+                    );
+                    valid = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                        &self.chat.mcp_reply,
+                    )
+                    .is_ok_and(|values| {
+                        schema["required"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .all(|key| key.as_str().is_some_and(|key| values.contains_key(key)))
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.pixel_button(tr("拒绝", "Decline")).clicked() {
+                        self.chat.answer_mcp(false);
+                    }
+                    if ui
+                        .add_enabled(
+                            valid,
+                            crate::widgets::Button::new(tr("确认发送", "Send response")),
+                        )
+                        .clicked()
+                    {
+                        self.chat.answer_mcp(true);
+                    }
+                });
+            });
+            return;
+        }
+        if request["method"] == "item/tool/requestUserInput" {
+            self.questions(ctx, &request);
+            return;
+        }
+        Window::new(crate::i18n::text("需要确认"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        if request["method"] == "item/commandExecution/requestApproval" {
+                            crate::i18n::text("Codex 请求执行命令")
+                        } else if request["method"] == "item/fileChange/requestApproval" {
+                            crate::i18n::text("Codex 请求修改文件")
+                        } else {
+                            crate::i18n::text("Codex 请求额外权限")
+                        },
+                    )
+                    .strong()
+                    .size(17.0),
+                );
+                ui.add_space(8.0);
+                let params = &request["params"];
+                let mut detail = serde_json::to_string_pretty(params).unwrap_or_default();
+                if let Some(entry) = self.chat.entries.iter().find(|entry| {
+                    params["itemId"] == entry.id
+                        && (entry.label.starts_with("文件变更")
+                            || entry.label.starts_with("File changes"))
+                }) {
+                    detail.push_str(&format!("\n{}", entry.body));
+                }
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.set_max_width(500.0);
+                    ui.add(
+                        Label::new(RichText::new(detail).font(FontId::monospace(13.0)))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primary(ui, crate::i18n::text("允许")).clicked() {
+                            self.chat.approve(true);
+                        }
+                        if ui.pixel_button(crate::i18n::text("拒绝")).clicked() {
+                            self.chat.approve(false);
+                        }
+                    });
+                });
+            });
+    }
+}
+
+fn message(ui: &mut Ui, entry: &mut Entry, cache: &mut CommonMarkCache, raw: bool) {
+    let width = ui.available_width();
+    let height = entry
+        .size
+        .filter(|(old, _)| (old - width).abs() < 0.5)
+        .map(|pair| pair.1)
+        .unwrap_or_else(|| {
+            if !entry.label.is_empty() {
+                28.0
+            } else if entry.user {
+                58.0
+            } else {
+                86.0
+            }
+        });
+    if !ui.is_rect_visible(
+        Rect::from_min_size(ui.next_widget_position(), vec2(width, height)).expand(120.0),
+    ) {
+        ui.allocate_space(vec2(width, height));
+        return;
+    }
+    let response = ui.push_id(&entry.id, |ui| {
+        ui.set_width(width);
+        let amount = entry.born.map_or(1.0, |instant| reveal(ui.ctx(), instant));
+        ui.multiply_opacity(amount);
+        if amount >= 1.0 {
+            entry.born = None;
+        }
+        if entry.user {
+            ui.add_space(24.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Frame::NONE
+                    .fill(current(ui.ctx()).bubble.color())
+                    .corner_radius(0)
+                    .inner_margin(Margin::symmetric(13, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width(width * 0.82);
+                        ui.add(Label::new(&entry.body).wrap().selectable(true));
+                    });
+            });
+        } else if !entry.label.is_empty() {
+            let title = RichText::new(short(&entry.label, (width / 13.0).max(10.0) as usize))
+                .font(FontId::monospace(13.0))
+                .color(if entry.failed {
+                    ui.visuals().error_fg_color
+                } else {
+                    muted(ui)
+                });
+            ui.horizontal_top(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                pixel::paint(
+                    ui,
+                    if entry.label.starts_with("文件变更")
+                        || entry.label.starts_with("File changes")
+                    {
+                        Art::Files
+                    } else {
+                        Art::Flask
+                    },
+                    rect.center(),
+                    24.0,
+                    1.0 - amount,
+                );
+                CollapsingHeader::new(title)
+                    .icon(|ui, openness, response| {
+                        ui.painter().text(
+                            response.rect.center(),
+                            Align2::CENTER_CENTER,
+                            char::from(if openness > 0.5 {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            }),
+                            FontId::new(16.0, FontFamily::Name("icons".into())),
+                            muted(ui),
+                        );
+                    })
+                    .id_salt("output")
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(RichText::new(&entry.label).monospace())
+                                .wrap()
+                                .selectable(true),
+                        );
+                        ScrollArea::both().max_height(280.0).show(ui, |ui| {
+                            ui.monospace(&entry.body);
+                        });
+                    });
+            });
+        } else if !entry.body.is_empty() {
+            ui.add_space(9.0);
+            if let Some(seconds) = entry.elapsed {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(23.0), Sense::hover());
+                    pixel::paint(ui, Art::Clock, rect.center(), 23.0, 0.0);
+                    let duration = if seconds >= 60 {
+                        if crate::i18n::english() {
+                            format!("{} min {} s", seconds / 60, seconds % 60)
+                        } else {
+                            format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+                        }
+                    } else {
+                        if crate::i18n::english() {
+                            format!("{seconds} s")
+                        } else {
+                            format!("{seconds} 秒")
+                        }
+                    };
+                    ui.label(
+                        RichText::new(if crate::i18n::english() {
+                            format!("Worked for {duration}")
+                        } else {
+                            format!("已工作 {duration}")
+                        })
+                        .size(14.5)
+                        .color(muted(ui)),
+                    );
+                    ui.painter().hline(
+                        ui.available_rect_before_wrap().x_range(),
+                        rect.center().y,
+                        line(ui),
+                    );
+                });
+            }
+            ui.add_space(6.0);
+            if raw {
+                ui.add(
+                    Label::new(RichText::new(&entry.body).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+            } else {
+                CommonMarkViewer::new().show(ui, cache, &entry.body);
+            }
+            ui.horizontal(|ui| {
+                if tool(ui, Icon::Copy, crate::i18n::text("复制回复")).clicked() {
+                    ui.ctx().copy_text(entry.body.clone());
+                }
+            });
+        }
+    });
+    entry.size = Some((width, response.response.rect.height()));
+}
+
+#[cfg(test)]
+#[test]
+fn long_transcript_layout() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    apply(&ctx, false, codex_theme::ThemePack::default().light);
+    let mut cache = CommonMarkCache::default();
+    let mut entries: Vec<_> = (0..1000)
+        .map(|index| Entry {
+            id: index.to_string(),
+            user: index % 2 == 0,
+            body: if index % 2 == 0 {
+                "看看这个项目的依赖关系".into()
+            } else {
+                "**测试结果**：编译通过。\n\n```rust\nfn main() {}\n```".into()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let mut samples = Vec::new();
+    for frame in 0..121 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0))),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ScrollArea::vertical()
+                    .vertical_scroll_offset(frame as f32 * 52.0)
+                    .show(ui, |ui| {
+                        centered(ui, |ui| {
+                            for entry in &mut entries {
+                                message(ui, entry, &mut cache, false);
+                            }
+                        });
+                    });
+            });
+        });
+        assert!(!output.shapes.is_empty());
+        samples.push(start.elapsed().as_micros());
+    }
+    let laid_out = entries.iter().filter(|entry| entry.size.is_some()).count();
+    assert!(
+        (10..200).contains(&laid_out),
+        "unexpected number of layouts: {laid_out}"
+    );
+    let initial = samples.remove(0);
+    samples.sort_unstable();
+    println!(
+        "1000 entries, 120 scroll frames: initial {initial} us, median {} us, p95 {} us, measured {laid_out} entries",
+        samples[59], samples[113]
+    );
+}
+impl App {
+    pub(super) fn model_picker(&mut self, ui: &mut Ui) {
+        let current = if self.chat.model.is_empty() {
+            crate::i18n::text("默认模型")
+        } else {
+            &self.chat.model
+        };
+        let mut selection = None;
+        let new = self.chat.active.id.is_empty();
+        let compact = ui.available_width() < 420.0;
+        ui.pixel_menu_button(
+            format!(
+                "{}  {}",
+                short(current, if compact { 11 } else { 21 }),
+                char::from(Icon::ChevronDown)
+            ),
+            |ui| {
+                ui.set_min_width(200.0);
+                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for pool in [false, true] {
+                        if !new && self.chat.pool != pool {
+                            continue;
+                        }
+                        ui.weak(if pool {
+                            crate::i18n::text("聚合供应商")
+                        } else {
+                            crate::i18n::text("Codex 配置")
+                        });
+                        if !pool
+                            && ui
+                                .pixel_selectable_label(
+                                    !self.chat.pool && self.chat.model.is_empty(),
+                                    crate::i18n::text("默认模型"),
+                                )
+                                .clicked()
+                        {
+                            selection = Some((false, String::new()));
+                            ui.close();
+                        }
+                        let models = if pool {
+                            &self.cache_models
+                        } else {
+                            &self.chat.models
+                        };
+                        for model in models {
+                            if ui
+                                .pixel_selectable_label(
+                                    self.chat.pool == pool && self.chat.model == *model,
+                                    model,
+                                )
+                                .clicked()
+                            {
+                                selection = Some((pool, model.clone()));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                    }
+                });
+                if ui.pixel_button(crate::i18n::text("管理供应商")).clicked() {
+                    self.page = Page::Providers;
+                    ui.close();
+                }
+            },
+        )
+        .response
+        .on_hover_text(if self.chat.pool {
+            crate::i18n::text("聚合供应商")
+        } else {
+            crate::i18n::text("Codex 配置")
+        });
+        if let Some((pool, model)) = selection {
+            self.chat.effort.clear();
+            self.chat.tier = None;
+            self.chat.pool = pool;
+            self.chat.model = model.clone();
+            if new {
+                self.settings.pool = pool;
+                self.settings.model = model;
+                self.persist();
+            }
+        }
+    }
+
+    fn composer(&mut self, ui: &mut Ui) {
+        if !self.chat.queued.is_empty() {
+            let mut selected = None;
+            ui.pixel_menu_button(
+                format!("{} · {}", tr("排队中", "Queued"), self.chat.queued.len()),
+                |ui| {
+                    for item in &self.chat.queued {
+                        ui.horizontal(|ui| {
+                            let text = item["input"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find_map(|part| part["text"].as_str())
+                                .unwrap_or_default();
+                            ui.label(short(text, 34)).on_hover_text(text);
+                            if !self.chat.busy && ui.pixel_button(tr("运行", "Run")).clicked() {
+                                selected = Some((true, item["id"].clone()));
+                                ui.close();
+                            }
+                            if ui.pixel_button(tr("取消", "Cancel")).clicked() {
+                                selected = Some((false, item["id"].clone()));
+                                ui.close();
+                            }
+                        });
+                    }
+                },
+            );
+            if let Some((start, id)) = selected {
+                if start {
+                    self.chat.busy = true;
+                    self.chat.since = Instant::now();
+                }
+                self.chat.rpc(
+                    if start {
+                        "thread/queue/start"
+                    } else {
+                        "thread/queue/delete"
+                    },
+                    serde_json::json!({"threadId":self.chat.active.id,"queuedSubmissionId":id}),
+                );
+            }
+        }
+        self.goal_strip(ui);
+        let mut send = self.suggestions(ui);
+        let focus = ui.ctx().animate_bool(
+            Id::new("focus_frame"),
+            ui.memory(|memory| memory.has_focus(Id::new("draft"))),
+        );
+        let short_window = self.console.open || ui.ctx().content_rect().height() < 660.0;
+        let frame = Frame::NONE
+            .fill(surface(ui))
+            .inner_margin(Margin::symmetric(14, if short_window { 8 } else { 11 }))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if !self.chat.images.is_empty() {
+                    let mut remove = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (index, path) in self.chat.images.iter().enumerate() {
+                            ui.small(short(file_name(path), 25));
+                            if tool(ui, Icon::X, crate::i18n::text("移除图片")).clicked() {
+                                remove = Some(index);
+                            }
+                        }
+                    });
+                    if let Some(index) = remove {
+                        self.chat.images.remove(index);
+                    }
+                }
+                let id = Id::new("draft");
+                if !self.chat.turn.is_empty()
+                    && !self.chat.draft.trim().is_empty()
+                    && !self.chat.draft.trim_start().starts_with('/')
+                    && ui.memory(|memory| memory.has_focus(id))
+                    && ui.input_mut(|input| {
+                        !input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, Event::Ime(_)))
+                            && input.consume_key(Modifiers::NONE, Key::Tab)
+                    })
+                {
+                    self.chat.follow_up(true);
+                }
+                if ui.memory(|memory| memory.has_focus(id))
+                    && !send
+                    && (!self.chat.busy || !self.chat.turn.is_empty())
+                    && self.chat.approvals.is_empty()
+                {
+                    send = ui.input_mut(|input| {
+                        !input
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, Event::Ime(_)))
+                            && input.consume_key(Modifiers::NONE, Key::Enter)
+                    });
+                }
+                ScrollArea::vertical()
+                    .id_salt("input")
+                    .max_height(if short_window { 72.0 } else { 132.0 })
+                    .show(ui, |ui| {
+                        let edit = ui.add(
+                            crate::widgets::TextEdit::multiline(&mut self.chat.draft)
+                                .id(id)
+                                .frame(false)
+                                .desired_rows(if short_window { 1 } else { 2 })
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    RichText::new(if self.chat.active.id.is_empty() {
+                                        crate::i18n::text("描述任务")
+                                    } else {
+                                        crate::i18n::text("询问后续问题")
+                                    })
+                                    .color(muted(ui)),
+                                )
+                                .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
+                        );
+                        if self.focus_draft {
+                            edit.request_focus();
+                            self.focus_draft = false;
+                        }
+                    });
+                ui.add_space(if short_window { 4.0 } else { 8.0 });
+                let compact = ui.available_width() < 560.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if tool(ui, Icon::Plus, crate::i18n::text("添加图片")).clicked()
+                        && let Some(files) = rfd::FileDialog::new()
+                            .add_filter(
+                                crate::i18n::text("图片"),
+                                &["png", "jpg", "jpeg", "webp", "gif"],
+                            )
+                            .pick_files()
+                    {
+                        self.chat
+                            .images
+                            .extend(files.iter().map(|path| path.display().to_string()));
+                    }
+                    ui.separator();
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                    if !compact {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(21.0), Sense::hover());
+                        pixel::paint(ui, Art::Shield, rect.center(), 23.0, 0.0);
+                    }
+                    ui.add_enabled_ui(!self.chat.busy, |ui| {
+                        let name = crate::i18n::text(self.chat.access.label());
+                        ui.pixel_menu_button(
+                            format!("{name}  {}", char::from(Icon::ChevronDown)),
+                            |ui| {
+                                for value in [
+                                    crate::engine::Access::ReadOnly,
+                                    crate::engine::Access::Workspace,
+                                    crate::engine::Access::Full,
+                                ] {
+                                    if ui
+                                        .pixel_selectable_label(
+                                            self.chat.access == value,
+                                            crate::i18n::text(value.label()),
+                                        )
+                                        .clicked()
+                                    {
+                                        if value == crate::engine::Access::Full
+                                            && self.chat.access != value
+                                        {
+                                            self.chat.confirm_full_access = true;
+                                        } else {
+                                            self.chat.access = value;
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text(crate::i18n::text("沙箱权限"));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let live = self.chat.busy;
+                        if live
+                            && !self.chat.turn.is_empty()
+                            && !self.chat.draft.trim().is_empty()
+                            && tool(ui, Icon::ArrowUp, tr("追加指令", "Steer turn")).clicked()
+                        {
+                            send = true;
+                        }
+                        let enabled = if live {
+                            !self.chat.turn.is_empty()
+                        } else {
+                            self.chat.ready && !self.chat.draft.trim().is_empty()
+                        };
+                        let (rect, reply) =
+                            ui.allocate_exact_size(Vec2::splat(33.0), Sense::click());
+                        let amount =
+                            ease(ui.ctx().animate_bool(reply.id, reply.hovered() && enabled));
+                        let pressed = ui.ctx().animate_bool_with_time(
+                            reply.id.with("press"),
+                            reply.is_pointer_button_down_on(),
+                            ui.style().animation_time * 0.35,
+                        );
+                        let center = rect.center();
+                        let tone = if live {
+                            ui.visuals().error_fg_color
+                        } else {
+                            ink(ui)
+                        };
+                        crate::widgets::panel(
+                            ui.painter(),
+                            rect.shrink(pressed.round()),
+                            tone.gamma_multiply(if enabled { 1.0 } else { 0.45 }),
+                            Stroke::new(1.0_f32, accent(ui).gamma_multiply(amount)),
+                        );
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            char::from(if live { Icon::Square } else { Icon::ArrowUp }),
+                            FontId::new(19.0, FontFamily::Name("icons".into())),
+                            ui.visuals().panel_fill,
+                        );
+                        if reply
+                            .on_hover_text(if live {
+                                crate::i18n::text("停止")
+                            } else {
+                                crate::i18n::text("发送")
+                            })
+                            .clicked()
+                            && enabled
+                        {
+                            if live {
+                                self.chat.stop();
+                            } else {
+                                send = true;
+                            }
+                        }
+                        ui.add_enabled_ui(!live, |ui| {
+                            if !compact {
+                                ui.separator();
+                                let level = slash::effort_name(&self.chat.effort);
+                                ui.pixel_menu_button(
+                                    format!("{level}  {}", char::from(Icon::ChevronDown)),
+                                    |ui| {
+                                        self.effort_picker(ui);
+                                    },
+                                )
+                                .response
+                                .on_hover_text(crate::i18n::text("推理强度"));
+                                ui.separator();
+                            }
+                            self.model_picker(ui);
+                            if !compact {
+                                let (chip, _) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                pixel::paint(ui, Art::Chip, chip.center(), 22.0, 0.0);
+                            }
+                        });
+                    });
+                });
+            });
+        crate::widgets::panel(
+            ui.painter(),
+            frame.response.rect,
+            Color32::TRANSPARENT,
+            Stroke::new(
+                1.0_f32,
+                line(ui)
+                    .color
+                    .lerp_to_gamma(accent(ui), 0.05 + focus * 0.62),
+            ),
+        );
+        if self.chat.busy && !self.settings.reduced_motion {
+            let rect = frame.response.rect;
+            let time = ui.input(|input| input.time) as f32;
+            let position = (time * 0.55).fract();
+            for index in 0..28 {
+                let offset = index as f32 / 28.0;
+                let left = rect.left() + rect.width() * (position - offset * 0.17).rem_euclid(1.0);
+                ui.painter().hline(
+                    left..=(left + rect.width() * 0.007).min(rect.right()),
+                    rect.top(),
+                    Stroke::new(1.5_f32, accent(ui).gamma_multiply(1.0 - offset)),
+                );
+            }
+            ui.ctx().request_repaint();
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if pixel::button(
+                ui,
+                if self.chat.pool {
+                    Art::Network
+                } else {
+                    Art::Monitor
+                },
+                crate::i18n::text("供应商"),
+            )
+            .clicked()
+            {
+                self.page = Page::Providers;
+            }
+            if ui
+                .add(
+                    crate::widgets::Button::new(if self.chat.pool {
+                        crate::i18n::text("聚合")
+                    } else {
+                        crate::i18n::text("本地")
+                    })
+                    .frame_when_inactive(false),
+                )
+                .clicked()
+            {
+                self.page = Page::Providers;
+            }
+            if !self.tools.branch.is_empty() && ui.available_width() > 442.0 {
+                ui.separator();
+                ui.label(icon(Icon::GitBranch, 17.0).color(accent(ui)));
+                if ui
+                    .add(
+                        crate::widgets::Button::new(
+                            RichText::new(short(&self.tools.branch, 18)).monospace(),
+                        )
+                        .frame_when_inactive(false),
+                    )
+                    .clicked()
+                {
+                    self.open_git();
+                }
+            }
+            if ui.available_width() > 200.0 {
+                ui.add_enabled_ui(!self.chat.busy, |ui| {
+                    if ui
+                        .pixel_selectable_label(self.chat.plan_mode, crate::i18n::text("计划模式"))
+                        .clicked()
+                    {
+                        self.chat.plan_mode = !self.chat.plan_mode;
+                    }
+                });
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.chat.busy {
+                    ui.label(
+                        RichText::new(if crate::i18n::english() {
+                            format!("Working for {} s", self.chat.since.elapsed().as_secs())
+                        } else {
+                            format!("已工作 {} 秒", self.chat.since.elapsed().as_secs())
+                        })
+                        .color(muted(ui))
+                        .size(14.0),
+                    );
+                    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 22.0), Sense::hover());
+                    for step in 0..3 {
+                        let phase = if self.settings.reduced_motion {
+                            0.0
+                        } else {
+                            (ui.input(|input| input.time) as f32 * 7.0 - step as f32 * 0.9).sin()
+                        };
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                rect.center() + vec2((step as f32 - 1.0) * 9.0, -phase * 2.3),
+                                Vec2::splat(4.0),
+                            ),
+                            0,
+                            accent(ui).gamma_multiply(0.7 + 0.3 * phase),
+                        );
+                    }
+                } else if self.chat.window > 0 && ui.available_width() < 200.0 {
+                    ui.small(format!(
+                        "{}%",
+                        self.chat.usage.saturating_mul(100) / self.chat.window
+                    ))
+                    .on_hover_text(format!("{} / {} tokens", self.chat.usage, self.chat.window));
+                } else if self.chat.window > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.1}K / {}K  ({}%)",
+                            crate::i18n::text("上下文"),
+                            self.chat.usage as f64 / 1000.0,
+                            self.chat.window / 1000,
+                            self.chat.usage.saturating_mul(100) / self.chat.window
+                        ))
+                        .size(14.0)
+                        .color(muted(ui)),
+                    );
+                } else if self.chat.usage > 0 {
+                    ui.small(format!("{} tokens", self.chat.usage));
+                }
+            });
+        });
+        if send && !self.chat.draft.trim().is_empty() {
+            if self.chat.active.cwd.is_empty() {
+                self.focus_draft = true;
+            }
+            self.submit_draft();
+        }
+    }
+}

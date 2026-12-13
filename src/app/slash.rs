@@ -1,0 +1,1334 @@
+use super::*;
+use serde_json::json;
+
+#[derive(Default)]
+pub(super) struct Palette {
+    index: usize,
+    query: String,
+    hidden: bool,
+    pub dialog: String,
+    pub raw: bool,
+    original: String,
+    side_source: String,
+    side_prompt: String,
+    review_kind: usize,
+    review_input: String,
+}
+
+const NATIVE: &[(&str, &str, &str)] = &[
+    ("plan", "切换计划模式", "Toggle plan mode"),
+    ("goal", "设置或管理目标", "Set or manage a goal"),
+    (
+        "review",
+        "审查工作区、分支或提交",
+        "Review workspace, branch or commit",
+    ),
+    ("compact", "压缩上下文", "Compact context"),
+    ("plugins", "查看和安装插件", "Browse and install plugins"),
+    ("skills", "管理技能", "Manage skills"),
+    ("mcp", "查看工具与授权", "MCP tools and authorization"),
+    ("apps", "连接器", "Connectors"),
+    ("hooks", "查看钩子", "Inspect hooks"),
+    ("model", "切换模型", "Switch model"),
+    ("reasoning", "推理强度", "Reasoning effort"),
+    ("fast", "切换快速服务层级", "Toggle fast tier"),
+    ("permissions", "调整沙箱权限", "Change permissions"),
+    ("status", "会话与配额", "Session and rate limits"),
+    ("usage", "账号用量", "Account usage"),
+    ("memories", "记忆设置与摘要", "Memory settings and summary"),
+    ("side", "临时分支对话", "Temporary side chat"),
+    ("btw", "临时分支对话", "Temporary side chat"),
+    ("fork", "分支对话", "Fork chat"),
+    ("new", "同一目录开始新对话", "New chat here"),
+    ("chat", "新建无项目对话", "New chat without a project"),
+    ("clear", "清屏并新建对话", "Start fresh"),
+    ("resume", "搜索历史对话", "Search chats"),
+    ("project", "选择项目", "Choose project"),
+    ("local", "选择本地目录", "Select local folder"),
+    ("pin", "切换置顶", "Toggle pin"),
+    ("rename", "重命名会话", "Rename chat"),
+    ("archive", "归档会话", "Archive chat"),
+    ("copy", "复制最近回复", "Copy latest answer"),
+    ("diff", "查看工作区更改", "Review workspace diff"),
+    ("init", "生成 AGENTS.md", "Generate AGENTS.md"),
+    ("mention", "选择文件", "Mention a file"),
+    ("export", "导出对话为 Markdown", "Export as Markdown"),
+    ("ps", "查看后台终端", "List background terminals"),
+    ("stop", "停止后台终端", "Stop background terminals"),
+    ("pwd", "当前目录", "Working directory"),
+    ("cwd", "当前目录", "Working directory"),
+    ("theme", "切换深浅主题", "Switch theme"),
+    ("config", "客户端设置", "Client settings"),
+    ("terminal", "打开或收起终端", "Toggle terminal"),
+    ("cli", "打开官方 Codex CLI", "Open Codex CLI"),
+    ("agents", "切换会话", "Switch chats"),
+    ("subagents", "查看子代理会话", "Browse subagents"),
+    ("delete", "永久删除会话", "Delete chat permanently"),
+    ("feedback", "保存本地诊断包", "Save diagnostic ZIP"),
+    ("experimental", "实验性功能", "Experimental features"),
+    ("logout", "退出 Codex 登录", "Sign out of Codex"),
+    ("raw", "切换原文显示", "Toggle raw transcript"),
+    ("warnings", "查看引擎警告", "View engine warnings"),
+    ("cd", "切换会话目录", "Change working directory"),
+];
+
+const CLI: &[&str] = &[
+    "ide",
+    "keymap",
+    "vim",
+    "setup-default-sandbox",
+    "exit",
+    "approve",
+    "import",
+    "presets",
+    "daybreak",
+    "voice",
+    "app",
+    "quit",
+    "debug-config",
+    "statusline",
+    "title",
+    "pets",
+    "tui",
+    "recap",
+    "worktree",
+    "daemon",
+];
+const HOST: &[&str] = &[
+    "cloud",
+    "cloud-environment",
+    "ide-context",
+    "persistent",
+    "pet",
+];
+
+fn options(query: &str, skills: &[(String, String, String)]) -> Vec<(String, String)> {
+    let mut items = vec![];
+    if query.contains(char::is_whitespace) {
+        return items;
+    }
+    let Some(prefix) = query
+        .chars()
+        .next()
+        .filter(|prefix| matches!(prefix, '/' | '$'))
+    else {
+        return items;
+    };
+    let filter = query[1..].to_ascii_lowercase();
+    if prefix == '/' {
+        for &(name, zh, en) in NATIVE {
+            if name.starts_with(&filter) {
+                items.push((format!("/{name}"), tr(zh, en).to_owned()));
+            }
+        }
+        for (commands, where_to) in [
+            (CLI, "Codex CLI"),
+            (HOST, tr("需要原版桌面应用", "Requires desktop app")),
+        ] {
+            for name in commands.iter().filter(|name| name.starts_with(&filter)) {
+                items.push((format!("/{name}"), where_to.to_owned()));
+            }
+        }
+    }
+    for (name, _, path) in skills {
+        if name.to_ascii_lowercase().starts_with(&filter) {
+            items.push((format!("${name}"), path.clone()));
+        }
+    }
+    items.sort_by_key(|(name, _)| !name.eq_ignore_ascii_case(query));
+    items
+}
+
+pub(super) fn effort_name(value: &str) -> &str {
+    match value {
+        "" => tr("自动", "Auto"),
+        "none" => tr("无", "None"),
+        "minimal" => tr("最低", "Minimal"),
+        "low" => tr("低", "Low"),
+        "medium" => tr("中", "Medium"),
+        "high" => tr("高", "High"),
+        "xhigh" => tr("极高", "Extra high"),
+        "ultra" => tr("超高", "Ultra"),
+        other => other,
+    }
+}
+
+impl App {
+    pub(super) fn effort_picker(&mut self, ui: &mut Ui) {
+        for value in std::iter::once(String::new()).chain(self.chat.levels()) {
+            if ui
+                .pixel_selectable_label(self.chat.effort == value, effort_name(&value))
+                .clicked()
+            {
+                self.chat.effort = value;
+                ui.close();
+            }
+        }
+    }
+
+    pub(super) fn goal_strip(&mut self, ui: &mut Ui) {
+        let Some(objective) = self.chat.goal["objective"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let status = self.chat.goal["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let active = status == "active";
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+            pixel::paint(ui, Art::Star, rect.center(), 22.0, 0.0);
+            ui.strong(short(
+                &objective,
+                ((ui.available_width() - 250.0) / 15.0).max(8.0) as usize,
+            ))
+            .on_hover_text(&objective);
+            ui.small(format!(
+                "{status} · {} tokens",
+                self.chat.goal["tokensUsed"].as_u64().unwrap_or_default()
+            ));
+            ui.add_enabled_ui(!self.chat.goal_pending, |ui| {
+                if status != "complete"
+                    && ui
+                        .pixel_button(if active {
+                            tr("暂停", "Pause")
+                        } else {
+                            tr("恢复", "Resume")
+                        })
+                        .clicked()
+                {
+                    self.chat
+                        .goal_action(if active { "pause" } else { "resume" });
+                }
+                if !self.chat.busy
+                    && self.chat.draft.is_empty()
+                    && ui.pixel_button(tr("编辑", "Edit")).clicked()
+                {
+                    self.chat.draft = format!("/goal {objective}");
+                    self.focus_draft = true;
+                }
+                if ui.pixel_button(tr("清除", "Clear")).clicked() {
+                    self.chat.goal_action("clear");
+                }
+            });
+        });
+    }
+
+    fn handoff(&mut self, ui: &mut Ui, name: &str) -> bool {
+        if HOST.contains(&name) {
+            ui.label(tr("此功能依赖原版桌面应用或账号能力。可将指令带到原版新对话中，确认后再发送。","This requires desktop or account support. Review the command in a new desktop chat before sending."));
+            if ui
+                .pixel_button(tr("在原版应用打开", "Open desktop app"))
+                .clicked()
+            {
+                let mut url = reqwest::Url::parse("codex://threads/new").unwrap();
+                url.query_pairs_mut()
+                    .append_pair("prompt", &self.slash.original);
+                if !self.chat.active.cwd.is_empty() {
+                    url.query_pairs_mut()
+                        .append_pair("path", &self.chat.active.cwd);
+                }
+                ui.ctx().open_url(OpenUrl::new_tab(url.to_string()));
+                return true;
+            }
+            if name == "persistent"
+                && ui
+                    .pixel_button(tr("改用本地 /goal", "Use local /goal instead"))
+                    .clicked()
+            {
+                self.chat.draft = self.slash.original.replacen("/persistent", "/goal", 1);
+                return true;
+            }
+        } else {
+            ui.label(tr("等待官方 CLI 就绪，再点击终端上的「填入」并按回车。CLI 使用自己的模型和权限设置。","When Codex CLI is ready, click Insert in the terminal and press Enter. The CLI uses its own model and permissions."));
+            let resume = !self.chat.pool && !self.chat.active.id.is_empty() && !self.chat.busy;
+            if ui
+                .pixel_button(if resume {
+                    tr("在 CLI 继续当前会话", "Resume in CLI")
+                } else {
+                    tr("打开新 CLI 会话", "Open new CLI session")
+                })
+                .clicked()
+            {
+                self.open_cli(resume, &self.slash.original.clone());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn report_view(&mut self, ui: &mut Ui, name: &str) {
+        if name == "status" {
+            ui.strong(self.chat.effective_model());
+            ui.label(&self.chat.active.cwd);
+            ui.monospace(&self.chat.active.id);
+            ui.label(format!(
+                "{} · {} · {} / {} tokens",
+                self.chat.access.label(),
+                effort_name(&self.chat.effort),
+                self.chat.usage,
+                self.chat.window
+            ));
+            if let Some(tier) = &self.chat.tier {
+                ui.small(format!("Tier · {tier}"));
+            }
+        }
+        if name == "memories" {
+            ui.horizontal(|ui| {
+                for (setting, title) in [
+                    ("on", tr("启用记忆", "Enable memories")),
+                    ("off", tr("停用记忆", "Disable memories")),
+                ] {
+                    if !self.chat.busy && ui.pixel_button(title).clicked() {
+                        self.chat.draft = format!("/memories {setting}");
+                        self.submit_draft();
+                    }
+                }
+            });
+        }
+        if !self.chat.error.is_empty() {
+            return;
+        }
+        let report = &self.chat.report;
+        if report.is_null() {
+            ui.spinner();
+            return;
+        }
+        if report == &json!({}) {
+            ui.label(tr("操作已完成", "Done"));
+            return;
+        }
+        if name == "usage" {
+            let summary = &report["summary"];
+            if let Some(tokens) = summary["lifetimeTokens"].as_u64() {
+                ui.strong(format!(
+                    "{} · {tokens} tokens",
+                    tr("累计用量", "Lifetime usage")
+                ));
+            }
+            for day in report["dailyUsageBuckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .take(7)
+            {
+                ui.label(format!(
+                    "{}    {} tokens",
+                    day["startDate"].as_str().unwrap_or_default(),
+                    day["tokens"]
+                ));
+            }
+        }
+        if name == "status" {
+            for key in ["primary", "secondary"] {
+                let window = &report["rateLimits"][key];
+                if let Some(used) = window["usedPercent"].as_f64() {
+                    let minutes = window["windowDurationMins"].as_u64().unwrap_or_default();
+                    ui.label(format!("{minutes} min · {} {used:.0}%", tr("已用", "Used")));
+                    ui.add(ProgressBar::new((used as f32 / 100.0).clamp(0.0, 1.0)));
+                }
+            }
+        }
+        if name == "memories" {
+            ui.label(
+                report["summary"]
+                    .as_str()
+                    .unwrap_or(tr("没有可用的记忆摘要。", "No memory summary available.")),
+            );
+        }
+        if name == "ps" {
+            let items = report["data"].as_array();
+            if items.is_none_or(Vec::is_empty) {
+                ui.label(tr(
+                    "没有运行中的后台终端。",
+                    "No running background terminals.",
+                ));
+            }
+            for item in items.into_iter().flatten() {
+                ui.monospace(format!("{} · {}", item["processId"], item["command"]));
+            }
+        }
+        ui.collapsing(tr("引擎返回详情", "Engine details"), |ui| {
+            ui.add(
+                Label::new(
+                    RichText::new(serde_json::to_string_pretty(report).unwrap_or_default())
+                        .monospace(),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+    }
+
+    fn command_panel(&mut self, ui: &mut Ui, name: &str) -> bool {
+        match name {
+            "review" => {
+                let choices = [
+                    tr("未提交的更改", "Uncommitted changes"),
+                    tr("对比基准分支", "Compare with base branch"),
+                    tr("指定提交", "Review commit"),
+                    tr("自定义审查", "Custom review"),
+                ];
+                for (index, title) in choices.iter().enumerate() {
+                    if ui
+                        .pixel_selectable_label(self.slash.review_kind == index, *title)
+                        .clicked()
+                    {
+                        self.slash.review_kind = index;
+                        self.slash.review_input.clear();
+                    }
+                }
+                let kind = self.slash.review_kind;
+                if kind != 0 {
+                    let hint = match kind {
+                        1 => "main",
+                        2 => "Commit SHA",
+                        _ => tr("审查重点", "Review instructions"),
+                    };
+                    ui.add(
+                        crate::widgets::TextEdit::singleline(&mut self.slash.review_input)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                let valid = kind == 0 || !self.slash.review_input.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        valid && !self.chat.busy,
+                        crate::widgets::Button::new(tr("开始审查", "Start review")),
+                    )
+                    .clicked()
+                {
+                    let prefix = ["uncommitted", "base ", "commit ", "custom "][kind];
+                    self.chat.draft = format!("/review {prefix}{}", self.slash.review_input.trim());
+                    self.submit_draft();
+                    return true;
+                }
+            }
+            "warnings" => {
+                if self.chat.warnings.is_empty() {
+                    ui.label(tr("当前没有警告。", "No warnings."));
+                }
+                for warning in self.chat.warnings.iter().rev() {
+                    ui.label(warning);
+                    ui.separator();
+                }
+            }
+            "model" => {
+                self.model_picker(ui);
+                ui.separator();
+                self.effort_picker(ui);
+            }
+            "reasoning" => self.effort_picker(ui),
+            "permissions" => {
+                use crate::engine::Access;
+                for mode in [Access::ReadOnly, Access::Workspace, Access::Full] {
+                    if ui
+                        .pixel_selectable_label(self.chat.access == mode, mode.label())
+                        .clicked()
+                    {
+                        if mode == Access::Full {
+                            self.chat.confirm_full_access = true;
+                        } else {
+                            self.chat.access = mode;
+                        }
+                        return true;
+                    }
+                }
+            }
+            "agents" | "subagents" => {
+                if self.chat.waiting("thread/list") {
+                    ui.spinner();
+                } else if self.chat.agents.is_empty() {
+                    ui.label(tr("未找到会话。", "No chats found."));
+                }
+                let mut selected = None;
+                for thread in &self.chat.agents {
+                    if ui
+                        .pixel_selectable_label(
+                            thread.id == self.chat.active.id,
+                            short(&thread.title, 43),
+                        )
+                        .on_hover_text(&thread.cwd)
+                        .clicked()
+                    {
+                        selected = Some(thread.clone());
+                    }
+                }
+                if let Some(thread) = selected {
+                    self.chat.open(thread);
+                    return true;
+                }
+            }
+            "experimental" => {
+                let mut change = None;
+                ui.label(tr(
+                    "仅更改当前引擎进程中的测试版功能。",
+                    "Adjust beta features for the current engine process.",
+                ));
+                let mut count = 0;
+                for feature in self.chat.report["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|feature| feature["stage"] == "beta")
+                {
+                    count += 1;
+                    let key = feature["name"].as_str().unwrap_or_default();
+                    let mut enabled = feature["enabled"] == true;
+                    if ui
+                        .pixel_checkbox(
+                            &mut enabled,
+                            feature["displayName"].as_str().unwrap_or(key),
+                        )
+                        .changed()
+                    {
+                        change = Some(json!({"enablement":{(key):enabled}}));
+                    }
+                    if let Some(description) = feature["description"].as_str() {
+                        ui.weak(description);
+                    }
+                }
+                if count == 0 && !self.chat.waiting("experimentalFeature/list") {
+                    ui.label(tr(
+                        "没有可切换的测试版功能。",
+                        "No beta features available.",
+                    ));
+                }
+                if let Some(params) = change {
+                    self.chat.rpc("experimentalFeature/enablement/set", params);
+                }
+            }
+            "delete" => {
+                ui.strong(&self.chat.active.title);
+                ui.monospace(&self.chat.active.id);
+                ui.label(tr(
+                    "永久删除这个会话和记录？此操作无法撤销。",
+                    "Permanently delete this chat and its history? This cannot be undone.",
+                ));
+                if !self.chat.busy
+                    && ui
+                        .pixel_button(tr("确认永久删除", "Delete permanently"))
+                        .clicked()
+                {
+                    self.chat.busy = true;
+                    self.chat
+                        .rpc("thread/delete", json!({"threadId":self.chat.active.id}));
+                    return true;
+                }
+            }
+            "logout" => {
+                ui.label(tr(
+                    "退出共享的 Codex 账号也会影响使用同一配置的其他客户端。",
+                    "Signing out affects other clients using the same Codex home.",
+                ));
+                if self.chat.report.is_object() {
+                    ui.label(tr("已退出登录。", "Signed out."));
+                } else if !self.chat.waiting("account/logout")
+                    && ui
+                        .pixel_button(tr("确认退出登录", "Confirm sign out"))
+                        .clicked()
+                {
+                    self.chat.rpc("account/logout", json!({}));
+                }
+            }
+            "feedback" => {
+                ui.label(tr("保存本地诊断包，不附日志，不自动上传。分享前请先检查内容。","Save diagnostics locally without logs. Review the ZIP before sharing. Nothing is uploaded."));
+                if let Some(path) = self.chat.report["savedPath"].as_str() {
+                    ui.label(path);
+                }
+                if !self.chat.waiting("feedback/save")
+                    && ui.pixel_button(tr("保存 ZIP", "Save ZIP")).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("codex-diagnostics.zip")
+                        .save_file()
+                {
+                    self.chat.rpc("feedback/save",json!({"classification":"bug","includeLogs":false,"savePath":path,"threadId":(!self.chat.active.id.is_empty()).then_some(&self.chat.active.id)}));
+                }
+            }
+            "status" | "usage" | "memories" | "ps" | "stop" => self.report_view(ui, name),
+            _ => return self.handoff(ui, name),
+        }
+        false
+    }
+
+    pub(super) fn command_dialog(&mut self, ctx: &Context) {
+        let name = self.slash.dialog.clone();
+        if name.is_empty() {
+            return;
+        }
+        let mut close = false;
+        let modal = Modal::new(Id::new("slash_command")).show(ctx, |ui| {
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() * 0.82));
+            ui.horizontal(|ui| {
+                ui.heading(format!("/{name}"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = tool(ui, Icon::X, tr("关闭", "Close")).clicked();
+                });
+            });
+            ui.separator();
+            ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.6)
+                .show(ui, |ui| {
+                    if !self.chat.error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, &self.chat.error);
+                    }
+                    close |= self.command_panel(ui, &name);
+                });
+        });
+        if close || modal.should_close() {
+            self.slash.dialog.clear();
+            self.focus_draft = !self.console.open;
+        }
+    }
+
+    pub(super) fn side_chat(&mut self, ctx: &Context) {
+        let Some(side) = &mut self.side else {
+            return;
+        };
+        side.poll(ctx);
+        if side.ready && !self.slash.side_source.is_empty() {
+            side.fork(&std::mem::take(&mut self.slash.side_source), true);
+        }
+        if !side.busy && side.temporary && !self.slash.side_prompt.is_empty() {
+            side.draft = std::mem::take(&mut self.slash.side_prompt);
+            side.send();
+        }
+        let mut open = true;
+        Window::new(tr("临时会话 · 只读", "Side chat · Read only"))
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                if !side.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &side.error);
+                }
+                if !side.ready || side.busy {
+                    ui.spinner();
+                }
+                ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.4)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for entry in &side.entries {
+                            if !entry.label.is_empty() {
+                                ui.weak(&entry.label);
+                            }
+                            ui.add(Label::new(&entry.body).wrap().selectable(true));
+                            ui.separator();
+                        }
+                    });
+                if !side.approvals.is_empty() {
+                    side.approve(false);
+                    ui.label(tr(
+                        "临时会话已拒绝额外权限请求。",
+                        "Extra permission denied in the side chat.",
+                    ));
+                }
+                if side.temporary && !side.busy {
+                    let edit = ui.add(
+                        crate::widgets::TextEdit::singleline(&mut side.draft)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.pixel_button(tr("发送", "Send")).clicked()
+                        || edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
+                    {
+                        if side.draft.trim_start().starts_with('/') {
+                            side.error = tr(
+                                "临时会话只接受普通追问。",
+                                "Use plain messages in side chat.",
+                            )
+                            .into();
+                        } else {
+                            side.send();
+                        }
+                    }
+                } else if !side.turn.is_empty() && ui.pixel_button(tr("停止", "Stop")).clicked() {
+                    side.stop();
+                }
+            });
+        if !open {
+            self.side = None;
+            self.slash.side_prompt.clear();
+            self.slash.side_source.clear();
+        }
+    }
+
+    pub(super) fn suggestions(&mut self, ui: &mut Ui) -> bool {
+        let state = &mut self.slash;
+        let draft = &self.chat.draft;
+        if state.query != *draft {
+            state.index = 0;
+            state.hidden = false;
+            state.query.clone_from(draft);
+        }
+        if state.hidden
+            || !self.chat.approvals.is_empty()
+            || !state.dialog.is_empty()
+            || !draft.starts_with(['/', '$'])
+        {
+            return false;
+        }
+        let mut items = options(draft, &self.chat.skills);
+        if draft.starts_with('/') && !draft.contains(char::is_whitespace) {
+            for prompt in &self.prompts {
+                if prompt.command.starts_with(draft) {
+                    items.push((prompt.command.clone(), prompt.description.clone()));
+                }
+            }
+        }
+        if items.is_empty() {
+            return false;
+        }
+        state.index = state.index.min(items.len() - 1);
+        let mut choose = false;
+        let mut tab = false;
+        let mut scroll = false;
+        if ui.memory(|memory| memory.has_focus(Id::new("draft"))) {
+            ui.input_mut(|input| {
+                if input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Ime(_)))
+                {
+                    return;
+                }
+                if input.consume_key(Modifiers::NONE, Key::Escape) {
+                    state.hidden = true;
+                }
+                if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    state.index = (state.index + 1) % items.len();
+                    scroll = true;
+                }
+                if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    state.index = (state.index + items.len() - 1) % items.len();
+                    scroll = true;
+                }
+                tab = input.consume_key(Modifiers::NONE, Key::Tab);
+                choose = tab || input.consume_key(Modifiers::NONE, Key::Enter);
+            });
+        }
+        if state.hidden {
+            return false;
+        }
+        let height: f32 = if self.console.open {
+            70.0
+        } else if ui.ctx().content_rect().height() < 660.0 {
+            106.0
+        } else {
+            175.0
+        };
+        ui.set_min_height(height.min(35.0 * items.len() as f32));
+        ScrollArea::vertical()
+            .id_salt(("command_palette", &state.query))
+            .min_scrolled_height(height.min(35.0 * items.len() as f32))
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, |ui| {
+                for (index, (key, detail)) in items.iter().enumerate() {
+                    let selected = index == state.index;
+                    let row = ui
+                        .horizontal(|ui| {
+                            if ui
+                                .pixel_selectable_label(selected, RichText::new(key).strong())
+                                .clicked()
+                            {
+                                state.index = index;
+                                choose = true;
+                            }
+                            ui.add(Label::new(RichText::new(detail).weak().size(13.5)).truncate());
+                        })
+                        .response;
+                    if row.interact(Sense::click()).clicked() {
+                        state.index = index;
+                        choose = true;
+                    }
+                    if selected && scroll {
+                        row.scroll_to_me(None);
+                    }
+                }
+            });
+        ui.separator();
+        if !choose {
+            return false;
+        }
+        let (key, path) = &items[state.index];
+        self.focus_draft = true;
+        if key.starts_with('$') {
+            self.chat.draft = format!("[{key}]({path}) ");
+            return false;
+        }
+        self.chat.draft = key.clone();
+        if tab
+            || (matches!(key.as_str(), "/goal" | "/side" | "/btw") || key.starts_with("/prompts:"))
+                && state.query != *key
+        {
+            self.chat.draft.push(' ');
+            return false;
+        }
+        true
+    }
+
+    fn show_command(&mut self, name: &str) {
+        self.chat.error.clear();
+        self.slash.dialog = name.to_owned();
+        self.slash.original = self.chat.draft.clone();
+        self.chat.clear_report_requests();
+    }
+
+    pub(super) fn submit_draft(&mut self) {
+        let draft = self.chat.draft.trim().to_owned();
+        let mut thread_command = false;
+        if draft.is_empty() {
+            return;
+        }
+        if let Some(literal) = draft.strip_prefix("//") {
+            self.chat.draft = format!("/{literal}");
+        } else if let Some(command) = draft.strip_prefix('/') {
+            let (verb, args) = command
+                .split_once(char::is_whitespace)
+                .unwrap_or((command, ""));
+            let args = args.trim();
+            let name = verb.to_ascii_lowercase();
+            let name = name.as_str();
+            let id = self.chat.active.id.clone();
+            let current = !id.is_empty();
+            if self.chat.busy
+                && !matches!(
+                    name,
+                    "goal"
+                        | "side"
+                        | "btw"
+                        | "status"
+                        | "usage"
+                        | "copy"
+                        | "pwd"
+                        | "cwd"
+                        | "terminal"
+                        | "plugins"
+                        | "mcp"
+                        | "skills"
+                        | "apps"
+                        | "hooks"
+                )
+            {
+                self.notice = tr(
+                    "请等待当前任务完成。",
+                    "Wait for the current turn to finish.",
+                )
+                .into();
+                return;
+            }
+            if !current
+                && matches!(
+                    name,
+                    "archive"
+                        | "delete"
+                        | "subagents"
+                        | "rename"
+                        | "pin"
+                        | "fork"
+                        | "side"
+                        | "btw"
+                        | "compact"
+                        | "ps"
+                        | "stop"
+                        | "memories"
+                )
+            {
+                self.notice = tr("请先打开一个会话。", "Open a chat first.").into();
+                return;
+            }
+            if !self.chat.images.is_empty() && !matches!(name, "plan") {
+                self.notice = tr(
+                    "请先移除附件，或将图片和普通消息一起发送。",
+                    "Remove attachments before running this command.",
+                )
+                .into();
+                return;
+            }
+            let mut send = false;
+            match name {
+                "review" if args.is_empty() => {
+                    self.slash.review_kind = 0;
+                    self.slash.review_input.clear();
+                    self.show_command(name);
+                }
+                "goal" if self.chat.busy => {
+                    if !current
+                        || self.chat.goal_pending
+                        || !self.chat.ready
+                        || !matches!(args, "pause" | "resume" | "clear" | "status" | "")
+                    {
+                        self.notice = tr(
+                            "目标正在运行，可用 pause、resume、status 或 clear。",
+                            "Use pause, resume, status or clear while running.",
+                        )
+                        .into();
+                        return;
+                    }
+                    self.chat.goal_action(args);
+                }
+                "goal"
+                    if !current && matches!(args, "" | "status" | "pause" | "resume" | "clear") =>
+                {
+                    self.chat.draft = "/goal ".into();
+                    self.focus_draft = true;
+                    self.notice =
+                        tr("在 /goal 后输入目标。", "Enter the objective after /goal.").into();
+                    return;
+                }
+                "goal" | "review" | "compact" | "memories" | "ps" | "stop" => {
+                    if (matches!(name, "compact" | "ps" | "stop") && !args.is_empty())
+                        || name == "memories" && !matches!(args, "" | "on" | "off")
+                        || name == "review" && matches!(args, "base" | "commit")
+                    {
+                        self.notice =
+                            tr("参数无效，请检查命令。", "Invalid command arguments.").into();
+                        return;
+                    }
+                    if name == "goal" && self.chat.goal_pending {
+                        self.notice = tr(
+                            "正在同步目标，请稍后重试。",
+                            "Goal sync in progress. Try again shortly.",
+                        )
+                        .into();
+                        return;
+                    }
+                    if matches!(name, "memories" | "ps" | "stop") {
+                        self.show_command(name);
+                    }
+                    self.chat.draft = format!("/{name} {args}").trim_end().to_owned();
+                    send = true;
+                    thread_command = true;
+                }
+                "plan" => {
+                    self.chat.plan_mode = if args.is_empty() {
+                        !self.chat.plan_mode
+                    } else {
+                        true
+                    };
+                    if !args.is_empty() {
+                        self.chat.draft = args.to_owned();
+                        send = true;
+                    }
+                }
+                "new" | "clear" => self.new_chat(self.chat.active.cwd.clone()),
+                "chat" => {
+                    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+                        self.notice = crate::i18n::text("找不到本机应用数据目录").into();
+                        return;
+                    };
+                    let cwd = std::path::PathBuf::from(base)
+                        .join(crate::APP_NAME)
+                        .join("chats")
+                        .join(uuid::Uuid::new_v4().to_string());
+                    if let Err(error) = std::fs::create_dir_all(&cwd) {
+                        self.notice = error.to_string();
+                        return;
+                    }
+                    self.new_chat(cwd.display().to_string());
+                }
+                "project" | "local" => self.project(),
+                "resume" => {
+                    self.sidebar = true;
+                    self.nav.searching = true;
+                    self.search = args.to_owned();
+                    self.focus_search = true;
+                }
+                "archive" => self.nav.archive = true,
+                "agents" | "subagents" => {
+                    self.show_command(name);
+                    self.chat.list_agents(name == "subagents");
+                }
+                "delete" | "logout" | "feedback" => self.show_command(name),
+                "experimental" => {
+                    self.show_command(name);
+                    self.chat
+                        .rpc("experimentalFeature/list", json!({"limit":500}));
+                }
+                "rename" => {
+                    self.nav.rename = Some(if args.is_empty() {
+                        self.chat.active.title.clone()
+                    } else {
+                        args.to_owned()
+                    })
+                }
+                "pin" => {
+                    if self.settings.pinned.contains(&id) {
+                        self.settings.pinned.retain(|item| item != &id);
+                    } else {
+                        self.settings.pinned.push(id);
+                    }
+                    self.edit.pinned.clone_from(&self.settings.pinned);
+                    self.persist();
+                }
+                "fork" => self.chat.fork(&id, false),
+                "side" | "btw" => {
+                    if self.side.is_some() {
+                        self.notice = tr(
+                            "请先关闭已有的临时会话。",
+                            "Close the current side chat first.",
+                        )
+                        .into();
+                        return;
+                    }
+                    let mut side = Chat::new(&self.ctx, self.gateway.clone(), &self.settings);
+                    side.reset(self.chat.active.cwd.clone());
+                    side.model = self.chat.model.clone();
+                    side.pool = self.chat.pool;
+                    side.active.provider = self.chat.active.provider.clone();
+                    self.slash.side_source = id;
+                    self.slash.side_prompt = args.into();
+                    self.side = Some(side);
+                }
+                "plugins" | "skills" | "mcp" | "apps" | "hooks" => {
+                    self.page = Page::Plugins;
+                    self.tools.filter = args.to_owned();
+                    self.extensions_ui = Default::default();
+                    self.extensions_ui.tab = match name {
+                        "skills" => "skills",
+                        "mcp" => "mcp",
+                        "apps" => "apps",
+                        "hooks" => "hooks",
+                        _ => "market",
+                    };
+                    self.extensions();
+                }
+                "status" | "usage" => {
+                    self.show_command(name);
+                    self.chat.rpc(
+                        if name == "usage" {
+                            "account/usage/read"
+                        } else {
+                            "account/rateLimits/read"
+                        },
+                        json!({}),
+                    );
+                }
+                "reasoning" if !args.is_empty() => {
+                    if args == "auto" {
+                        self.chat.effort.clear();
+                    } else if self.chat.levels().iter().any(|level| level == args) {
+                        self.chat.effort = args.into();
+                    } else {
+                        self.notice = tr(
+                            "模型未提供此推理强度。",
+                            "Reasoning level unavailable for this model.",
+                        )
+                        .into();
+                        return;
+                    }
+                }
+                "model" if !args.is_empty() => {
+                    let models = if self.chat.pool {
+                        &self.cache_models
+                    } else {
+                        &self.chat.models
+                    };
+                    if !models.iter().any(|model| model == args) {
+                        self.notice = tr(
+                            "当前路由找不到该模型。",
+                            "Model not found on the current route.",
+                        )
+                        .into();
+                        return;
+                    }
+                    self.chat.model = args.into();
+                    self.chat.tier = None;
+                    self.chat.effort.clear();
+                }
+                "permissions" if !args.is_empty() => {
+                    use crate::engine::Access;
+                    match args {
+                        "full" | "full-access" | "danger-full-access" => {
+                            self.chat.confirm_full_access = true
+                        }
+                        "read-only" => self.chat.access = Access::ReadOnly,
+                        "workspace-write" => self.chat.access = Access::Workspace,
+                        _ => {
+                            self.notice = "/permissions read-only | workspace-write | full".into();
+                            return;
+                        }
+                    }
+                }
+                "model" | "reasoning" | "permissions" => self.show_command(name),
+                "fast" => {
+                    let tier = self
+                        .chat
+                        .fast_tiers
+                        .get(self.chat.effective_model())
+                        .filter(|_| !self.chat.pool);
+                    if !matches!(args, "on" | "off" | "") {
+                        self.notice = "/fast [on|off]".into();
+                        return;
+                    }
+                    if let Some(tier) = tier {
+                        let enable = args == "on"
+                            || args.is_empty() && self.chat.tier.as_ref() != Some(tier);
+                        self.chat.tier = Some(if enable {
+                            tier.clone()
+                        } else {
+                            "default".into()
+                        });
+                        self.notice = if enable {
+                            tr(
+                                "已启用快速模式，可能增加用量。",
+                                "Fast mode enabled. Usage may increase.",
+                            )
+                        } else {
+                            tr("已切换到标准速度。", "Standard speed enabled.")
+                        }
+                        .into();
+                    } else {
+                        self.notice = tr(
+                            "当前模型未提供快速模式。",
+                            "Fast mode is unavailable for this model.",
+                        )
+                        .into();
+                    }
+                }
+                "init" => {
+                    self.chat.draft=tr("检查当前仓库的构建、测试和编码规范，创建简洁准确的 AGENTS.md。若已有文件，先保留现有约束，再提出修改建议。","Inspect this repository and create a concise AGENTS.md covering build, tests and style. If it exists, preserve its rules and propose edits first.").into();
+                    send = true;
+                }
+                "config" => {
+                    self.edit = self.settings.clone();
+                    self.page = Page::Settings;
+                }
+                "theme" => self.switch_mode(),
+                "terminal" => self.toggle_console(),
+                "diff" => self.open_git(),
+                "mention" => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_directory(&self.chat.active.cwd)
+                        .pick_file()
+                    {
+                        self.chat.draft = format!("@\"{}\" {args}", path.display());
+                        self.focus_draft = true;
+                    }
+                    return;
+                }
+                "copy" => {
+                    if let Some(answer) = self.chat.entries.iter().rev().find(|entry| {
+                        !entry.user && entry.label.is_empty() && !entry.body.is_empty()
+                    }) {
+                        self.ctx.copy_text(answer.body.clone());
+                        self.notice = tr("已复制回复。", "Answer copied.").into();
+                    } else {
+                        self.notice = tr("没有可复制的回复。", "No answer to copy.").into();
+                    }
+                }
+                "export" => {
+                    if let Some(path) = rfd::FileDialog::new().set_file_name("chat.md").save_file()
+                    {
+                        let mut document = format!("# {}\n", self.chat.active.title);
+                        for entry in &self.chat.entries {
+                            let title = if entry.user {
+                                tr("我", "You")
+                            } else if entry.label.is_empty() {
+                                "Codex"
+                            } else {
+                                &entry.label
+                            };
+                            document.push_str(&format!("\n## {title}\n\n{}\n", entry.body));
+                        }
+                        if let Err(error) = std::fs::write(path, document) {
+                            self.notice = error.to_string();
+                            return;
+                        }
+                    }
+                }
+                "pwd" | "cwd" => self.notice = self.chat.active.cwd.clone(),
+                "cli" => self.open_cli(false, ""),
+                "warnings" => self.show_command(name),
+                "raw" => {
+                    self.slash.raw = !self.slash.raw;
+                    for entry in &mut self.chat.entries {
+                        entry.size = None;
+                    }
+                }
+                "cd" => {
+                    let folder = if args.is_empty() {
+                        rfd::FileDialog::new()
+                            .set_directory(&self.chat.active.cwd)
+                            .pick_folder()
+                    } else {
+                        Some(
+                            std::path::Path::new(&self.chat.active.cwd)
+                                .join(args.trim_matches('"')),
+                        )
+                    };
+                    let Some(folder) = folder else {
+                        return;
+                    };
+                    if !folder.is_absolute() || !folder.is_dir() {
+                        self.notice = tr(
+                            "请选择有效的绝对目录。",
+                            "Choose a valid absolute directory.",
+                        )
+                        .into();
+                        return;
+                    }
+                    self.chat.active.cwd = folder.display().to_string();
+                    self.chat.access = crate::engine::Access::ReadOnly;
+                    self.chat.loaded = false;
+                    self.chat.skills.clear();
+                    self.chat.catalog = Default::default();
+                    self.chat.load_skills(true);
+                    self.notice = tr(
+                        "已切换目录，下轮从只读权限开始。",
+                        "Directory changed. The next turn starts read-only.",
+                    )
+                    .into();
+                }
+                _ if name.starts_with("prompts:") => {
+                    let Some(template) = self
+                        .prompts
+                        .iter()
+                        .find(|template| template.command[1..] == *verb)
+                    else {
+                        self.notice =
+                            tr("找不到此自定义提示词。", "Custom prompt not found.").into();
+                        return;
+                    };
+                    match template.expand(args) {
+                        Ok(expanded) => {
+                            self.chat.draft = expanded;
+                            send = true;
+                        }
+                        Err(error) => {
+                            self.notice = error;
+                            return;
+                        }
+                    }
+                }
+                _ if CLI.contains(&name) || HOST.contains(&name) => self.show_command(name),
+                _ => {
+                    let found: Vec<_> = self
+                        .chat
+                        .skills
+                        .iter()
+                        .filter(|skill| skill.0 == verb)
+                        .collect();
+                    if let [skill] = found.as_slice() {
+                        self.chat.draft = format!("[${}]({}) {args}", skill.0, skill.2);
+                        send = !args.is_empty();
+                        if !send {
+                            self.focus_draft = true;
+                            return;
+                        }
+                    } else {
+                        self.notice=tr("命令未知或重名。用 / 查看列表，// 发送以斜杠开头的原文。","Unknown or ambiguous command. Use / to browse or // to send literal text.").into();
+                        return;
+                    }
+                }
+            }
+            if !send {
+                self.chat.draft.clear();
+                return;
+            }
+        }
+        if self.chat.busy {
+            self.chat.steer();
+            return;
+        }
+        if self.chat.active.cwd.is_empty() {
+            let draft = std::mem::take(&mut self.chat.draft);
+            let images = std::mem::take(&mut self.chat.images);
+            let plan = self.chat.plan_mode;
+            let effort = self.chat.effort.clone();
+            let tier = self.chat.tier.clone();
+            let model = self.chat.model.clone();
+            let pool = self.chat.pool;
+            self.project();
+            self.chat.draft = draft;
+            self.chat.images = images;
+            self.chat.plan_mode = plan;
+            self.chat.effort = effort;
+            self.chat.tier = tier;
+            self.chat.model = model;
+            self.chat.pool = pool;
+        }
+        if !self.chat.active.cwd.is_empty() {
+            self.chat.submit(thread_command);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn dispatch_guards_permissions_and_unknown_commands() {
+        use crate::engine::Access;
+        let settings = Settings {
+            engine: "unused-test-binary".into(),
+            ..Default::default()
+        };
+        let gateway = Gateway::new(settings.clone()).unwrap();
+        let mut app = App::new(&Context::default(), settings, gateway);
+        app.chat.ready = true;
+        app.chat.draft = "/permissions full".into();
+        app.submit_draft();
+        assert_eq!(app.chat.access, Access::ReadOnly);
+        assert!(app.chat.confirm_full_access);
+        app.chat.confirm_full_access = false;
+        app.chat.draft = "/no-such-command".into();
+        app.submit_draft();
+        assert_eq!(app.chat.draft, "/no-such-command");
+        assert!(!app.chat.busy);
+        assert!(!app.chat.waiting("thread/start"));
+        app.chat.draft = "/review".into();
+        app.submit_draft();
+        assert_eq!(app.slash.dialog, "review");
+        app.chat.model = "demo".into();
+        app.chat.efforts.insert("demo".into(), vec!["ultra".into()]);
+        app.chat.draft = "/reasoning ultra".into();
+        app.submit_draft();
+        assert_eq!(app.chat.effort, "ultra");
+        app.chat.draft = "/reasoning low".into();
+        app.submit_draft();
+        assert_eq!(app.chat.effort, "ultra");
+        app.chat.draft = "/worktree".into();
+        app.submit_draft();
+        assert_eq!(app.slash.dialog, "worktree");
+        app.chat.draft = "/persistent goal text".into();
+        app.submit_draft();
+        assert_eq!(app.slash.original, "/persistent goal text");
+        assert!(!app.chat.busy);
+    }
+    #[test]
+    fn documented_commands_are_discoverable_once() {
+        let documented = "agents app approve apps archive btw cd chat clear cloud cloud-environment compact config copy cwd daemon daybreak debug-config delete diff exit experimental export fast feedback fork goal hooks ide ide-context import init keymap local logout mcp memories mention model new permissions persistent pet pets pin plan plugins presets project ps pwd quit raw reasoning recap rename resume review setup-default-sandbox side skills status statusline stop subagents theme title tui usage vim voice warnings worktree";
+        let all = options("/", &[]);
+        for name in documented.split_whitespace() {
+            let slash = format!("/{name}");
+            assert_eq!(
+                all.iter().filter(|(key, _)| key == &slash).count(),
+                1,
+                "{name}"
+            );
+            assert_eq!(options(&slash, &[])[0].0, slash);
+        }
+        assert_eq!(all.len(), documented.split_whitespace().count() + 2);
+        assert_eq!(NATIVE.len() - 2, 48);
+        assert_eq!(CLI.len(), 20);
+        assert_eq!(HOST.len(), 5);
+    }
+
+    #[test]
+    fn skill_completion_respects_command_arguments() {
+        let skills = vec![(
+            "build".to_owned(),
+            String::new(),
+            "demo/SKILL.md".to_owned(),
+        )];
+        for prefix in ["$bu", "/bu"] {
+            assert_eq!(options(prefix, &skills)[0].0, "$build");
+        }
+        assert!(options("/goal build", &skills).is_empty());
+        assert!(options("//goal", &skills).is_empty());
+        assert!(options("/unknown", &skills).is_empty());
+    }
+}

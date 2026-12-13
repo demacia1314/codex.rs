@@ -1,0 +1,47 @@
+[package]
+name = "codex-rs"
+description = "An unofficial Codex desktop client rewritten in native Rust."
+repository = "https://github.com/demacia1314/codex.rs"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["theme-api"]
+default-members = [".", "theme-api"]
+resolver = "3"
+
+[features]
+ui-smoke = ["dep:image"]
+
+[dependencies]
+codex-theme = { path = "theme-api" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+async-stream = "0.3"
+eventsource-stream = "0.2"
+futures-util = "0.3"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+axum = "0.8"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
+egui_commonmark = { version = "0.22", default-features = false, features = ["pulldown_cmark"] }
+lucide-icons = "=1.91.0"
+portable-pty = "0.9"
+vt100 = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "system-proxy"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl", "std"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization"] }
+
+[profile.release]
+strip = true
+
+[profile.dev]
+debug = 0
