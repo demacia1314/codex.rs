@@ -17,3 +17,7 @@ Native Rust client for Windows x64. The UI uses egui and wgpu. The bundled engin
 - For a standalone binary, run `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` followed by `./tools/test-standalone.ps1`.
 
 Use isolated application data for integration tests. The `ui-smoke` feature renders fixture data and is for development builds. See [GUIDE.md](GUIDE.md) for the build dependencies and runtime cache.
+
+## GitHub releases
+
+Write every release title, release note, download label, and asset description in English. Before publishing, check the rendered notes, including any automatically generated text, for untranslated content.
