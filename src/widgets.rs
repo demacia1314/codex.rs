@@ -2,6 +2,36 @@ pub use crate::pixel::panel;
 use crate::theme::{UiColor, accent, current, ink, line, surface};
 use eframe::egui::*;
 
+/// Display position in ticks and signed pressure in the range -1 to 1.
+/// Selection still uses the unmodified pointer so a flick can skip stops.
+pub(crate) struct Notch {
+    pub position: f32,
+    pub pressure: f32,
+    pub seated: bool,
+    pub clear: bool,
+}
+
+impl Notch {
+    pub(crate) fn at(raw: f32, stride: f32) -> Self {
+        // Give the grip a firm seat for almost 40% of each step. Cap both
+        // distances in points so a two-stop rail never traps the pointer.
+        let hold = 0.195_f32.min(10. / stride);
+        let edge = 0.45_f32.min(24. / stride);
+        let offset = raw - raw.round();
+        let d = offset.abs();
+        // Inside the seat the grip moves 1 pt for every 25 pt of input.
+        // Smoothstep joins both slopes continuously. No frame history or
+        // accumulated velocity, so reversing direction responds immediately.
+        let pull = offset * 0.96 * (1. - crate::theme::ease((d - hold) / (edge - hold)));
+        Self {
+            position: raw - pull,
+            pressure: (pull / hold).clamp(-1., 1.),
+            seated: d <= hold,
+            clear: d >= hold + (edge - hold) * 0.32,
+        }
+    }
+}
+
 // Paint beneath the contents after measuring them, so growth and localization
 // never clip the border or force a second layout pass.
 pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {

@@ -1,6 +1,7 @@
 //! Model-specific effort stops and service tiers share a single popover.
 //! Only advertised protocol values ever enter the chat state.
 use super::*;
+use crate::widgets::Notch;
 use eframe::egui::emath::GuiRounding;
 
 // Each protocol level has a stable identity regardless of which other stops
@@ -146,6 +147,8 @@ struct Detent {
     held: Option<usize>,
     grab: f32,
     pulse: f64,
+    pulse_slot: usize,
+    pressure: f32,
     engaged: Option<usize>,
 }
 
@@ -158,6 +161,8 @@ impl Detent {
             held: None,
             grab: 0.,
             pulse: f64::NEG_INFINITY,
+            pulse_slot: slot,
+            pressure: 0.,
             engaged: Some(slot),
         }
     }
@@ -182,7 +187,9 @@ impl Detent {
         if self.held.is_some() || slot != self.target {
             if self.engaged != Some(slot) {
                 self.pulse = now;
+                self.pulse_slot = slot;
             }
+            self.pressure = 0.;
             self.engaged = Some(slot);
             self.from = self.sample(now, motion);
             self.held = None;
@@ -201,33 +208,20 @@ impl Detent {
             Some(old) if (pos - old as f32).abs() <= 0.5 + (2.5 / stride).min(0.085) => old,
             _ => nearest,
         };
-        // Resist motion at the tick itself. The sine meets the outer
-        // smoothstep with zero slope, so the grip rolls out without a jump.
-        // This is spatial rather than timed: no queued springs on a flick.
-        let delta = (pos - nearest as f32) * stride;
-        let core = 3.2_f32.min(stride * 0.14);
-        let radius = 12_f32.min(stride * 0.42);
-        let pull = if delta.abs() < core {
-            (std::f32::consts::FRAC_PI_2 * (delta / core)).sin()
-        } else {
-            delta.signum() * (1. - ease((delta.abs() - core) / (radius - core)))
-        };
-
-        // Pulse on entry, not half a step early when the label changes.
-        // Latch through small reversals and release, including frames
-        // that cross a whole notch without sampling its center.
-        let crossed = (self.from - nearest as f32) * delta < 0.;
-        if self.engaged != Some(nearest) && (delta.abs() <= core || crossed) {
+        let notch = Notch::at(pos, stride);
+        // A fast pointer can cross a tick between two frames. A short
+        // reversal inside the same notch must not fire a second pulse.
+        let crossed = (self.from - nearest as f32) * (pos - nearest as f32) < 0.;
+        if self.engaged != Some(nearest) && (notch.seated || crossed) {
             self.engaged = Some(nearest);
+            self.pulse_slot = nearest;
             self.pulse = now;
-        } else if self
-            .engaged
-            .is_some_and(|i| (pos - i as f32).abs() * stride > core * 2.)
-        {
+        } else if self.engaged != Some(nearest) || notch.clear {
             self.engaged = None;
         }
         self.held = Some(slot);
-        self.from = pos - (0.60 * core / stride) * pull;
+        self.from = notch.position;
+        self.pressure = notch.pressure;
         slot
     }
 }
@@ -401,7 +395,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         // A short wave travels out from the actual crossed tick, leaving
         // the grip, stops, and hit geometry untouched.
         let crest = if wave < 1. {
-            let distance = (cell.center().x - at(slider.engaged.unwrap_or(index) as f32).x).abs();
+            let distance = (cell.center().x - at(slider.pulse_slot as f32).x).abs();
             let reach = (stride * 1.5).clamp(32., 80.);
             let envelope = (1. - (distance - reach * ease(wave)).abs() / 15.).max(0.);
             envelope * (1. - wave) * 0.75
@@ -482,16 +476,19 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         let pos = stop + vec2(0., 21.5);
         p.galley(pos - galley.size() * 0.5, galley, col);
     }
-    // A solid grip with the same glyph as its composer button. The press changes the
-    // silhouette but never the position of its center or nearby text.
-    let width = (25. + 2. * active + grip).min(pad * 2.);
-    let thumb = Rect::from_center_size(pointer, vec2(width, 22. - 2. * grip)).round_to_pixels(ppp);
-    let pulse_width = 2. + pulse * 3.;
+    // Compress the grip and lean its glyph toward the pointer as it
+    // pulls free. Leave the hit target and the tick labels stationary.
+    let pressure = if motion { slider.pressure } else { 0. };
+    let squeeze = pressure.abs();
+    let width = (25. + 2. * active + grip - 3. * squeeze).min(pad * 2.);
+    let thumb = Rect::from_center_size(pointer, vec2(width, 22. - 2. * grip + 2. * squeeze))
+        .round_to_pixels(ppp);
+    let pulse_width = 2. + pulse * 3. + squeeze * 2.;
     let halo = thumb.expand2(vec2(pulse_width, 2.)).intersect(rect);
     crate::widgets::panel(
         p,
         halo,
-        tint.gamma_multiply(0.08 + 0.10 * active + 0.12 * pulse),
+        tint.gamma_multiply(0.08 + 0.10 * active + 0.12 * pulse + 0.08 * squeeze),
         Stroke::NONE,
     );
     let face = tint.lerp_to_gamma(Color32::WHITE, 0.08 + 0.08 * active + 0.20 * pulse);
@@ -514,7 +511,13 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     } else {
         Color32::WHITE
     };
-    sprite(p, pointer, &SIGNS[rank(&levels[index])], 1.5, grooves);
+    sprite(
+        p,
+        pointer + vec2(pressure * 1.5, 0.),
+        &SIGNS[rank(&levels[index])],
+        1.5,
+        grooves,
+    );
     changed.then_some(index)
 }
 
@@ -1184,7 +1187,11 @@ fn crossed_tick_flashes_once_without_a_second_pulse_on_release() {
     s.drag(2.0, 45., 7, 2.);
     s.settle(2, 3., true);
     assert_eq!(s.pulse, 1.);
-    s.drag(2.2, 45., 7, 4.);
+    // Reversing just outside the seat still counts as the same arrival.
+    s.drag(2.2, 45., 7, 3.5);
+    s.drag(2., 45., 7, 3.6);
+    assert_eq!(s.pulse, 1.);
+    s.drag(2.31, 45., 7, 4.);
     s.drag(2., 45., 7, 5.);
     assert_eq!(s.pulse, 5.);
 }
@@ -1195,13 +1202,19 @@ fn magnetic_pull_is_bounded_in_points_even_with_only_two_stops() {
         let mut slider = Detent::new(0);
         slider.grab = 6. / stride;
         let mut previous = -1.;
-        for step in 0..=100 {
-            let raw = step as f32 / 100.;
+        let mut peak = 0_f32;
+        for step in 0..=1000 {
+            let raw = step as f32 / 1000.;
             slider.drag(raw + slider.grab, stride, 1, 0.);
             let value = slider.sample(0., true);
-            assert!(value > previous && (value - raw).abs() * stride < 2.);
+            assert!(value > previous);
+            if step > 0 {
+                assert!(value - previous < 0.0026);
+            }
+            peak = peak.max((value - raw).abs() * stride);
             previous = value;
         }
+        assert!(peak >= (0.20 * stride).min(10.) && peak < 11.1);
         slider.settle(1, 0., true);
         assert_eq!(slider.grab, 0.);
         assert_eq!(slider.sample(0.2, true), 1.);
@@ -1227,8 +1240,38 @@ fn detents_ignore_jitter_but_follow_fast_reversals_and_clamp() {
         let raw = i as f32 * 0.01;
         s.drag(raw, 45., 7, 1.);
         let current = s.sample(1., true);
-        assert!(current > previous && (current - raw).abs() * 45. < 2.);
+        assert!(current > previous && (current - raw).abs() * 45. < 9.6);
         previous = current;
+    }
+}
+
+#[test]
+fn pronounced_resistance_at_every_stop_without_drag_lag_or_backtracking() {
+    // Hold most of the first fifth of a step under the grip. At 2x DPI
+    // even a full 8 pt pointer pull should move the grip by less than 1 px.
+    for stride in [8_f32, 18., 24., 45., 56., 90., 292.] {
+        let mut s = Detent::new(0);
+        for stop in 1..7 {
+            let center = stop as f32;
+            for direction in [1., -1.] {
+                let dist = (0.18 * stride).min(8.);
+                let near = center + direction * dist / stride;
+                let outside = center + direction * 0.46;
+                s.drag(center, stride, 7, 0.);
+                assert_eq!(s.drag(near, stride, 7, 0.004), stop);
+                let held = s.sample(0.004, true);
+                assert!((held - center).abs() * stride < 0.4);
+                assert!(s.pressure * direction > 0.7);
+                assert_eq!(s.sample(1., true), held);
+                s.drag(outside, stride, 7, 1.);
+                assert_eq!(s.sample(1., true), outside);
+                assert_eq!(s.pressure, 0.);
+                s.drag(near, stride, 7, 1.005);
+                assert_eq!(s.sample(1.005, true), held);
+                s.settle(stop, 1.006, true);
+                assert_eq!(s.pressure, 0.);
+            }
+        }
     }
 }
 

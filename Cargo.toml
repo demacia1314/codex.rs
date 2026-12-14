@@ -2,7 +2,7 @@
 name = "codex-rs"
 description = "An unofficial Codex desktop client rewritten in native Rust."
 repository = "https://github.com/demacia1314/codex.rs"
-version = "0.8.5"
+version = "0.8.6"
 edition = "2024"
 publish = false
 

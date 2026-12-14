@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "base64 0.22.1",
  "egui",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "codex-pocket"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "android-activity",
  "codex-link",

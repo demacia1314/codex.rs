@@ -140,6 +140,7 @@ fn scale(
     }
     let mut next = old.clamp(low, high);
     let mut pos = f32::from(next - low);
+    let mut pressure = 0.;
     if (held || release)
         && ui.input(|i| i.focused)
         && let Some(p) = grip
@@ -154,7 +155,11 @@ fn scale(
         let offset = ui.data_mut(|d| {
             if held {
                 let dx = origin.x - (from + stride * pos);
-                let dx = if dx.abs() <= 8. { dx } else { 0. };
+                let dx = if dx.abs() < (0.5 * stride).min(8.) {
+                    dx
+                } else {
+                    0.
+                };
                 d.insert_temp(key, dx);
                 dx
             } else {
@@ -163,6 +168,13 @@ fn scale(
         });
         pos = ((p.x - from - offset) / stride).clamp(0., f32::from(slots));
         next = low + pos.round() as u8;
+        if held {
+            let notch = crate::widgets::Notch::at(pos, stride);
+            pos = notch.position;
+            if ui.style().animation_time > 0. {
+                pressure = notch.pressure;
+            }
+        }
     } else if grip.has_focus() {
         ui.input_mut(|i| {
             if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
@@ -289,6 +301,10 @@ fn scale(
     );
     let y = rect.center().y;
     let thumb = pos2(from + stride * pos, y);
+    #[cfg(test)]
+    if art == Art::Monitor {
+        ui.data_mut(|d| d.insert_temp(Id::new("type-grip"), thumb));
+    }
     let ppp = p.pixels_per_point();
     let mut cells = Mesh::default();
     for i in 0..slots {
@@ -308,12 +324,18 @@ fn scale(
         }
     }
     p.add(Shape::mesh(cells));
-    let handle = Rect::from_center_size(thumb, vec2(16., 18. + 2. * hot)).round_to_pixels(ppp);
+    let squeeze = pressure.abs();
+    let handle = Rect::from_center_size(
+        thumb,
+        vec2(16. - 2. * squeeze, 18. + 2. * hot + 2. * squeeze),
+    )
+    .round_to_pixels(ppp);
     pixel::panel(p, handle.expand(1.), base, Stroke::NONE);
     pixel::panel(p, handle, tone, Stroke::NONE);
     for dx in [-2., 2.] {
         p.rect_filled(
-            Rect::from_center_size(handle.center() + vec2(dx, 0.), vec2(2., 8.)),
+            Rect::from_center_size(handle.center() + vec2(dx + pressure, 0.), vec2(2., 8.))
+                .round_to_pixels(ppp),
             0,
             base,
         );
@@ -503,6 +525,55 @@ mod tests {
                 assert_eq!(data, sample);
                 data = Typography::default();
             }
+        }
+    }
+
+    #[test]
+    fn font_grip_resists_at_each_tick_and_taps_reach_neighboring_sizes() {
+        for width in [304., 690., 900.] {
+            let ctx = Context::default();
+            let mut fonts = Typography::default();
+            render(&ctx, width, &mut fonts, vec![]);
+            let (_, rail, _) = ctx.data(|d| {
+                d.get_temp::<(Id, Rect, Rect)>(Id::new("type-track"))
+                    .unwrap()
+            });
+            let stride = (rail.width() - 20.) / 7.;
+            let at = |step: f32| rail.left_center() + vec2(10. + step * stride, 0.);
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            let grip = || ctx.data(|d| d.get_temp::<Pos2>(Id::new("type-grip")).unwrap());
+            let start = at(3.);
+            render(
+                &ctx,
+                width,
+                &mut fonts,
+                vec![Event::PointerMoved(start), press(start, true)],
+            );
+            for step in [3., 4., 5., 4.] {
+                let pos = at(step + 0.18);
+                let (_, _, preview) =
+                    render(&ctx, width, &mut fonts, vec![Event::PointerMoved(pos)]);
+                assert!(grip().distance(at(step)) < 0.5);
+                assert_eq!(preview.interface, 12 + step as u8);
+                assert_eq!(fonts.interface, 15);
+            }
+            render(&ctx, width, &mut fonts, vec![press(at(4.18), false)]);
+            assert_eq!(fonts.interface, 16);
+            let next = at(5.);
+            for pressed in [true, false] {
+                render(
+                    &ctx,
+                    width,
+                    &mut fonts,
+                    vec![Event::PointerMoved(next), press(next, pressed)],
+                );
+            }
+            assert_eq!(fonts.interface, 17);
         }
     }
 

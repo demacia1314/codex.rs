@@ -2,17 +2,17 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.8.5 · 非官方客户端
+Windows x64 · 0.8.6 · 非官方客户端
 
-[下载已发布的 v0.8.5 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.5/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.5) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.5/SHA256SUMS.txt)
+[下载已发布的 v0.8.6 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.6) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
 ## 设备、好友与 Android
 
-[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.5/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
-- Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 Link 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
+- Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 Link 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。
 - 手机底部的「设备」「好友」「我的」分别管理连接、好友权限和已登录设备。点会话标题切换对话，点右上角的纸笔新建对话。直接在底部输入框编辑和发送，支持换行。按主机提供的选项选择模型、推理强度、闪电加速和计划模式。底部显示首字耗时、速度、上下文与任务状态。
 - 点输入区的「+」可以拍照、录像、选择文件或录语音。确认后发送原始文件，每次一个，上限 48 MiB。中继能读取文件，主机会把接收的文件保存在应用目录。视频生成六帧无声拼图，普通文档以文件路径交给电脑上的引擎。请只发送你愿意共享的文件。
@@ -170,7 +170,7 @@ cargo clippy --locked --release --workspace --all-targets --all-features -- -D w
 ./tools/test-standalone.ps1
 ```
 
-v0.8.5 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
+v0.8.6 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
 
 `tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `50c90d2e9294930c2a5ee77eb106498f1e2a096e`。`build.rs` 将运行组件压缩嵌入发行文件。
 
