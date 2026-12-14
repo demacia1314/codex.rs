@@ -333,91 +333,290 @@ impl Link {
         }
     }
     pub(super) fn remote_stats(&self, ui: &mut Ui, en: bool) {
-        let s = &self.view["stats"];
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
-        let fields = metrics(s, en, rect.width() < 344.);
-        let n = fields.len() as f32;
-        for (i, text) in fields.iter().enumerate() {
-            let max = rect.width() / n;
-            let font = if max < 76. { 10.5 } else { 11.5 };
-            let g = WidgetText::from(RichText::new(text).size(font)).into_galley(
-                ui,
-                Some(TextWrapMode::Truncate),
-                (max - 2.).max(1.),
-                TextStyle::Body,
-            );
-            let fg = if i == 1 || (i == 3 && s["elapsed"].is_number()) {
-                tint(ui)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.painter().galley(
-                rect.left_center() + vec2((i as f32 + 0.5) * max, 0.) - g.size() * 0.5,
-                g,
-                fg,
-            );
+        use egui::emath::GuiRounding;
+        let (r, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), STATS_HEIGHT), Sense::hover());
+        if !ui.is_rect_visible(r) {
+            return;
         }
+        let s = &self.view["stats"];
+        let width = r.width() / 4.;
+        let m = metrics(s, en, width < 88., self.online);
+        let faint = ui.visuals().weak_text_color();
+        let accent = tint(ui);
+        let gold = ui.visuals().warn_fg_color;
+        let mut colors = [
+            ui.visuals().text_color(),
+            accent,
+            accent,
+            ui.visuals().text_color(),
+        ];
+        colors[2] = match m.context {
+            Some(v) if v >= 0.95 => ui.visuals().error_fg_color,
+            Some(v) if v >= 0.8 => gold,
+            _ => ui.visuals().text_color(),
+        };
+        if !self.online || s["elapsed"].is_number() {
+            colors[3] = gold;
+        }
+        let p = ui.painter();
+        let ppp = p.pixels_per_point();
+        let ink = |at: Pos2, size: Vec2, color: Color32| {
+            p.rect_filled(Rect::from_min_size(at, size).round_to_pixels(ppp), 0, color);
+        };
+        for (i, ((label, value), color)) in m.fields.iter().zip(colors).enumerate() {
+            let left = r.left() + i as f32 * width;
+            if i > 0 {
+                ink(
+                    pos2(left, r.top() + 8.),
+                    vec2(1., STATS_HEIGHT - 16.),
+                    faint.gamma_multiply(0.19),
+                );
+            }
+            let max = (width - 5.).max(1.);
+            let mid = pos2(left + width * 0.5, r.center().y);
+            let text = |s: &str, size: f32, color: Color32| {
+                WidgetText::from(RichText::new(s).color(color).size(size)).into_galley(
+                    ui,
+                    Some(TextWrapMode::Truncate),
+                    max,
+                    TextStyle::Body,
+                )
+            };
+            let title = text(label, if width < 69. { 10.5 } else { 11.5 }, faint);
+            p.galley(mid - vec2(0., 9.) - title.size() * 0.5, title, faint);
+            let color = if value == "—" { faint } else { color };
+            let g = text(value, if width < 69. { 12.5 } else { 14. }, color);
+            let mut origin = mid + vec2(0., 8.) - g.size() * 0.5;
+            if i == 2
+                && let Some(ratio) = m.context
+            {
+                // Only context has a measured upper bound. Quantize its meter
+                // to physical pixels; latency and throughput have no invented scale.
+                let step = (((max - g.size().x - 4.) / 8.).min(5.) * ppp).floor() / ppp;
+                if step >= 2. {
+                    let meter = 8. * step + 4.;
+                    origin.x += meter * 0.5;
+                    for n in 0..8 {
+                        let x = origin.x - meter + n as f32 * step;
+                        let filled = (8. * ratio - n as f64).clamp(0., 1.) as f32;
+                        let fill = if ratio < 0.8 { accent } else { color };
+                        ink(
+                            pos2(x, mid.y + 4.),
+                            vec2(step - 1. / ppp, 8.),
+                            faint.gamma_multiply(0.27).lerp_to_gamma(fill, filled),
+                        );
+                    }
+                }
+            }
+            p.galley(origin, g, color);
+        }
+        response.on_hover_ui(|ui| {
+            ui.set_max_width(260.);
+            ui.label(tr(
+                en,
+                "首字等待从提交算到正文出现。平均生成速度按输出 Token 和总用时计算，包含等待和执行工具的时间。",
+                "First token measures the wait for visible text. Average output per second includes waits and tool time.",
+            ));
+            if let Some(n) = s["count"].as_u64().filter(|&n| n > 0) {
+                ui.weak(format!("{}  {n}", tr(en, "已统计轮次", "Measured turns")));
+            }
+            if m.context.is_some() {
+                ui.weak(format!(
+                    "{}  {} / {}",
+                    tr(en, "已用上下文", "Context used"),
+                    s["usage"],
+                    s["window"],
+                ));
+            }
+        });
     }
 }
 
+pub(super) const STATS_HEIGHT: f32 = 40.;
+
 fn span(t: u64) -> String {
-    match t {
-        0..=59 => format!("{t}s"),
-        60..=3599 => format!("{}m", t / 60),
-        3600..=86399 => format!("{}h", t / 3600),
-        _ => format!("{}d", t / 86400),
+    let (unit, scale, next) = match t {
+        0..=59 => return format!("{t}s"),
+        60..=3599 => ("m", 60, "s"),
+        3600..=86399 => ("h", 3600, "m"),
+        _ if t >= 86_400_000 => return ">999d".into(),
+        _ => ("d", 86400, "h"),
+    };
+    let lower = t % scale / (if scale == 86400 { 3600 } else { scale / 60 });
+    if lower == 0 {
+        format!("{}{unit}", t / scale)
+    } else {
+        format!("{}{unit} {lower}{next}", t / scale)
     }
 }
-fn metrics(s: &V, en: bool, compact: bool) -> [String; 4] {
-    let first = s["first"]
-        .as_f64()
-        .map_or("—".into(), |n| format!("{n:.2}s"));
-    let rate = s["speed"]
-        .as_f64()
-        .map_or("—".into(), |n| format!("{n:.1}"));
-    let usage = match (s["usage"].as_u64(), s["window"].as_u64()) {
-        (Some(u), Some(w)) if w > 0 => format!("{:.0}%", 100. * u as f64 / w as f64),
-        _ => "—".into(),
-    };
-    let phase = match txt(&s["phase"]) {
-        "Sending" => tr(en, "发送", "Send"),
-        "Thinking" => tr(en, "思考", "Think"),
-        "Waiting" => tr(en, "等待", "Wait"),
-        "Writing" => tr(en, "生成", "Write"),
-        "Preparing" => tr(en, "准备", "Start"),
-        "Tool" => tr(en, "执行", "Tool"),
-        "Approval" => tr(en, "审批", "Review"),
-        "Retry" => tr(en, "重试", "Retry"),
-        "Stopping" => tr(en, "停止中", "Stop"),
-        _ => tr(en, "工作", "Work"),
-    };
-    [
-        format!(
-            "{} {first}",
-            tr(en, "首字", if compact { "1st" } else { "TTFT" })
-        ),
-        format!("{rate} t/s"),
-        format!("{} {usage}", tr(en, "上下文", "Ctx")),
-        s["elapsed"].as_u64().map_or_else(
-            || tr(en, "就绪", "Ready").into(),
-            |t| format!("{phase} {}", span(t)),
-        ),
-    ]
+
+struct Metrics {
+    fields: [(&'static str, String); 4],
+    context: Option<f64>,
 }
+
+fn metrics(s: &V, en: bool, compact: bool, online: bool) -> Metrics {
+    let l = |a, b| tr(en, a, b);
+    let number = |key: &str| s[key].as_f64().filter(|&v| v.is_finite() && v >= 0.);
+    let first = number("first").map_or_else(
+        || "—".into(),
+        |n| {
+            if n >= 100. {
+                span(n as u64)
+            } else if n > 0. && n < 0.01 {
+                "<0.01s".into()
+            } else {
+                format!("{n:.2}s")
+            }
+        },
+    );
+    let rate = number("speed").map_or_else(
+        || "—".into(),
+        |n| {
+            if n >= 1e6 {
+                ">999k".into()
+            } else if n >= 1000. {
+                format!("{:.1}k", n / 1000.)
+            } else {
+                format!("{n:.1}")
+            }
+        },
+    );
+    let context = match (s["usage"].as_u64(), s["window"].as_u64()) {
+        (Some(u), Some(w)) if w > 0 => Some(u as f64 / w as f64),
+        _ => None,
+    };
+    let usage = context.map_or_else(
+        || "—".into(),
+        |v| {
+            if v > 1. {
+                ">100%".into()
+            } else if v > 0. && v < 0.01 {
+                "<1%".into()
+            } else {
+                format!("{:.0}%", v * 100.)
+            }
+        },
+    );
+    let status = if !online {
+        (l("连接", "Status"), l("离线", "Offline").into())
+    } else if let Some(t) = s["elapsed"].as_u64() {
+        let phase = match txt(&s["phase"]) {
+            "Sending" => l("发送中", "Sending"),
+            "Thinking" => l("思考中", "Thinking"),
+            "Waiting" => l("等待响应", "Waiting"),
+            "Writing" => l("生成中", "Writing"),
+            "Preparing" => l("准备中", "Preparing"),
+            "Tool" => l("执行工具", "Tool"),
+            "Approval" => l("等待审批", "Approval"),
+            "Retry" => l("重试中", "Retrying"),
+            "Stopping" => l("停止中", "Stopping"),
+            _ => l("工作中", "Working"),
+        };
+        (phase, span(t))
+    } else if let Some(n) = s["count"].as_u64().filter(|&n| n > 0) {
+        let count = if n > 9999 {
+            ">9999".to_owned()
+        } else {
+            n.to_string()
+        };
+        (
+            l("统计轮次", "Samples"),
+            format!("{count} {}", l("轮", if n == 1 { "turn" } else { "turns" })),
+        )
+    } else {
+        (l("状态", "Status"), l("就绪", "Ready").into())
+    };
+    let delay = if compact {
+        l("平均首字", "First token")
+    } else {
+        l("平均首字等待", "Avg first token")
+    };
+    let speed = if compact {
+        l("每秒 Token", "Tokens/s")
+    } else {
+        l("平均 Token/秒", "Avg tokens/s")
+    };
+    Metrics {
+        fields: [
+            (delay, first),
+            (speed, rate),
+            (l("上下文", "Context"), usage),
+            status,
+        ],
+        context,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn status_columns_fit_in_both_languages_at_mobile_and_desktop_widths() {
+        let ctx = Context::default();
+        let mut link = Link::new(V::Null, true);
+        link.online = true;
+        link.view = json!({"stats":{"first":3.3,"speed":13.4,"usage":9134,"window":10000,
+            "count":1,"elapsed":770,"phase":"Thinking"}});
+        for en in [false, true] {
+            for w in [256., 304., 352., 422., 680.] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, STATS_HEIGHT));
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| link.remote_stats(ui, en));
+                    },
+                );
+                let mut lines = 0;
+                for shape in output.shapes {
+                    if let Shape::Text(text) = shape.shape {
+                        let i = (lines / 2) as f32;
+                        let allowed = screen.with_min_x(i * w / 4.).with_max_x((i + 1.) * w / 4.);
+                        let bounds = text.visual_bounding_rect();
+                        assert!(
+                            allowed.expand(0.5).contains_rect(bounds) && !text.galley.elided,
+                            "{} {w} {bounds:?} in {allowed:?}",
+                            text.galley.text()
+                        );
+                        lines += 1;
+                    }
+                }
+                assert_eq!(lines, 8);
+            }
+        }
+    }
+
+    #[test]
     fn metrics_use_host_samples_and_scale_elapsed() {
-        let s = json!({"first":1.277,"speed":33.13,"usage":222,"window":1000,"elapsed":770,"phase":"Thinking"});
+        let s = json!({"first":1.277,"speed":33.13,"usage":222,"window":1000,"count":4,"elapsed":770,"phase":"Thinking"});
+        let m = metrics(&s, false, false, true);
         assert_eq!(
-            metrics(&s, false, false),
-            ["首字 1.28s", "33.1 t/s", "上下文 22%", "思考 12m"]
+            m.fields.map(|(_, v)| v),
+            ["1.28s", "33.1", "22%", "12m 50s"]
         );
+        assert_eq!(m.context, Some(0.222));
+        assert_eq!(metrics(&s, true, true, true).fields[3].0, "Thinking");
+        assert_eq!(metrics(&s, true, true, false).fields[3].1, "Offline");
         assert_eq!(
-            metrics(&V::Null, false, true),
-            ["首字 —", "— t/s", "上下文 —", "就绪"]
+            metrics(&V::Null, false, true, true).fields.map(|(_, v)| v),
+            ["—", "—", "—", "就绪"]
         );
         assert_eq!(span(86400), "1d");
+        assert_eq!(span(3662), "1h 1m");
+        assert_eq!(span(6), "6s");
+        assert_eq!(
+            metrics(&json!({"count":1}), true, true, true).fields[3].1,
+            "1 turn"
+        );
+        assert_eq!(
+            metrics(&json!({"usage":25,"window":0}), true, true, true).context,
+            None
+        );
     }
 }

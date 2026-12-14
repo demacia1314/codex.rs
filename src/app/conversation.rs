@@ -6,6 +6,7 @@ mod approval;
 mod children;
 mod find;
 mod heights;
+mod metrics;
 #[cfg(test)]
 mod recovery_tests;
 pub(super) use children::AgentPane;
@@ -350,12 +351,16 @@ fn draft_limits(
 }
 
 fn centered(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    centered_clear_of_dock(ui, 0., content);
+}
+
+fn centered_clear_of_dock(ui: &mut Ui, clearance: f32, content: impl FnOnce(&mut Ui)) {
     let margin =
         ((ui.available_width() - 860.0) / 2.0).max((ui.available_width() * 0.064).min(58.0));
     ui.horizontal_top(|ui| {
         ui.add_space(margin - 6.0);
         ui.allocate_ui_with_layout(
-            vec2(ui.available_width() - margin, 0.0),
+            vec2(ui.available_width() - margin.max(clearance), 0.0),
             Layout::top_down(Align::Min),
             content,
         );
@@ -449,40 +454,32 @@ impl App {
         if show_quota {
             self.chat.sync_quota(false, false);
         }
-        let avg = if usage { self.chat.average() } else { None };
-        TopBottomPanel::bottom("link-strip").show_separator_line(false)
-            .frame(Frame::NONE.inner_margin(Margin::symmetric(12,5)))
-            .show(ctx,|ui|{
-                let available=ui.available_width();
-                let width=if available<510. && (avg.is_some()||show_quota) {38.}else{146.};
-                let stats=(available-width-ui.spacing().item_spacing.x).max(1.);
-                ui.horizontal_top(|ui|{
-                    ui.allocate_ui_with_layout(vec2(stats,28.), Layout::left_to_right(Align::Center).with_main_wrap(true),|ui|{
-                        ui.set_max_width(stats);
-                        if let Some(avg)=avg{
-                            let compact=stats<365.;
-                            let title=if compact {tr("首字","TTFT")}else{tr("平均首字","Avg first token")};
-                            let tip=tr("本次打开期间当前会话的已完成轮次。首字从提交到正文，速度按引擎报告的输出 token 总数除以对应轮次总用时，包含等待与工具时间。","Completed turns in this session. First token measures time to visible text. Average throughput includes waits and tools.");
-                            ui.label(icon(Icon::Clock,14.).color(muted(ui))).on_hover_text(tip);
-                            ui.label(RichText::new(format!("{title} {:.2} s",avg.first())).color(muted(ui)).size(13.)).on_hover_text(tip);
-                            if let Some(speed)=avg.speed(){
-                                ui.label(RichText::new(format!("{} {speed:.1} t/s", if compact {""}else{tr("平均","Avg")})).color(accent(ui)).size(13.)).on_hover_text(tip);
-                            }
-                            if !compact{
-                                let unit=if avg.count==1{tr("轮","turn")}else{tr("轮","turns")};
-                                ui.weak(format!("·  {} {unit}",avg.count));
-                            }
-                        }
-                        if show_quota && quota::summary(ui,&self.chat.quota){self.page=Page::Account;}
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|self.friend_button(ui,width));
+        let sample = usage
+            .then(|| self.chat.average())
+            .flatten()
+            .map(|avg| metrics::Sample {
+                first: avg.first(),
+                speed: avg.speed(),
+                turns: avg.count,
+            });
+        TopBottomPanel::bottom("link-strip")
+            .show_separator_line(false)
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(12, 5)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    let (width, open) =
+                        metrics::show(ui, sample, show_quota.then_some(&self.chat.quota));
+                    if open {
+                        self.page = Page::Account;
+                    }
+                    self.friend_button(ui, width);
                 });
             });
     }
     pub fn conversation(&mut self, ctx: &Context) {
         self.details(ctx);
         self.find_bar(ctx);
-        self.agent_rail(ctx);
         // Keep the welcome block centered when the footer appears or wraps.
         let main_height = ctx.available_rect().height();
         self.status_strip(ctx);
@@ -495,6 +492,9 @@ impl App {
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 10)))
                 .show(ctx, |ui| centered(ui, |ui| self.composer(ui, available)));
         }
+        // Anchor the floating controls to the visible transcript, never the
+        // whole window. The composer, scrollbar and footer keep their width.
+        let clearance = if empty { 0. } else { self.agent_dock(ctx) };
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             if empty {
                 // Center the heading and composer as one block. Exclude the
@@ -657,7 +657,7 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let start = ui.next_widget_position();
-                    centered(ui, |ui| {
+                    centered_clear_of_dock(ui, clearance, |ui| {
                         ui.style_mut().text_styles.insert(
                             TextStyle::Body,
                             FontId::proportional(self.settings.typography.chat.into()),

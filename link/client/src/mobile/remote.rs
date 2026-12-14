@@ -343,9 +343,9 @@ impl Link {
             && !phone
             && !loading
             && !unavailable
-            && available >= if progress { 203. } else { 164. };
+            && available >= options::STATS_HEIGHT + if progress { 180. } else { 141. };
         let settings_h = if tools { 44. } else { 0. };
-        let stats_h = if stats { 23. } else { 0. };
+        let stats_h = if stats { options::STATS_HEIGHT } else { 0. };
         let extra = (self.pending_here() || self.queued) && available >= 246.;
         let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
         let padding = if extra { 36. } else { 13. };

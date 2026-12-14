@@ -812,7 +812,18 @@ impl App {
                 Ok("control") => self.page = Page::Settings,
                 Ok("account") => self.page = Page::Account,
                 Ok("projects") => self.page = Page::Projects,
-                Ok("about") => self.page = Page::Updates,
+                Ok(view @ ("about" | "about-light" | "about-download" | "about-small")) => {
+                    self.page = Page::Updates;
+                    self.settings.dark = view != "about-light";
+                    self.updater.state = crate::update::State::Current;
+                    if view == "about-small" {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(740., 510.)));
+                    }
+                    if view == "about-download" {
+                        self.updater.example("download");
+                        self.updater.dismissed = true;
+                    }
+                }
                 Ok("automations") => self.page = Page::Routines,
                 Ok(
                     view @ ("installed" | "plugins" | "skills-panel" | "mcp-panel" | "apps"
@@ -1006,14 +1017,15 @@ impl App {
                     | "commands-closed" | "commands-open" | "commands-find" | "mcp-log"
                     | "instructions" | "activity" | "effort-picker" | "welcome" | "access-picker"
                     | "selector-small" | "effort-small" | "link-preview" | "approval"
-                    | "approval-small" | "agent-strip" | "agent-cards" | "baseline" | "current"
-                    | "skill-create" | "mcp-create" | "rewind" | "split" | "rename-title"
-                    | "interrupted" | "effort-light" | "snippets" | "snippets-light"
-                    | "snippets-small" | "snippets-long",
+                    | "agent-table" | "agent-table-light" | "agent-table-small" | "approval-small"
+                    | "agent-strip" | "agent-cards" | "baseline" | "current" | "skill-create"
+                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
+                    | "effort-light" | "snippets" | "snippets-light" | "snippets-small"
+                    | "snippets-long",
                 ) => {
                     if matches!(
                         std::env::var("VIEW").as_deref(),
-                        Ok("light" | "effort-light" | "snippets-light")
+                        Ok("light" | "effort-light" | "snippets-light" | "agent-table-light")
                     ) {
                         self.settings.dark = false;
                     }
@@ -1025,6 +1037,7 @@ impl App {
                             | "selector-small"
                             | "effort-small"
                             | "snippets-small"
+                            | "agent-table-small"
                             | "approval-small")
                     ) {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
@@ -1065,7 +1078,10 @@ impl App {
                         self.chat.history[0].cwd = "minecraft_server".into();
                     }
                     self.chat.active = self.chat.history[0].clone();
-                    if std::env::var("VIEW").as_deref() == Ok("current") {
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("current" | "agent-table" | "agent-table-light" | "agent-table-small")
+                    ) {
                         self.chat.quota.active = true;
                         self.chat.quota.limits = serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":28},"secondary":{"windowDurationMins":10080,"usedPercent":11}}});
                     }
@@ -1275,6 +1291,23 @@ impl App {
                                     id:"line".into(),
                                     body:"- [主域名官网](https://example.org)明确显示「示例科技有限公司」。\n- 参照[产品文档](https://example.org)和**版本记录**。\n\n1. [Link](https://example.org) in a normal paragraph.\n2. [发布记录](https://example.org)包含详细信息。".into(),..Default::default()
                                 });
+                            }
+                            "agent-table" | "agent-table-light" | "agent-table-small" => {
+                                self.chat.entries[0].body = tr(
+                                    "请分三路检查工作区。",
+                                    "Check this workspace with three agents.",
+                                )
+                                .into();
+                                self.chat.entries.truncate(2);
+                                self.chat.entries[1].body = tr(
+                                    "已完成检查。\n\n| Subagent | 任务 | 结果 |\n| --- | --- | --- |\n| `workspace` | 扫描工作区 | ✓ 170 个目录，812 个文件 |\n| `git_status` | 检查 Git 状态 | ✓ 当前目录不是 Git 仓库 |\n| `docs` | 查找项目说明 | ✓ 找到 5 份 README 类文件 |",
+                                    "The workspace check is complete.\n\n| Subagent | Task | Result |\n| --- | --- | --- |\n| `workspace` | Scan workspace | ✓ 170 directories, 812 files |\n| `git_status` | Check Git status | ✓ No repository in this directory |\n| `docs` | Find documentation | ✓ Found 5 README files |"
+                                ).into();
+                                for (id, name) in
+                                    [("A", "workspace"), ("B", "git_status"), ("C", "docs")]
+                                {
+                                    self.chat.observe_agent(id, name, "", "completed", false);
+                                }
                             }
                             "agent-strip" | "agent-cards" => {
                                 for (id, name, state) in [

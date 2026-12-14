@@ -394,7 +394,11 @@ impl Updater {
     #[cfg(feature = "ui-smoke")]
     pub fn example(&mut self, view: &str) {
         let p = Package {
-            version: Version::new(0, 8, 0),
+            version: {
+                let mut version = Version::parse(VERSION).unwrap();
+                version.patch += 1;
+                version
+            },
             size: 190_285_312,
             digest: String::new(),
         };

@@ -203,7 +203,17 @@ fn scale(
         });
     }
     let p = ui.painter();
-    let tone = accent(ui);
+    // Match the control to its sample icon. Keep the value and a distinct
+    // index line on every thumb so the color carries no required information.
+    let (bright, deep) = match art {
+        Art::Monitor => ([105, 192, 255], [22, 104, 181]),
+        Art::Chat => ([197, 151, 255], [122, 68, 179]),
+        Art::Files => ([152, 166, 255], [80, 92, 184]),
+        Art::Keyboard => ([255, 192, 100], [158, 93, 18]),
+        _ => ([74, 227, 170], [0, 114, 85]),
+    };
+    let [r, g, b] = if ui.visuals().dark_mode { bright } else { deep };
+    let tone = Color32::from_rgb(r, g, b);
     let base = ui.visuals().panel_fill;
     let active = held || grip.has_focus() || grip.hovered();
     let hot = ease(ui.ctx().animate_bool(id.with("lit"), active));
@@ -306,40 +316,67 @@ fn scale(
         ui.data_mut(|d| d.insert_temp(Id::new("type-grip"), thumb));
     }
     let ppp = p.pixels_per_point();
-    let mut cells = Mesh::default();
-    for i in 0..slots {
-        let x = from + stride * f32::from(i);
-        let segment = Rect::from_min_size(pos2(x + 0.7, y - 3.), vec2((stride - 1.4).max(1.), 6.));
-        cells.add_colored_rect(
-            segment.round_to_pixels(ppp),
-            base.lerp_to_gamma(ink(ui), 0.18),
-        );
-        if thumb.x > segment.left() {
-            cells.add_colored_rect(
-                segment
-                    .with_max_x(thumb.x.min(segment.right()))
-                    .round_to_pixels(ppp),
-                tone,
-            );
-        }
+    let mut mesh = Mesh::default();
+    let mut paint = |rect: Rect, color: Color32| {
+        mesh.add_colored_rect(rect.round_to_pixels(ppp), color);
+    };
+    let x1 = from + stride * f32::from(slots);
+    let track = Rect::from_min_max(pos2(from, y - 2.), pos2(x1, y + 2.));
+    let unlit = base.lerp_to_gamma(ink(ui), 0.21);
+    paint(track.expand(1.), base);
+    paint(track, unlit);
+    if thumb.x > from {
+        let lit = track.with_max_x(thumb.x);
+        paint(lit, base.lerp_to_gamma(tone, 0.68 + 0.32 * hot));
+        paint(lit.with_max_y(y - 1.), tone);
     }
-    p.add(Shape::mesh(cells));
+    // A continuous rail with a ruler underneath. At very small widths
+    // keep only the endpoints rather than merging ticks into a second line.
+    for i in 0..=slots {
+        let endpoint = i == 0 || i == slots;
+        if stride < 5. && !endpoint {
+            continue;
+        }
+        let x = from + stride * f32::from(i);
+        let height = if endpoint { 4. } else { 2. + hot };
+        let color = if x <= thumb.x {
+            base.lerp_to_gamma(tone, 0.56 + hot * 0.32)
+        } else {
+            unlit
+        };
+        paint(
+            Rect::from_min_size(pos2(x - 0.5, y + 6.), vec2(1., height)),
+            color,
+        );
+    }
+    // A stepped, enamel fader with a single engraved index. The cap flexes
+    // against each notch without displacing the actual pointer target.
     let squeeze = pressure.abs();
-    let handle = Rect::from_center_size(
+    let cap = Rect::from_center_size(
         thumb,
-        vec2(16. - 2. * squeeze, 18. + 2. * hot + 2. * squeeze),
+        vec2(12. - 2. * squeeze, 16. + 2. * hot + 2. * squeeze),
     )
     .round_to_pixels(ppp);
-    pixel::panel(p, handle.expand(1.), base, Stroke::NONE);
-    pixel::panel(p, handle, tone, Stroke::NONE);
-    for dx in [-2., 2.] {
-        p.rect_filled(
-            Rect::from_center_size(handle.center() + vec2(dx + pressure, 0.), vec2(2., 8.))
-                .round_to_pixels(ppp),
-            0,
-            base,
-        );
+    let rim = Color32::from_rgb(20, 26, 36);
+    let face = Color32::from_rgb(221, 230, 241).lerp_to_gamma(tone, 0.16 + 0.64 * hot);
+    let shade = face.lerp_to_gamma(rim, 0.40);
+    for (r, color) in [
+        (cap.expand(1.), rim),
+        (cap, shade),
+        (cap.with_max_y(cap.bottom() - 2.), face),
+    ] {
+        paint(r.shrink2(vec2(0., 2.)), color);
+        paint(r.shrink2(vec2(2., 0.)), color);
     }
+    paint(
+        Rect::from_min_max(cap.min + vec2(2., 0.), cap.right_top() + vec2(-2., 1.)),
+        Color32::WHITE,
+    );
+    paint(
+        Rect::from_center_size(thumb + vec2(pressure, -1.), vec2(2., 8.)),
+        rim,
+    );
+    ui.painter().add(Shape::mesh(mesh));
     if !held {
         grip.on_hover_text(format!("{name}  ·  {low} – {high}"));
     }

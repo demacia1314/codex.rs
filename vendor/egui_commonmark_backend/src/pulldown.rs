@@ -68,6 +68,67 @@ pub struct Table<'e> {
     pub rows: Vec<Row<'e>>,
 }
 
+/// Borrowed source for custom table layouts. The first row is the header.
+pub struct TableBlock<'a> {
+    pub span: Range<usize>,
+    pub alignment: Vec<egui::Align>,
+    pub rows: Vec<Vec<&'a str>>,
+}
+
+impl crate::CommonMarkCache {
+    /// Use the viewer's own GFM parser, including its handling of escapes,
+    /// optional outer pipes, padded cells and fenced code. Nested blocks and
+    /// documents with cross-block references need an uninterrupted viewer.
+    pub fn table_blocks(source: &str) -> Vec<TableBlock<'_>> {
+        use pulldown_cmark::{Alignment, Event, Parser, Tag, TagEnd};
+        let mut tables = Vec::new();
+        if !source.contains('|') || !source.contains('-') || !source.contains('\n') {
+            return tables;
+        }
+        let parser = Parser::new_ext(source, parser_options());
+        if parser.reference_definitions().iter().next().is_some() {
+            return tables;
+        }
+        let mut events = parser.into_offset_iter();
+        let mut depth = 0;
+        while let Some((event, span)) = events.next() {
+            match event {
+                Event::Start(Tag::Table(columns)) if depth == 0 => {
+                    let alignment = columns
+                        .iter()
+                        .map(|a| match a {
+                            Alignment::Center => egui::Align::Center,
+                            Alignment::Right => egui::Align::Max,
+                            _ => egui::Align::Min,
+                        })
+                        .collect();
+                    let mut rows = Vec::new();
+                    let mut row = Vec::with_capacity(columns.len());
+                    for (event, range) in events.by_ref() {
+                        match event {
+                            Event::Start(Tag::TableCell) => row.push(source[range].trim()),
+                            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                                rows.push(std::mem::take(&mut row));
+                            }
+                            Event::End(TagEnd::Table) => break,
+                            _ => {}
+                        }
+                    }
+                    tables.push(TableBlock {
+                        span,
+                        alignment,
+                        rows,
+                    });
+                }
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+        }
+        tables
+    }
+}
+
 fn parse_row<'e>(
     events: &mut impl Iterator<Item = (pulldown_cmark::Event<'e>, Range<usize>)>,
 ) -> Vec<Column<'e>> {

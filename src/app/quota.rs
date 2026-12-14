@@ -13,7 +13,7 @@ fn date(val: Option<i64>) -> String {
         .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| tr("未提供", "Not reported").into())
 }
-fn period(mins: Option<u64>) -> String {
+pub(super) fn period(mins: Option<u64>) -> String {
     match mins {
         Some(300) => tr("5 小时", "5 hours").into(),
         Some(10080) => tr("每周", "Weekly").into(),
@@ -23,7 +23,7 @@ fn period(mins: Option<u64>) -> String {
         _ => tr("额度", "Limit").into(),
     }
 }
-fn reset_at(window: &Value) -> String {
+pub(super) fn reset_at(window: &Value) -> String {
     let Some(t) = window["resetsAt"].as_i64().and_then(local) else {
         return String::new();
     };
@@ -44,66 +44,6 @@ fn reset_at(window: &Value) -> String {
         tr("重置", "Resets"),
         t.format("%m-%d %H:%M")
     )
-}
-pub(super) fn summary(ui: &mut Ui, q: &Quota) -> bool {
-    let mut clicked = false;
-    for w in q.windows() {
-        let Some(pct) = Quota::remaining(w) else {
-            continue;
-        };
-        let minutes = w["windowDurationMins"].as_u64();
-        let title = match minutes {
-            Some(300) => tr("5 小时额度", "5-hour limit").into(),
-            Some(10080) => tr("每周额度", "Weekly limit").into(),
-            _ => period(minutes),
-        };
-        let color = if pct <= 10. {
-            ui.visuals().error_fg_color
-        } else if q.limits_failed || pct <= 25. {
-            ui.visuals().warn_fg_color
-        } else {
-            accent(ui)
-        };
-        let label = if crate::i18n::english() {
-            format!("{title}  ·  {pct:.0}% left")
-        } else {
-            format!("{title}  ·  剩余 {pct:.0}%")
-        };
-        let text = ui
-            .painter()
-            .layout_no_wrap(label, FontId::proportional(13.), ink(ui));
-        let (r, response) = ui.allocate_exact_size(vec2(text.size().x + 78., 22.), Sense::click());
-        let p = ui.painter();
-        p.rect_filled(
-            r,
-            3,
-            color.gamma_multiply(if response.hovered() { 0.16 } else { 0.065 }),
-        );
-        p.galley(
-            r.left_center() + vec2(6., -text.size().y / 2.),
-            text,
-            ink(ui),
-        );
-        for i in 0..10 {
-            let min = r.right_center() + vec2(-65. + 6. * i as f32, -4.);
-            p.rect_filled(
-                Rect::from_min_size(min, vec2(4., 8.)),
-                0,
-                muted(ui).gamma_multiply(0.26),
-            );
-            let part = (pct as f32 / 10. - i as f32).clamp(0., 1.);
-            if part > 0. {
-                p.rect_filled(Rect::from_min_size(min, vec2(4. * part, 8.)), 0, color);
-            }
-        }
-        let reset = reset_at(w);
-        let tip = tr("打开账号额度", "View account limits");
-        clicked |= response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("{reset}\n{tip}").trim())
-            .clicked();
-    }
-    clicked
 }
 
 fn meter(ui: &mut Ui, pct: f64, color: Color32) {

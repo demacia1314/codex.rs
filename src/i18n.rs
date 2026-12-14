@@ -62,7 +62,7 @@ fn translate(original: &str) -> &str {
         "放弃更新" => "Discard download",
         "正在安装更新…" => "Installing update…",
         "正在检查更新…" => "Checking for updates…",
-        "当前已是最新版本" => "You’re up to date",
+        "当前已是最新版本" => "Up to date",
         "暂时没有可用的稳定版" => "No stable release is available yet",
         "发现新版本" => "New version available",
         "校验通过，安装时将保留旧版备份。" => {
@@ -361,7 +361,6 @@ fn translate(original: &str) -> &str {
         "输入区" => "Composer",
         "边框" => "Border",
         "返回供应商" => "Back to providers",
-        "返回对话" => "Back to conversation",
         "连续快速切换颜色也测一下。" => {
             "Also test rapidly switching colors repeatedly."
         }

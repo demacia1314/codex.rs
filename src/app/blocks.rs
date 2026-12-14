@@ -4,6 +4,8 @@ use crate::chat::{Activity, Entry};
 use codex_link::snippet::{self, Kind};
 use egui_commonmark::CommonMarkViewer;
 
+mod table;
+
 pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
     cache.render_code = Some(|ui, language, job| {
         if matches!(language, Some("diff" | "patch")) {
@@ -18,7 +20,7 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
     let old = ui.spacing().interact_size.y;
     let line = ui.text_style_height(&TextStyle::Body);
     ui.spacing_mut().interact_size.y = line;
-    CommonMarkViewer::new().show(ui, cache, text);
+    table::show(ui, cache, text);
     ui.spacing_mut().interact_size.y = old;
 }
 

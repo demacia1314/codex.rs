@@ -4,6 +4,8 @@ use crate::{
     update::{State, VERSION},
 };
 
+mod orbit;
+
 impl App {
     fn restart_blocker(&self) -> Option<&'static str> {
         if (self.chat.any_busy() && !self.chat.detachable())
@@ -62,30 +64,49 @@ impl App {
 
     pub(super) fn update_settings(&mut self, ui: &mut Ui) {
         Self::title(ui, Art::Globe, tr("更新与关于", "Updates & about"));
-        preferences::section(ui, text("应用更新"), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("codex.rs  v{VERSION}"));
-                let mut automatic = !self.settings.disable_update_checks;
-                if ui
-                    .pixel_switch(&mut automatic, text("自动检查更新"))
-                    .changed()
-                {
-                    let mut next = self.settings.clone();
-                    next.disable_update_checks = !automatic;
-                    match next.save() {
-                        Ok(()) => {
-                            self.settings = next;
-                            self.edit.disable_update_checks = !automatic;
-                            if !automatic && matches!(self.updater.state, State::Checking) {
-                                self.updater.cancel();
-                            }
+        orbit::show(
+            ui,
+            matches!(
+                self.updater.state,
+                State::Checking | State::Downloading(_) | State::Verifying
+            ),
+        );
+        ui.add_space(8.);
+        self.update_card(ui, false);
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.;
+            let mut automatic = !self.settings.disable_update_checks;
+            if ui
+                .pixel_switch(&mut automatic, text("自动检查更新"))
+                .changed()
+            {
+                let mut next = self.settings.clone();
+                next.disable_update_checks = !automatic;
+                match next.save() {
+                    Ok(()) => {
+                        self.settings = next;
+                        self.edit.disable_update_checks = !automatic;
+                        if !automatic && matches!(self.updater.state, State::Checking) {
+                            self.updater.cancel();
                         }
-                        Err(error) => self.notice = error.to_string(),
                     }
+                    Err(error) => self.notice = error.to_string(),
                 }
-            });
-            ui.add_space(6.);
-            self.update_card(ui, false);
+            }
+            if ui
+                .pixel_small_button(tr("版本记录", "Release notes"))
+                .clicked()
+            {
+                ui.ctx().open_url(OpenUrl::new_tab(concat!(
+                    env!("CARGO_PKG_REPOSITORY"),
+                    "/releases"
+                )));
+            }
+            if ui.pixel_small_button(tr("源代码", "Source code")).clicked() {
+                ui.ctx()
+                    .open_url(OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
+            }
         });
     }
 
@@ -126,14 +147,11 @@ impl App {
             .since
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or_default();
-        let speed = if ui.style().animation_time > 0.
-            && (active || elapsed < 1.1 && self.updater.since.is_some())
-        {
+        let motion = ui.style().animation_time > 0.;
+        let speed = if motion && active { elapsed } else { 0. };
+        if motion && active {
             ui.ctx().request_repaint();
-            elapsed
-        } else {
-            0.
-        };
+        }
         let tint = if failure {
             ui.visuals().error_fg_color
         } else if active && ui.visuals().dark_mode {
@@ -142,10 +160,10 @@ impl App {
             accent(ui)
         };
         let offer = self.updater.offer.as_ref();
-        let size = offer.map_or(1, |p| p.size);
+        let size = offer.map_or(1, |p| p.size.max(1));
         let version = offer.map(|p| format!("v{}", p.version)).unwrap_or_default();
         let detail = match status {
-            State::Idle => text("通过 GitHub Releases 获取稳定版，安装前会请求确认。"),
+            State::Idle => tr("检查新版本", "Check for a new version"),
             State::Checking => text("正在检查更新…"),
             State::Current => text("当前已是最新版本"),
             State::NoRelease => text("暂时没有可用的稳定版"),
@@ -167,138 +185,152 @@ impl App {
         };
         let blocker = if ready { self.restart_blocker() } else { None };
         let (mut start, mut cancel, mut dismiss) = (false, false, false);
-        let bg = ui.visuals().panel_fill.lerp_to_gamma(tint, 0.055);
-        Frame::NONE
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, bg.lerp_to_gamma(tint, 0.42)))
-            .corner_radius(6)
-            .inner_margin(Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                if matches!(status, State::Installing) {
-                    launch_scene(ui, tint, speed);
+        crate::widgets::card(ui, |ui| {
+            if matches!(status, State::Installing) {
+                launch_scene(ui, tint, speed);
+            }
+            let mut label = format!("{detail} {version}");
+            if let State::Downloading(n) = status {
+                label.push_str(&format!("  {}%", n.min(&size).saturating_mul(100) / size));
+            }
+            let button_width = if locked {
+                0.
+            } else {
+                let font = TextStyle::Button.resolve(ui.style());
+                ui.painter()
+                    .layout_no_wrap(verb.into(), font, tint)
+                    .size()
+                    .x
+                    + ui.spacing().button_padding.x * 2.
+                    + if banner { 60. } else { 20. }
+            };
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(label.clone(), TextStyle::Body.resolve(ui.style()), tint)
+                .size()
+                .x
+                + 50.;
+            let stack = !locked && ui.available_width() < label_width + button_width;
+            let mut actions = |ui: &mut Ui| {
+                if banner && !locked {
+                    dismiss = tool(
+                        ui,
+                        Icon::X,
+                        tr("收起，在设置中查看", "Hide and view in Settings"),
+                    )
+                    .clicked();
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.;
-                    signal(ui, tint, speed, ready);
-                    let remaining = ui.available_width();
-                    let reserve = if locked {
-                        0.
-                    } else {
-                        if banner { 175. } else { 148. }
-                    };
-                    ui.allocate_ui_with_layout(
-                        vec2((remaining - reserve).max(96.), 29.),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(format!("{detail} {version}"))
-                                        .strong()
-                                        .color(tint),
-                                )
-                                .truncate(),
-                            );
-                            if available && ui.available_width() > 90. {
-                                ui.weak(format!("{:.1} MiB", size as f32 / 1048576.));
-                            }
-                            if let State::Downloading(n) = status {
-                                ui.strong(format!("{}%", 100 * n / size));
-                            }
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if banner && !locked {
-                            dismiss = tool(
-                                ui,
-                                Icon::X,
-                                tr("收起，在设置中查看", "Hide and view in Settings"),
-                            )
-                            .clicked();
-                        }
-                        if !locked {
-                            let action = ui.add_enabled(
-                                blocker.is_none(),
-                                crate::widgets::Button::new(verb).selected(ready || available),
-                            );
-                            if action.clicked() {
-                                if can_cancel {
-                                    cancel = true;
-                                } else {
-                                    start = true;
-                                }
-                            }
-                        }
-                    });
-                });
-                if active || ready {
-                    ui.add_space(2.);
-                    let value = match status {
-                        State::Downloading(n) => Some(*n as f32 / size as f32),
-                        State::Ready(..) | State::Verifying => Some(1.),
-                        _ => None,
-                    };
-                    meter(ui, value, tint, speed);
-                    if let State::Downloading(n) = status {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small(format!(
-                                "{:.1} / {:.1} MiB",
-                                *n as f32 / 1048576.,
-                                size as f32 / 1048576.
-                            ));
-                            if elapsed > 0.45 && *n > 0 {
-                                ui.small(format!("  {:.1} MiB/s", *n as f32 / 1048576. / elapsed));
-                            }
-                            if ui.available_width() > 185. {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.small(tr(
-                                        "下载  /  校验  /  安装",
-                                        "Download  /  Verify  /  Install",
-                                    ));
-                                });
-                            }
-                        });
-                    }
-                }
-                if ready || matches!(status, State::Installing) {
-                    if let Ok(path) = std::env::current_exe() {
-                        let path = path.display().to_string();
-                        ui.add(
-                            Label::new(
-                                RichText::new(format!(
-                                    "{}  {path}",
-                                    tr("原位更新", "Updating in place")
-                                ))
-                                .small(),
-                            )
-                            .truncate(),
+                if !locked
+                    && ui
+                        .add_enabled(
+                            blocker.is_none(),
+                            crate::widgets::Button::new(verb).selected(ready || available),
                         )
-                        .on_hover_text(path);
-                    }
-                    if ready {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small(tr(
-                                "新版正常启动后自动清理备份与旧缓存",
-                                "Backups and old caches are cleared after a successful restart",
-                            ));
-                            if ui.pixel_small_button(text("放弃更新")).clicked() {
-                                cancel = true;
-                            }
-                        });
+                        .clicked()
+                {
+                    if can_cancel {
+                        cancel = true;
                     } else {
-                        ui.small(tr(
-                            "重新校验文件并备份旧版，完成后将自动重启。",
-                            "Verifying and backing up. The app will restart automatically.",
-                        ));
+                        start = true;
                     }
                 }
-                if let Some(reason) = blocker {
-                    ui.colored_label(ui.visuals().warn_fg_color, reason);
-                }
-                if let State::Failed(message) = status {
-                    ui.colored_label(tint, message);
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                signal(ui, tint, speed, status);
+                let remaining = ui.available_width();
+                let width = if stack {
+                    remaining
+                } else {
+                    (remaining - button_width).max(1.)
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(width, 32.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(RichText::new(label.trim_end()).strong().color(tint)).wrap(),
+                        );
+                        if available && ui.available_width() > 98. {
+                            ui.weak(format!("{:.1} MiB", size as f32 / 1048576.));
+                        }
+                    },
+                );
+                if !stack && !locked {
+                    ui.with_layout(Layout::right_to_left(Align::Center), &mut actions);
                 }
             });
+            if stack {
+                ui.with_layout(Layout::right_to_left(Align::Center), actions);
+            }
+            if active || ready {
+                ui.add_space(2.);
+                let value = match status {
+                    State::Downloading(n) => Some((*n).min(size) as f32 / size as f32),
+                    State::Ready(..) | State::Verifying => Some(1.),
+                    _ => None,
+                };
+                meter(ui, value, tint, speed);
+                if let State::Downloading(n) = status {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "{:.1} / {:.1} MiB",
+                            *n as f32 / 1048576.,
+                            size as f32 / 1048576.
+                        ));
+                        if elapsed > 0.45 && *n > 0 {
+                            ui.small(format!("  {:.1} MiB/s", *n as f32 / 1048576. / elapsed));
+                        }
+                        if ui.available_width() > 185. {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.small(tr(
+                                    "下载  /  校验  /  安装",
+                                    "Download  /  Verify  /  Install",
+                                ));
+                            });
+                        }
+                    });
+                }
+            }
+            if ready || matches!(status, State::Installing) {
+                if let Ok(path) = std::env::current_exe() {
+                    let path = path.display().to_string();
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{}  {path}",
+                                tr("原位更新", "Updating in place")
+                            ))
+                            .small(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path);
+                }
+                if ready {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(tr(
+                            "新版正常启动后自动清理备份与旧缓存",
+                            "Backups and old caches are cleared after a successful restart",
+                        ));
+                        if ui.pixel_small_button(text("放弃更新")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                } else {
+                    ui.small(tr(
+                        "重新校验文件并备份旧版，完成后将自动重启。",
+                        "Verifying and backing up. The app will restart automatically.",
+                    ));
+                }
+            }
+            if let Some(reason) = blocker {
+                ui.colored_label(ui.visuals().warn_fg_color, reason);
+            }
+            if let State::Failed(message) = status {
+                ui.colored_label(tint, message);
+            }
+        });
         if dismiss {
             self.updater.dismissed = true;
         }
@@ -311,41 +343,34 @@ impl App {
     }
 }
 
-fn signal(ui: &mut Ui, tint: Color32, time: f32, ready: bool) {
+fn signal(ui: &mut Ui, tint: Color32, time: f32, status: &State) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
     let p = ui.painter();
-    let origin = r.center() - vec2(10., 10.);
-    let glyph = if ready {
-        [0, 0, 1, 3, 134, 204, 120, 48, 0, 0]
+    pixel::panel(p, r, tint.gamma_multiply(0.11), Stroke::NONE);
+    let glyph = match status {
+        State::Current | State::Ready(..) => [0, 1, 3, 134, 204, 120, 48, 0],
+        State::Failed(_) => [24, 24, 24, 24, 24, 0, 24, 0],
+        State::Checking | State::Idle => [120, 204, 132, 132, 204, 126, 3, 1],
+        State::Installing | State::Restarting => [24, 60, 126, 24, 24, 24, 0, 255],
+        State::Verifying => [60, 126, 255, 219, 165, 126, 60, 24],
+        _ => [24, 24, 24, 126, 60, 24, 129, 255],
+    };
+    let dy = if matches!(status, State::Downloading(_)) {
+        (time * 6.).sin().round()
     } else {
-        [24, 24, 24, 126, 60, 24, 0, 129, 255, 0]
+        0.
     };
     for (y, bits) in glyph.into_iter().enumerate() {
         for x in 0..8 {
             if bits & (128 >> x) != 0 {
-                let dy = if y < 6 && !ready {
-                    (time * 6.).sin() * 2.
-                } else {
-                    0.
-                };
+                let offset = vec2(2. * x as f32, 2. * y as f32 + if y < 6 { dy } else { 0. });
                 p.rect_filled(
-                    Rect::from_min_size(
-                        origin + vec2(2. + 2.5 * x as f32, y as f32 * 2.25 + dy),
-                        vec2(2.5, 2.25),
-                    ),
+                    Rect::from_min_size(r.min + Vec2::splat(6.) + offset, Vec2::splat(2.)),
                     0,
                     tint,
                 );
             }
         }
-    }
-    for (i, x) in [0., 25., 23.].into_iter().enumerate() {
-        let k = (time * 0.8 + i as f32 * 0.36).fract();
-        p.rect_filled(
-            Rect::from_min_size(r.min + vec2(x, 23. - 22. * k), Vec2::splat(2.)),
-            0,
-            tint.gamma_multiply(1. - k),
-        );
     }
 }
 
@@ -376,7 +401,7 @@ fn meter(ui: &mut Ui, value: Option<f32>, tint: Color32, time: f32) {
         let scan = (time * 0.73 - x).rem_euclid(1.);
         let fill = progress.map_or(
             if time == 0. {
-                1.
+                0.35
             } else {
                 (1. - scan * 3.8).max(0.)
             },
@@ -498,4 +523,59 @@ fn launch_scene(ui: &mut Ui, tint: Color32, time: f32) {
         );
     }
     ship(&p, pos, 4., time);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn update_states_fit_narrow_windows_and_do_not_change_when_rendered() {
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let mut app = App::new(
+            &ctx,
+            settings.clone(),
+            Gateway::new(settings.clone()).unwrap(),
+        );
+        for dark in [true, false] {
+            ctx.set_visuals(if dark {
+                Visuals::dark()
+            } else {
+                Visuals::light()
+            });
+            ctx.style_mut(|s| s.animation_time = 0.);
+            for width in [296., 430., 780.] {
+                for state in [
+                    State::Idle,
+                    State::Checking,
+                    State::Current,
+                    State::Downloading(0),
+                    State::Verifying,
+                    State::NoRelease,
+                    State::Failed("Network unavailable".into()),
+                ] {
+                    let stage = std::mem::discriminant(&state);
+                    app.updater.state = state;
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 720.))),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw, |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            let bounds = ui.available_rect_before_wrap();
+                            app.update_settings(ui);
+                            assert!(
+                                ui.min_rect().right() <= bounds.right() + 1.,
+                                "{:?} vs {:?} ({stage:?})",
+                                ui.min_rect(),
+                                bounds
+                            );
+                        });
+                    });
+                    assert_eq!(std::mem::discriminant(&app.updater.state), stage);
+                }
+            }
+        }
+    }
 }

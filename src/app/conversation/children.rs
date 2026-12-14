@@ -23,6 +23,71 @@ fn agent_name(agent: &Thread) -> &str {
     }
 }
 
+const DOCK_STEP: f32 = 34.;
+
+fn dock_bounds(available: Rect, count: usize) -> Option<(Rect, usize)> {
+    if count == 0 || available.width() < 510. || available.height() < 104. {
+        return None;
+    }
+    // Always leave room to reach the complete list. No nested scroll area
+    // competing with the main transcript for wheel input.
+    let slots = count
+        .min(5)
+        .min(((available.height() - 36.) / DOCK_STEP) as usize);
+    let limit = slots - usize::from(count > slots);
+    let size = vec2(DOCK_STEP + 6., slots as f32 * DOCK_STEP + 8.);
+    let origin = pos2(
+        available.right() - size.x - 13.,
+        (available.center().y - size.y * 0.5).round(),
+    );
+    Some((Rect::from_min_size(origin, size), limit))
+}
+
+// Resolve hash collisions between neighboring avatars, sharing the same
+// palette assignment in the dock, list, and transcript header.
+fn agent_art(children: &[Thread], index: usize) -> Art {
+    let mut used = 0_u8;
+    for (i, child) in children.iter().take(6).enumerate() {
+        let Art::Agent(mut color) = Art::agent(&child.id) else {
+            unreachable!()
+        };
+        while used & (1 << color) != 0 {
+            color = (color + 1) % 6;
+        }
+        if i == index {
+            return Art::Agent(color);
+        }
+        used |= 1 << color;
+    }
+    Art::agent(&children[index].id)
+}
+
+fn status_mark(ui: &Ui, at: Pos2, status: &str, base: Color32, tint: Color32) {
+    use eframe::egui::emath::GuiRounding;
+    let p = ui.painter();
+    let ppp = p.pixels_per_point();
+    let mark = Rect::from_center_size(at, Vec2::splat(12.)).round_to_pixels(ppp);
+    p.rect_filled(mark, 3, base);
+    let rows = match status {
+        "completed" => [0, 1, 2, 20, 8],
+        "failed" | "systemError" => [17, 10, 4, 10, 17],
+        "active" | "running" => [4, 4, 21, 21, 21],
+        "interrupted" => [0, 14, 14, 14, 0],
+        _ => [0, 14, 10, 14, 0],
+    };
+    for (y, row) in rows.iter().enumerate() {
+        for x in 0..5 {
+            if row & (16 >> x) != 0 {
+                let r = Rect::from_min_size(
+                    mark.min + vec2(1. + x as f32 * 2., 1. + y as f32 * 2.),
+                    Vec2::splat(2.),
+                );
+                p.rect_filled(r.round_to_pixels(ppp), 0, tint);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::app) struct AgentPane {
     pub(in crate::app) open: bool,
@@ -56,64 +121,131 @@ impl App {
         self.chat.read_agent(id);
     }
 
-    // A short right rail keeps the parent transcript clear. Below the
-    // minimum composer width the same entry remains in the title bar.
-    pub(super) fn agent_rail(&mut self, ctx: &Context) {
-        if self.chat.children.is_empty()
-            || self.details
-            || self.agent_pane.open
-            || ctx.available_rect().width() < 510.
-        {
-            return;
+    // The dock lives in the transcript gutter, above the composer and inside
+    // the scrollbar. A real Area keeps hit testing out of the scrolling text.
+    pub(super) fn agent_dock(&mut self, ctx: &Context) -> f32 {
+        if self.details || self.agent_pane.open || self.chat.children.is_empty() {
+            return 0.;
         }
+        let available = ctx.available_rect();
+        let Some((bounds, limit)) = dock_bounds(available, self.chat.children.len()) else {
+            return 0.;
+        };
         let mut select = None;
-        SidePanel::right("agent-rail")
-            .exact_width(46.)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::NONE
-                    .fill(ctx.style().visuals.faint_bg_color)
-                    .inner_margin(Margin::symmetric(5, 8)),
-            )
+        let mut show_all = false;
+        let dock_id = Id::new(("agent-dock", &self.chat.active.id));
+        Area::new(dock_id)
+            .order(Order::Middle)
+            .fixed_pos(bounds.min)
+            .movable(false)
+            .sense(Sense::hover())
+            .constrain_to(available)
+            .default_size(bounds.size())
+            .fade_in(ctx.style().animation_time > 0.)
             .show(ctx, |ui| {
-                ui.painter()
-                    .vline(ui.max_rect().left() - 5., ui.max_rect().y_range(), line(ui));
-                let label = format!(
-                    "{}  ·  {}",
-                    tr("展开子代理", "Show subagents"),
-                    self.chat.children.len()
-                );
-                let (r, head) = ui.allocate_exact_size(Vec2::splat(36.), Sense::click());
-                pixel::paint(ui, Art::Network, r.center(), 23., f32::from(head.hovered()));
-                if head
-                    .on_hover_text(label)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.show_agents();
+                ui.set_min_size(bounds.size());
+                let rect = Rect::from_min_size(ui.min_rect().min, bounds.size());
+                let p = ui.painter().clone();
+                let base = surface(ui);
+                let edge = base.lerp_to_gamma(ink(ui), 0.17);
+                for (spread, alpha) in [(4., 8), (2., 18)] {
+                    pixel::panel(
+                        &p,
+                        rect.expand(spread).translate(vec2(-1., 2.)),
+                        Color32::from_black_alpha(alpha),
+                        Stroke::NONE,
+                    );
                 }
-                ui.separator();
-                ScrollArea::vertical()
-                    .id_salt(("agent-icons", &self.chat.active.id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for child in &self.chat.children {
-                            if agent_button(ui, child, true) {
-                                select = Some(child.id.clone());
-                            }
+                pixel::panel(&p, rect, base, Stroke::new(1_f32, edge));
+                let tile = |i: usize| {
+                    Rect::from_min_size(
+                        rect.left_top() + vec2(3., 4. + i as f32 * DOCK_STEP),
+                        Vec2::splat(DOCK_STEP),
+                    )
+                };
+                for (i, child) in self.chat.children.iter().take(limit).enumerate() {
+                    let r = tile(i);
+                    let response = ui.interact(r, dock_id.with(&child.id), Sense::click());
+                    let k = ease(ui.ctx().animate_bool(
+                        response.id.with("lit"),
+                        response.hovered() || response.has_focus(),
+                    ));
+                    let (state, tint) = agent_status(ui, child);
+                    if k > 0. {
+                        pixel::panel(
+                            &p,
+                            r.shrink(1.),
+                            tint.gamma_multiply(0.14 * k),
+                            Stroke::NONE,
+                        );
+                    }
+                    let at = r.center();
+                    pixel::paint(ui, agent_art(&self.chat.children, i), at, 23., k);
+                    status_mark(ui, at + vec2(9., 9.), &child.status, base, tint);
+                    let name = agent_name(child);
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, true, format!("{name} · {state}"))
+                    });
+                    if response.clicked() {
+                        select = Some(child.id.clone());
+                    }
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                    let mut hint = Tooltip::for_enabled(&response);
+                    hint.popup = hint.popup.align(eframe::egui::emath::RectAlign::LEFT);
+                    hint.gap(10.).show(|ui| {
+                        ui.set_max_width(240.);
+                        ui.strong(name);
+                        ui.colored_label(tint, state);
+                        if !child.title.is_empty() && child.title != name {
+                            ui.add(Label::new(&child.title).wrap());
                         }
                     });
+                }
+                let more = self.chat.children.len() - limit;
+                if more > 0 {
+                    let r = tile(limit);
+                    let response = ui.interact(r, dock_id.with("all-agents"), Sense::click());
+                    let label = format!(
+                        "{} · {}",
+                        tr("全部子代理", "All subagents"),
+                        self.chat.children.len()
+                    );
+                    let text = if more > 99 {
+                        "…".into()
+                    } else {
+                        format!("+{more}")
+                    };
+                    p.text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        text,
+                        FontId::monospace(13.),
+                        if response.hovered() {
+                            accent(ui)
+                        } else {
+                            ink(ui)
+                        },
+                    );
+                    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
+                    show_all = response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(label)
+                        .clicked();
+                }
             });
         if let Some(id) = select {
             self.select_child(&id);
+        } else if show_all {
+            self.show_agents();
         }
+        available.right() - bounds.left() + 5.
     }
 
     pub(super) fn agent_sidebar(&mut self, ui: &mut Ui) {
         let current = self.chat.preview_agent.clone();
         let listing = current.is_empty();
-        let row = self.chat.children.iter().find(|t| t.id == current);
+        let index = self.chat.children.iter().position(|t| t.id == current);
+        let row = index.map(|i| &self.chat.children[i]);
         let title = if listing {
             format!(
                 "{}  ·  {}",
@@ -137,7 +269,10 @@ impl App {
                 if listing {
                     Art::Network
                 } else {
-                    Art::agent(&current)
+                    index.map_or_else(
+                        || Art::agent(&current),
+                        |i| agent_art(&self.chat.children, i),
+                    )
                 },
                 r.center(),
                 24.,
@@ -195,8 +330,8 @@ impl App {
                 .id_salt(("agent-list", &self.chat.active.id))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for child in &self.chat.children {
-                        if agent_button(ui, child, false) {
+                    for (i, child) in self.chat.children.iter().enumerate() {
+                        if agent_button(ui, child, agent_art(&self.chat.children, i)) {
                             selected = Some(child.id.clone());
                         }
                     }
@@ -277,15 +412,11 @@ impl App {
     }
 }
 
-fn agent_button(ui: &mut Ui, child: &Thread, compact: bool) -> bool {
+fn agent_button(ui: &mut Ui, child: &Thread, art: Art) -> bool {
     let (state, tint) = agent_status(ui, child);
     let name = agent_name(child);
     let has_task = !child.title.is_empty() && child.title != name;
-    let size = if compact {
-        Vec2::splat(36.)
-    } else {
-        vec2(ui.available_width(), if has_task { 66. } else { 49. })
-    };
+    let size = vec2(ui.available_width(), if has_task { 66. } else { 49. });
     let (r, response) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(r) {
         return false;
@@ -302,38 +433,18 @@ fn agent_button(ui: &mut Ui, child: &Thread, compact: bool) -> bool {
         ui.visuals()
             .faint_bg_color
             .lerp_to_gamma(tint, 0.025 + 0.10 * k),
-        Stroke::new(
-            1_f32,
-            tint.gamma_multiply(if compact {
-                0.08 + 0.48 * k
-            } else {
-                0.21 + 0.4 * k
-            }),
-        ),
+        Stroke::new(1_f32, tint.gamma_multiply(0.21 + 0.4 * k)),
     );
-    let at = if compact {
-        r.center()
-    } else {
-        r.left_center() + vec2(22., 0.)
-    };
-    pixel::paint(
+    let at = r.left_center() + vec2(22., 0.);
+    pixel::paint(ui, art, at, 27., k);
+    status_mark(
         ui,
-        Art::agent(&child.id),
-        at,
-        if compact { 24. } else { 27. },
-        k,
-    );
-    p.rect_filled(
-        Rect::from_center_size(at + vec2(10., 9.), Vec2::splat(8.)),
-        0,
+        at + vec2(10., 9.),
+        &child.status,
         ui.visuals().faint_bg_color,
-    );
-    p.rect_filled(
-        Rect::from_center_size(at + vec2(10., 9.), Vec2::splat(6.)),
-        0,
         tint,
     );
-    if !compact {
+    {
         let y = r.center().y - if has_task { 10. } else { 0. };
         let right = p.text(
             pos2(r.right() - 12., y),
@@ -368,4 +479,74 @@ fn agent_button(ui: &mut Ui, child: &Thread, compact: bool) -> bool {
             }
         })
         .clicked()
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::*;
+    use crate::engine::Engine;
+
+    #[test]
+    fn dock_reserves_overflow_and_skips_the_narrowest_transcripts() {
+        for (w, h) in [(490., 300.), (900., 72.)] {
+            assert!(dock_bounds(Rect::from_min_size(Pos2::ZERO, vec2(w, h)), 5).is_none());
+        }
+        for h in [104., 150., 720.] {
+            let area = Rect::from_min_size(pos2(300., 40.), vec2(700., h));
+            assert!(dock_bounds(area, 0).is_none());
+            for count in [1, 2, 3, 4, 5, 6, 101] {
+                let (r, visible) = dock_bounds(area, count).unwrap();
+                assert!(area.contains_rect(r) && area.right() - r.right() >= 12.);
+                let slots = visible + usize::from(visible < count);
+                assert!((1..=5).contains(&slots));
+                assert_eq!(r.height(), DOCK_STEP * slots as f32 + 8.);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dock_opens_a_child_without_switching_the_parent_or_resizing_the_panel() {
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let mut app = App::new(
+            &ctx,
+            settings.clone(),
+            Gateway::new(settings.clone()).unwrap(),
+        );
+        let (engine, _wire) = Engine::test_channel();
+        app.chat = Chat::with_engine(engine, &settings);
+        app.chat.ready = true;
+        app.chat.active.id = "parent".into();
+        app.chat.draft = "parent text".into();
+        app.chat.observe_agent("child", "test", "", "started", true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 480.));
+        let at = dock_bounds(screen, 1).unwrap().0.center();
+        for click in [None, None, Some(true), Some(false)] {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            if let Some(pressed) = click {
+                input.events = vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+            }
+            let _ = ctx.run(input, |ctx| {
+                let before = ctx.available_rect();
+                app.agent_dock(ctx);
+                assert_eq!(ctx.available_rect(), before);
+                CentralPanel::default().show(ctx, |_| {});
+            });
+        }
+        assert!(app.details && app.agent_pane.open);
+        assert_eq!(app.chat.preview_agent, "child");
+        assert_eq!(app.chat.active.id, "parent");
+        assert_eq!(app.chat.draft, "parent text");
+    }
 }

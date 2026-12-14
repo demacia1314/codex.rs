@@ -554,7 +554,7 @@ impl App {
     fn settings_navigation(&mut self, ui: &mut Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if tool(ui, Icon::ArrowLeft, crate::i18n::text("返回对话")).clicked() {
+            if tool(ui, Icon::ArrowLeft, tr("返回", "Back")).clicked() {
                 self.page = Page::Chat;
             }
             ui.heading(crate::i18n::text("设置"));
@@ -604,9 +604,6 @@ impl App {
                     self.page = Page::Plugins;
                     self.extensions_ui = Default::default();
                     self.extensions();
-                }
-                if row(ui, Art::Chat, crate::i18n::text("返回对话"), false, None).navigated() {
-                    self.page = Page::Chat;
                 }
             });
     }
@@ -1065,7 +1062,7 @@ impl App {
                     }
                     if self.page != Page::Chat
                         && !self.page.is_settings()
-                        && tool(ui, Icon::ArrowLeft, crate::i18n::text("返回对话")).clicked()
+                        && tool(ui, Icon::ArrowLeft, tr("返回", "Back")).clicked()
                     {
                         self.page = Page::Chat;
                     }
