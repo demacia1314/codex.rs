@@ -35,9 +35,21 @@ impl Relay {
         self.call(id, json!({"op":"sync","device":"pc","pin":pin}))
             .unwrap()
     }
+    fn refresh(&self, id: &str, pin: &str) -> V {
+        self.call(
+            id,
+            json!({"op":"sync","device":"pc","pin":pin,"refresh":true}),
+        )
+        .unwrap()
+    }
     fn publish(&self, view: V) {
         self.call("pc", json!({"op":"publish","view":view}))
             .unwrap();
+    }
+    fn viewer<T>(&self, source: &str, update: impl FnOnce(&mut Viewer) -> T) -> T {
+        let mut state = self.0.lock().unwrap();
+        let host = state.live.get_mut("pc").unwrap();
+        update(host.watchers.get_mut(source).unwrap())
     }
     fn grant(&self, level: i64) {
         self.call("pc", json!({"op":"grant","user":"friend","level":level}))
@@ -190,6 +202,7 @@ fn independent_snapshots_are_per_device_even_for_the_same_pin_and_account() {
     r.publish(view.clone());
     assert_eq!(r.watch("a", "one")["view"], json!({"title":"A only"}));
     assert_eq!(r.watch("b", "one")["view"], loading);
+    assert_eq!(r.sync("pc")["needsPublish"], true);
     let old = r.call("c", json!({"op":"sync","device":"pc"})).unwrap();
     assert_eq!(old["pin"], "");
     assert_eq!(
@@ -207,6 +220,188 @@ fn independent_snapshots_are_per_device_even_for_the_same_pin_and_account() {
     assert_eq!(r.watch("b", "")["view"]["title"], "main only");
     assert_eq!(r.sync("pc")["watchers"], json!([{"id":"a","pin":"one"}]));
     assert_eq!(r.watch("b", "one")["view"], loading);
+}
+
+#[test]
+fn refresh_rearms_only_the_authorized_viewer_and_rejects_delayed_publications() {
+    let r = Relay::new();
+    r.publish(json!({"supportsRefresh":true,"independent":true,"thread":"one","title":"public"}));
+    r.watch("a", "one");
+    r.watch("b", "one");
+    r.sync("pc");
+    let original = json!({"supportsRefresh":true,"independent":true,"thread":"one","title":"public","private":{
+        "a":{"pin":"one","view":{"thread":"one","title":"before"}},
+        "b":{"pin":"one","view":{"thread":"one","title":"other"}}
+    }});
+    r.publish(original.clone());
+    let previous = r.watch("a", "one");
+    let (tx, mut rx) = watch::channel(20);
+    r.0.signals.lock().unwrap().insert("owner".into(), tx);
+    let request = json!({"op":"sync","device":"pc","pin":"one","refresh":true,"revision":previous["revision"]});
+    let waiting = r.call("a", request.clone()).unwrap();
+    assert_eq!(waiting["view"]["loading"], true);
+    assert!(!waiting.to_string().contains("public"));
+    assert!(rx.has_changed().unwrap());
+    rx.borrow_and_update();
+    r.call("a", request).unwrap();
+    assert!(!rx.has_changed().unwrap());
+    r.publish(original.clone()); // sent before the refresh was announced
+    let host = r.sync("pc");
+    assert_eq!(host["needsPublish"], true);
+    let challenge = host["watchers"][0]["refreshId"].as_u64().unwrap();
+    assert_ne!(challenge, 0);
+    assert_eq!(host["watchers"][1], json!({"id":"b","pin":"one"}));
+    assert_eq!(r.watch("b", "one")["view"]["title"], "other");
+    assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+    for token in [None, Some(challenge.wrapping_add(1))] {
+        let mut stale = original.clone();
+        if let Some(token) = token {
+            stale["private"]["a"]["refreshId"] = json!(token);
+        }
+        r.publish(stale);
+        assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+    }
+    let reminder = r.sync("pc");
+    assert_eq!(reminder["needsPublish"], true);
+    assert_eq!(reminder["watchers"], host["watchers"]);
+    assert_eq!(r.sync("pc")["needsPublish"], false); // reminders are throttled
+    let mut next = original.clone();
+    next["private"]["a"]["refreshId"] = json!(challenge);
+    next["private"]["a"]["view"]["title"] = json!("after");
+    let mut wrong = next.clone();
+    wrong["private"]["a"]["view"]["thread"] = json!("another");
+    r.publish(wrong);
+    assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+    let mut partial = next.clone();
+    partial["private"]["a"]["view"] = json!({"independent":true});
+    r.publish(partial);
+    assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+    r.publish(next.clone());
+    r.publish(original);
+    assert_eq!(
+        r.watch("a", "one")["view"],
+        json!({"thread":"one","title":"after"})
+    );
+    assert_eq!(r.sync("pc")["needsPublish"], false);
+    r.viewer("a", |v| v.refresh.as_mut().unwrap().at -= REFRESH_INTERVAL);
+    r.refresh("a", "one");
+    let host = r.sync("pc");
+    assert_ne!(host["watchers"][0]["refreshId"], challenge);
+    r.publish(next);
+    assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+}
+
+#[test]
+fn missing_or_loading_snapshots_time_out_without_a_new_revision_and_can_recover() {
+    for explicit in [false, true] {
+        let r = Relay::new();
+        r.watch("a", "one");
+        r.sync("pc");
+        let loading = json!({"independent":true,"thread":"one","title":"not for viewer","private":{
+            "a":{"pin":"one","view":{"independent":true,"loading":true}}
+        }});
+        if explicit {
+            r.publish(loading.clone());
+        }
+        let initial = r.watch("a", "one");
+        assert_eq!(initial["view"]["loading"], true);
+        let request = json!({"op":"sync","device":"pc","pin":"one","revision":initial["revision"]});
+        assert!(r.call("a", request.clone()).unwrap().get("view").is_none());
+        r.viewer("a", |v| {
+            v.waiting_since = Some(Instant::now() - LOAD_TIMEOUT)
+        });
+        let expired = r.call("a", request).unwrap();
+        assert_eq!(expired["revision"], initial["revision"]);
+        assert_eq!(expired["view"]["timedOut"], true);
+        assert_eq!(expired["view"]["unavailable"], true);
+        assert!(!expired.to_string().contains("not for viewer"));
+        if explicit {
+            r.publish(loading);
+            assert_eq!(r.watch("a", "one")["view"]["timedOut"], true);
+        }
+        assert_eq!(r.sync("pc")["needsPublish"], false);
+        assert_eq!(r.refresh("a", "one")["view"]["loading"], true);
+        assert_eq!(r.sync("pc")["needsPublish"], true);
+        // A legacy host cannot echo the new field but can still satisfy a refresh.
+        r.publish(json!({"independent":true,"private":{"a":{"pin":"one","view":{"thread":"one","title":"ok"}}}}));
+        assert_eq!(r.watch("a", "one")["view"]["title"], "ok");
+    }
+}
+
+#[tokio::test]
+async fn refresh_uses_a_fresh_id_after_reconnect_and_bypasses_the_idle_cursor() {
+    let r = Relay::new();
+    r.publish(json!({"supportsRefresh":true,"independent":true}));
+    r.watch("a", "one");
+    let start = Instant::now() - Duration::from_secs(6);
+    r.viewer("a", |v| v.waiting_since = Some(start));
+    let (tx, _rx) = watch::channel(87);
+    r.0.signals.lock().unwrap().insert("owner".into(), tx);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", hash("a")).parse().unwrap(),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        api(
+            State(r.0.clone()),
+            headers,
+            Json(json!({"op":"sync","device":"pc","pin":"one","refresh":true,"cursor":87})),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.0["view"]["loading"], true);
+    assert_eq!(r.viewer("a", |v| v.waiting_since), Some(start));
+    let old = r.sync("pc")["watchers"][0]["refreshId"].clone();
+    r.0.lock().unwrap().live.get_mut("a").unwrap().seen = now() - 41;
+    assert_eq!(r.refresh("a", "one")["view"]["loading"], true);
+    let current = r.sync("pc")["watchers"][0]["refreshId"].clone();
+    assert!(current.is_u64() && old.is_u64() && current != old);
+    r.publish(
+        json!({"supportsRefresh":true,"independent": true,"private":{
+            "a":{"pin":"one","refreshId":old,"view":{"thread":"one","title":"stale"}}
+        }}),
+    );
+    assert_eq!(r.watch("a", "one")["view"]["loading"], true);
+    r.publish(json!({"supportsRefresh":true,"independent":true,"private":{
+        "a":{"pin":"one","refreshId":current,"view":{"thread":"one","title":"ready"}}
+    }}));
+    assert_eq!(r.watch("a", "one")["view"]["title"], "ready");
+}
+
+#[test]
+fn fresh_views_support_null_markers_and_a_draft_receiving_a_real_thread_id() {
+    let r = Relay::new();
+    r.watch("a", "one");
+    r.watch("b", "draft-fresh");
+    r.sync("pc");
+    r.publish(json!({"supportsRefresh":true,"independent":true,"private":{
+        "a":{"pin":"one","refreshId":null,"view":{"thread":"one","title":"ready"}},
+        "b":{"pin":"draft-fresh","view":{"thread":"created","title":"new"}}
+    }}));
+    assert_eq!(r.watch("a", "one")["view"]["title"], "ready");
+    assert_eq!(r.watch("b", "draft-fresh")["view"]["thread"], "created");
+}
+
+#[test]
+fn refresh_never_bypasses_grants_or_restores_a_revoked_consent() {
+    let r = Relay::new();
+    r.befriend();
+    r.grant(1);
+    r.consent();
+    assert!(r.refresh("phone", "one")["revision"].is_null());
+    assert_eq!(r.sync("pc")["watchers"], json!([]));
+    r.grant(2);
+    r.consent();
+    r.watch("phone", "one");
+    r.refresh("phone", "one");
+    assert!(r.sync("pc")["watchers"][0]["refreshId"].is_u64());
+    r.grant(0);
+    assert!(r.refresh("phone", "one")["revision"].is_null());
+    assert_eq!(r.sync("pc")["watchers"], json!([]));
 }
 
 #[test]

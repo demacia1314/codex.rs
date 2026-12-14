@@ -10,6 +10,7 @@ pub(super) use library::Scope;
 #[derive(Default)]
 pub(super) struct Navigation {
     pub manage: Option<actions::Manage>,
+    plugins_parent: Option<Page>,
     avatar_login: bool,
     pub search_scope: Scope,
     search_time: Option<Instant>,
@@ -551,11 +552,31 @@ impl App {
             });
     }
 
+    pub(super) fn open_settings_plugins(&mut self) {
+        if self.page == Page::SettingsPlugins {
+            return;
+        }
+        // Keep the catalog, its selected tab, and any unfinished form intact.
+        // Only explicit navigation sets the destination, never a catalog reply.
+        self.nav.plugins_parent = Some(self.page);
+        self.page = Page::SettingsPlugins;
+        self.notice.clear();
+        self.extensions();
+    }
+
+    fn leave_settings(&mut self) {
+        self.page = if self.page == Page::SettingsPlugins {
+            self.nav.plugins_parent.take().unwrap_or(Page::Settings)
+        } else {
+            Page::Chat
+        };
+    }
+
     fn settings_navigation(&mut self, ui: &mut Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if tool(ui, Icon::ArrowLeft, tr("返回", "Back")).clicked() {
-                self.page = Page::Chat;
+                self.leave_settings();
             }
             ui.heading(crate::i18n::text("设置"));
         });
@@ -587,6 +608,7 @@ impl App {
                     if row(ui, art, label, self.page == page, None).navigated() && self.page != page
                     {
                         self.page = page;
+                        self.nav.plugins_parent = None;
                         self.notice.clear();
                     }
                 }
@@ -596,14 +618,12 @@ impl App {
                     ui,
                     Art::Plugin,
                     tr("插件、MCP 与技能", "Plugins, MCP & skills"),
-                    false,
+                    self.page == Page::SettingsPlugins,
                     None,
                 )
                 .navigated()
                 {
-                    self.page = Page::Plugins;
-                    self.extensions_ui = Default::default();
-                    self.extensions();
+                    self.open_settings_plugins();
                 }
             });
     }
@@ -1344,6 +1364,93 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plugins_keep_their_navigation_origin_and_ignore_late_catalog_replies() {
+        use serde_json::json;
+
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let gateway = Gateway::new(settings.clone()).unwrap();
+        let mut app = App::new(&ctx, settings, gateway);
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        app.chat = Chat::with_engine(engine, &app.settings);
+        app.chat.dispatch_packet(&ctx, json!({"id":0,"result":{}}));
+        ctx.style_mut(|s| s.animation_time = 0.);
+        app.sidebar = false;
+        app.page = Page::Account;
+
+        let frame = |app: &mut App, click: Option<Pos2>| {
+            let events = click
+                .into_iter()
+                .flat_map(|pos| {
+                    [true, false].map(|pressed| Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    })
+                })
+                .collect();
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1140., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sidebar(ctx);
+                    app.header(ctx);
+                    if app.page.is_plugins() {
+                        app.utilities(ctx);
+                    }
+                },
+            )
+        };
+        let at = |frame: &FullOutput, label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing navigation target: {label}"))
+        };
+        let plugins = tr("插件、MCP 与技能", "Plugins, MCP & skills");
+        let from_settings = at(&frame(&mut app, None), plugins);
+        let _ = frame(&mut app, Some(from_settings));
+        assert!(app.page.is_plugins() && app.page.is_settings());
+        let installed = std::iter::from_fn(|| wire.try_recv().ok())
+            .find(|p| p["method"] == "plugin/installed")
+            .unwrap();
+        let panel = frame(&mut app, None);
+        let mcp = at(&panel, "MCP");
+        let _ = frame(&mut app, Some(mcp));
+        app.tools.filter = "local".into();
+        let _ = frame(&mut app, Some(at(&panel, plugins)));
+        assert_eq!(app.extensions_ui.tab, "mcp");
+        assert_eq!(app.tools.filter, "local");
+        app.leave_settings();
+        assert!(app.page == Page::Account);
+
+        app.open_settings_plugins();
+        let panel = frame(&mut app, None);
+        let _ = frame(&mut app, Some(at(&panel, tr("项目", "Projects"))));
+        app.chat.dispatch_packet(
+            &ctx,
+            json!({"id":installed["id"],"result":{"marketplaces":[]}}),
+        );
+        assert!(app.page == Page::Projects);
+        app.leave_settings();
+        assert!(app.page == Page::Chat && !app.sidebar);
+        app.chat.draft = "/mcp".into();
+        app.submit_draft();
+        assert!(app.page.is_plugins() && !app.page.is_settings());
+        assert_eq!(app.extensions_ui.tab, "mcp");
+    }
 
     #[test]
     fn rapid_navigation_uses_last_press_and_excludes_delete_and_drag_targets() {

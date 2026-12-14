@@ -1,6 +1,7 @@
 //! One transport, one account and one RPC counter. Only swap the document state.
 use super::*;
 mod linked;
+pub(super) use linked::LinkReceipt;
 
 macro_rules! session_fields {
     ($($name:ident : $ty:ty),+ $(,)?) => {
@@ -40,7 +41,7 @@ macro_rules! session_fields {
     }
 }
 session_fields! {
-    link_origin:String, link_hold:bool, link_loading:bool,
+    link_origin:String, link_hold:bool, link_loading:bool, link_read:Option<(u64,Instant)>,
     echo:Option<(String,usize)>, progress:progress::Progress,rewind_turn:Option<String>,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
     approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
     child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,

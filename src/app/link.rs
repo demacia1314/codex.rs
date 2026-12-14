@@ -12,42 +12,6 @@ pub fn init() -> codex_link::Link {
     };
     codex_link::Link::new(session, false)
 }
-// The relay's send acknowledgement means "enqueued". A controller must keep
-// its subscription while the host downloads, verifies and submits the file.
-// Publish only the latest result in that controller's own private view.
-#[derive(Default)]
-pub(super) struct FileReceipts(std::collections::HashMap<String, (String, V)>);
-
-impl FileReceipts {
-    fn record(&mut self, envelope: &V, accepted: bool) {
-        if let (Some(device), Some(pin), Some(id)) = (
-            envelope["source"].as_str(),
-            envelope["pin"].as_str(),
-            envelope["action"]["attachment"]["id"].as_str(),
-        ) && !pin.is_empty()
-            && !id.is_empty()
-        {
-            self.0.insert(
-                device.into(),
-                (pin.into(), json!({"id":id,"accepted":accepted})),
-            );
-        }
-    }
-    fn retain(&mut self, watchers: &[V]) {
-        self.0.retain(|device, (pin, _)| {
-            watchers
-                .iter()
-                .any(|w| w["id"] == device.as_str() && w["pin"] == pin.as_str())
-        });
-    }
-    fn add_to_view(&self, device: &str, pin: &str, view: &mut V) {
-        if let Some((original, receipt)) = self.0.get(device)
-            && original == pin
-        {
-            view["uploadAck"] = receipt.clone();
-        }
-    }
-}
 fn scope(c: &Chat) -> String {
     let a = &c.active;
     format!(
@@ -364,6 +328,9 @@ impl App {
         if pin.is_empty() {
             return file.is_none()
                 && a["preferences"].is_null()
+                && a["steer"].is_null()
+                && a["queue"].is_null()
+                && a["messageId"].is_null()
                 && apply_link(&mut self.chat, settings, a, None);
         }
         if !watchers
@@ -406,11 +373,11 @@ impl App {
                     self.notice = tr("Link · 正在接收附件…", "Link · Receiving attachment…").into();
                     continue;
                 }
-                self.file_receipts.record(&action, false);
                 false
             } else {
                 self.remote(&watchers, &action, None)
             };
+            self.chat.record_link_result(&action, ok);
             if ok && action["from"].is_string() && action["from"] == self.devices.session["user"] {
                 continue;
             }
@@ -429,7 +396,7 @@ impl App {
         }
         for (action, file) in self.devices.downloads() {
             let Some(file) = file else {
-                self.file_receipts.record(&action, false);
+                self.chat.record_link_result(&action, false);
                 self.notice = tr(
                     "附件接收失败，检查格式、连接和权限",
                     "Attachment failed. Check format, connection and access.",
@@ -438,7 +405,7 @@ impl App {
                 continue;
             };
             let accepted = self.remote(&watchers, &action, Some(file.path()));
-            self.file_receipts.record(&action, accepted);
+            self.chat.record_link_result(&action, accepted);
             if accepted {
                 file.keep();
                 self.notice = tr("已发送附件", "Attachment sent").into();
@@ -450,33 +417,40 @@ impl App {
                 .into();
             }
         }
-        self.file_receipts.retain(&watchers);
-        let receipts = &self.file_receipts;
         let chat = &mut self.chat;
         let settings = &self.settings;
-        self.devices.publish(ctx, || {
-            let mut main = snapshot(chat);
-            for w in watchers.iter().take(4) {
-                let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
-                    continue;
-                };
-                let mut view = chat.with_link_document(source, pin, true, |c| {
-                    if c.link_loading {
-                        return json!({"independent":true,"loading":c.busy,"unavailable":!c.busy});
-                    }
-                    let mut v=snapshot(c);
-                    options::advertise(c,settings,&mut v);
-                    v
-                }).unwrap_or_else(||json!({"independent":true,"unavailable":true}));
-                if !view["threads"].is_array() {
-                    view["threads"] = main["threads"].clone();
-                }
-                receipts.add_to_view(source, pin, &mut view);
-                main["private"][source] = json!({"pin":pin,"view":view});
-            }
-            main
-        });
+        self.devices
+            .publish(ctx, || shared_snapshot(chat, settings, &watchers));
     }
+}
+
+fn shared_snapshot(chat: &mut Chat, settings: &Settings, watchers: &[V]) -> V {
+    let mut main = snapshot(chat);
+    main["supportsRefresh"] = true.into();
+    for w in watchers.iter().take(4) {
+        let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
+            continue;
+        };
+        let mut view = chat
+            .with_link_document(source, pin, true, |c| {
+                if c.link_loading {
+                    return json!({"independent":true,"loading":c.busy,"unavailable":!c.busy});
+                }
+                let mut v = snapshot(c);
+                options::advertise(c, settings, &mut v);
+                v
+            })
+            .unwrap_or_else(|| json!({"independent":true,"unavailable":true}));
+        if !view["threads"].is_array() {
+            view["threads"] = main["threads"].clone();
+        }
+        chat.attach_link_receipt(source, pin, &mut view);
+        main["private"][source] = json!({"pin":pin,"view":view});
+        if let Some(id) = w["refreshId"].as_u64() {
+            main["private"][source]["refreshId"] = json!(id);
+        }
+    }
+    main
 }
 
 fn prepare_link_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -503,6 +477,17 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
     }
     let text = a["text"].as_str().unwrap_or_default();
     match a["kind"].as_str().unwrap_or_default() {
+        "message" if a["queue"] == true || a["steer"] == true => {
+            if (a["queue"] == true) == (a["steer"] == true)
+                || text.len() > 16000
+                || a["attachment"].is_object() != file.is_some()
+                || !c.link_can_follow_up()
+                || !options::apply(c, s, &a["preferences"])
+            {
+                return false;
+            }
+            return c.link_follow_up(text, file, a["queue"] == true);
+        }
         "message"
             if !c.busy
                 && c.draft.is_empty()
@@ -540,31 +525,6 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn file_receipt_is_private_and_cannot_be_reused_after_unsubscribing() {
-        let mut receipts = FileReceipts::default();
-        let action = json!({"pin":"draft-1","source":"one","action":{"attachment":{"id":"test"}}});
-        let view = |receipts: &FileReceipts, device, pin| {
-            let mut v = json!({});
-            receipts.add_to_view(device, pin, &mut v);
-            v
-        };
-        receipts.record(&action, true);
-        assert_eq!(
-            view(&receipts, "one", "draft-1")["uploadAck"],
-            json!({"id":"test","accepted":true})
-        );
-        assert_eq!(view(&receipts, "two", "draft-1"), json!({}));
-        assert_eq!(view(&receipts, "one", "other"), json!({}));
-        receipts.record(&action, false);
-        receipts.retain(&[json!({"id":"one","pin":"draft-1"})]);
-        assert_eq!(
-            view(&receipts, "one", "draft-1")["uploadAck"]["accepted"],
-            false
-        );
-        receipts.retain(&[json!({"id":"one","pin":"other"})]);
-        assert_eq!(view(&receipts, "one", "draft-1"), json!({}));
-    }
     #[tokio::test]
     async fn private_read_and_send_do_not_navigate_or_consume_local_input() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();
@@ -627,6 +587,127 @@ mod tests {
         chat.pin_link_documents(&[]);
         assert_eq!(chat.background.len(), 1);
     }
+    #[tokio::test]
+    async fn steer_and_queue_are_turn_bound_and_only_acknowledged_by_the_worker() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active = Thread {
+            id: "a".into(),
+            cwd: "C:/project".into(),
+            ..Default::default()
+        };
+        c.turn = "busy-1".into();
+        c.busy = true;
+        c.draft = "private desktop input".into();
+        c.images.push("mine.pdf".into());
+        let watchers = [
+            json!({"id":"phone","pin":"a","refreshId":u64::MAX}),
+            json!({"id":"other","pin":"a"}),
+        ];
+        let before = shared_snapshot(&mut c, &s, &watchers);
+        let initial = &before["private"]["phone"];
+        assert_eq!(before["supportsRefresh"], true);
+        assert_eq!(initial["refreshId"], u64::MAX);
+        for k in ["steerSupported", "queueSupported", "messageAckSupported"] {
+            assert_eq!(initial["view"][k], true);
+            assert!(before.get(k).is_none());
+        }
+        let mut envelope = json!({"source":"phone","pin":"a","action":{"kind":"message","thread":"a","turn":"busy-1","scope":scope(&c),"text":"extra context","steer":true,"messageId":"text-one"}});
+        let mut both = envelope["action"].clone();
+        both["queue"] = json!(true);
+        assert!(!apply_link(&mut c, &s, &both, None));
+        assert!(apply_link(&mut c, &s, &envelope["action"], None));
+        c.record_link_result(&envelope, true);
+        assert!(!apply_link(&mut c, &s, &envelope["action"], None));
+        let steer = wire.try_recv().unwrap();
+        assert_eq!(steer["method"], "turn/steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "busy-1");
+        assert!(!steer.to_string().contains("mine.pdf"));
+        let pending = shared_snapshot(&mut c, &s, &watchers);
+        assert!(pending["private"]["phone"]["view"]["messageAck"].is_null());
+        let ctx = Context::default();
+        c.dispatch_packet(&ctx, json!({"id":steer["id"],"result":{}}));
+        let after = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(
+            after["private"]["phone"]["view"]["messageAck"],
+            json!({"id":"text-one","accepted":true})
+        );
+        assert!(after["private"]["other"]["view"]["messageAck"].is_null());
+        assert!(after["messageAck"].is_null());
+        let a = &mut envelope["action"];
+        a["steer"] = json!(false);
+        a["queue"] = json!(true);
+        a["attachment"] = json!({"id":"file-two"});
+        assert!(apply_link(&mut c, &s, a, Some("from-phone.pdf")));
+        c.record_link_result(&envelope, true);
+        let queue = wire.try_recv().unwrap();
+        assert_eq!(queue["method"], "thread/queue/add");
+        assert!(queue.to_string().contains("from-phone.pdf"));
+        c.dispatch_packet(&ctx, json!({"id":queue["id"],"error":{"message":"full"}}));
+        let rejected = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(
+            rejected["private"]["phone"]["view"]["uploadAck"],
+            json!({"id":"file-two","accepted":false})
+        );
+        assert_eq!(c.draft, "private desktop input");
+        assert_eq!(c.images, ["mine.pdf"]);
+        assert!(c.busy);
+        c.turn = "busy-2".into();
+        assert!(!apply_link(
+            &mut c,
+            &s,
+            &envelope["action"],
+            Some("from-phone.pdf")
+        ));
+        c.pin_link_documents(&[]);
+        let cleared = shared_snapshot(&mut c, &s, &watchers);
+        assert!(cleared["private"]["phone"]["view"]["uploadAck"].is_null());
+    }
+
+    #[tokio::test]
+    async fn new_chat_receipt_follows_start_to_turn_and_never_leaks_to_another_pin() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.cwd = "C:/project".into();
+        let watchers = [json!({"id":"phone","pin":"draft-1"})];
+        let initial = shared_snapshot(&mut c, &s, &watchers);
+        let envelope = json!({"source":"phone","pin":"draft-1","action":{"kind":"message","thread":"","turn":"","scope":initial["private"]["phone"]["view"]["scope"],"text":"hello","messageId":"first"}});
+        assert_eq!(
+            c.with_link_document("phone", "draft-1", false, |c| apply_link(
+                c,
+                &s,
+                &envelope["action"],
+                None
+            )),
+            Some(true)
+        );
+        c.record_link_result(&envelope, true);
+        let ctx = Context::default();
+        let start = wire.try_recv().unwrap();
+        assert_eq!(start["method"], "thread/start");
+        c.dispatch_packet(
+            &ctx,
+            json!({"id":start["id"],"result":{"thread":{"id":"real","cwd":"C:/project"}}}),
+        );
+        let interim = shared_snapshot(&mut c, &s, &watchers);
+        assert!(interim["private"]["phone"]["view"]["messageAck"].is_null());
+        let turn = wire.try_recv().unwrap();
+        assert_eq!(turn["method"], "turn/start");
+        c.dispatch_packet(&ctx, json!({"id":turn["id"],"result":{"turn":{"id":"t"}}}));
+        let final_view = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(
+            final_view["private"]["phone"]["view"]["messageAck"],
+            json!({"id":"first","accepted":true})
+        );
+        let mut wrong = json!({});
+        c.attach_link_receipt("phone", "real", &mut wrong);
+        assert_eq!(wrong, json!({}));
+    }
+
     #[tokio::test]
     async fn preferences_validate_capability_route_and_approval_boundaries() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();

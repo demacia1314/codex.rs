@@ -6,7 +6,7 @@ use crate::config::Speed;
 pub(super) fn metrics(c: &Chat) -> V {
     let avg = c.average();
     json!({
-        "first":avg.map(|a|a.first()), "speed":avg.and_then(|a|a.speed()),
+        "first":avg.map(|a|a.first()).or_else(|| c.live_first()), "speed":avg.and_then(|a|a.speed()),
         "count":avg.map_or(0,|a|a.count), "usage":c.usage,"window":c.window,
         "elapsed":c.busy.then(||c.since.elapsed().as_secs()),"phase":c.phase().map(|(p,_)|format!("{p:?}"))
     })
@@ -38,6 +38,11 @@ fn levels(c: &Chat, id: &str, pool: bool) -> Vec<String> {
         .collect()
 }
 pub(super) fn advertise(c: &Chat, s: &Settings, view: &mut V) {
+    let follow_up = c.link_can_follow_up();
+    view["queueSupported"] = json!(follow_up);
+    view["steerSupported"] = json!(follow_up);
+    view["queuedCount"] = json!(c.queued.len());
+    view["messageAckSupported"] = json!(true);
     let mut choices = Vec::new();
     let mut budget = 24000usize;
     let draft = c.active.id.is_empty();

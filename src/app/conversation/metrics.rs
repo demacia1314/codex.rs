@@ -4,11 +4,11 @@ use super::*;
 use crate::chat::quota::Quota;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Sample {
-    pub first: f64,
-    pub speed: Option<f64>,
-    pub turns: u64,
+    first: Option<f64>,
+    speed: Option<f64>,
+    turns: u64,
 }
 
 fn wait(seconds: f64) -> String {
@@ -45,6 +45,21 @@ fn percent(left: f64) -> String {
 }
 
 impl Sample {
+    // A missing measurement isn't a hidden footer. In particular, a restored
+    // chat has real messages but no stopwatch until the next local request.
+    pub(super) fn from_chat(chat: &Chat) -> Self {
+        let avg = chat.average();
+        Self {
+            first: avg.map(|a| a.first()).or_else(|| chat.live_first()),
+            speed: avg.and_then(|a| a.speed()),
+            turns: avg.map_or(0, |a| a.count),
+        }
+    }
+
+    fn latency(self) -> String {
+        self.first.map_or_else(|| "—".into(), wait)
+    }
+
     fn count(self) -> String {
         let unit = if self.turns == 1 {
             tr("轮", "turn")
@@ -55,28 +70,26 @@ impl Sample {
     }
 
     fn details(self, ui: &mut Ui) {
-        ui.set_max_width(320.);
-        ui.strong(format!(
-            "{} · {}",
-            tr("本次会话平均值", "Conversation averages"),
-            self.count()
-        ));
-        ui.label(format!(
-            "{}   {}",
-            tr("首字等待", "First text"),
-            wait(self.first)
-        ));
-        ui.weak(tr("从提交到首次显示回复正文。只统计本次打开期间收到正文的已完成轮次。", "From sending to the first visible reply. Only completed turns with text since opening this chat count."));
-        ui.add_space(4.);
-        ui.colored_label(
-            accent(ui),
-            format!("{}   {}", tr("生成速度", "Output rate"), rate(self.speed)),
-        );
-        ui.weak(if self.speed.is_some() {
-            tr("输出 token 总数除以报告用量的轮次总用时，含等待和工具执行。一个 token 不一定是一个字。", "Output tokens divided by elapsed time for turns reporting usage, including waits and tools. A token can be part of a word.")
-        } else {
-            tr("引擎尚未报告可用的输出 token 数。", "No output token count has been reported yet.")
-        });
+        Grid::new("turn-metric-values")
+            .spacing(vec2(14., 3.))
+            .show(ui, |ui| {
+                ui.weak(tr("首字等待", "First text"));
+                ui.label(self.latency());
+                ui.end_row();
+                ui.weak(tr("生成速度", "Output rate"));
+                ui.colored_label(
+                    if self.speed.is_some() {
+                        accent(ui)
+                    } else {
+                        muted(ui)
+                    },
+                    rate(self.speed),
+                );
+                ui.end_row();
+                ui.weak(tr("轮次", "Turns"));
+                ui.label(self.turns.to_string());
+                ui.end_row();
+            });
     }
 }
 
@@ -96,12 +109,12 @@ impl Detail {
         matches!(self, Self::Named | Self::NamedShort)
     }
 
-    fn visible(self) -> usize {
-        if matches!(self, Self::Mini | Self::Meters) {
-            2
-        } else {
-            3
-        }
+    fn terse(self) -> bool {
+        matches!(self, Self::Mini | Self::Meters)
+    }
+
+    fn gap(self) -> f32 {
+        if self.terse() { 6. } else { 12. }
     }
 }
 
@@ -109,11 +122,20 @@ struct Readout {
     art: Art,
     name: Arc<Galley>,
     value: Arc<Galley>,
+    short: Arc<Galley>,
 }
 
 impl Readout {
+    fn display(&self, mode: Detail) -> &Arc<Galley> {
+        if mode.terse() {
+            &self.short
+        } else {
+            &self.value
+        }
+    }
+
     fn width(&self, mode: Detail) -> f32 {
-        21. + self.value.size().x
+        21. + self.display(mode).size().x
             + if mode.labels() && self.name.size().x > 0. {
                 self.name.size().x + 5.
             } else {
@@ -177,8 +199,12 @@ impl Strip {
                 (
                     Art::Clock,
                     tr("首字等待", "First text"),
-                    wait(v.first),
-                    ink(ui),
+                    v.latency(),
+                    if v.first.is_some() {
+                        ink(ui)
+                    } else {
+                        muted(ui)
+                    },
                 ),
                 (
                     Art::Chip,
@@ -192,10 +218,19 @@ impl Strip {
                 ),
                 (Art::Chat, "", v.count(), ink(ui)),
             ] {
+                let short = match art {
+                    Art::Chip if v.speed.is_some() => {
+                        Some(text(value.replace("tokens/s", "t/s"), color))
+                    }
+                    Art::Chat => Some(text(v.turns.to_string(), color)),
+                    _ => None,
+                };
+                let value = text(value, color);
                 stats.push(Readout {
                     art,
                     name: text(name.into(), muted(ui)),
-                    value: text(value, color),
+                    short: short.unwrap_or_else(|| value.clone()),
+                    value,
                 });
             }
         }
@@ -250,11 +285,7 @@ impl Strip {
             } else if mode == Icon {
                 28.
             } else {
-                self.stats
-                    .iter()
-                    .take(mode.visible())
-                    .map(|s| s.width(mode) + 12.)
-                    .sum()
+                self.stats.iter().map(|s| s.width(mode) + mode.gap()).sum()
             };
             let limits = self.limits.iter().map(|l| l.width(mode)).sum::<f32>();
             if stats + limits + friend + 6. <= available {
@@ -295,15 +326,16 @@ pub(super) fn show(ui: &mut Ui, sample: Option<Sample>, q: Option<&Quota>) -> (f
         if mode == Detail::Icon {
             pixel::paint(ui, Art::Clock, rect.center(), 16., 0.);
         } else {
-            for item in strip.stats.iter().take(mode.visible()) {
+            for item in &strip.stats {
                 pixel::paint(ui, item.art, at + vec2(8., 0.), 16., 0.);
                 at.x += 21.;
                 if mode.labels() && item.name.size().x > 0. {
                     draw(at, &item.name);
                     at.x += item.name.size().x + 5.;
                 }
-                draw(at, &item.value);
-                at.x += item.value.size().x + 12.;
+                let value = item.display(mode);
+                draw(at, value);
+                at.x += value.size().x + mode.gap();
             }
         }
     }
@@ -360,35 +392,33 @@ pub(super) fn show(ui: &mut Ui, sample: Option<Sample>, q: Option<&Quota>) -> (f
         }
         let caption = tr("查看账号额度", "View account limits");
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, caption));
-        let clicked = response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_ui(|ui| {
-                if q.limits_failed {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        tr(
-                            "刷新失败，显示上次数据",
-                            "Refresh failed. Showing previous limits.",
-                        ),
-                    );
-                }
-                for w in q.windows() {
-                    if let Some(left) = Quota::remaining(w) {
-                        let title = quota::period(w["windowDurationMins"].as_u64());
-                        ui.strong(format!(
-                            "{title} · {} {}",
-                            tr("剩余", "Remaining"),
-                            percent(left)
-                        ));
-                        let reset = quota::reset_at(w);
-                        if !reset.is_empty() {
-                            ui.weak(reset);
-                        }
+        let trigger = response.on_hover_cursor(CursorIcon::PointingHand);
+        let clicked = quota::hover_card(&trigger, 244., false, |ui| {
+            if q.limits_failed {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr(
+                        "刷新失败，显示上次数据",
+                        "Refresh failed. Showing previous limits.",
+                    ),
+                );
+            }
+            for w in q.windows() {
+                if let Some(left) = Quota::remaining(w) {
+                    let title = quota::period(w["windowDurationMins"].as_u64());
+                    ui.strong(format!(
+                        "{title} · {} {}",
+                        tr("剩余", "Remaining"),
+                        percent(left)
+                    ));
+                    let reset = quota::reset_at(w);
+                    if !reset.is_empty() {
+                        ui.weak(reset);
                     }
                 }
-                ui.colored_label(accent(ui), caption);
-            })
-            .clicked();
+            }
+            quota::card_action(ui, caption)
+        }) || trigger.clicked();
         return (friend, clicked);
     }
     (friend, false)
@@ -414,11 +444,56 @@ mod tests {
     }
 
     #[test]
+    fn weekly_quota_leaves_room_for_all_readouts_before_and_after_the_first_reply() {
+        let ctx = Context::default();
+        fonts(&ctx);
+        let mut limits = Quota::default();
+        limits.limits["rateLimits"] =
+            serde_json::json!({"primary":{"windowDurationMins":10080,"usedPercent":10}});
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.style_mut()
+                    .text_styles
+                    .insert(TextStyle::Small, FontId::proportional(14.));
+                for sample in [
+                    Sample::default(),
+                    Sample {
+                        first: Some(2.1),
+                        ..Default::default()
+                    },
+                    Sample {
+                        first: Some(2.1),
+                        speed: Some(31.8),
+                        turns: 7,
+                    },
+                ] {
+                    let strip = Strip::new(ui, Some(sample), Some(&limits));
+                    assert_eq!(strip.stats.len(), 3);
+                    assert_eq!(strip.limits.len(), 1);
+                    for available in [340., 460., 780.] {
+                        let (mode, stats, limits, friend) = strip.layout(available);
+                        assert!(mode != Detail::Icon);
+                        assert_eq!(
+                            stats,
+                            strip
+                                .stats
+                                .iter()
+                                .map(|s| s.width(mode) + mode.gap())
+                                .sum::<f32>()
+                        );
+                        assert!(limits > 0. && stats + limits + friend <= available);
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
     fn footer_reserves_devices_and_stays_on_one_line() {
         let ctx = Context::default();
         fonts(&ctx);
         let sample = Sample {
-            first: 3.30,
+            first: Some(3.30),
             speed: Some(13.4),
             turns: 1,
         };
@@ -447,13 +522,14 @@ mod tests {
                             .insert(TextStyle::Small, FontId::proportional(font));
                         for stats in [
                             None,
+                            Some(Sample::default()),
                             Some(sample),
                             Some(Sample {
                                 speed: None,
                                 ..sample
                             }),
                             Some(Sample {
-                                first: f64::MAX,
+                                first: Some(f64::MAX),
                                 speed: Some(f64::MAX),
                                 turns: u64::MAX,
                             }),

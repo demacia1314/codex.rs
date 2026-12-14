@@ -19,6 +19,34 @@ fn download(source: &str, offset: usize) -> V {
 }
 
 #[test]
+fn refreshing_preserves_queued_attachments_without_replaying_acknowledged_actions() {
+    let r = Relay::new();
+    let bytes = b"queued while working";
+    r.watch("a", "one");
+    r.call("a", upload(bytes, 0, bytes.len())).unwrap();
+    let mut message = send(bytes);
+    message["action"]["queue"] = json!(true);
+    r.call("a", message.clone()).unwrap();
+    let first = r.sync("pc");
+    let actions = &first["actions"];
+    assert_eq!(actions[0]["action"], message["action"]);
+    r.refresh("a", "one");
+    let second = r.sync("pc");
+    assert_eq!(second["actions"], *actions);
+    let ack = json!({"op":"sync","ack":[actions[0]["receipt"]]});
+    assert_eq!(r.call("pc", ack).unwrap()["actions"], json!([]));
+    let part = r.call("pc", download("a", 0)).unwrap();
+    assert_eq!(
+        STANDARD.decode(part["data"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+    r.viewer("a", |v| v.refresh.as_mut().unwrap().at -= REFRESH_INTERVAL);
+    r.refresh("a", "one");
+    assert_eq!(r.sync("pc")["actions"], json!([]));
+    assert!(r.call("a", message).is_err());
+}
+
+#[test]
 fn chunks_and_delivery_are_ordered_idempotent_and_isolated() {
     let r = Relay::new();
     for id in ["a", "b"] {

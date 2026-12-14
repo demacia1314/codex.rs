@@ -478,25 +478,63 @@ impl Chat {
             false
         }
     }
+    fn can_follow_up(&self) -> bool {
+        !self.turn.is_empty()
+            && self.loading.is_none()
+            && self.approvals.is_empty()
+            && !self.pending.values().any(|method| {
+                matches!(
+                    *method,
+                    "turn/start" | "turn/steer" | "turn/interrupt" | "thread/queue/add"
+                )
+            })
+    }
+
+    fn follow_up_params(&self, text: &str, files: &[String]) -> Value {
+        let mut params = engine::turn_params(&self.active.id, "", "", text, files);
+        attach_skills(&mut params, text, &self.skills);
+        attach_mentions(&mut params, text);
+        params
+    }
+
+    pub(crate) fn link_can_follow_up(&self) -> bool {
+        self.ready
+            && self.busy
+            && !self.active.id.is_empty()
+            && !self.link_loading
+            && self.active.accepts_input != Some(false)
+            && self.can_follow_up()
+    }
+
+    // Keep a remotely authored follow-up out of local echo, input and undo state.
+    pub(crate) fn link_follow_up(&mut self, text: &str, file: Option<&str>, queue: bool) -> bool {
+        if !self.link_can_follow_up() || (text.trim().is_empty() && file.is_none()) {
+            return false;
+        }
+        let files: Vec<String> = file.into_iter().map(str::to_owned).collect();
+        let Some(files) = self.media.prepare(&files) else {
+            return false;
+        };
+        let mut params = self.follow_up_params(text, &files);
+        params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+        if queue {
+            self.rpc("thread/queue/add", params);
+        } else {
+            params["expectedTurnId"] = json!(self.turn);
+            self.rpc("turn/steer", params);
+        }
+        self.pending.contains_key(&self.serial)
+    }
+
     pub fn follow_up(&mut self, queue: bool) {
-        if self.turn.is_empty()
-            || !self.has_input()
-            || self.loading.is_some()
-            || !self.approvals.is_empty()
-            || self
-                .pending
-                .values()
-                .any(|method| matches!(*method, "turn/start" | "turn/steer" | "thread/queue/add"))
-        {
+        if !self.can_follow_up() || !self.has_input() {
             return;
         }
         if !self.prepare_attachments() {
             return;
         }
         self.submitted_command = false;
-        let mut params = engine::turn_params(&self.active.id, "", "", &self.draft, &self.prepared);
-        attach_skills(&mut params, &self.draft, &self.skills);
-        attach_mentions(&mut params, &self.draft);
+        let mut params = self.follow_up_params(&self.draft, &self.prepared);
         if queue {
             self.submitted.clone_from(&self.draft);
             self.submitted_images.clone_from(&self.images);

@@ -614,6 +614,7 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     let user = &me.user;
     let t = now();
     let pin = subscriptions::pin(b)?;
+    let refresh = !pin.is_empty() && b["refresh"] == true;
     let target = b["device"].as_str().unwrap_or_default();
     subscriptions::prune(h, &me.id);
     let mut actions = Vec::new();
@@ -663,7 +664,14 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     let visible = devices
         .iter()
         .find(|p| p["id"] == target && p["online"] == true && p["connected"] == true);
-    let changed = subscriptions::bind(h, me, target, pin, visible.is_some_and(|p| p["level"] == 2));
+    let changed = subscriptions::bind(
+        h,
+        me,
+        target,
+        pin,
+        visible.is_some_and(|p| p["level"] == 2),
+        refresh,
+    );
     if changed && let Some(app) = app {
         app.wake_hosts(
             &h.db,
@@ -718,9 +726,10 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     )?;
     let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev)});
     if let Some(p) = view
-        && (changed || b["revision"] != p.rev)
+        && let Some(snapshot) =
+            subscriptions::snapshot(p, &me.id, pin, changed || refresh || b["revision"] != p.rev)
     {
-        result["view"] = subscriptions::snapshot(p, &me.id, pin)
+        result["view"] = snapshot;
     }
     Ok(result)
 }
@@ -906,7 +915,8 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
                 .or_insert_with(|| watch::channel(rand::random()).0)
                 .subscribe()
         };
-        if body["cursor"].as_u64() == Some(*rx.borrow_and_update()) {
+        let refresh = body["refresh"] == true && !subscriptions::pin(&body)?.is_empty();
+        if !refresh && body["cursor"].as_u64() == Some(*rx.borrow_and_update()) {
             let _ = tokio::time::timeout(Duration::from_secs(14), rx.changed()).await;
         }
         cursor = *rx.borrow();

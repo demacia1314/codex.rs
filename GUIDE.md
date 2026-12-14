@@ -2,17 +2,17 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.8.8 · 非官方客户端
+Windows x64 · 0.8.9 · 非官方客户端
 
-[下载已发布的 v0.8.8 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.8/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.8) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.8/SHA256SUMS.txt)
+[下载已发布的 v0.8.9 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.9/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.9) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.9/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
 ## 设备、好友与 Android
 
-[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.8/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.9/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
-- Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 Link 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
+- Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 Link 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。手机和电脑均更新至 0.8.9 后，任务执行中可点「立即发送」补充当前任务，或点「排队」等本轮结束。若会话或任务已变化，原消息保留在输入框。断线后会自动重试读取，收不到回执时请先核对对话和队列。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。
 - 手机底部的「设备」「好友」「我的」分别管理连接、好友权限和已登录设备。点会话标题切换对话，点右上角的纸笔新建对话。直接在底部输入框编辑和发送，支持换行。按主机提供的选项选择模型、推理强度、闪电加速和计划模式。底部显示首字耗时、速度、上下文与任务状态。
 - 点输入区的「+」可以拍照、录像、选择文件或录语音。确认后发送原始文件，每次一个，上限 48 MiB。中继能读取文件，主机会把接收的文件保存在应用目录。视频生成六帧无声拼图，普通文档以文件路径交给电脑上的引擎。请只发送你愿意共享的文件。
@@ -68,9 +68,9 @@ EXE 尚未签名。在下载目录中运行 `Get-FileHash .\codex-rs-windows-x64
 - 在设置中打开「插件、MCP 与技能」。通过 /skills 新建应用全局技能，通过 /mcp 新增本地进程或 HTTP 服务。需要令牌时使用环境变量名。
 
 - 同一轮中连续的命令、搜索、MCP 调用、技能读取和指令读取各自折叠。单击组名查看明细，再点一项查看完整命令和输出。失败、等待输入和授权会保留提示。引擎没有返回公开摘要时，聊天中不显示空白占位。
-- 账号页面、头像悬停、/status 与 /usage 展示可用额度。使用引擎的只读接口，显示 5 小时、周额度、重置时间、重置卡数量及可用截止日期。会员到期仅在当前账号本地元数据明确给出时显示。缺失字段会标记为未提供，登录令牌到期时间不作为会员到期时间。手动刷新可绕过 5 分钟缓存。
+- 账号页面、头像悬停、/status 与 /usage 展示可用额度。可从头像或底栏额度移入浮层并点击管理账号，按 Esc 收起。使用引擎的只读接口，显示 5 小时、周额度、重置时间、重置卡数量及可用截止日期。会员到期仅在当前账号本地元数据明确给出时显示。缺失字段会标记为未提供，登录令牌到期时间不作为会员到期时间。手动刷新可绕过 5 分钟缓存。
 - 「设置 → 账号与引擎」可查看近七个自然日的用量。悬停查看原值，单击可固定，方向键可切换日期。横线代表没有可靠记录，数值 0 代表确实报告了零用量。
-- 输入框下方分项显示本次打开期间、当前会话的首字等待、生成速度与统计轮数。悬停查看统计口径，点击额度条可进入账号用量页。首字从提交计到首段可见助手文字，速度为有用量记录的总输出 token 除以对应轮次总用时，包含工具与等待时间。历史回放、重新连接时已开始的轮次、失败或中止的轮次不参与计算。
+- 输入框下方分项显示本次打开期间、当前会话的首字等待、生成速度与统计轮数。首轮回复时即可看到实测首字耗时，悬停查看三项数值，点击额度条可进入账号用量页。首字从提交计到首段可见助手文字，速度为有用量记录的总输出 token 除以对应轮次总用时，包含工具与等待时间。历史回放、重新连接时已开始的轮次、失败或中止的轮次不参与计算。
 - 常规会话由独立进程运行。任务交给后台后可关闭窗口或使用应用内更新，重新打开会读取原线程，不会重发提示。等待授权时需重新打开窗口处理。空闲后进程自动退出。系统重启、强制结束引擎、临时追问、终端和自动化不保证续跑。退出前请自行保存未发送草稿。
 - 每条消息最多 16 个媒体附件。视频由 Windows 本地解码，模型看到均匀抽取的 6 帧拼图，不含音轨。音频输入限 WAV 和 MP3，取决于引擎与模型。图片可点击放大和另存。结果必须带可用的本地图片或内嵌数据，单独的远程链接、文件 ID 和部分恢复会话的图片事件可能无法显示。剪贴板图片、抽帧图与内嵌返回图片缓存在 %LOCALAPPDATA%\codex.rs\home\media，属于普通文件，清理后历史预览可能失效。
 - 在「插件」打开 AGENTS.md、技能或 MCP。/agents.md 可查看引擎上次报告的指令来源，编辑项目或应用全局文件。全局目录使用本应用的 home，已有 AGENTS.override.md 优先。Ctrl+S 保存，文件在磁盘上被改动时会阻止覆盖。编辑器支持 512 KiB 以内的 UTF-8 普通文件，实际加载范围由引擎决定。修改后新建会话验证。
@@ -170,7 +170,7 @@ cargo clippy --locked --release --workspace --all-targets --all-features -- -D w
 ./tools/test-standalone.ps1
 ```
 
-v0.8.8 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
+v0.8.9 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
 
 `tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `50c90d2e9294930c2a5ee77eb106498f1e2a096e`。`build.rs` 将运行组件压缩嵌入发行文件。
 

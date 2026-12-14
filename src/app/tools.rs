@@ -22,6 +22,26 @@ fn now() -> u64 {
     chrono::Local::now().timestamp().max(0) as u64
 }
 
+#[tokio::test]
+async fn completed_worktree_does_not_navigate_away_from_plugins() {
+    let ctx = Context::default();
+    let mut settings = Settings::default();
+    let project = "example-project".to_owned();
+    // Already registered so no settings are saved by this fixture.
+    settings.projects.push(project.clone());
+    let gateway = Gateway::new(settings.clone()).unwrap();
+    let mut app = App::new(&ctx, settings, gateway);
+    app.page = Page::SettingsPlugins;
+    app.tools.cwd.clone_from(&app.chat.active.cwd);
+    let (tx, rx) = mpsc::channel();
+    tx.send(("worktree-created".into(), project.clone()))
+        .unwrap();
+    app.tools.result = Some(rx);
+    app.update_tools(&ctx);
+    assert!(app.page == Page::SettingsPlugins);
+    assert!(app.notice.contains(&project));
+}
+
 async fn execute(cwd: &str, exe: &str, args: &[&str]) -> String {
     let mut command = Command::new(exe);
     command
@@ -84,7 +104,7 @@ impl App {
             .frame(Frame::NONE.inner_margin(26))
             .show(ctx, |ui| {
                 // Keep tab hit targets stationary, even on the first frame.
-                if self.page == Page::Plugins {
+                if self.page.is_plugins() {
                     // Lists own their scroll state. The heading and tab bar stay
                     // put as the number of matches changes underneath them.
                     let tab = self.extensions_ui.tab;
@@ -463,7 +483,13 @@ impl App {
                         }
                         self.persist();
                     }
-                    if !self.chat.busy && self.chat.draft.is_empty() && self.chat.images.is_empty()
+                    // The user may have opened Settings or a different tool
+                    // while git was running. Don't pull them back into chat.
+                    if self.page == Page::Chat
+                        && self.chat.loading.is_none()
+                        && !self.chat.busy
+                        && self.chat.draft.is_empty()
+                        && self.chat.images.is_empty()
                     {
                         self.new_chat(result);
                     } else {

@@ -54,11 +54,16 @@ enum Page {
     Log,
     Plugins,
     Routines,
+    SettingsPlugins,
 }
 
 impl Page {
     fn is_settings(self) -> bool {
         !matches!(self, Self::Chat | Self::Plugins | Self::Routines)
+    }
+
+    fn is_plugins(self) -> bool {
+        matches!(self, Self::Plugins | Self::SettingsPlugins)
     }
 }
 
@@ -76,7 +81,6 @@ pub struct App {
     chat: Chat,
     control: crate::control::Panel,
     devices: codex_link::Link,
-    file_receipts: link::FileReceipts,
     link_open: bool,
     page: Page,
     sidebar: bool,
@@ -153,7 +157,6 @@ impl App {
             gateway,
             chat,
             devices: link::init(),
-            file_receipts: Default::default(),
             link_open: false,
             control: Default::default(),
             page: Page::Chat,
@@ -313,7 +316,8 @@ impl App {
         }
         if !cfg!(feature = "ui-smoke")
             || ctx.cumulative_frame_nr() < 6
-            || matches!(self.page, Page::Settings | Page::Plugins)
+            || self.page == Page::Settings
+            || self.page.is_plugins()
         {
             let starting = self.chat.waiting("initialize");
             let target = self.chat.loading.as_ref().map(|(_, t)| t.id.clone());
@@ -340,7 +344,7 @@ impl App {
                     self.persist();
                 }
             }
-            if starting && self.chat.ready && self.page == Page::Plugins {
+            if starting && self.chat.ready && self.page.is_plugins() {
                 self.extensions();
             }
         }
@@ -480,7 +484,7 @@ impl App {
             self.previous = self.page;
         }
         if !self.notice.is_empty()
-            || !self.chat.error.is_empty() && matches!(self.page, Page::Chat | Page::Plugins)
+            || !self.chat.error.is_empty() && (self.page == Page::Chat || self.page.is_plugins())
         {
             TopBottomPanel::top("notice")
                 .frame(Frame::NONE.inner_margin(10))
@@ -521,7 +525,7 @@ impl App {
                 self.conversation(ctx);
                 self.conversation_links(ctx);
             }
-            Page::Plugins | Page::Routines => self.utilities(ctx),
+            Page::Plugins | Page::SettingsPlugins | Page::Routines => self.utilities(ctx),
             _ => self.preferences(ctx),
         }
         self.dialogs(ctx);
@@ -825,6 +829,26 @@ impl App {
                     }
                 }
                 Ok("automations") => self.page = Page::Routines,
+                Ok(
+                    view @ ("settings-plugins"
+                    | "settings-plugins-small"
+                    | "settings-plugins-light"),
+                ) => {
+                    self.catalog_fixture(if view == "settings-plugins-small" {
+                        "mcp-panel"
+                    } else {
+                        "installed"
+                    });
+                    if view == "settings-plugins-small" {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 590.)));
+                    }
+                    if view == "settings-plugins-light" {
+                        self.edit.dark = false;
+                    }
+                    self.page = Page::Settings;
+                    self.sidebar = false;
+                    self.open_settings_plugins();
+                }
                 Ok(
                     view @ ("installed" | "plugins" | "skills-panel" | "mcp-panel" | "apps"
                     | "hooks"),
@@ -1511,8 +1535,9 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(70));
         let waiting = match self.page {
             Page::Settings => self.chat.waiting("initialize") || self.chat.waiting("account/read"),
-            Page::Plugins => {
+            Page::Plugins | Page::SettingsPlugins => {
                 self.chat.waiting("initialize")
+                    || self.chat.waiting("plugin/installed")
                     || self.chat.waiting("plugin/list")
                     || self.chat.waiting("skills/list")
                     || self.chat.waiting("mcpServerStatus/list")

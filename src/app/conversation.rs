@@ -454,14 +454,7 @@ impl App {
         if show_quota {
             self.chat.sync_quota(false, false);
         }
-        let sample = usage
-            .then(|| self.chat.average())
-            .flatten()
-            .map(|avg| metrics::Sample {
-                first: avg.first(),
-                speed: avg.speed(),
-                turns: avg.count,
-            });
+        let sample = usage.then(|| metrics::Sample::from_chat(&self.chat));
         TopBottomPanel::bottom("link-strip")
             .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin::symmetric(12, 5)))
@@ -1307,6 +1300,49 @@ fn message(
 
 #[cfg(test)]
 #[tokio::test]
+async fn composer_lights_follow_effort_during_work_and_respect_reduced_motion() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(&ctx, settings.clone(), Gateway::new(settings).unwrap());
+    app.chat.busy = true;
+    for (dark, level, reduced) in [
+        (true, "xhigh", false),
+        (true, "high", false),
+        (false, "xhigh", false),
+        (false, "xhigh", true),
+    ] {
+        ctx.set_visuals(if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        });
+        ctx.style_mut(|style| style.animation_time = 0.);
+        app.chat.effort = level.into();
+        app.settings.reduced_motion = reduced;
+        let mut border = Color32::TRANSPARENT;
+        let tint = codex_link::effort_color(level, dark);
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(640.);
+                app.composer(ui, 640.);
+                border = line(ui).color;
+            });
+        });
+        let lamp = out.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.fill == tint && (r.rect.size() - vec2(4., 3.)).length() < 0.01)
+        });
+        assert_eq!(lamp, !reduced, "{level} / dark {dark}");
+        let frame = out.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Vec(v) if matches!(v.first(),
+                Some(Shape::Rect(r)) if r.rect.width() >= 600.
+                && [0.55, 1.].into_iter().any(|emphasis| r.fill == border.lerp_to_gamma(tint, 0.32 + 0.50 * emphasis))))
+        });
+        assert!(frame, "{level} / dark {dark}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn pasted_draft_grows_and_keeps_the_caret_in_view() {
     let ctx = Context::default();
     let settings = Settings::default();
@@ -1783,14 +1819,18 @@ impl App {
                 }
             });
         let rect = frame.response.rect;
-        let tint = if self.chat.busy {
-            ui.visuals().warn_fg_color
+        // The frame carries the same effort signal as the selector, including
+        // during a turn. Stop, access, synchronisation and error controls retain
+        // their semantic colors independently.
+        let tint = codex_link::effort_color(&self.chat.effort, ui.visuals().dark_mode);
+        let emphasis = if self.chat.busy {
+            focus.max(0.55)
         } else {
-            accent(ui)
+            focus
         };
-        let outer = line(ui).color.lerp_to_gamma(tint, 0.08 + 0.58 * focus);
+        let outer = line(ui).color.lerp_to_gamma(tint, 0.32 + 0.50 * emphasis);
         let field = ui.visuals().panel_fill.lerp_to_gamma(surface(ui), 0.68);
-        let footer = surface(ui).lerp_to_gamma(accent(ui), 0.025 * focus);
+        let footer = surface(ui).lerp_to_gamma(tint, 0.035 * emphasis);
         let mut shapes = Vec::with_capacity(10);
         for (r, fill) in [(rect, outer), (rect.shrink(1.), field)] {
             for (x, y) in [(0., 6.), (3., 3.), (6., 0.)] {
@@ -1810,15 +1850,14 @@ impl App {
             divider,
             Stroke::new(1_f32, line(ui).color.gamma_multiply(0.48)),
         );
-        let end = (rect.width() - 18.) * (0.18 + focus * 0.64);
+        let end = (rect.width() - 18.) * (0.18 + emphasis * 0.64);
         ui.painter().hline(
             rect.left() + 9.0..=rect.left() + 9. + end,
             rect.top() + 0.5,
-            Stroke::new(2_f32, tint.gamma_multiply(0.15 + 0.52 * focus)),
+            Stroke::new(2_f32, tint.gamma_multiply(0.48 + 0.40 * emphasis)),
         );
         if self.chat.busy && !self.settings.reduced_motion {
-            let time = ui.input(|input| (input.time % 60.) as f32);
-            let phase = (time * 0.46).fract();
+            let phase = ui.input(|input| (input.time * 0.46).fract() as f32);
             for i in 0..9 {
                 let x = rect.left()
                     + 9.
@@ -1940,7 +1979,7 @@ impl App {
                                 Vec2::splat(4.0),
                             ),
                             0,
-                            accent(ui).gamma_multiply(0.7 + 0.3 * phase),
+                            tint.gamma_multiply(0.7 + 0.3 * phase),
                         );
                     }
                 } else if !self.settings.hide_usage

@@ -458,6 +458,8 @@ impl Entry {
 pub struct Chat {
     engine: Engine,
     serial: u64,
+    link_receipts: HashMap<String, live::LinkReceipt>,
+    link_refreshes: HashMap<String, (String, u64)>,
     pending: HashMap<u64, &'static str>,
     pub ready: bool,
     pub account: String,
@@ -491,6 +493,7 @@ pub struct Chat {
     link_origin: String,
     link_hold: bool,
     pub(crate) link_loading: bool,
+    link_read: Option<(u64, Instant)>,
     pub background: Vec<live::Session>,
     sample: timing::Sample,
     averages: HashMap<String, timing::Average>,
@@ -579,6 +582,8 @@ impl Chat {
         let mut chat = Self {
             engine,
             serial: 0,
+            link_receipts: Default::default(),
+            link_refreshes: Default::default(),
             pending: HashMap::from([(0, "initialize")]),
             ready: false,
             account: String::new(),
@@ -611,6 +616,7 @@ impl Chat {
             link_origin: String::new(),
             link_hold: false,
             link_loading: false,
+            link_read: None,
             background: Vec::new(),
             sample: Default::default(),
             averages: Default::default(),
@@ -711,6 +717,7 @@ impl Chat {
         self.link_origin.clear();
         self.link_hold = false;
         self.link_loading = false;
+        self.link_read = None;
         self.rewind_turn = None;
         self.progress = Default::default();
         self.tuning = Default::default();
@@ -895,6 +902,9 @@ impl Chat {
             "thread/read",
             json!({"threadId":self.active.id,"includeTurns":true}),
         );
+        if self.link_loading && self.pending.contains_key(&self.serial) {
+            self.link_read = Some((self.serial, Instant::now()));
+        }
     }
     fn select_thread(&mut self, thread: Thread) {
         self.reset(thread.cwd.clone());
@@ -1123,6 +1133,11 @@ impl Chat {
     }
 
     fn disconnected(&mut self, message: String) {
+        self.link_read = None;
+        self.link_receipts.clear();
+        for doc in &mut self.background {
+            doc.link_read = None;
+        }
         self.loading = None;
         self.history_read = None;
         self.pending.clear();
@@ -1304,6 +1319,9 @@ impl Chat {
                     }
                 }
             } else if let Some(method) = self.pending.remove(&id) {
+                if self.link_read.is_some_and(|(request, _)| request == id) {
+                    self.link_read = None;
+                }
                 if self.control.write == Some(id) {
                     self.control.write = None;
                     if !message["error"].is_null() {
@@ -1477,6 +1495,9 @@ impl Chat {
                     }
                 } else {
                     self.accept_response(method, std::borrow::Cow::Owned(message["result"].take()));
+                }
+                if !self.link_receipts.is_empty() {
+                    self.finish_link_request(id, method, message["error"].is_null());
                 }
             }
         }

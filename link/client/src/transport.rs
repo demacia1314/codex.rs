@@ -11,6 +11,7 @@ pub enum Event {
     Published(Result<(), Duration>),
     Done,
     MessageResult(bool),
+    TextRejected(String),
     // Relay acceptance is not a desktop receipt. Include the upload id so a
     // late network failure can never consume a subsequently submitted draft.
     #[cfg(any(target_os = "android", test))]
@@ -97,13 +98,17 @@ async fn run(
     let mut ack: Vec<V> = Vec::new();
     let mut target = String::new();
     let mut pin = String::new();
+    let mut refresh = false;
     let mut cursor = V::Null;
     let mut revision = V::Null;
     let mut sync = Retry::default();
     let mut publish = Retry::default();
     let mut resume = tokio::time::Instant::now();
     loop {
-        let req = json!({"op":"sync","ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
+        let mut req = json!({"op":"sync","ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
+        if refresh {
+            req["refresh"] = V::Bool(true);
+        }
         let reply = tokio::select! {
             data = async {
                 if sync.0 > 0 { tokio::time::sleep_until(resume).await; }
@@ -115,6 +120,7 @@ async fn run(
                 if op == "watch" {
                     target = body["device"].as_str().unwrap_or("").into();
                     pin=body["pin"].as_str().unwrap_or_default().into();
+                    refresh = !pin.is_empty() && body["refresh"] == true;
                     revision = V::Null;
                     cursor = V::Null;
                     continue;
@@ -126,6 +132,7 @@ async fn run(
                     && matches!(body["action"]["kind"].as_str(), Some("message" | "note"));
                 #[cfg(any(target_os = "android", test))]
                 let upload = body["action"]["attachment"]["id"].as_str().filter(|_| message);
+                let message_id = body["action"]["messageId"].as_str().filter(|id| message && !id.is_empty());
                 // Also block commands already queued between the first failed
                 // poll and the UI learning that its last snapshot is stale.
                 let result = if sync.0 > 0 && matches!(op, "send" | "permit" | "publish") {
@@ -147,7 +154,10 @@ async fn run(
                             continue;
                         }
                         if message {
-                            emit(Event::MessageResult(true));
+                            // A queued relay command may still be refused by the host.
+                            if message_id.is_none() {
+                                emit(Event::MessageResult(true));
+                            }
                         } else if op == "request" {
                             emit(Event::FriendResult(true));
                         } else if op == "publish" {
@@ -183,7 +193,10 @@ async fn run(
                             });
                             continue;
                         }
-                        if message {
+                        if let Some(id) = message_id {
+                            emit(Event::TextRejected(id.to_owned()));
+                            continue;
+                        } else if message {
                             emit(Event::MessageResult(false));
                         } else if op == "request" {
                             emit(Event::FriendResult(false));
@@ -198,6 +211,7 @@ async fn run(
                 }
                 target.clear();
                 pin.clear();
+                refresh = false;
                 ack.clear();
                 sync = Retry::default();
                 publish = Retry::default();
@@ -210,7 +224,24 @@ async fn run(
             Ok(mut data) => {
                 sync = Retry::default();
                 cursor = data["cursor"].take();
-                revision = data["revision"].clone();
+                // Never cache a revision for content that the UI must discard.
+                // Retain the cursor to avoid a hot poll while the host is loading.
+                let matches = data["device"].as_str().unwrap_or_default() == target
+                    && data["pin"].as_str().unwrap_or_default() == pin;
+                let view = &data["view"];
+                let stale = view["independent"] == true
+                    && view["unavailable"] != true
+                    && !pin.is_empty()
+                    && !pin.starts_with("draft-")
+                    && view["thread"] != pin;
+                if matches {
+                    refresh = false;
+                }
+                revision = if matches && view["loading"] != true && !stale {
+                    data["revision"].clone()
+                } else {
+                    V::Null
+                };
                 if let Some(items) = data["actions"].as_array_mut() {
                     let receipts = items.iter().map(|item| item["receipt"].clone()).collect();
                     items.retain(|item| !ack.contains(&item["receipt"]));
@@ -225,6 +256,7 @@ async fn run(
                 token.clear();
                 target.clear();
                 pin.clear();
+                refresh = false;
                 ack.clear();
                 sync = Retry::default();
                 publish = Retry::default();
@@ -402,6 +434,80 @@ mod tests {
             received.try_recv(),
             Ok(Event::MessageResult(true))
         ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refresh_keeps_the_pin_and_never_marks_a_placeholder_as_synced() {
+        let (tx, rx) = queue::channel(8);
+        let (events, mut received) = queue::unbounded_channel();
+        let polls = Cell::new(0);
+        let worker = run(
+            "fixture".into(),
+            rx,
+            |e| events.send(e).unwrap(),
+            async |_, body| {
+                if body["device"] != "desktop" {
+                    return std::future::pending().await;
+                }
+                assert_eq!(body["pin"], "b");
+                let poll = polls.replace(polls.get() + 1);
+                assert_eq!(body["refresh"] == true, poll == 0);
+                let view = match poll {
+                    0 => json!({"independent":true,"loading":true}),
+                    1 => json!({"independent":true,"thread":"a"}),
+                    2 => json!({"independent":true,"thread":"b"}),
+                    3 => {
+                        assert_eq!(body["revision"], 7);
+                        return Ok(json!({}));
+                    }
+                    _ => return std::future::pending().await,
+                };
+                assert!(body["revision"].is_null());
+                Ok(json!({"device":"desktop","pin":"b","cursor":poll+1,"view":view,"revision":7}))
+            },
+        );
+        tx.send(json!({"op":"watch","device":"desktop","pin":"b","refresh":true}))
+            .await
+            .unwrap();
+        let scenario = async {
+            for _ in 0..4 {
+                assert!(matches!(received.recv().await, Some(Event::State(_))));
+            }
+        };
+        tokio::select! {
+            _ = worker => panic!("worker stopped"),
+            result = tokio::time::timeout(Duration::from_secs(3),scenario) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tracked_text_requires_the_host_receipt_and_rejects_only_its_own_id() {
+        let (tx, rx) = queue::channel(8);
+        let (events, mut received) = queue::unbounded_channel();
+        for id in ["accepted", "lost"] {
+            tx.send(json!({"op":"send","action":{"kind":"message","messageId":id}}))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        run(
+            "fixture".into(),
+            rx,
+            |e| events.send(e).unwrap(),
+            async |_, body| {
+                if body["op"] == "sync" {
+                    return std::future::pending().await;
+                }
+                if body["action"]["messageId"] == "lost" {
+                    Err(Failure::Temporary)
+                } else {
+                    Ok(json!({"ok":true}))
+                }
+            },
+        )
+        .await;
+        assert!(matches!(received.try_recv(),Ok(Event::TextRejected(id)) if id=="lost"));
         assert!(received.try_recv().is_err());
     }
 

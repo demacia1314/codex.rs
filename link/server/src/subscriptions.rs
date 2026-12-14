@@ -7,6 +7,9 @@ mod tests;
 
 pub(super) const MAX_VIEW_BYTES: usize = 512 * 1024;
 const MAX_VIEWERS: usize = 4;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+// Two 14-second long polls must suffice to leave an unresponsive selection.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(25);
 const CHANGED: Fail = (
     StatusCode::CONFLICT,
     "Session changed. Refresh and try again",
@@ -16,14 +19,93 @@ pub(super) struct Viewer {
     pin: String,
     consent: String,
     announced: bool,
-    awaiting: bool,
+    waiting_since: Option<Instant>,
+    last_reminder: Option<Instant>,
+    refresh: Option<Refresh>,
     snapshot: Option<V>,
     pub(super) inbox: attachments::Inbox,
 }
 
+struct Refresh {
+    id: u64,
+    at: Instant,
+    require_echo: bool,
+}
+
 impl Viewer {
+    fn timed_out(&self) -> bool {
+        self.waiting_since
+            .is_some_and(|start| start.elapsed() >= LOAD_TIMEOUT)
+    }
+
     pub(super) fn awaiting_publish(&self) -> bool {
-        self.awaiting
+        self.snapshot.is_none()
+            && !self.timed_out()
+            && self
+                .last_reminder
+                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
+    }
+
+    // Keep pending actions, receipt identities and attachment cursors intact.
+    // Replacing the subscription would lose that work and its replay guards.
+    fn refresh(&mut self, require_echo: bool) -> bool {
+        if self
+            .refresh
+            .as_ref()
+            .is_some_and(|r| r.at.elapsed() < REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        let at = Instant::now();
+        self.refresh = Some(Refresh {
+            id: rand::random::<u64>().max(1),
+            at,
+            require_echo,
+        });
+        self.announced = false;
+        // Automatic retries before the deadline belong to the same wait.
+        // A manual retry after timeout starts a fresh, bounded attempt.
+        if self.waiting_since.is_none() || self.timed_out() {
+            self.waiting_since = Some(at);
+        }
+        self.last_reminder = None;
+        self.snapshot = None;
+        true
+    }
+
+    fn accept(&mut self, envelope: &V) {
+        let view = &envelope["view"];
+        if !self.announced || envelope["pin"] != self.pin || !view.is_object() {
+            return;
+        }
+        // The client cannot display a mismatched thread. A new draft is the
+        // one exception: its first accepted turn assigns a real thread ID.
+        let expects_thread =
+            view["independent"] == true && view["loading"] != true && view["unavailable"] != true;
+        if !self.pin.starts_with("draft-")
+            && (expects_thread || view.get("thread").is_some())
+            && view["thread"] != self.pin
+        {
+            return;
+        }
+        // A publish already in flight can arrive after the host has polled
+        // for a refresh. Older hosts never advertised or echoed refresh IDs.
+        if let Some(id) = envelope.get("refreshId").filter(|id| !id.is_null()) {
+            if self.refresh.as_ref().is_none_or(|r| *id != r.id) {
+                return;
+            }
+        } else if self.refresh.as_ref().is_some_and(|r| r.require_echo) {
+            return;
+        }
+        let mut view = view.clone();
+        strip_private(&mut view);
+        if view["loading"] == true {
+            // Unrelated updates and repeated loading frames cannot reset the deadline.
+            self.waiting_since.get_or_insert_with(Instant::now);
+        } else {
+            self.waiting_since = None;
+        }
+        self.snapshot = Some(view);
     }
 }
 
@@ -152,9 +234,16 @@ pub(super) fn prune(h: &mut Hub, target: &str) {
     }
 }
 
-/// Return true only for actual selection changes. Repeated long polls on an
-/// unchanged selection (including a full target) must not wake each other.
-pub(super) fn bind(h: &mut Hub, me: &Identity, target: &str, pin: &str, control: bool) -> bool {
+/// Wake hosts only for selection changes and admitted refreshes. Repeated
+/// polls on an unchanged selection (including a full target) stay quiet.
+pub(super) fn bind(
+    h: &mut Hub,
+    me: &Identity,
+    target: &str,
+    pin: &str,
+    control: bool,
+    refresh: bool,
+) -> bool {
     if pin.is_empty()
         || !control
         || target == me.id
@@ -168,12 +257,12 @@ pub(super) fn bind(h: &mut Hub, me: &Identity, target: &str, pin: &str, control:
     let Some(consent) = connection(&h.db, &me.user, &me.id, target) else {
         return detach(h, &me.id);
     };
-    if h.live[target]
-        .watchers
-        .get(&me.id)
-        .is_some_and(|v| v.pin == pin && v.consent == consent)
+    if let Some(peer) = h.live.get_mut(target)
+        && let Some(viewer) = peer.watchers.get_mut(&me.id)
+        && viewer.pin == pin
+        && viewer.consent == consent
     {
-        return false;
+        return refresh && viewer.refresh(peer.view["supportsRefresh"] == true);
     }
     prune(h, target);
     let removed = detach(h, &me.id);
@@ -186,17 +275,20 @@ pub(super) fn bind(h: &mut Hub, me: &Identity, target: &str, pin: &str, control:
     // A queued, unacknowledged action on the old selection must not arrive
     // on a later one, even after switching A -> B -> A between host polls.
     peer.pending.retain(|p| p.source != me.id);
-    peer.watchers.insert(
-        me.id.clone(),
-        Viewer {
-            pin: pin.to_owned(),
-            consent,
-            announced: false,
-            awaiting: true,
-            snapshot: None,
-            inbox: Default::default(),
-        },
-    );
+    let mut viewer = Viewer {
+        pin: pin.to_owned(),
+        consent,
+        announced: false,
+        waiting_since: Some(Instant::now()),
+        last_reminder: None,
+        refresh: None,
+        snapshot: None,
+        inbox: Default::default(),
+    };
+    if refresh {
+        viewer.refresh(peer.view["supportsRefresh"] == true);
+    }
+    peer.watchers.insert(me.id.clone(), viewer);
     h.live
         .get_mut(&me.id)
         .expect("sync created source")
@@ -208,8 +300,17 @@ pub(super) fn watchers(live: &mut Live) -> Vec<V> {
     live.watchers
         .iter_mut()
         .map(|(id, v)| {
+            // Allow an immediate reminder after a cancelled first response.
+            // Repeated malformed snapshots must not start a publish loop.
+            if v.announced && v.awaiting_publish() {
+                v.last_reminder = Some(Instant::now());
+            }
             v.announced = true;
-            json!({"id":id, "pin":v.pin})
+            let mut entry = json!({"id":id, "pin":v.pin});
+            if let Some(refresh) = &v.refresh {
+                entry["refreshId"] = json!(refresh.id);
+            }
+            entry
         })
         .collect()
 }
@@ -221,6 +322,7 @@ fn strip_private(value: &mut V) {
         V::Object(o) => {
             o.remove("private");
             o.remove("watchers");
+            o.remove("refreshId");
             o.values_mut().for_each(strip_private);
         }
         V::Array(a) => a.iter_mut().for_each(strip_private),
@@ -254,31 +356,28 @@ pub(super) fn publish(h: &mut Hub, me: &Identity, view: &V) -> Result<()> {
         return Ok(());
     }
     for (source, watcher) in &mut live.watchers {
-        // Do not accept a pre-existing snapshot on a new consent before the
-        // host has even received the current watchers list.
-        if !watcher.announced {
-            continue;
-        }
-        watcher.awaiting = false;
-        let envelope = &private[source];
-        watcher.snapshot = if envelope["pin"] == watcher.pin && envelope["view"].is_object() {
-            let mut v = envelope["view"].clone();
-            strip_private(&mut v);
-            Some(v)
-        } else {
-            None
-        };
+        watcher.accept(&private[source]);
     }
     Ok(())
 }
 
-pub(super) fn snapshot(peer: &Live, source: &str, pin: &str) -> V {
+// The timeout is local to a viewer, so it must also be delivered when the
+// host's revision is unchanged. Never fall back to another conversation.
+pub(super) fn snapshot(peer: &Live, source: &str, pin: &str, changed: bool) -> Option<V> {
     if pin.is_empty() {
-        return peer.view.clone();
+        return changed.then(|| peer.view.clone());
     }
     let viewer = peer.watchers.get(source).filter(|v| v.pin == pin);
+    if viewer.is_some_and(Viewer::timed_out) {
+        return Some(
+            json!({"independent":true,"unavailable":true,"timedOut":true,"threads":peer.view["threads"]}),
+        );
+    }
+    if !changed {
+        return None;
+    }
     if let Some(v) = viewer.and_then(|v| v.snapshot.as_ref()) {
-        return v.clone();
+        return Some(v.clone());
     }
     let mut v = json!({"independent":true,"threads":peer.view["threads"]});
     v[if viewer.is_some() {
@@ -286,7 +385,7 @@ pub(super) fn snapshot(peer: &Live, source: &str, pin: &str) -> V {
     } else {
         "unavailable"
     }] = V::Bool(true);
-    v
+    Some(v)
 }
 
 pub(super) fn action_pin(

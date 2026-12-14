@@ -182,7 +182,7 @@ fn preview(ui: &Ui, text: &str, w: f32) -> std::sync::Arc<Galley> {
         text.to_owned(),
         FontId::proportional(16.),
         TEXT,
-        (w - 56.).max(1.),
+        (w - if w < 169. { 24. } else { 56. }).max(1.),
     );
     job.wrap.max_rows = if ui.ctx().content_rect().height() < 410. {
         1
@@ -199,7 +199,15 @@ pub(super) fn draft_height(ui: &Ui, text: &str, w: f32) -> f32 {
     }
 }
 
-pub(crate) fn input(ui: &mut Ui, id: usize, art: Art, val: &str, hint: &str, empty: bool) -> bool {
+pub(crate) fn input(
+    ui: &mut Ui,
+    id: usize,
+    art: Art,
+    val: &str,
+    hint: &str,
+    empty: bool,
+    accent: Option<Color32>,
+) -> bool {
     let h = match id {
         0..=3 => 58.,
         5 if !empty => draft_height(ui, val, ui.available_width()),
@@ -212,32 +220,43 @@ pub(crate) fn input(ui: &mut Ui, id: usize, art: Art, val: &str, hint: &str, emp
         ui.painter(),
         rect,
         FACE.lerp_to_gamma(MINT, press * 0.07),
-        Stroke::new(1_f32, EDGE.lerp_to_gamma(MINT, press)),
+        Stroke::new(
+            1_f32,
+            if let Some(tone) = accent {
+                EDGE.lerp_to_gamma(tone, 0.64 + 0.36 * press)
+            } else {
+                EDGE.lerp_to_gamma(MINT, press)
+            },
+        ),
     );
-    if id == 5 && !empty {
-        let g = preview(ui, val, r.width());
-        ui.painter()
-            .galley(r.left_center() + vec2(46., -g.size().y * 0.5), g, TEXT);
-        paint(
-            ui,
-            Art::Keyboard,
-            r.left_center() + vec2(23., 0.),
-            24.,
-            press,
-        );
+    if id == 5 {
+        let left = if r.width() < 169. {
+            12.
+        } else {
+            paint(
+                ui,
+                Art::Keyboard,
+                r.left_center() + vec2(23., 0.),
+                24.,
+                press,
+            );
+            46.
+        };
+        let start = r.left_center() + vec2(left, 0.);
+        if empty {
+            line(ui, start, r.width() - left - 10., hint, 14., SUB);
+        } else {
+            let g = preview(ui, val, r.width());
+            ui.painter()
+                .galley(start - vec2(0., g.size().y * 0.5), g, TEXT);
+        }
         return clicked;
     }
     let caption = hint.split(" · ").next().unwrap_or(hint);
     let rich = id <= 3;
     let mut at = r.left_center() + vec2(46., 0.);
     let w = r.width() - if rich { 72. } else { 56. };
-    paint(
-        ui,
-        if id == 5 { Art::Keyboard } else { art },
-        r.left_center() + vec2(23., 0.),
-        24.,
-        press,
-    );
+    paint(ui, art, r.left_center() + vec2(23., 0.), 24., press);
     if rich {
         line(
             ui,

@@ -2,15 +2,19 @@
 mod access;
 mod desktop;
 mod options;
+pub use options::effort_color;
 #[path = "../../password.rs"]
 mod password;
 pub mod pixel;
+mod remote_send;
+mod remote_sync;
 pub mod snippet;
 mod transcript;
 mod transfer;
 mod transport;
 use egui::*;
 use pixel::{Art, paint, panel};
+use remote_send::SendMode;
 use serde_json::{Value as V, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,6 +78,8 @@ pub struct Link {
     target: String,
     pin: String,
     view: V,
+    sync_wait: Option<remote_sync::Wait>,
+    text_receipt: Option<remote_send::Receipt>,
     tab: usize,
     register: bool,
     inputs: [String; 6],
@@ -118,6 +124,8 @@ impl Link {
             target: String::new(),
             pin: String::new(),
             view: V::Null,
+            sync_wait: None,
+            text_receipt: None,
             tab: 0,
             register: false,
             inputs,
@@ -233,6 +241,12 @@ impl Link {
     }
 
     fn change_view(&mut self, view: V) {
+        if !self.target.is_empty() && (!view.is_object() || view["loading"] == true) {
+            self.sync_wait.get_or_insert_with(Default::default);
+        } else {
+            self.sync_wait = None;
+        }
+        self.text_ack(&view);
         #[cfg(any(target_os = "android", test))]
         self.upload_ack(&view);
         let next = (view.is_object() && view["loading"] != true && view["unavailable"] != true)
@@ -301,6 +315,7 @@ impl Link {
         self.change_view(V::Null);
         self.target = id.into();
         self.pin.clear();
+        self.sync_wait = (!id.is_empty()).then(remote_sync::Wait::default);
     }
 
     pub fn refresh(&mut self, ctx: &Context) {
@@ -391,6 +406,8 @@ impl Link {
         self.view = V::Null;
         self.target.clear();
         self.pin.clear();
+        self.sync_wait = None;
+        self.text_receipt = None;
         self.tab = 0;
         self.error.clear();
         self.queued = false;
@@ -486,6 +503,7 @@ impl Link {
                     };
                 }
                 Event::Done => self.error.clear(),
+                Event::TextRejected(id) => self.finish_text(&id, None),
                 Event::FriendResult(ok) => {
                     if let Some(user) = self.friend_pending.take()
                         && ok
@@ -503,6 +521,9 @@ impl Link {
                     }
                 }
                 Event::MessageResult(ok) => {
+                    if self.text_receipt.is_some() {
+                        continue;
+                    }
                     #[cfg(any(target_os = "android", test))]
                     if self.delivery_id().is_some() {
                         continue;
@@ -525,29 +546,37 @@ impl Link {
                 }
                 Event::State(mut data) => {
                     let resuming = !self.online;
-                    self.online = true;
-                    if self.error == transport::OFFLINE {
+                    let selected = data["device"] == self.target && txt(&data["pin"]) == self.pin;
+                    if self.target.is_empty() || selected {
+                        self.online = true;
+                    }
+                    if self.online && self.error == transport::OFFLINE {
                         self.error.clear();
                     }
                     if data["needsPublish"] == true {
                         self.published = V::Null;
                     }
                     if !self.target.is_empty()
-                        && data["device"] == self.target
-                        && txt(&data["pin"]) == self.pin
+                        && selected
                         && !array(&data["devices"]).iter().any(|d| {
                             d["id"] == self.target && d["online"] == true && d["connected"] == true
                         })
                     {
                         // Invalidate the remote content even on the Account or Friends tab.
                         self.watch(ctx, "");
-                    } else if data["device"] == self.target && txt(&data["pin"]) == self.pin {
-                        if data["revision"].as_u64().is_none() {
+                    } else if selected {
+                        let control = array(&data["devices"]).iter().any(|d| {
+                            d["id"] == self.target && d["connected"] == true && d["level"] == 2
+                        });
+                        if !self.pin.is_empty() && !control {
+                            // A read-only peer can only fetch the public view.
+                            // Never leave or re-request the connection here.
+                            self.pin.clear();
+                            self.change_view(V::Null);
+                            self.send(ctx, json!({"op":"watch","device":self.target}));
+                        } else if data["revision"].as_u64().is_none() {
                             self.change_view(V::Null);
                         } else if let Some(view) = data.get_mut("view").map(V::take) {
-                            let control = array(&data["devices"]).iter().any(|d| {
-                                d["id"] == self.target && d["connected"] == true && d["level"] == 2
-                            });
                             self.synced_view(ctx, view, control);
                         } else if resuming {
                             // Never re-enable commands using a pre-disconnect view.
@@ -576,6 +605,8 @@ impl Link {
                 }
             }
         }
+        self.poll_view(ctx);
+        self.poll_text(ctx);
         #[cfg(any(target_os = "android", test))]
         self.poll_upload(ctx);
         if self.mobile {
@@ -604,6 +635,11 @@ impl Link {
     }
     fn field(&mut self, ui: &mut Ui, i: usize, hint: &str) -> bool {
         let secret = i == 1 || i == 2;
+        let accent = if i == 5 {
+            self.composer_color(ui.visuals().dark_mode)
+        } else {
+            None
+        };
         let art = match i {
             0 => Art::Avatar,
             1 => Art::Shield,
@@ -622,7 +658,7 @@ impl Link {
             } else {
                 &self.inputs[i]
             };
-            if mobile::field(ui, i, art, val, hint, self.inputs[i].is_empty()) {
+            if mobile::field(ui, i, art, val, hint, self.inputs[i].is_empty(), accent) {
                 self.edit = Some(Editor {
                     name: hint.into(),
                     value: self.inputs[i].clone(),
@@ -639,7 +675,8 @@ impl Link {
             } else {
                 TextEdit::singleline(&mut self.inputs[i])
             };
-            let response = skin::editor(ui, art, edit.hint_text(hint).password(secret), hint);
+            let response =
+                skin::editor(ui, art, edit.hint_text(hint).password(secret), hint, accent);
             if response.changed() && i == 5 {
                 self.queued = false;
             }
@@ -700,10 +737,14 @@ impl Link {
             }
             return;
         }
-        if self.view["loading"] == true || self.view["unavailable"] == true {
+        if self.waiting_for_view() || self.binding_pin() {
             return;
         }
-        if self.send_pending.is_some() && matches!(kind, "message" | "note") {
+        if kind == "message" {
+            self.submit_text(ctx, value, self.primary_send());
+            return;
+        }
+        if self.send_pending.is_some() && kind == "note" {
             return;
         }
         let b = self.envelope(kind, value);
@@ -711,7 +752,7 @@ impl Link {
             self.confirm = Some((kind.to_owned(), b));
             return;
         }
-        if self.send(ctx, b) && matches!(kind, "message" | "note") {
+        if self.send(ctx, b) && kind == "note" {
             self.queued = false;
             self.send_pending = self.destination.clone().map(|key| (key, value.into()));
         }
@@ -767,8 +808,9 @@ impl Link {
             self.busy = self.send(ctx, body);
         }
     }
-    fn send_message(&mut self, ctx: &Context, en: bool, phone: bool) {
+    fn send_message(&mut self, ctx: &Context, en: bool, mode: SendMode) {
         let l = |a, b| tr(en, a, b);
+        let phone = self.view["mobile"] == true;
         let text = self.inputs[5].clone();
         if phone && text.chars().count() > 1200 {
             self.error = l(
@@ -778,8 +820,10 @@ impl Link {
             .into();
         } else if !phone && text.len() > 16000 {
             self.error = l("消息最多 16000 字节", "Use up to 16,000 bytes per message").into();
+        } else if phone {
+            self.action(ctx, "note", &text)
         } else {
-            self.action(ctx, if phone { "note" } else { "message" }, &text)
+            self.submit_text(ctx, &text, mode);
         }
     }
     fn has_control(&self) -> bool {
@@ -999,8 +1043,9 @@ impl Link {
             return;
         }
         if !self.view.is_object() {
-            if self.online {
-                ui.weak(l("正在同步会话…", "Loading conversation…"));
+            ui.weak(self.wait_title(en));
+            if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
+                self.retry_view(&ctx);
             }
             return;
         }
@@ -1034,12 +1079,13 @@ impl Link {
             });
         } else {
             let title = match txt(&self.view["title"]) {
+                "" if self.waiting_for_view() => l("会话", "Conversation"),
                 "" => l("新对话", "New chat"),
                 title => title,
             };
             skin::heading(ui, title);
             let busy = self.view["busy"] == true;
-            if self.online {
+            if self.online && !self.waiting_for_view() {
                 ui.colored_label(
                     if busy {
                         ui.visuals().warn_fg_color
@@ -1059,13 +1105,19 @@ impl Link {
                         }
                     ),
                 );
+                if let Some(n) = self.view["queuedCount"].as_u64().filter(|n| *n > 0) {
+                    ui.weak(format!("{} {n}", l("排队中", "Queued")));
+                }
             }
             if control && self.view["independent"] == true {
                 ui.horizontal_wrapped(|ui| {
                     if button(ui, l("＋ 新对话", "+ New chat"), false) {
                         self.action(&ctx, "new", "")
                     }
-                    if self.view["busy"] == true && button(ui, l("停止任务", "Stop"), false) {
+                    if !self.binding_pin()
+                        && self.view["busy"] == true
+                        && button(ui, l("停止任务", "Stop"), false)
+                    {
                         self.action(&ctx, "stop", "")
                     }
                 });
@@ -1073,15 +1125,11 @@ impl Link {
                     self.action(&ctx, "open", &id);
                 }
             }
-            if self.view["loading"] == true || self.view["unavailable"] == true {
-                ui.weak(if self.view["loading"] == true {
-                    l("正在同步独立会话…", "Syncing selected chat…")
-                } else {
-                    l(
-                        "此会话不可用，请选择其他会话",
-                        "Choose another conversation",
-                    )
-                });
+            if self.waiting_for_view() {
+                ui.weak(self.wait_title(en));
+                if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
+                    self.retry_view(&ctx);
+                }
                 return;
             }
             let height = (ui.ctx().content_rect().height() * 0.4).clamp(156., 600.);
@@ -1142,7 +1190,7 @@ impl Link {
             if control {
                 self.remote_preferences(ui, en);
             }
-            if control && self.view["approval"].is_string() {
+            if control && !self.binding_pin() && self.view["approval"].is_string() {
                 // Keep the approval buttons close to long requests. The
                 // confirmation dialog provides its own scrollable viewport.
                 ui.push_id(("pending", txt(&self.view["approval"])), |ui| {
@@ -1175,22 +1223,44 @@ impl Link {
                     l("给这台电脑的 Codex 发消息", "Message Codex on this device")
                 },
             );
-            if ui
-                .add_enabled_ui(
-                    !self.inputs[5].trim().is_empty()
-                        && self.send_pending.is_none()
-                        && (phone || self.view["busy"] != true),
-                    |ui| button(ui, l("发送", "Send"), true),
-                )
-                .inner
-            {
-                self.send_message(&ctx, en, phone);
-            }
-            if self.send_pending.is_some() {
+            let primary = self.primary_send();
+            let enabled = !self.binding_pin()
+                && !self.inputs[5].trim().is_empty()
+                && self.send_pending.is_none();
+            ui.horizontal_wrapped(|ui| {
+                for mode in [primary, SendMode::Queue] {
+                    let main = mode == primary;
+                    if !main && !self.supports_send(mode) {
+                        continue;
+                    }
+                    if ui
+                        .push_id((mode, &self.pin, txt(&self.view["turn"])), |ui| {
+                            ui.add_enabled_ui(enabled && self.supports_send(mode), |ui| {
+                                button(ui, mode.label(en), main)
+                            })
+                            .inner
+                        })
+                        .inner
+                    {
+                        self.send_message(&ctx, en, mode);
+                    }
+                    if primary == SendMode::Queue {
+                        break;
+                    }
+                }
+            });
+            if self.binding_pin() {
+                ui.weak(self.wait_title(en));
+                if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
+                    self.retry_view(&ctx);
+                }
+            } else if let Some(pending) = &self.text_receipt {
+                ui.weak(pending.label(en));
+            } else if self.send_pending.is_some() {
                 ui.weak(l("发送中…", "Sending…"));
             } else if self.queued {
                 ui.weak(l("已入队，等待设备处理", "Queued for the device"));
-            } else if !phone && self.view["busy"] == true {
+            } else if !phone && self.view["busy"] == true && primary == SendMode::Send {
                 ui.weak(l(
                     "电脑任务进行中，完成后可发送",
                     "Send when the desktop task finishes",

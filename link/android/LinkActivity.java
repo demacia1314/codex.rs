@@ -298,6 +298,7 @@ public final class LinkActivity extends NativeActivity {
         final WindowManager.LayoutParams frame;
         private boolean requested;
         private int reportedHeight = -1;
+        private int outline;
         private final Runnable onHidden = () -> {
             if (this == inline && keyboardInset == 0) closeInline(true);
         };
@@ -321,11 +322,9 @@ public final class LinkActivity extends NativeActivity {
                 frame.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             }
             move(bounds);
-            setBackground(new Surface(PANEL, FOCUS));
             setPadding(dp(12), dp(9), dp(12), dp(9));
             setTextSize(16);
             setTextColor(TEXT);
-            setHighlightColor(0x604ceca7);
             setHintTextColor(MUTED);
             setHint(hint);
             setSingleLine(false);
@@ -350,6 +349,13 @@ public final class LinkActivity extends NativeActivity {
             });
         }
         void move(JSONArray bounds) {
+            int color = bounds.optInt(4);
+            if (color == 0) color = FOCUS;
+            if (color != outline) {
+                outline = color;
+                setBackground(new Surface(PANEL, color));
+                setHighlightColor(0x60000000 | (color & 0x00ffffff));
+            }
             frame.x = bounds.optInt(0);
             frame.y = bounds.optInt(1);
             frame.width = bounds.optInt(2);

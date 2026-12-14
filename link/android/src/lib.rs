@@ -50,7 +50,7 @@ struct Pocket {
     link: Link,
     editing: bool,
     inline_id: u64,
-    inline_rect: Option<[i32; 4]>,
+    inline_rect: Option<[i32; 5]>,
     safe_area: Option<[i32; 5]>,
     en: bool,
 }
@@ -77,7 +77,15 @@ fn call(app: &AndroidApp, op: &str, value: &str) -> Option<String> {
 }
 impl Pocket {
     fn sync_inline(&mut self, ctx: &Context) {
-        let rect = self.link.take_inline_bounds(ctx);
+        // Geometry and ARGB travel together, so changing reasoning effort
+        // never replaces the native input connection or loses composition.
+        let rect = self.link.take_inline_bounds(ctx).map(|[x, y, w, h]| {
+            let color = self
+                .link
+                .composer_color(true)
+                .map_or(0, |c| i32::from_be_bytes([255, c.r(), c.g(), c.b()]));
+            [x, y, w, h, color]
+        });
         if rect == self.inline_rect {
             return;
         }

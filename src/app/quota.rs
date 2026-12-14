@@ -70,7 +70,124 @@ fn meter(ui: &mut Ui, pct: f64, color: Color32) {
     }
 }
 
-pub(super) fn account_card(ui: &mut Ui, chat: &Chat, logged: bool) {
+#[derive(Clone, Copy, Default)]
+struct CardState {
+    bounds: Option<Rect>,
+    close_at: f64,
+    dismissed: bool,
+    frame: u64,
+}
+
+// A tooltip tied to the trigger disappears on the way to its own action.
+// Keep a real foreground layer while crossing the small gap or reading it.
+pub(super) fn hover_card(
+    trigger: &Response,
+    width: f32,
+    force: bool,
+    content: impl FnOnce(&mut Ui) -> bool,
+) -> bool {
+    let ctx = &trigger.ctx;
+    let id = trigger.id.with("account-details");
+    let frame = ctx.cumulative_frame_nr();
+    let mut state = ctx
+        .data(|d| d.get_temp::<CardState>(id))
+        .filter(|s| frame.saturating_sub(s.frame) <= 1)
+        .unwrap_or_default();
+    let (pos, now, escape, pressed) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos(),
+            i.time,
+            i.key_pressed(Key::Escape),
+            i.pointer.any_pressed(),
+        )
+    });
+    let at_trigger = trigger.hovered() || trigger.has_focus();
+    if !at_trigger && state.bounds.is_none() {
+        if state.dismissed {
+            ctx.data_mut(|d| d.remove::<CardState>(id));
+        }
+        if !force {
+            return false;
+        }
+    }
+    let pointer_inside = state.bounds.is_some_and(|r| {
+        pos.is_some_and(|p| {
+            r.expand(2.).contains(p)
+                || (r.expand(7.).contains(p) && trigger.rect.expand(7.).contains(p))
+        })
+    });
+    let dismiss = escape || trigger.clicked() || (pressed && !trigger.hovered() && !pointer_inside);
+    let keep = trigger.hovered() || trigger.gained_focus() || pointer_inside || force;
+    if dismiss || state.dismissed || (!keep && now >= state.close_at) {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                id,
+                CardState {
+                    dismissed: dismiss || state.dismissed,
+                    frame,
+                    ..Default::default()
+                },
+            )
+        });
+        return false;
+    }
+    if keep {
+        state.close_at = now + 0.24;
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f64(state.close_at - now));
+    }
+    let style = ctx.style();
+    let tint = style.visuals.selection.bg_fill;
+    let width = width.min((ctx.content_rect().width() - 40.).max(1.));
+    let align = if trigger.rect.center().x > ctx.content_rect().center().x {
+        eframe::emath::RectAlign::TOP_END
+    } else {
+        eframe::emath::RectAlign::TOP_START
+    };
+    let card = Popup::from_response(trigger)
+        .id(id.with("popup"))
+        .align(align)
+        .gap(6.)
+        .width(width + 26.)
+        .open(true)
+        .frame(
+            Frame::popup(&style)
+                .corner_radius(5)
+                .inner_margin(12)
+                .fill(style.visuals.panel_fill.lerp_to_gamma(tint, 0.045))
+                .stroke(Stroke::new(1.0_f32, style.visuals.window_stroke.color)),
+        )
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.style_mut().interaction.selectable_labels = false;
+            content(ui)
+        });
+    let clicked = card.as_ref().is_some_and(|c| c.inner);
+    state.frame = frame;
+    state.bounds = card.map(|c| c.response.rect);
+    if clicked {
+        state.dismissed = true;
+        state.bounds = None;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    clicked
+}
+
+pub(super) fn card_action(ui: &mut Ui, label: &str) -> bool {
+    let tint = accent(ui);
+    ui.add_sized(
+        [ui.available_width(), 30.],
+        Button::new(RichText::new(label).color(tint).strong())
+            .fill(tint.gamma_multiply(0.10))
+            .stroke(Stroke::new(1.0_f32, tint.gamma_multiply(0.35)))
+            .corner_radius(3),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .clicked()
+}
+
+pub(super) fn account_card(ui: &mut Ui, chat: &Chat, logged: bool) -> bool {
     let q = &chat.quota;
     ui.spacing_mut().item_spacing.y = 6.;
     ui.horizontal(|ui| {
@@ -162,19 +279,16 @@ pub(super) fn account_card(ui: &mut Ui, chat: &Chat, logged: bool) {
         }
     }
     ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(icon(Icon::ChevronRight, 14.).color(accent(ui)));
-        ui.colored_label(
-            accent(ui),
-            if logged {
-                tr("点击管理账号", "Click to manage account")
-            } else if chat.login.is_some() {
-                tr("继续登录 ChatGPT", "Continue signing in")
-            } else {
-                tr("点击登录 ChatGPT", "Click to sign in to ChatGPT")
-            },
-        );
-    });
+    card_action(
+        ui,
+        if logged {
+            tr("管理账号", "Manage account")
+        } else if chat.login.is_some() {
+            tr("继续登录 ChatGPT", "Continue signing in")
+        } else {
+            tr("登录 ChatGPT", "Sign in to ChatGPT")
+        },
+    )
 }
 
 fn breakdown(ui: &mut Ui, data: &Value) {
@@ -261,4 +375,59 @@ impl App {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(60));
     }
+}
+
+#[test]
+fn account_hover_survives_the_gap_allows_clicks_and_dismisses_on_leave() {
+    let ctx = Context::default();
+    let run = |time, events| {
+        let mut button = None;
+        let mut clicked = false;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 480.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let trigger = ui.interact(
+                        Rect::from_min_size(pos2(16., 410.), vec2(32., 32.)),
+                        Id::new("trigger"),
+                        Sense::click(),
+                    );
+                    clicked = hover_card(&trigger, 240., false, |ui| {
+                        ui.label("Weekly");
+                        let r = ui.button("Manage account");
+                        button = Some(r.rect.center());
+                        r.clicked()
+                    });
+                });
+            },
+        );
+        (button, clicked)
+    };
+    let at = |p| vec![Event::PointerMoved(p)];
+    run(0., vec![]);
+    run(0.02, at(pos2(32., 423.)));
+    let (Some(button), false) = run(0.07, vec![]) else {
+        panic!("hover failed")
+    };
+    assert!(run(0.14, at(pos2(32., 407.))).0.is_some());
+    assert!(run(0.57, vec![]).0.is_some());
+    assert!(run(0.64, at(button)).0.is_some());
+    assert!(run(1.4, vec![]).0.is_some());
+    let press = |pressed| Event::PointerButton {
+        pos: button,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::default(),
+    };
+    run(1.5, vec![press(true)]);
+    assert!(run(1.6, vec![press(false)]).1);
+    run(1.7, at(pos2(500., 250.)));
+    assert!(run(1.8, at(pos2(32., 423.))).0.is_some());
+    run(1.9, at(pos2(500., 250.)));
+    assert!(run(2.3, vec![]).0.is_none());
 }

@@ -18,7 +18,7 @@ use transport::{Failure, post};
 
 const CHUNK: usize = 240 * 1024;
 const MAX: u64 = 48 * 1024 * 1024;
-fn random_id() -> Option<String> {
+pub(super) fn random_id() -> Option<String> {
     let mut raw = [0; 16];
     getrandom::getrandom(&mut raw).ok()?;
     Some(format!("{:032x}", u128::from_le_bytes(raw)))
@@ -291,6 +291,8 @@ struct Upload {
     // copy, including when cancellation races the last successful chunk.
     commit: Option<tokio::sync::oneshot::Sender<()>>,
     scope: V,
+    turn: V,
+    mode: SendMode,
     name: String,
     path: PathBuf,
     pin: String,
@@ -334,14 +336,15 @@ async fn upload(ch: &Channel, identity: &V, path: &Path, name: &str) -> Option<V
 }
 #[cfg(any(target_os = "android", test))]
 impl Link {
-    fn upload_allowed(&self) -> bool {
+    fn upload_allowed(&self, mode: SendMode) -> bool {
         self.mobile
+            && !self.binding_pin()
             && !self.pin.is_empty()
             && self.view["uploads"] == true
             && self.view["mobile"] != true
             && self.view["loading"] != true
             && self.view["unavailable"] != true
-            && self.view["busy"] != true
+            && self.supports_send(mode)
             && self.has_control()
     }
     pub(super) fn pending_here(&self) -> bool {
@@ -403,8 +406,9 @@ impl Link {
         text: &str,
         path: &Path,
         name: &str,
+        mode: SendMode,
     ) -> bool {
-        if !self.upload_allowed()
+        if !self.upload_allowed(mode)
             || self.transfers.outgoing.is_some()
             || self.send_pending.is_some()
             || text.len() > 16000
@@ -444,6 +448,8 @@ impl Link {
         self.transfers.outgoing = Some(Upload {
             job,
             scope: self.view["scope"].clone(),
+            turn: self.view["turn"].clone(),
+            mode,
             metadata,
             commit: Some(commit),
             name: name.to_owned(),
@@ -473,14 +479,15 @@ impl Link {
         let allowed = self.pending_here()
             && self.pin == upload.pin
             && self.view["scope"] == upload.scope
-            && self.upload_allowed();
+            && self.view["turn"] == upload.turn
+            && self.upload_allowed(upload.mode);
         if allowed {
             match upload.metadata.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Ok(Some(meta)) if !txt(&meta["id"]).is_empty() => {
                     let id = txt(&meta["id"]).to_owned();
                     let (_, text) = self.send_pending.as_ref().unwrap();
-                    let mut b = self.envelope("message", text);
+                    let mut b = self.message_body(text, upload.mode);
                     b["action"]["attachment"] = meta;
                     if self.send(ctx, b) {
                         let upload = self.transfers.outgoing.as_mut().unwrap();
@@ -569,7 +576,10 @@ impl Link {
     }
 
     pub(super) fn guard_delivery(&mut self, kind: &str, thread: &str) -> bool {
-        let Some(id) = self.delivery_id() else {
+        let Some(id) = self
+            .delivery_id()
+            .or_else(|| self.text_receipt.as_ref().map(|p| p.id.as_str()))
+        else {
             return false;
         };
         self.confirm = Some((
@@ -602,6 +612,17 @@ impl Link {
         mpsc::SyncSender<Option<V>>,
         tokio::sync::oneshot::Receiver<()>,
     ) {
+        self.mock_upload_mode(path, self.primary_send())
+    }
+
+    pub(super) fn mock_upload_mode(
+        &mut self,
+        path: PathBuf,
+        mode: SendMode,
+    ) -> (
+        mpsc::SyncSender<Option<V>>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
         let (ready, metadata) = mpsc::sync_channel(1);
         let (commit, decision) = tokio::sync::oneshot::channel();
         self.transfers.outgoing = Some(Upload {
@@ -613,6 +634,8 @@ impl Link {
             metadata,
             commit: Some(commit),
             scope: self.view["scope"].clone(),
+            turn: self.view["turn"].clone(),
+            mode,
             name: "paper.pdf".into(),
             path,
             pin: self.pin.clone(),

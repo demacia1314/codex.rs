@@ -149,20 +149,33 @@ fn skyline(ui: &mut Ui, h: f32, busy: bool) {
 
 impl Link {
     pub(super) fn confirm_delivery(&mut self, ui: &Ui, en: bool, b: &V) {
-        if self.delivery_id() != b["id"].as_str() {
+        let text = self.text_receipt.as_ref().is_some_and(|p| b["id"] == p.id);
+        if !text && self.delivery_id() != b["id"].as_str() {
             self.confirm = None;
             return;
         }
         let prompt = tr(en, "离开当前对话？", "Leave this chat?");
-        let why = tr(
-            en,
-            "电脑还没确认收到附件。现在离开可能中断传输，消息不会自动重发。",
-            "The PC has not confirmed receipt. Leaving may interrupt the transfer. Your message will not be resent.",
-        );
+        let why = if text {
+            tr(
+                en,
+                "电脑还没确认接收，离开后请先核对会话。草稿会保留，消息不会自动重发。",
+                "The PC has not confirmed receipt. Your draft will be kept. Check the chat before resending.",
+            )
+        } else {
+            tr(
+                en,
+                "电脑还没确认收到附件。现在离开可能中断传输，消息不会自动重发。",
+                "The PC has not confirmed receipt. Leaving may interrupt the transfer. Your message will not be resent.",
+            )
+        };
         if let Some(leave) = confirm(ui, en, Art::Clock, prompt, why, None, b) {
             self.confirm = None;
             if leave {
-                self.delivery_unknown();
+                if text {
+                    self.finish_text(txt(&b["id"]), None);
+                } else {
+                    self.delivery_unknown();
+                }
                 match txt(&b["kind"]) {
                     "back" => self.leave(ui.ctx()),
                     kind @ ("new" | "open") => self.action(ui.ctx(), kind, txt(&b["thread"])),

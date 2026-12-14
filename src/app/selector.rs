@@ -237,7 +237,7 @@ fn row(ui: &mut Ui, name: &str, mark: Mark, tint: Color32, selected: bool, tag: 
     }
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
-fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
+fn menu(ui: &Ui, r: &Response, w: f32, scene: &str, edge: Color32) -> Popup<'static> {
     #[cfg(feature = "ui-smoke")]
     if ui.ctx().cumulative_frame_nr() == 34
         && (std::env::var("VIEW").as_deref() == Ok(scene)
@@ -308,7 +308,7 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
                     10,
                     if scene == "effort-picker" { 7 } else { 10 },
                 ))
-                .stroke(Stroke::new(1.0_f32, bg.lerp_to_gamma(accent(ui), 0.46))),
+                .stroke(Stroke::new(1.0_f32, bg.lerp_to_gamma(edge, 0.46))),
         )
 }
 fn heading(ui: &mut Ui, title: &str, tint: Color32) {
@@ -337,7 +337,7 @@ impl App {
             174.,
         )
         .on_hover_text(format!("{} · {name}", text("沙箱权限")));
-        menu(ui, &trigger, 224., "access-picker").show(|ui| {
+        menu(ui, &trigger, 224., "access-picker", accent(ui)).show(|ui| {
             ui.set_width(206.);
             heading(ui, text("沙箱权限"), accent(ui));
             for (value, level) in [
@@ -483,7 +483,7 @@ impl App {
             (trigger.rect.top() - ui.ctx().content_rect().top() - header - 98.).clamp(36., natural);
         let mut selection = None;
         let mut manage = false;
-        menu(ui, &trigger, width + 22., "model-picker").show(|ui| {
+        menu(ui, &trigger, width + 22., "model-picker", accent(ui)).show(|ui| {
             ui.set_width(width);
             let tint = accent(ui);
             let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height + header));

@@ -36,24 +36,7 @@ fn rank(name: &str) -> usize {
 }
 
 fn tone(ui: &Ui, level: usize) -> Color32 {
-    let [r, g, b] = [
-        [158, 189, 230],
-        [179, 179, 187],
-        [126, 228, 221],
-        [82, 192, 255],
-        [67, 229, 142],
-        [255, 192, 64],
-        [196, 143, 255],
-        [255, 143, 84],
-        [255, 101, 145],
-        [139, 149, 255],
-    ][level];
-    let color = Color32::from_rgb(r, g, b);
-    if ui.visuals().dark_mode {
-        color
-    } else {
-        color.lerp_to_gamma(Color32::BLACK, 0.46)
-    }
+    codex_link::effort_color(LEVELS[level], ui.visuals().dark_mode)
 }
 
 fn sprite(p: &Painter, at: Pos2, bits: &[u8; 7], pitch: f32, tint: Color32) {
@@ -810,7 +793,7 @@ impl App {
         let r = r.on_hover_text(tip);
         let focus_boost = tiers.available() && r.clicked() && !r.clicked_by(PointerButton::Primary);
         let width = (ui.ctx().content_rect().width() - 60.).clamp(180., 488.);
-        menu(ui, &r, width + 20., "effort-picker").show(|ui| {
+        menu(ui, &r, width + 20., "effort-picker", tone(ui, power)).show(|ui| {
             ui.set_width(width);
             self.effort_picker(ui);
             if focus_boost {

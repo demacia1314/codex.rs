@@ -72,7 +72,8 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
                             }
                             rule(ui, row.left_bottom() - vec2(0., 1.), row.width());
                             if tapped {
-                                if !active {
+                                if !active || view["loading"] == true || view["unavailable"] == true
+                                {
                                     choice = Some(id.to_owned());
                                 }
                                 dismiss(ui.ctx());
@@ -178,7 +179,8 @@ impl Link {
         let busy = self.online && self.view["busy"] == true;
         let independent = self.view["independent"] == true;
         let uploading = self.upload_percent();
-        let waiting = self.delivery_id().is_some();
+        let waiting = self.delivery_id().is_some() || self.text_receipt.is_some();
+        let binding = self.binding_pin();
         let awaiting = l("等待电脑接收", "Waiting for PC");
         let switch = can_control && !phone && independent && uploading.is_none();
         let uploads = control && !phone && self.view["uploads"] == true;
@@ -224,10 +226,20 @@ impl Link {
             center(ui, back.translate(vec2(-3., 11.)), back_label, 11.5, MINT);
             let title = match txt(&self.view["title"]) {
                 _ if !loaded || phone => txt(&peer["label"]),
+                "" if loading || unavailable => array(&self.view["threads"])
+                    .iter()
+                    .find(|t| t["id"] == self.pin)
+                    .map(|t| txt(&t["title"]))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(l("会话", "Conversation")),
                 "" => l("新对话", "New chat"),
                 title => title,
             };
-            let label = if waiting {
+            let label = if binding {
+                self.wait_title(en).to_owned()
+            } else if let Some(pending) = &self.text_receipt {
+                pending.label(en).to_owned()
+            } else if waiting {
                 awaiting.to_owned()
             } else if uploading.is_some() {
                 l("上传中 · 取消后可切换会话", "Cancel upload to switch chats").to_owned()
@@ -331,7 +343,7 @@ impl Link {
             ctx.data_mut(|d| d.remove::<Instant>(progress_id));
         }
         let available = r.height() - head.height() - card_h;
-        let approval = control && !phone && self.view["approval"].is_string();
+        let approval = control && !binding && !phone && self.view["approval"].is_string();
         let progress =
             (approval || busy) && !loading && !unavailable && !phone && available >= 134.;
         let tools = control
@@ -349,10 +361,25 @@ impl Link {
         let extra = (self.pending_here() || self.queued) && available >= 246.;
         let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
         let padding = if extra { 36. } else { 13. };
+        let primary = self.primary_send();
+        let both = primary == SendMode::Steer && self.supports_send(SendMode::Queue);
+        let queue_above = both && progress && !approval && r.width() < 350.;
+        let send_width = if primary == SendMode::Steer { 82. } else { 62. };
+        let buttons_width = send_width + if both && !queue_above { 72. } else { 0. };
+        let can_send = control
+            && !binding
+            && self.supports_send(primary)
+            && self.send_pending.is_none()
+            && if self.capture.active() {
+                uploads && card_h > 0. && self.capture.ready()
+            } else {
+                !self.inputs[5].trim().is_empty()
+            };
+        let mut enqueue = false;
         let draft = if control {
             self.composer_height(
                 ui,
-                split(r, 62.)[0].width() - attach_w,
+                (split(r, buttons_width)[0].width() - attach_w).max(1.),
                 available - reserved - padding - 20.,
             )
         } else {
@@ -369,26 +396,6 @@ impl Link {
             .with_max_y(toolbar.top() - 1.);
         if !loaded {
             dismiss(&ctx);
-            dots(
-                ui,
-                middle.center() - vec2(0., 15.),
-                if self.online { MINT } else { GOLD },
-            );
-            center(
-                ui,
-                middle.translate(vec2(0., 15.)),
-                if self.online {
-                    l("同步会话中", "Loading conversation")
-                } else {
-                    l("正在重新连接", "Reconnecting")
-                },
-                15.,
-                SUB,
-            );
-            if let Some(err) = self.mobile_notice() {
-                notice(&mut area(ui, bottom, "err"), en, err);
-            }
-            return;
         }
         if let Some(error) = self.mobile_notice()
             && middle.height() > if progress { 145. } else { 95. }
@@ -424,27 +431,51 @@ impl Link {
                     self.action(&ctx, "allow", "");
                 }
             } else {
+                let stop = if queue_above { 57. } else { 78. };
+                let mut end = info.right() - stop;
+                if queue_above {
+                    let queue = info.with_max_x(end - 6.).with_min_x(end - 70.);
+                    end = queue.left();
+                    enqueue = action(
+                        ui,
+                        queue,
+                        (
+                            "queue",
+                            &self.pin,
+                            txt(&self.view["turn"]),
+                            self.capture.generation(),
+                        ),
+                        SendMode::Queue.label(en),
+                        Tone::Subtle,
+                        can_send,
+                    );
+                }
+                let count = self.view["queuedCount"].as_u64().unwrap_or_default();
+                let status = if count > 0 {
+                    format!("{} {count}", l("排队中", "Queued"))
+                } else if control && !self.inputs[5].trim().is_empty() && primary == SendMode::Send
+                {
+                    l("任务结束后可发送", "Send when done").to_owned()
+                } else {
+                    l("正在工作", "Working").to_owned()
+                };
                 dots(ui, info.left_center() + vec2(15., 1.), GOLD);
                 line(
                     ui,
                     info.left_center() + vec2(34., 0.),
-                    info.width() - 120.,
-                    if control && !self.inputs[5].trim().is_empty() {
-                        l("任务结束后可发送", "Send when done")
-                    } else {
-                        l("正在工作", "Working")
-                    },
+                    (end - info.left() - 39.).max(1.),
+                    &status,
                     14.,
                     GOLD,
                 );
                 if control
                     && action(
                         ui,
-                        info.with_min_x(info.right() - 78.),
+                        info.with_min_x(info.right() - stop),
                         ("stop", txt(&self.view["turn"])),
                         l("停止", "Stop"),
                         Tone::Danger,
-                        true,
+                        !binding,
                     )
                 {
                     self.action(&ctx, "stop", "");
@@ -460,35 +491,48 @@ impl Link {
             .show(&mut list, |ui| {
                 ui.add_space(14.);
                 self.inbox(ui, en);
-                if loading || unavailable {
-                    if loading {
-                        dots(ui, ui.cursor().center_top() + vec2(0., 12.), MINT);
-                        ui.add_space(26.);
-                        body(
+                if !loaded || loading || unavailable {
+                    if !self.can_retry_view() {
+                        let row = space(ui, 54.);
+                        dots(
                             ui,
-                            l("正在同步独立会话…", "Syncing independent chat…"),
+                            row.center() - vec2(0., 12.),
+                            if self.online { MINT } else { GOLD },
+                        );
+                        center(
+                            ui,
+                            row.translate(vec2(0., 11.)),
+                            self.wait_title(en),
                             15.,
                             TEXT,
                         );
                     } else {
-                        body(ui, l("此会话不可用", "Conversation unavailable"), 16., TEXT);
-                        ui.add_space(8.);
-                        body(
+                        body(ui, self.wait_title(en), 16., TEXT);
+                        ui.add_space(14.);
+                        let row = space(ui, 48.);
+                        let [retry, other] = pair(row);
+                        if switch
+                            && action(
+                                ui,
+                                other,
+                                "switch-wait",
+                                l("切换会话", "Switch chat"),
+                                Tone::Subtle,
+                                true,
+                            )
+                        {
+                            ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
+                        }
+                        if action(
                             ui,
-                            if switch {
-                                l(
-                                    "点顶部标题选择其他会话，或新建对话。",
-                                    "Tap the title to switch chats or start a new one.",
-                                )
-                            } else {
-                                l(
-                                    "返回设备列表，重新连接。",
-                                    "Go back and reconnect to the device.",
-                                )
-                            },
-                            14.,
-                            SUB,
-                        );
+                            if switch { retry } else { row },
+                            ("retry", &self.target, &self.pin),
+                            l("重新同步", "Retry sync"),
+                            Tone::Solid,
+                            true,
+                        ) {
+                            self.retry_view(&ctx);
+                        }
                     }
                     return;
                 }
@@ -535,6 +579,9 @@ impl Link {
                     ui.add_space(10.);
                 }
             });
+        if !loaded {
+            return;
+        }
         rule(ui, toolbar.min, toolbar.width());
         if tools {
             self.remote_preferences(&mut area(ui, toolbar, "preferences"), en);
@@ -551,13 +598,13 @@ impl Link {
                 bottom
                     .with_min_y(bottom.bottom() - draft - 6.)
                     .with_max_y(bottom.bottom() - 6.),
-                62.,
+                buttons_width,
             );
             if uploads {
                 let attach = edit
                     .with_max_x(edit.left() + 44.)
                     .with_min_y(edit.bottom() - 50.);
-                if waiting {
+                if waiting || binding {
                     dots(ui, attach.center(), GOLD);
                 } else if let Some(percent) = uploading {
                     center(ui, attach, &format!("{percent}%"), 13., MINT);
@@ -580,15 +627,43 @@ impl Link {
             } else {
                 self.composer(ui, edit, hint);
             }
-            let can_send = (phone || !busy)
-                && self.send_pending.is_none()
-                && if self.capture.active() {
-                    uploads && card_h > 0. && self.capture.ready()
-                } else {
-                    !self.inputs[5].trim().is_empty()
-                };
             let send = send.with_min_y(send.bottom() - 50.);
-            if uploading.is_some() {
+            let send = if both && !queue_above && uploading.is_none() && !waiting {
+                let [queue, primary] = split(send, send_width);
+                enqueue = action(
+                    ui,
+                    queue,
+                    (
+                        "queue",
+                        &self.pin,
+                        txt(&self.view["turn"]),
+                        self.capture.generation(),
+                    ),
+                    SendMode::Queue.label(en),
+                    Tone::Subtle,
+                    can_send,
+                );
+                primary
+            } else {
+                send
+            };
+            if binding {
+                let retry = self.can_retry_view();
+                if action(
+                    ui,
+                    send,
+                    ("retry-pin", &self.pin),
+                    if retry {
+                        l("重试", "Retry")
+                    } else {
+                        l("请稍候", "Wait")
+                    },
+                    Tone::Solid,
+                    retry,
+                ) {
+                    self.retry_view(&ctx);
+                }
+            } else if uploading.is_some() {
                 if action(
                     ui,
                     send,
@@ -600,27 +675,32 @@ impl Link {
                     self.cancel_upload();
                     ctx.request_repaint();
                 }
-            } else if action(
-                ui,
-                send,
-                (
-                    "send",
-                    &self.target,
-                    txt(&self.view["thread"]),
-                    self.capture.generation(),
-                ),
-                if waiting || self.send_pending.is_some() && !self.pending_here() {
-                    l("请稍候", "Wait")
-                } else {
-                    l("发送", "Send")
-                },
-                Tone::Solid,
-                can_send,
-            ) {
+            } else if enqueue
+                || action(
+                    ui,
+                    send,
+                    (
+                        "send",
+                        primary,
+                        &self.target,
+                        &self.pin,
+                        txt(&self.view["turn"]),
+                        self.capture.generation(),
+                    ),
+                    if waiting || self.send_pending.is_some() && !self.pending_here() {
+                        l("请稍候", "Wait")
+                    } else {
+                        primary.label(en)
+                    },
+                    Tone::Solid,
+                    can_send,
+                )
+            {
+                let mode = if enqueue { SendMode::Queue } else { primary };
                 if self.capture.ready() {
-                    self.send_file(&ctx, en);
+                    self.send_file(&ctx, en, mode);
                 } else {
-                    self.send_message(&ctx, en, phone);
+                    self.send_message(&ctx, en, mode);
                 }
                 if self.send_pending.is_some() && self.composing() {
                     self.commit_edit(None);
@@ -632,7 +712,9 @@ impl Link {
                     ui,
                     bottom.left_top() + vec2(1., 16.),
                     bottom.width(),
-                    if waiting {
+                    if let Some(pending) = &self.text_receipt {
+                        pending.label(en)
+                    } else if waiting {
                         l(
                             "已上传 · 等待电脑确认接收",
                             "Uploaded · Waiting for PC receipt",
@@ -672,7 +754,7 @@ impl Link {
                 if self.online { SUB } else { GOLD },
             );
         }
-        self.attachment_picker(ui, en, uploads && self.send_pending.is_none());
+        self.attachment_picker(ui, en, uploads && !binding && self.send_pending.is_none());
         let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
         if let Some(id) = picking {
             if switch && self.target == id {

@@ -4,13 +4,38 @@ use super::*;
 fn effort(en: bool, id: &str) -> &str {
     match id {
         "" => tr(en, "自动", "Auto"),
+        "none" => tr(en, "关闭", "Off"),
         "minimal" => tr(en, "极低", "Min"),
         "low" => tr(en, "低", "Low"),
         "medium" => tr(en, "中", "Med"),
         "high" => tr(en, "高", "High"),
         "xhigh" => tr(en, "极高", "X-high"),
+        "ultra" => tr(en, "超高", "Ultra"),
         "max" => tr(en, "最高", "Max"),
+        "persistent" => tr(en, "持续", "Pers."),
         s => s,
+    }
+}
+
+/// Stable by protocol name, independent of the levels offered by a model.
+pub fn effort_color(effort: &str, dark: bool) -> Color32 {
+    let [r, g, b] = match effort {
+        "none" => [179, 179, 187],
+        "minimal" => [126, 228, 221],
+        "low" => [82, 192, 255],
+        "medium" => [67, 229, 142],
+        "high" => [255, 192, 64],
+        "xhigh" => [196, 143, 255],
+        "ultra" => [255, 143, 84],
+        "max" => [255, 101, 145],
+        "persistent" => [139, 149, 255],
+        _ => [158, 189, 230],
+    };
+    let color = Color32::from_rgb(r, g, b);
+    if dark {
+        color
+    } else {
+        color.lerp_to_gamma(Color32::BLACK, 0.46)
     }
 }
 
@@ -20,7 +45,15 @@ fn choice<'a>(view: &'a V, prefs: &V) -> Option<&'a V> {
         .find(|m| m["id"] == prefs["model"] && m["pool"] == prefs["pool"])
 }
 
-fn chip(ui: &mut Ui, rect: Rect, salt: &str, text: &str, active: bool, enabled: bool) -> Response {
+fn chip(
+    ui: &mut Ui,
+    rect: Rect,
+    salt: &str,
+    text: &str,
+    active: bool,
+    enabled: bool,
+    tone: Option<Color32>,
+) -> Response {
     let res = ui.interact(
         rect,
         ui.id().with(salt),
@@ -35,7 +68,9 @@ fn chip(ui: &mut Ui, rect: Rect, salt: &str, text: &str, active: bool, enabled: 
         enabled && (res.hovered() || res.is_pointer_button_down_on()),
         ui.style().animation_time.min(0.105),
     );
-    let fg = if !enabled {
+    let fg = if let Some(tone) = tone {
+        tone
+    } else if !enabled {
         ui.visuals().weak_text_color()
     } else if active {
         tint(ui)
@@ -51,7 +86,14 @@ fn chip(ui: &mut Ui, rect: Rect, salt: &str, text: &str, active: bool, enabled: 
         } else {
             0.045 + k * 0.08
         }),
-        Stroke::new(1_f32, fg.gamma_multiply(0.14 + k * 0.24)),
+        Stroke::new(
+            1_f32,
+            fg.gamma_multiply(if tone.is_some() {
+                0.52 + k * 0.28
+            } else {
+                0.14 + k * 0.24
+            }),
+        ),
     );
     let arrow = matches!(salt, "model" | "effort") && rect.width() >= 48. && enabled;
     let pad = if arrow { 13. } else { 0. };
@@ -87,24 +129,33 @@ fn chip(ui: &mut Ui, rect: Rect, salt: &str, text: &str, active: bool, enabled: 
     }
 }
 
-fn menu(trigger: &Response, width: f32, rows: impl FnOnce(&mut Ui)) {
+fn menu(trigger: &Response, width: f32, edge: Option<Color32>, rows: impl FnOnce(&mut Ui)) {
     let bounds = trigger.ctx.content_rect();
     let w = width.min((bounds.width() - 28.).max(75.));
-    Popup::menu(trigger)
-        .align(RectAlign::TOP_START)
-        .width(w)
-        .show(|ui| {
-            ui.set_width(w);
-            ui.spacing_mut().item_spacing.y = 3.;
-            ui.visuals_mut().selection.bg_fill = tint(ui).gamma_multiply(0.16);
-            ScrollArea::vertical()
-                .max_height((bounds.height() * 0.48).min(350.))
-                .show(ui, rows);
-        });
+    let mut popup = Popup::menu(trigger);
+    if let Some(color) = edge {
+        let style = trigger.ctx.style();
+        let stroke = style.visuals.panel_fill.lerp_to_gamma(color, 0.62);
+        popup = popup.frame(Frame::popup(&style).stroke(Stroke::new(1.0_f32, stroke)));
+    }
+    popup.align(RectAlign::TOP_START).width(w).show(|ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 3.;
+        ui.visuals_mut().selection.bg_fill = tint(ui).gamma_multiply(0.16);
+        ScrollArea::vertical()
+            .max_height((bounds.height() * 0.48).min(350.))
+            .show(ui, rows);
+    });
 }
-fn item(ui: &mut Ui, label: &str, selected: bool) -> bool {
+fn item(ui: &mut Ui, label: &str, selected: bool, tone: Option<Color32>) -> bool {
     let text = RichText::new(label).size(14.);
-    let text = if selected { text.color(tint(ui)) } else { text };
+    let text = if let Some(c) = tone {
+        text.color(c)
+    } else if selected {
+        text.color(tint(ui))
+    } else {
+        text
+    };
     let res = ui.add_sized(
         [ui.available_width(), 36.],
         Button::selectable(selected, text).truncate(),
@@ -118,6 +169,11 @@ fn item(ui: &mut Ui, label: &str, selected: bool) -> bool {
 }
 
 impl Link {
+    pub fn composer_color(&self, dark: bool) -> Option<Color32> {
+        self.view["prefs"]["effort"]
+            .as_str()
+            .map(|id| effort_color(id, dark))
+    }
     pub fn watchers(&self) -> &[V] {
         if self.online {
             array(&self.data["watchers"])
@@ -144,8 +200,11 @@ impl Link {
         } else {
             requested.to_owned()
         };
-        if (pin == self.pin && self.view["unavailable"] != true)
-            || pin.len() > 96
+        if pin == self.pin {
+            self.retry_view(ctx);
+            return;
+        }
+        if pin.len() > 96
             || !pin
                 .bytes()
                 .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'-' | b'_'))
@@ -154,14 +213,37 @@ impl Link {
         }
         if self.send(ctx, json!({"op":"watch","device":self.target,"pin":pin})) {
             self.pin = pin;
+            self.sync_wait = None;
             if !retain {
-                let threads = self.view["threads"].take();
-                self.change_view(json!({"independent":true,"loading":true,"threads":threads}));
+                self.loading_pin();
             }
         }
     }
     pub(super) fn synced_view(&mut self, ctx: &Context, view: V, can_control: bool) {
         let id = txt(&view["thread"]);
+        if self.binding_pin()
+            && can_control
+            && view["unavailable"] != true
+            && (view["loading"] == true || self.pin != id || view["independent"] != true)
+        {
+            // Keep the assigned thread visible until its private subscription
+            // is confirmed. Empty relay placeholders cannot authorize a send.
+            return;
+        }
+        if !self.pin.is_empty()
+            && !self.pin.starts_with("draft-")
+            && view.is_object()
+            && view["loading"] != true
+            && view["unavailable"] != true
+            && self.pin != id
+        {
+            // An obsolete envelope must not re-enable controls for a different
+            // chat, even though the poller has already consumed its revision.
+            if self.view["loading"] != true {
+                self.loading_pin();
+            }
+            return;
+        }
         if view["independent"] == true
             && can_control
             && view["mobile"] != true
@@ -175,6 +257,10 @@ impl Link {
                 return;
             }
             if self.pin.starts_with("draft-") && !id.is_empty() {
+                self.text_ack(&view);
+                if self.text_receipt.is_some() {
+                    return;
+                }
                 #[cfg(any(target_os = "android", test))]
                 {
                     // The receipt belongs to the draft pin; never drop the
@@ -184,8 +270,22 @@ impl Link {
                         return;
                     }
                 }
+                let old = self.pin.clone();
                 self.select_remote(ctx, id, true);
-            } else if !self.pin.starts_with("draft-") && self.pin != id {
+                if self.pin != id {
+                    self.loading_pin();
+                    return;
+                }
+                if let Some(dest) = self.destination.as_mut()
+                    && dest.device == self.target
+                    && dest.thread == old
+                {
+                    // Draft and assigned id identify the same conversation.
+                    // Keep edits made after pressing Send in the new chat.
+                    dest.thread = id.to_owned();
+                }
+                self.change_view(view);
+                self.sync_wait = Some(remote_sync::Wait::default());
                 return;
             }
         }
@@ -198,13 +298,16 @@ impl Link {
         }
         let mut prefs = self.view["prefs"].clone();
         let current = choice(&self.view, &prefs);
-        let enabled = self.online && !self.pin.is_empty() && self.view["adjustable"] != false;
+        let enabled = self.online
+            && !self.binding_pin()
+            && !self.pin.is_empty()
+            && self.view["adjustable"] != false;
         let w = ui.available_width().max(1.);
         let (r, _) = ui.allocate_exact_size(vec2(w, 42.), Sense::hover());
         let r = r.shrink2(vec2(1., 3.));
         let compact = w < 293.;
         let plan = if compact { 40. } else { 55. };
-        let level = if compact { 54. } else { 77. };
+        let level = if compact { 64. } else { 77. };
         let fast = if compact { 34. } else { 42. };
         let mut x = r.left();
         let mut take = |width: f32| {
@@ -224,9 +327,10 @@ impl Link {
             model,
             true,
             enabled,
+            None,
         );
         if enabled {
-            menu(&trigger, 295., |ui| {
+            menu(&trigger, 295., None, |ui| {
                 let mut last = None;
                 for entry in array(&self.view["choices"]) {
                     let pool = entry["pool"] == true;
@@ -243,7 +347,7 @@ impl Link {
                         s => s,
                     };
                     let selected = entry["id"] == prefs["model"] && entry["pool"] == prefs["pool"];
-                    if item(ui, label, selected) && !selected {
+                    if item(ui, label, selected, None) && !selected {
                         prefs["model"] = entry["id"].clone();
                         prefs["pool"] = entry["pool"].clone();
                         prefs["effort"] = entry["saved"].clone();
@@ -255,12 +359,27 @@ impl Link {
         let levels = current.map_or(&[][..], |m| array(&m["levels"]));
         let can_reason = enabled && !levels.is_empty();
         let label = effort(en, txt(&prefs["effort"]));
-        let trigger = chip(ui, take(level), "effort", label, false, can_reason);
+        let dark = ui.visuals().dark_mode;
+        let color = effort_color(txt(&prefs["effort"]), dark);
+        let trigger = chip(
+            ui,
+            take(level),
+            "effort",
+            label,
+            true,
+            can_reason,
+            Some(color),
+        );
         if can_reason {
-            menu(&trigger, 150., |ui| {
+            menu(&trigger, 150., Some(color), |ui| {
                 ui.weak(tr(en, "推理强度", "Reasoning"));
                 for id in std::iter::once("").chain(levels.iter().map(txt)) {
-                    if item(ui, effort(en, id), prefs["effort"] == id) {
+                    if item(
+                        ui,
+                        effort(en, id),
+                        prefs["effort"] == id,
+                        Some(effort_color(id, dark)),
+                    ) {
                         prefs["effort"] = json!(id);
                     }
                 }
@@ -268,7 +387,7 @@ impl Link {
         }
         let can_fast = enabled && current.is_some_and(|m| m["fast"] == true || m["ultra"] == true);
         let lit = matches!(txt(&prefs["tier"]), "fast" | "ultra");
-        let res = chip(ui, take(fast), "fast", "", lit, can_fast);
+        let res = chip(ui, take(fast), "fast", "", lit, can_fast, None);
         let color = if lit {
             Color32::from_rgb(247, 186, 54)
         } else {
@@ -322,6 +441,7 @@ impl Link {
             tr(en, "计划", "Plan"),
             planned,
             enabled,
+            None,
         )
         .clicked()
         {

@@ -327,14 +327,14 @@ impl Link {
         ctx.request_repaint();
     }
 
-    pub(super) fn send_file(&mut self, ctx: &Context, en: bool) {
+    pub(super) fn send_file(&mut self, ctx: &Context, en: bool, mode: SendMode) {
         let Stage::Ready(file) = &self.capture.stage else {
             return;
         };
         let path = file.path.clone();
         let name = file.name.clone();
         let text = self.inputs[5].clone();
-        if self.send_attachment(ctx, &text, &path, &name) {
+        if self.send_attachment(ctx, &text, &path, &name, mode) {
             // Ownership now belongs to the upload worker, never unlink here.
             self.capture.request("cancel");
             self.capture.stage = Stage::Empty;

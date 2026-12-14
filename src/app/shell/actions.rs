@@ -396,30 +396,17 @@ impl App {
     pub(super) fn avatar(&mut self, ui: &mut Ui) {
         let logged = !self.chat.account.is_empty() || self.chat.external_auth.active().is_some();
         let res = pixel::icon_button(ui, Art::Avatar);
-        let show = res.hovered()
-            || res.has_focus()
-            || (cfg!(feature = "ui-smoke")
-                && std::env::var("VIEW").as_deref() == Ok("account-card"));
-        if show {
+        let force =
+            cfg!(feature = "ui-smoke") && std::env::var("VIEW").as_deref() == Ok("account-card");
+        let card_clicked = crate::app::quota::hover_card(&res, 278., force, |ui| {
             self.chat.sync_quota(false, false);
-            let mut tip = Tooltip::for_widget(&res).gap(8.).width(305.);
-            tip.popup = tip.popup.frame(
-                Frame::popup(ui.style())
-                    .corner_radius(5)
-                    .inner_margin(13)
-                    .fill(ui.visuals().panel_fill.lerp_to_gamma(accent(ui), 0.038))
-                    .stroke(Stroke::new(1.0_f32, accent(ui).gamma_multiply(0.52))),
-            );
-            tip.show(|ui| {
-                ui.set_width(278.);
-                crate::app::quota::account_card(ui, &self.chat, logged);
-            });
-        }
+            crate::app::quota::account_card(ui, &self.chat, logged)
+        });
         if logged {
             ui.painter()
                 .circle_filled(res.rect.right_bottom() - vec2(3., 3.), 3., accent(ui));
         }
-        if !res.clicked() {
+        if !res.clicked() && !card_clicked {
             return;
         }
         if logged {

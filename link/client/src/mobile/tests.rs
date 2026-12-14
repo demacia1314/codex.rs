@@ -688,6 +688,281 @@ fn network_event(p: &mut Phone, event: Event) {
     p.app.tick(&p.ctx);
 }
 
+fn pc_snapshot(pin: &str, view: V) -> Event {
+    let mut data = json!({"device":"pc","pin":pin,"revision":7,"devices":[{
+        "id":"pc","label":"Studio PC","user":"test","connected":true,"online":true,"level":2
+    }]});
+    if !view.is_null() {
+        data["view"] = view;
+    }
+    Event::State(data)
+}
+
+#[test]
+fn wait_retries_only_reads_with_backoff_then_offers_same_pin_retry_or_switch() {
+    let mut p = Phone::new(vec2(284., 520.));
+    p.signed();
+    p.tap("Studio PC");
+    assert_eq!(p.rx.try_recv().unwrap()["device"], "pc");
+    let good = json!({"independent":true,"thread":"one","title":"Code","scope":"scope"});
+    network_event(&mut p, pc_snapshot("", good.clone()));
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "one");
+    network_event(&mut p, pc_snapshot("one", good.clone()));
+    p.app.inputs[5] = "keep this draft".into();
+    p.app.action(&p.ctx, "open", "two");
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "two");
+    let waiting = json!({"independent":true,"loading":true,"threads":[
+        {"id":"one","title":"Code"},{"id":"two","title":"Build"}]});
+    let refresh = json!({"op":"watch","device":"pc","pin":"two","refresh":true});
+    network_event(&mut p, pc_snapshot("two", waiting.clone()));
+    p.app.advance_sync_wait(Duration::from_secs(4));
+    network_event(&mut p, pc_snapshot("two", good.clone()));
+    p.app.action(&p.ctx, "message", "must not send");
+    assert!(p.rx.try_recv().is_err());
+    p.find("Syncing independent chat…");
+    p.app.advance_sync_wait(Duration::from_secs(1));
+    network_event(&mut p, pc_snapshot("two", V::Null));
+    assert_eq!(p.rx.try_recv().unwrap(), refresh);
+    p.app.advance_sync_wait(Duration::from_secs(9));
+    network_event(&mut p, pc_snapshot("two", waiting.clone()));
+    assert!(p.rx.try_recv().is_err());
+    p.app.advance_sync_wait(Duration::from_secs(1));
+    network_event(&mut p, pc_snapshot("two", waiting));
+    assert_eq!(p.rx.try_recv().unwrap(), refresh);
+    p.app.advance_sync_wait(Duration::from_secs(10));
+    network_event(&mut p, pc_snapshot("two", V::Null));
+    p.find("Switch chat");
+    p.find("No reply from the device yet");
+    p.tap("Retry sync");
+    assert_eq!(p.rx.try_recv().unwrap(), refresh);
+    p.tap("Build");
+    p.tap("Build");
+    assert_eq!(p.rx.try_recv().unwrap(), refresh);
+    network_event(
+        &mut p,
+        pc_snapshot(
+            "two",
+            json!({"independent":true,"unavailable":true,
+        "threads":[{"id":"one","title":"Code"},{"id":"two","title":"Build"}]}),
+        ),
+    );
+    p.app.action(&p.ctx, "open", "two");
+    assert_eq!(p.rx.try_recv().unwrap(), refresh);
+    network_event(&mut p, Event::SyncLost);
+    p.app.advance_sync_wait(Duration::from_secs(20));
+    p.app.poll_view(&p.ctx);
+    p.find("Reconnecting");
+    assert!(p.rx.try_recv().is_err());
+    network_event(
+        &mut p,
+        pc_snapshot(
+            "two",
+            json!({"independent":true,"unavailable":true,
+        "threads":[{"id":"one","title":"Code"}]}),
+        ),
+    );
+    p.tap("Switch chat");
+    p.tap("Code");
+    assert_eq!(
+        p.rx.try_recv().unwrap(),
+        json!({"op":"watch","device":"pc","pin":"one"})
+    );
+    network_event(&mut p, pc_snapshot("one", good));
+    assert_eq!(p.app.inputs[5], "keep this draft");
+    assert!(p.app.sync_wait.is_none() && p.rx.try_recv().is_err());
+}
+
+#[test]
+fn downgraded_pin_falls_back_to_public_snapshot_without_leaving() {
+    let mut p = attachment_phone();
+    p.app.inputs[5] = "kept".into();
+    let shared = |revision: V, view: V, pin: &str| {
+        Event::State(json!({
+            "device":"pc","pin":pin,"revision":revision,"view":view,
+            "devices":[{"id":"pc","label":"Studio PC","user":"friend","level":1,"connected":true,"online":true}]
+        }))
+    };
+    network_event(&mut p, shared(V::Null, V::Null, "one"));
+    assert_eq!(
+        p.rx.try_recv().unwrap(),
+        json!({"op":"watch","device":"pc"})
+    );
+    assert!(p.app.pin.is_empty() && p.app.view.is_null());
+    network_event(
+        &mut p,
+        shared(
+            8.into(),
+            json!({"thread":"shared","title":"Public view","independent":true}),
+            "",
+        ),
+    );
+    p.find("Public view");
+    assert!(!p.app.has_control() && p.rx.try_recv().is_err());
+}
+
+fn running_chat() -> V {
+    json!({"independent":true,"title":"Busy chat","thread":"one","scope":"scope-1",
+        "turn":"turn-1","busy":true,"queuedCount":3,"steerSupported":true,"queueSupported":true,
+        "messageAckSupported":true,"uploads":true,"prefs":{"effort":"xhigh"},
+        "stats":{"first":3.3,"speed":13.4,"count":1,"usage":13,"window":100,"elapsed":17}})
+}
+
+#[test]
+fn busy_attachment_keeps_selected_delivery_mode_or_restores_the_unsent_file() {
+    for (mode, tag) in [(SendMode::Queue, "queue"), (SendMode::Steer, "steer")] {
+        let mut p = attachment_phone();
+        p.app.change_view(running_chat());
+        let src = reply_path(&format!("busy-{tag}.pdf"));
+        let (ready, mut commit) = p.app.mock_upload_mode(src.clone(), mode);
+        ready
+            .send(Some(json!({"id":"job","name":"report.pdf"})))
+            .unwrap();
+        p.app.poll_upload(&p.ctx);
+        assert!(commit.try_recv().is_ok());
+        let command = p.rx.try_recv().unwrap();
+        assert_eq!(command["action"][tag], true);
+        assert_eq!(command["action"]["thread"], "one");
+        assert_eq!(command["action"]["turn"], "turn-1");
+        assert!(command["action"]["messageId"].is_null());
+        let mut idle = running_chat();
+        idle["busy"] = false.into();
+        idle["turn"] = "".into();
+        network_event(&mut p, pc_snapshot("one", idle.clone()));
+        assert_eq!(p.app.delivery_id(), Some("job"));
+        idle["uploadAck"] = json!({"id":"job","accepted":true});
+        network_event(&mut p, pc_snapshot("one", idle.clone()));
+        assert!(p.app.delivery_id().is_none() && !src.exists());
+        p.app.change_view(running_chat());
+        let src = reply_path(&format!("cancel-{tag}.pdf"));
+        let (_ready, mut commit) = p.app.mock_upload_mode(src.clone(), mode);
+        network_event(&mut p, pc_snapshot("one", idle));
+        assert!(p.app.capture.ready() && p.rx.try_recv().is_err() && src.exists());
+        assert!(matches!(
+            commit.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        p.tap("Remove");
+        assert!(!src.exists());
+    }
+}
+
+#[test]
+fn live_send_and_queue_are_independent_and_acknowledged_only_by_the_selected_host() {
+    for (width, click, flag, other) in [
+        (284., "Queue", "queue", "steer"),
+        (412., "Send now", "steer", "queue"),
+    ] {
+        let mut p = attachment_phone();
+        p.size = vec2(width, 650.);
+        p.app.change_view(running_chat());
+        p.app.inputs[5] = "first".into();
+        p.find("Queued 3");
+        p.find("3.30s");
+        p.find("13.4");
+        assert_eq!(
+            p.app.composer_color(true),
+            Some(Color32::from_rgb(196, 143, 255))
+        );
+        p.tap(click);
+        let b = p.rx.try_recv().unwrap();
+        let a = &b["action"];
+        assert_eq!(b["device"], "pc");
+        assert_eq!(b["pin"], "one");
+        assert_eq!(a["thread"], "one");
+        assert_eq!(a["scope"], "scope-1");
+        assert_eq!(a["turn"], "turn-1");
+        assert_eq!(a["kind"], "message");
+        assert_eq!(a[flag], true);
+        assert!(a[other].is_null());
+        let id = txt(&a["messageId"]);
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        p.tap("Wait");
+        network_event(&mut p, Event::MessageResult(true));
+        let mut reply = running_chat();
+        reply["busy"] = false.into();
+        reply["messageAck"] = json!({"id":"unrelated","accepted":true});
+        network_event(&mut p, pc_snapshot("one", reply.clone()));
+        assert_eq!(p.app.inputs[5], "first");
+        reply["messageAck"]["id"] = id.into();
+        network_event(&mut p, pc_snapshot("two", reply.clone()));
+        assert!(p.app.send_pending.is_some() && p.rx.try_recv().is_err());
+        p.app.inputs[5] = "new edit".into();
+        network_event(&mut p, pc_snapshot("one", reply));
+        assert!(p.app.send_pending.is_none() && p.app.text_receipt.is_none());
+        assert_eq!(p.app.inputs[5], "new edit");
+    }
+}
+
+#[test]
+fn unconfirmed_text_keeps_the_draft_and_does_not_replay() {
+    let mut p = attachment_phone();
+    p.app.change_view(running_chat());
+    p.app.inputs[5] = "keep until receipt".into();
+    for rejected in [true, false] {
+        p.tap("Queue");
+        let msg = p.rx.try_recv().unwrap();
+        let mut v = running_chat();
+        if rejected {
+            v["messageAck"] = json!({"id":msg["action"]["messageId"],"accepted":false});
+            network_event(&mut p, pc_snapshot("one", v));
+            assert_eq!(p.app.error, "Message declined");
+        } else {
+            p.app.expire_text_receipt();
+            p.app.poll_text(&p.ctx);
+            v["messageAck"] = json!({"id":msg["action"]["messageId"],"accepted":true});
+            network_event(&mut p, pc_snapshot("one", v));
+            assert_eq!(p.app.error, "Message unconfirmed");
+        }
+        assert_eq!(p.app.inputs[5], "keep until receipt");
+        assert!(p.app.send_pending.is_none() && p.rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn draft_receipt_precedes_repin_and_controls_wait_for_the_confirmed_thread() {
+    let mut p = attachment_phone();
+    p.app.pin = "draft-1".into();
+    p.app.change_view(
+        json!({"thread":"","scope":"new","independent":true,"messageAckSupported":true}),
+    );
+    p.app.inputs[5] = "initial".into();
+    p.tap("Send");
+    let message = p.rx.try_recv().unwrap();
+    let mut view = running_chat();
+    network_event(&mut p, pc_snapshot("draft-1", view.clone()));
+    assert_eq!(p.app.pin, "draft-1");
+    assert!(p.rx.try_recv().is_err());
+    view["messageAck"] = json!({"id":message["action"]["messageId"],"accepted":true});
+    network_event(&mut p, pc_snapshot("draft-1", view));
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "one");
+    assert!(p.app.inputs[5].is_empty());
+    p.app.inputs[5] = "next".into();
+    network_event(
+        &mut p,
+        pc_snapshot("one", json!({"independent":true,"loading":true})),
+    );
+    p.find("Busy chat");
+    p.tap("Queue");
+    p.tap("Wait");
+    p.app.action(&p.ctx, "settings", "");
+    p.app.action(&p.ctx, "stop", "");
+    assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
+    assert!(p.app.binding_pin());
+    network_event(&mut p, pc_snapshot("one", running_chat()));
+    assert!(!p.app.binding_pin());
+    assert_eq!(p.app.inputs[5], "next");
+    p.tap("Send now");
+    let next = p.rx.try_recv().unwrap();
+    assert_eq!(next["pin"], "one");
+    assert_eq!(next["action"]["steer"], true);
+    assert_ne!(next["action"]["messageId"], message["action"]["messageId"]);
+    network_event(
+        &mut p,
+        Event::TextRejected(txt(&message["action"]["messageId"]).into()),
+    );
+    assert!(p.app.send_pending.is_some());
+}
+
 #[test]
 fn submitted_file_waits_for_exact_desktop_receipt_while_navigation_requires_consent() {
     let mut p = attachment_phone();
@@ -734,6 +1009,16 @@ fn early_desktop_ack_releases_draft_pin_and_late_upload_failure_cannot_consume_n
     assert_eq!(p.rx.try_recv().unwrap()["pin"], "new-id");
     assert!(p.app.delivery_id().is_none() && !file.exists());
     p.app.inputs[5] = "next".into();
+    p.app.action(&p.ctx, "message", "next");
+    p.app.action(&p.ctx, "settings", "");
+    assert!(p.rx.try_recv().is_err());
+    network_event(
+        &mut p,
+        pc_snapshot(
+            "new-id",
+            json!({"independent":true,"thread":"new-id","uploads":true}),
+        ),
+    );
     p.app.action(&p.ctx, "message", "next");
     assert_eq!(p.rx.try_recv().unwrap()["action"]["text"], "next");
     network_event(

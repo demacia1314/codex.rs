@@ -30,7 +30,12 @@ impl Link {
     pub(super) fn composer(&mut self, ui: &mut Ui, rect: Rect, hint: &str) {
         if self.composing() {
             // The platform field covers the exact same bounds as this surface.
-            panel(ui.painter(), rect, FACE, Stroke::new(1_f32, MINT));
+            panel(
+                ui.painter(),
+                rect,
+                FACE,
+                Stroke::new(1_f32, self.composer_color(true).unwrap_or(MINT)),
+            );
         } else {
             self.field(&mut area(ui, rect, "compose"), 5, hint);
         }

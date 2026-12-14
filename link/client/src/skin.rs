@@ -50,6 +50,14 @@ pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
 pub(super) fn notice_text(en: bool, message: &str) -> &str {
     let l = |a, b| tr(en, a, b);
     match message {
+        "Message unconfirmed" => l(
+            "电脑未确认接收，草稿已保留。请先检查会话，避免重复发送。",
+            "No PC receipt. Draft kept. Check the chat before resending.",
+        ),
+        "Message declined" => l(
+            "消息未被接收，请检查会话状态再试。草稿已保留。",
+            "Message not accepted. Draft kept. Check the chat before retrying.",
+        ),
         "Session expired" => l(
             "登录已失效，请重新登录 Link。",
             "Your session ended. Sign in to Link again.",
@@ -227,7 +235,7 @@ pub(super) fn thread_menu(ui: &mut Ui, en: bool, device: &str, view: &V) -> Opti
                 title => title,
             };
             if thread_row(ui, id.with(("item", key)), label, Art::Files, active, false) {
-                if !active {
+                if !active || view["loading"] == true || view["unavailable"] == true {
                     choice = Some(key.to_owned());
                 }
                 ui.close();
@@ -253,7 +261,13 @@ pub(super) fn identity(ui: &mut Ui, art: Art, title: &str, secondary: &str) {
     });
 }
 
-pub(super) fn editor(ui: &mut Ui, art: Art, edit: TextEdit<'_>, hint: &str) -> Response {
+pub(super) fn editor(
+    ui: &mut Ui,
+    art: Art,
+    edit: TextEdit<'_>,
+    hint: &str,
+    accent: Option<Color32>,
+) -> Response {
     let p = ui.painter().clone();
     let bg = p.add(Shape::Noop);
     let r = ui.add(
@@ -267,7 +281,11 @@ pub(super) fn editor(ui: &mut Ui, art: Art, edit: TextEdit<'_>, hint: &str) -> R
             .desired_width(f32::INFINITY),
     );
     let (over, _) = hover(ui, &r);
-    let line = border(ui).lerp_to_gamma(desktop::accent(ui), over);
+    let line = if let Some(tint) = accent {
+        border(ui).lerp_to_gamma(tint, if r.has_focus() { 1. } else { 0.58 + 0.3 * over })
+    } else {
+        border(ui).lerp_to_gamma(desktop::accent(ui), over)
+    };
     p.set(
         bg,
         pixel::panel_shape(

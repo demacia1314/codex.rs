@@ -1028,6 +1028,51 @@ async fn compaction_holds_submission_until_turn_completed() {
 }
 
 #[tokio::test]
+async fn linked_follow_ups_reach_the_live_engine_and_keep_the_local_draft() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let root = tempfile::tempdir().unwrap();
+    settings.projects.push(root.path().display().to_string());
+    settings.pool = true;
+    settings.model = "native-test".into();
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(root.path().to_owned())),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "queue-delay-fixture from desktop".into();
+    chat.send();
+    settle(&mut chat, |c| c.link_can_follow_up()).await;
+    let turn = chat.turn.clone();
+    chat.draft = "unsent desktop notes".into();
+    assert!(chat.link_follow_up("mobile steer", None, false));
+    settle(&mut chat, |c| !c.waiting("turn/steer")).await;
+    assert_eq!(chat.turn, turn);
+    assert_eq!(chat.draft, "unsent desktop notes");
+    assert!(chat.link_follow_up("mobile queue", None, true));
+    settle(&mut chat, |c| {
+        !c.waiting("thread/queue/add") && !c.waiting("thread/queue/list")
+    })
+    .await;
+    assert_eq!(chat.queued.len(), 1);
+    assert_eq!(chat.queued[0]["input"][0]["text"], "mobile queue");
+    settle(&mut chat, |c| {
+        c.queued.is_empty() && !c.busy && c.entries.iter().any(|e| e.body == "mobile queue")
+    })
+    .await;
+    assert_eq!(chat.draft, "unsent desktop notes");
+    for text in ["mobile steer", "mobile queue"] {
+        assert_eq!(
+            chat.entries
+                .iter()
+                .filter(|e| e.user && e.body == text)
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn isolated_side_and_goal() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let root = tempfile::tempdir().unwrap();
