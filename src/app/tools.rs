@@ -305,10 +305,9 @@ impl App {
                     }
                     if primary(ui, crate::i18n::text("保存")).clicked() && !name.trim().is_empty()
                     {
-                        self.chat.rpc(
-                            "thread/name/set",
-                            json!({"threadId":self.chat.active.id,"name":name.trim()}),
-                        );
+                        let id = self.chat.active.id.clone();
+                        self.chat
+                            .change_history(&id, "thread/name/set", name.trim());
                         close = true;
                     }
                 });

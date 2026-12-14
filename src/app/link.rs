@@ -175,6 +175,19 @@ fn snapshot(c: &Chat) -> V {
  "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
 }
 #[tokio::test]
+async fn linked_thread_titles_match_the_host_without_sending_search_excerpts() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.active.id = "demo".into();
+    c.active
+        .summarize("请帮我优化登录界面，more context for search", &[]);
+    c.history.push(c.active.clone());
+    let state = snapshot(&c);
+    assert_eq!(state["title"], "优化登录界面");
+    assert_eq!(state["threads"][0]["title"], state["title"]);
+    assert!(!state.to_string().contains("more context for search"));
+}
+#[tokio::test]
 async fn remote_subagent_labels_match_the_desktop_and_keep_task_details() {
     let (engine, _rx) = crate::engine::Engine::test_channel();
     let mut c = Chat::with_engine(engine, &Settings::default());

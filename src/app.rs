@@ -1018,10 +1018,10 @@ impl App {
                     | "instructions" | "activity" | "effort-picker" | "welcome" | "access-picker"
                     | "selector-small" | "effort-small" | "link-preview" | "approval"
                     | "agent-table" | "agent-table-light" | "agent-table-small" | "approval-small"
-                    | "agent-strip" | "agent-cards" | "baseline" | "current" | "skill-create"
-                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
-                    | "effort-light" | "snippets" | "snippets-light" | "snippets-small"
-                    | "snippets-long",
+                    | "short-titles" | "agent-strip" | "agent-cards" | "baseline" | "current"
+                    | "skill-create" | "mcp-create" | "rewind" | "split" | "rename-title"
+                    | "interrupted" | "effort-light" | "snippets" | "snippets-light"
+                    | "snippets-small" | "snippets-long",
                 ) => {
                     if matches!(
                         std::env::var("VIEW").as_deref(),
@@ -1284,6 +1284,26 @@ impl App {
                                     media: vec![sample],
                                     ..Default::default()
                                 });
+                            }
+                            "short-titles" => {
+                                self.settings.pinned.clear();
+                                self.chat.history.truncate(5);
+                                let prompts = [
+                                    tr("开几个subagent我看看", "Please test subagents"),
+                                    "/model",
+                                    tr("compter use操控我的电脑", "Please test Computer Use"),
+                                    tr("请帮我修复输入法退格问题", "Please fix IME backspace"),
+                                    tr("用subagent找找ssh mimo的情况", "Please check SSH on demo"),
+                                ];
+                                for (row, prompt) in self.chat.history.iter_mut().zip(prompts) {
+                                    row.cwd = "demo".into();
+                                    row.summarize(prompt, &[]);
+                                }
+                                self.chat.active = self.chat.history[0].clone();
+                                self.chat.tracked = true;
+                                self.chat.busy = true;
+                                self.chat.entries.truncate(1);
+                                self.chat.entries[0].body = prompts[0].into();
                             }
                             "baseline" => {
                                 self.chat.entries.clear();

@@ -423,6 +423,7 @@ impl Chat {
     }
 
     pub(super) fn consume_submission(&mut self) {
+        self.refine_from_submission();
         if self.echo.take().is_none() {
             if self.draft == self.submitted {
                 self.draft.clear();

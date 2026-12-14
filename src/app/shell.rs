@@ -765,6 +765,7 @@ impl App {
             for thread in &self.chat.history {
                 if !query.is_empty()
                     && !thread.title.to_lowercase().contains(&query)
+                    && !thread.preview.to_lowercase().contains(&query)
                     && !thread.cwd.to_lowercase().contains(&query)
                 {
                     continue;

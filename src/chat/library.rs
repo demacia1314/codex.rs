@@ -115,17 +115,7 @@ impl Chat {
                 return true;
             }
             if method == "thread/name/set" {
-                for thread in self
-                    .history
-                    .iter_mut()
-                    .chain(self.background.iter_mut().map(|s| &mut s.active))
-                    .chain(self.library.hits.iter_mut().map(|h| &mut h.0))
-                    .chain(std::iter::once(&mut self.active))
-                {
-                    if thread.id == target {
-                        thread.title.clone_from(&name)
-                    }
-                }
+                self.rename_title(&target, &name);
             } else {
                 self.history.retain(|t| t.id != target);
                 self.library.hits.retain(|h| h.0.id != target);
@@ -135,6 +125,7 @@ impl Chat {
                     self.reset(self.active.cwd.clone());
                 }
                 if method == "thread/delete" {
+                    self.titles.remove(&target);
                     self.recent_drafts.retain(|d| d.thread != target);
                 }
                 self.library.removed = Some(target);
@@ -169,7 +160,7 @@ impl Chat {
             .filter(|v| !v.is_empty())
             .map(str::to_owned);
         for item in result["data"].as_array().into_iter().flatten() {
-            let thread = Thread::from(item.get("thread").unwrap_or(item));
+            let thread = self.titles.thread(item.get("thread").unwrap_or(item));
             if !thread.id.is_empty() && !view.hits.iter().any(|h| h.0.id == thread.id) {
                 view.hits.push((thread, text(&item["snippet"])));
             }

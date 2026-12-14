@@ -1,4 +1,4 @@
-# codex.rs 0.8.7 功能对照
+# codex.rs 0.8.8 功能对照
 
 2026-12-14 · Windows x64
 

@@ -254,8 +254,13 @@ pub(super) fn history_row(
         });
         if res.hovered() {
             res.on_hover_text(format!(
-                "{}\n{} · {}\n{}",
+                "{}{}\n{} · {}\n{}",
                 thread.title,
+                if thread.preview.is_empty() || thread.preview == thread.title {
+                    String::new()
+                } else {
+                    format!("\n{}", thread.preview)
+                },
                 file_name(&thread.cwd),
                 age(thread.updated),
                 thread.id
@@ -311,16 +316,10 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.cached || s.tracked)
-            .map(|(index, s)| (s.since, Some(index), &s.active, &s.submitted, s.busy))
+            .map(|(index, s)| (s.since, Some(index), &s.active, s.busy))
             .collect();
         if self.chat.tracked || self.chat.busy && !self.chat.turn.is_empty() {
-            rows.push((
-                self.chat.since,
-                None,
-                &self.chat.active,
-                &self.chat.submitted,
-                self.chat.busy,
-            ));
+            rows.push((self.chat.since, None, &self.chat.active, self.chat.busy));
         }
         if rows.is_empty() {
             ui.horizontal_centered_height(31., |ui| {
@@ -331,7 +330,7 @@ impl App {
         }
         rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
         let mut chosen = None;
-        for (_, index, thread, submitted, busy) in rows {
+        for (_, index, thread, busy) in rows {
             let current = index.is_none();
             let Some(state) = self
                 .chat
@@ -363,11 +362,7 @@ impl App {
                 FontId::proportional(12.),
                 color,
             );
-            let title = if thread.id.is_empty() && !submitted.is_empty() {
-                submitted
-            } else {
-                &thread.title
-            };
+            let title = &thread.title;
             let galley = WidgetText::from(title.as_str()).into_galley(
                 ui,
                 Some(TextWrapMode::Truncate),

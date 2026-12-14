@@ -23,6 +23,7 @@ pub use progress::Phase;
 pub mod quota;
 mod session;
 mod timing;
+mod titles;
 pub use catalog::Plugin;
 pub(crate) use commands::unwrap_shell;
 pub use form::McpForm;
@@ -91,6 +92,8 @@ pub enum Outcome {
 pub struct Thread {
     pub id: String,
     pub title: String,
+    pub(crate) preview: String,
+    pub(crate) provisional: bool,
     pub cwd: String,
     pub provider: String,
     pub updated: i64,
@@ -103,7 +106,9 @@ impl Thread {
     fn from(value: &Value) -> Self {
         let mut title = text(&value["name"]);
         if title.is_empty() {
-            title = text(&value["preview"])
+            title = value["preview"]
+                .as_str()
+                .unwrap_or_default()
                 .lines()
                 .next()
                 .unwrap_or_default()
@@ -117,6 +122,8 @@ impl Thread {
         Self {
             id: text(&value["id"]),
             title,
+            preview: String::new(),
+            provisional: false,
             cwd: text(&value["cwd"]),
             provider: text(&value["modelProvider"]),
             updated: value["updatedAt"].as_i64().unwrap_or_default(),
@@ -462,6 +469,7 @@ pub struct Chat {
     pub error: String,
     pub warnings: VecDeque<String>,
     pub history: Vec<Thread>,
+    titles: titles::Cache,
     pub library: library::Library,
     pub agents: Vec<Thread>,
     pub children: Vec<Thread>,
@@ -558,6 +566,7 @@ impl Chat {
     fn local(engine: Engine, settings: &Settings) -> Self {
         let mut chat = Self::with_engine(engine, settings);
         if !cfg!(any(test, feature = "ui-smoke")) {
+            chat.titles.load();
             match crate::config::accounts::Session::local() {
                 Ok(session) => chat.external_auth = session,
                 Err(_) => chat.error = local_account_error().into(),
@@ -581,6 +590,7 @@ impl Chat {
             error: String::new(),
             warnings: VecDeque::new(),
             history: Vec::new(),
+            titles: Default::default(),
             library: Default::default(),
             agents: Vec::new(),
             children: Vec::new(),
@@ -957,6 +967,10 @@ impl Chat {
             self.submitted_images.clone_from(&self.images);
         } else {
             self.echo_input();
+        }
+        if self.active.id.is_empty() {
+            self.active
+                .summarize(&self.submitted, &self.submitted_images);
         }
         self.busy = true;
         self.since = Instant::now();
@@ -1614,13 +1628,25 @@ impl Chat {
                 if self.cursor.is_none() {
                     self.history.clear();
                 }
-                self.history.extend(
-                    result["data"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(Thread::from),
-                );
+                self.history
+                    .extend(result["data"].as_array().into_iter().flatten().map(|v| {
+                        let mut row = self.titles.thread(v);
+                        // An attachment-only thread can be listed without its preview.
+                        if row.provisional
+                            && !row.id.is_empty()
+                            && let Some(open) = std::iter::once(&self.active)
+                                .chain(self.background.iter().map(|s| &s.active))
+                                .find(|t| {
+                                    t.id == row.id
+                                        && !t.title.is_empty()
+                                        && t.title != crate::i18n::text("新对话")
+                                })
+                        {
+                            row.title.clone_from(&open.title);
+                            row.provisional = open.provisional;
+                        }
+                        row
+                    }));
                 self.cursor = result["nextCursor"].as_str().map(str::to_owned);
             }
 
@@ -1650,6 +1676,9 @@ impl Chat {
                 }
             }
             "thread/archive" | "thread/delete" => {
+                if method == "thread/delete" {
+                    self.titles.remove(&self.active.id);
+                }
                 self.invalidate_search();
                 self.queued.clear();
                 self.finish();
@@ -1727,7 +1756,7 @@ impl Chat {
                 self.link_loading = false;
                 self.loaded = method == "thread/fork";
                 let thread = &result["thread"];
-                self.active = Thread::from(thread);
+                self.active = self.titles.thread(thread);
                 self.access = self.access_for(&self.active.cwd);
                 self.pool = self.active.provider == POOL;
                 self.temporary = thread["ephemeral"] == true;
@@ -1806,6 +1835,7 @@ impl Chat {
                         entries
                     })
                     .collect();
+                self.refine_title();
                 // Snapshots contain historical turns, not new completion notifications.
                 let rejoining = std::mem::take(&mut self.restoring);
                 if rejoining && !self.turn.is_empty() {
@@ -1825,13 +1855,20 @@ impl Chat {
             }
             "thread/start" | "thread/resume" => {
                 self.loaded = false;
-                let previous_title = std::mem::take(&mut self.active.title);
-                let requested_cwd = std::mem::take(&mut self.active.cwd);
-                self.active = Thread::from(&result["thread"]);
+                let previous = std::mem::take(&mut self.active);
+                let thread = &result["thread"];
+                self.active = self.titles.thread(thread);
                 if method == "thread/resume" {
-                    self.active.title = previous_title;
+                    if titles::unnamed(thread) && !previous.title.is_empty() {
+                        self.active.title = previous.title;
+                        self.active.preview = previous.preview;
+                        self.active.provisional = previous.provisional;
+                    }
                     // Rejoining a loaded thread returns the original cwd, even after /cd.
-                    self.active.cwd = requested_cwd;
+                    self.active.cwd = previous.cwd;
+                } else if titles::unnamed(thread) {
+                    self.active
+                        .summarize(&self.submitted, &self.submitted_images);
                 }
                 if self.pool != (result["modelProvider"] == POOL) {
                     self.error = crate::i18n::text("路由与预期不符，已停止发送").into();
@@ -1844,31 +1881,6 @@ impl Chat {
                     return;
                 }
                 self.loaded = true;
-                if method == "thread/start" {
-                    self.active.title = if self.submitted.trim().is_empty() {
-                        match self.submitted_images.first() {
-                            Some(path) if crate::media::video(path) => if crate::i18n::english() {
-                                "Video"
-                            } else {
-                                "视频"
-                            }
-                            .into(),
-                            Some(path) if crate::media::audio(path) => if crate::i18n::english() {
-                                "Audio"
-                            } else {
-                                "音频"
-                            }
-                            .into(),
-                            Some(path) if crate::media::file(path) => {
-                                crate::theme::file_name(path).to_owned()
-                            }
-                            Some(_) => crate::i18n::text("图片").into(),
-                            None => String::new(),
-                        }
-                    } else {
-                        self.submitted.chars().take(72).collect()
-                    };
-                }
                 if self.model.is_empty() {
                     self.model = text(&result["model"]);
                 }
@@ -2131,6 +2143,14 @@ impl Chat {
                 _ => {}
             }
         }
+        if method == "thread/name/updated" {
+            if let (Some(id), Some(name)) =
+                (params["threadId"].as_str(), params["threadName"].as_str())
+            {
+                self.rename_title(id, name);
+            }
+            return;
+        }
         if method == "thread/status/changed"
             && let Some(agent) = self.agents.iter_mut().find(|a| params["threadId"] == a.id)
         {
@@ -2200,6 +2220,7 @@ impl Chat {
                 {
                     entry.label = (*source).into();
                 }
+                self.refine_title();
                 self.completed_status(&turn["status"], end);
                 self.finish();
                 self.list(false);
@@ -2224,7 +2245,6 @@ impl Chat {
                     .as_u64()
                     .unwrap_or_default()
             }
-            "thread/name/updated" => self.active.title = text(&params["threadName"]),
             "error" => {
                 if !self.turn.is_empty()
                     && params["turnId"].as_str().is_some_and(|s| s != self.turn)
