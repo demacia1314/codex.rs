@@ -95,6 +95,7 @@ pub struct Link {
     last: Instant,
     published: V,
     publishing: Option<V>,
+    read_after_publish: bool,
     publish_retry: Option<Instant>,
     confirm: Option<(String, V)>,
     note: String,
@@ -141,6 +142,7 @@ impl Link {
             last: Instant::now(),
             published: V::Null,
             publishing: None,
+            read_after_publish: false,
             publish_retry: None,
             confirm: None,
             note: String::new(),
@@ -259,6 +261,19 @@ impl Link {
                 }
                 .to_owned(),
             });
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile
+            && next.is_some()
+            && next == self.destination
+            && view["uploads"] == true
+            && self.view["uploads"] != true
+            && !self.capture.active()
+            && self.send_pending.is_none()
+        {
+            // The public snapshot knows the destination, but only the private
+            // one can grant uploads and restore its parked attachment.
+            self.capture.switch_draft(None, next.as_ref());
+        }
         if next != self.destination {
             #[cfg(any(target_os = "android", test))]
             {
@@ -402,6 +417,7 @@ impl Link {
         self.note.clear();
         self.published = V::Null;
         self.publishing = None;
+        self.read_after_publish = false;
         self.publish_retry = None;
         self.view = V::Null;
         self.target.clear();
@@ -465,7 +481,13 @@ impl Link {
                 Event::Published(result) => {
                     if let Some(snapshot) = self.publishing.take() {
                         match result {
-                            Ok(()) => self.published = snapshot,
+                            Ok(()) => {
+                                self.published = snapshot;
+                                // Publishing wakes an immediate sync. On a slow connection
+                                // another publish would cancel that read before the host
+                                // learns about new viewers, actions and pin changes.
+                                self.read_after_publish = true;
+                            }
                             Err(after) => {
                                 // The server may have applied a request whose reply
                                 // was lost. Do not rely on the previous baseline.
@@ -545,6 +567,7 @@ impl Link {
                     }
                 }
                 Event::State(mut data) => {
+                    self.read_after_publish = false;
                     let resuming = !self.online;
                     let selected = data["device"] == self.target && txt(&data["pin"]) == self.pin;
                     if self.target.is_empty() || selected {
@@ -575,7 +598,11 @@ impl Link {
                             self.change_view(V::Null);
                             self.send(ctx, json!({"op":"watch","device":self.target}));
                         } else if data["revision"].as_u64().is_none() {
-                            self.change_view(V::Null);
+                            if control && !self.pin.is_empty() {
+                                self.loading_pin();
+                            } else {
+                                self.change_view(V::Null);
+                            }
                         } else if let Some(view) = data.get_mut("view").map(V::take) {
                             self.synced_view(ctx, view, control);
                         } else if resuming {
@@ -615,7 +642,8 @@ impl Link {
         actions
     }
     pub fn publish(&mut self, ctx: &Context, build: impl FnOnce() -> V) {
-        if !self.logged_in() || !self.online || self.publishing.is_some() {
+        if !self.logged_in() || !self.online || self.publishing.is_some() || self.read_after_publish
+        {
             return;
         }
         let now = Instant::now();
@@ -629,8 +657,12 @@ impl Link {
         self.publish_retry = None;
         self.last = now;
         let new = build();
-        if self.published != new && self.send(ctx, json!({"op":"publish","view":new})) {
-            self.publishing = Some(new);
+        if self.published != new {
+            if self.send(ctx, json!({"op":"publish","view":new})) {
+                self.publishing = Some(new);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
         }
     }
     fn field(&mut self, ui: &mut Ui, i: usize, hint: &str) -> bool {
@@ -1517,6 +1549,33 @@ mod tests {
         l.tick(&ctx);
         assert!(!l.logged_in() && !l.online && l.drafts.is_empty());
         assert!(l.inputs[5].is_empty());
+    }
+
+    #[test]
+    fn slow_read_after_publish_cannot_be_starved_by_streaming_snapshots() {
+        let (mut l, ctx, emit, mut rx) = fixture();
+        l.mobile = false;
+        l.last -= Duration::from_secs(1);
+        l.publish(&ctx, || json!({"sequence":1}));
+        assert_eq!(rx.try_recv().unwrap()["view"]["sequence"], 1);
+        emit.send(Event::Published(Ok(()))).unwrap();
+        l.tick(&ctx);
+        for _ in 0..8 {
+            l.last -= Duration::from_secs(1);
+            l.publish(&ctx, || panic!("a new snapshot would preempt sync"));
+        }
+        // User commands still preempt a hanging read. On the following sync
+        // only the latest frame is sent, without buffering intermediate data.
+        l.watch(&ctx, "other");
+        assert_eq!(rx.try_recv().unwrap()["device"], "other");
+        emit.send(Event::State(json!({"device":"other","devices":[
+            {"id":"other","online":true,"connected":true,"level":2}
+        ]})))
+        .unwrap();
+        l.tick(&ctx);
+        l.publish(&ctx, || json!({"sequence":10}));
+        assert_eq!(rx.try_recv().unwrap()["view"]["sequence"], 10);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

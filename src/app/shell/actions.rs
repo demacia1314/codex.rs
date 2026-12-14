@@ -1,5 +1,12 @@
 use super::*;
+use crate::chat::Outcome;
 use serde_json::json;
+
+pub(super) struct Task {
+    since: Instant,
+    index: Option<usize>,
+    pub state: Outcome,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Action {
@@ -307,20 +314,54 @@ impl App {
         // Navigation and replies are applied before the transcript is built.
         // Its own size checks request a second pass only when necessary.
     }
-    pub(super) fn background_rows(&mut self, ui: &mut Ui) {
-        // Preserve the row's position when ownership moves to the foreground.
-        // A cached history lookup alone must not add a task to this strip.
-        let mut rows: Vec<_> = self
-            .chat
-            .background
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !s.cached || s.tracked)
-            .map(|(index, s)| (s.since, Some(index), &s.active, s.busy))
-            .collect();
-        if self.chat.tracked || self.chat.busy && !self.chat.turn.is_empty() {
-            rows.push((self.chat.since, None, &self.chat.active, self.chat.busy));
+    // Header count, default panel height and rendered rows must agree. A
+    // mobile read can be busy without running a turn, and a parked document
+    // can still exist after its completion has been acknowledged.
+    pub(super) fn task_rows(&self) -> Vec<Task> {
+        let c = &self.chat;
+        let mut rows = Vec::new();
+        let mut push = |index, since, id: &str, review: bool, busy: bool| {
+            let state = if review {
+                Some(Outcome::Review)
+            } else if busy {
+                Some(Outcome::Running)
+            } else {
+                c.outcome(id)
+            };
+            if let Some(state) = state {
+                rows.push(Task {
+                    since,
+                    index,
+                    state,
+                });
+            }
+        };
+        for (index, s) in c.background.iter().enumerate() {
+            let review = !s.approvals.is_empty();
+            if review || !s.turn.is_empty() || !s.link_loading && (!s.cached || s.tracked) {
+                push(
+                    Some(index),
+                    s.since,
+                    &s.active.id,
+                    review,
+                    s.busy || !s.turn.is_empty(),
+                );
+            }
         }
+        let review = !c.approvals.is_empty();
+        if review || !c.turn.is_empty() || !c.link_loading && c.tracked {
+            push(
+                None,
+                c.since,
+                &c.active.id,
+                review,
+                c.busy || !c.turn.is_empty(),
+            );
+        }
+        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.since));
+        rows
+    }
+    pub(super) fn background_rows(&mut self, ui: &mut Ui, rows: Vec<Task>) {
         if rows.is_empty() {
             ui.horizontal_centered_height(31., |ui| {
                 ui.add_space(8.);
@@ -328,17 +369,10 @@ impl App {
             });
             return;
         }
-        rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
         let mut chosen = None;
-        for (_, index, thread, busy) in rows {
+        for Task { index, state, .. } in rows {
             let current = index.is_none();
-            let Some(state) = self
-                .chat
-                .outcome(&thread.id)
-                .or_else(|| busy.then_some(crate::chat::Outcome::Running))
-            else {
-                continue;
-            };
+            let thread = index.map_or(&self.chat.active, |i| &self.chat.background[i].active);
             let (status, color) = status_badge(ui, state);
             let label = status;
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
@@ -454,6 +488,16 @@ impl App {
                 .rpc("account/login/start", json!({"type":"chatgpt"}));
         }
     }
+    pub(in crate::app) fn request_rename(&mut self, title: &str) {
+        let mut thread = self.chat.active.clone();
+        if !title.is_empty() {
+            title.clone_into(&mut thread.title);
+        }
+        self.history_action(thread, Action::Rename);
+    }
+    pub(in crate::app) fn request_archive(&mut self) {
+        self.history_action(self.chat.active.clone(), Action::Archive);
+    }
     pub(in crate::app) fn request_delete(&mut self) {
         self.history_action(self.chat.active.clone(), Action::Delete);
     }
@@ -520,7 +564,7 @@ impl App {
         };
         let mut done = false;
         let modal = crate::app::overlay(ctx,Id::new("history-action")).show(ctx, |ui| {
-            ui.set_width(368.);
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(180., 368.));
             let rename = m.action == Action::Rename;
             let delete = m.action == Action::Delete;
             let (verb, heading) = if rename {
@@ -540,12 +584,14 @@ impl App {
             ui.add_space(6.);
             let mut enter = false;
             if rename {
-                let edit = ui.add(
+                // The undo buffer must belong to the target, even when a late
+                // navigation reply replaces the active document behind the modal.
+                let edit = ui.push_id(&m.thread.id, |ui| ui.add(
                     crate::widgets::TextEdit::singleline(&mut m.name)
                         .desired_width(f32::INFINITY)
                         .hint_text(tr("输入会话名称", "Conversation name"))
                         .submit_on_enter(ctx),
-                );
+                )).inner;
                 if std::mem::take(&mut m.focus) {
                     edit.request_focus();
                 }
@@ -619,4 +665,101 @@ impl App {
             self.nav.manage = None;
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn slash_history_actions_pin_their_target_and_share_keyboard_handling() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(
+        &ctx,
+        settings.clone(),
+        Gateway::new(settings.clone()).unwrap(),
+    );
+    let (engine, mut requests) = crate::engine::Engine::test_channel();
+    app.chat = Chat::with_engine(engine, &settings);
+    app.chat.ready = true;
+    app.chat.active.id = "original".into();
+    app.chat.active.title = "old title".into();
+    let render = |app: &mut App, key: Option<Key>| {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 360.))),
+            ..Default::default()
+        };
+        if let Some(key) = key {
+            input.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| app.dialogs(ctx));
+    };
+    app.chat.draft = "/archive".into();
+    app.submit_draft();
+    assert!(
+        app.nav
+            .manage
+            .as_ref()
+            .is_some_and(|m| m.action == Action::Archive)
+    );
+    render(&mut app, None);
+    render(&mut app, Some(Key::Escape));
+    assert!(app.nav.manage.is_none());
+    assert!(requests.try_recv().is_err());
+    app.chat.draft = "/rename 新标题".into();
+    app.submit_draft();
+    app.chat.active.id = "next".into();
+    render(&mut app, None);
+    render(&mut app, None);
+    assert!(ctx.memory(|m| m.focused().is_some()));
+    render(&mut app, Some(Key::Enter));
+    let packet = requests.try_recv().unwrap();
+    assert_eq!(packet["method"], "thread/name/set");
+    assert_eq!(
+        packet["params"],
+        json!({"threadId":"original","name":"新标题"})
+    );
+    assert!(app.nav.manage.is_none());
+    assert!(requests.try_recv().is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn task_rows_ignore_mobile_prefetch_and_read_results_but_keep_turns_and_approvals() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(
+        &ctx,
+        settings.clone(),
+        Gateway::new(settings.clone()).unwrap(),
+    );
+    let (engine, _wire) = crate::engine::Engine::test_channel();
+    app.chat = Chat::with_engine(engine, &settings);
+    app.chat.ready = true;
+    app.chat.active.id = "worker".into();
+    app.chat.tracked = true;
+    app.chat.busy = true;
+    app.chat.link_loading = true;
+    assert!(app.task_rows().is_empty());
+    app.chat.turn = "real-turn".into();
+    assert_eq!(app.task_rows()[0].state, Outcome::Running);
+    app.chat.reset("second".into());
+    assert_eq!(app.task_rows()[0].index, Some(0));
+    app.chat.background[0].turn.clear();
+    assert!(app.task_rows().is_empty());
+    app.chat.background[0].approvals.push_back(json!({"id":1}));
+    assert_eq!(app.task_rows()[0].state, Outcome::Review);
+    app.chat.background[0].approvals.clear();
+    app.chat.background[0].link_loading = false;
+    app.chat.background[0].busy = false;
+    app.chat.outcomes.insert("worker".into(), Outcome::Finished);
+    assert_eq!(app.task_rows()[0].state, Outcome::Finished);
+    app.chat.outcomes.remove("worker");
+    assert!(app.task_rows().is_empty());
+    app.chat.background[0].tracked = false;
+    assert!(app.task_rows().is_empty());
 }

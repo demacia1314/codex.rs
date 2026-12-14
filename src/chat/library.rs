@@ -117,6 +117,14 @@ impl Chat {
             if method == "thread/name/set" {
                 self.rename_title(&target, &name);
             } else {
+                if self.loading.as_ref().is_some_and(|(_, t)| t.id == target)
+                    || self
+                        .navigation_error
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.id == target)
+                {
+                    self.cancel_navigation();
+                }
                 self.history.retain(|t| t.id != target);
                 self.library.hits.retain(|h| h.0.id != target);
                 self.background.retain(|s| s.active.id != target || s.busy);

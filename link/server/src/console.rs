@@ -73,7 +73,9 @@ fn dispatch(app: &App, b: &V, headers: &HeaderMap) -> Result<(HeaderMap, Json<V>
         }
     }
     let result = call(app, b, token, "")?;
-    if op == "logout" || op == "admin" {
+    // Renew on document load, not on routine polls. A delayed polling
+    // response must not overwrite a subsequent logout or a newer sign-in.
+    if op == "logout" || (op == "admin" && b["renew"] != false) {
         reply.insert(
             header::SET_COOKIE,
             cookie(if op == "admin" { token } else { "" })?,
@@ -144,7 +146,10 @@ mod tests {
             .query_row("SELECT min(expires) FROM devices", [], |r| r.get(0))
             .unwrap();
         assert_eq!(until, i64::MAX);
-        assert!(dispatch(&app, &dash, &one).is_ok());
+        let (headers, _) = dispatch(&app, &dash, &one).unwrap();
+        assert!(headers.contains_key(header::SET_COOKIE));
+        let (headers, _) = dispatch(&app, &json!({"op":"admin","renew":false}), &one).unwrap();
+        assert!(!headers.contains_key(header::SET_COOKIE));
         let (response, _) = dispatch(&app, &json!({"op":"logout"}), &one).unwrap();
         assert!(
             response[header::SET_COOKIE]
@@ -159,6 +164,69 @@ mod tests {
         for h in [two, three] {
             assert_eq!(dispatch(&app, &dash, &h).unwrap_err(), AUTH);
         }
+    }
+
+    #[test]
+    fn confirmation_is_scoped_to_the_displayed_request_and_status() {
+        let app = boot();
+        let console = auth(&app);
+        let hub = app.lock().unwrap();
+        hub.db
+            .execute_batch(
+                "INSERT INTO users(name,pass) VALUES('alice','x'),('bob','x');
+             INSERT INTO devices VALUES('aa','alice','Laptop','x',unixepoch()+600),
+                                       ('bb','bob','Laptop','y',unixepoch()+600);
+             INSERT INTO connections VALUES('aa','bb',0,unixepoch()+90,'private-receipt');",
+            )
+            .unwrap();
+        drop(hub);
+        let snapshot = || {
+            let (_, Json(data)) = dispatch(&app, &json!({"op":"admin"}), &console).unwrap();
+            data
+        };
+        let close = |revision: &V| {
+            dispatch(
+                &app,
+                &json!({
+                    "op":"adminDisconnect","src":"aa","dst":"bb","revision":revision
+                }),
+                &console,
+            )
+        };
+        let pending = snapshot();
+        assert!(!pending.to_string().contains("private-receipt"));
+        let first = &pending["connections"][0]["revision"];
+        assert_eq!(first.as_str().unwrap().len(), 64);
+        assert_eq!(*first, snapshot()["connections"][0]["revision"]);
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE connections SET allowed=1", [])
+            .unwrap();
+        assert_eq!(close(first).unwrap_err().0, StatusCode::CONFLICT);
+        let approved = snapshot();
+        let second = &approved["connections"][0]["revision"];
+        assert_ne!(first, second);
+        app.lock()
+            .unwrap()
+            .db
+            .execute("UPDATE connections SET request='another-receipt'", [])
+            .unwrap();
+        assert_eq!(close(second).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(close(&V::Null).unwrap_err(), BAD);
+        let latest = snapshot();
+        assert_eq!(latest["connections"][0]["allowed"], true);
+        assert_eq!(
+            latest["logs"].as_array().unwrap().len(),
+            pending["logs"].as_array().unwrap().len()
+        );
+        let final_revision = &latest["connections"][0]["revision"];
+        let _ = close(final_revision).unwrap();
+        assert_eq!(close(final_revision).unwrap_err().0, StatusCode::CONFLICT);
+        let after = snapshot();
+        assert_eq!(after["connections"], json!([]));
+        assert_eq!(after["logs"][0][2], "adminDisconnect");
+        assert!(!after.to_string().contains("another-receipt"));
     }
 
     #[tokio::test]

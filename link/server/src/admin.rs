@@ -2,6 +2,12 @@
 //! password digests must never be returned in a dashboard snapshot.
 use super::*;
 
+// The browser must never receive a peer's consent receipt. Bind a confirmation
+// to the exact request and its state, even when a pair reconnects immediately.
+fn connection_revision(request: &str, allowed: bool, until: i64) -> String {
+    hash(&format!("admin-confirm-v1/{request}/{allowed}/{until}"))
+}
+
 fn registration(db: &Connection) -> Result<bool> {
     db.query_row("SELECT registration FROM policy WHERE id=1", [], |r| {
         r.get(0)
@@ -99,16 +105,20 @@ pub(super) fn manage(
                 })?;
             let connections = list(
                 db,
-                "SELECT src,dst,a.owner,b.owner,allowed,until FROM connections
+                "SELECT src,dst,a.owner,b.owner,allowed,until,request FROM connections
                  JOIN devices a ON a.id=src JOIN devices b ON b.id=dst
                  WHERE until>unixepoch() AND a.expires>unixepoch() AND b.expires>unixepoch()
                  ORDER BY until,src,dst",
                 [],
                 |r| {
+                    let allowed = r.get::<_, bool>(4)?;
+                    let until = r.get::<_, i64>(5)?;
+                    let revision = connection_revision(&r.get::<_, String>(6)?, allowed, until);
                     Ok(json!({
-                 "src":r.get::<_,String>(0)?,"dst":r.get::<_,String>(1)?,
-                 "from":r.get::<_,String>(2)?,"to":r.get::<_,String>(3)?,
-                 "allowed":r.get::<_,bool>(4)?,"until":r.get::<_,i64>(5)?}))
+                        "src":r.get::<_,String>(0)?,"dst":r.get::<_,String>(1)?,
+                        "from":r.get::<_,String>(2)?,"to":r.get::<_,String>(3)?,
+                        "allowed":allowed,"until":until,"revision":revision
+                    }))
                 },
             )?;
             let stats = json!({"users":users.len(),"disabled":users.iter().filter(|u|u[1]==true).count(),
@@ -143,6 +153,29 @@ pub(super) fn manage(
             let src = field(b, "src", 32)?;
             let dst = field(b, "dst", 32)?;
             let tx = db.transaction().map_err(sql)?;
+            // Existing consoles omit revision. Once supplied, it cannot be
+            // empty or mismatched, nor can it outlive the original request.
+            if b.get("revision").is_some() {
+                let expected = field(b, "revision", 64)?;
+                let current = tx
+                    .query_row(
+                        "SELECT request,allowed,until FROM connections
+                         WHERE src=? AND dst=? AND until>unixepoch()",
+                        params![src, dst],
+                        |r| {
+                            Ok(connection_revision(
+                                &r.get::<_, String>(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(sql)?;
+                if current.as_deref() != Some(expected) {
+                    return Err((StatusCode::CONFLICT, "Connection changed"));
+                }
+            }
             if tx
                 .execute(
                     "DELETE FROM connections WHERE src=? AND dst=? AND until>unixepoch()",

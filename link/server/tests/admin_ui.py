@@ -50,15 +50,26 @@ window.fetch = async (url, options) => {
             }
             window.saved = true;
             return Response.json({});
-        case 'metrics': return Response.json({
+        case 'adminDisconnect':
+            window.confirmedRevision = request.revision;
+            window.changedConnection = true;
+            return new Response('', {status:409});
+        case 'metrics':
+            if (window.delaySample) return new Promise(resolve=>{window.finishSample=resolve});
+            return Response.json({
             ts:now, version:'test', disk:{used:20, total:100, available:80},
+            database:{size:1048576,wal:8388608,shm:1048576},
             cpu:24,cores:4,load:[1.5,4,5],
             history:[{ts:now-300,cpu:52},{ts:now-295,cpu:38},{ts:now-290,cpu:28}],
             relay:{requests:150,errors:30,pending:1,inflight:2,latencyMs:2.25},
-            processes:[{pid:123, name:'fixture', cpu:1, rss:12345}]
+            processes:[{pid:1035573, name:'fixture-worker-123', cpu:0.25, rss:14811457473}]
         });
         case 'admin': {
             if (window.hold) return new Promise(resolve => {window.late = resolve});
+            if (window.partial) return Response.json({now,stats:{}});
+            if (window.hung) return new Promise((_,reject)=>{
+                options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true});
+            });
             if(window.emptyData)return Response.json({
                 now,stats:{users:0, devices:0, online:0, disabled:0, working:0, registration:false},
                 logs:[],users:[],devices:[],connections:[],invites:[]
@@ -69,9 +80,10 @@ window.fetch = async (url, options) => {
                 users:[['user',false,1],['user2',false,1]],
                 devices:['user','user2'].map((user,i) => ({
                     user, id:'device'+i, label:!i?'Workstation':'工作室-'+('LongName'.repeat(7)), online:!i,
-                    working:!i, expires:now+300, grants:0
+                    working:!i, expires:window.once||=(now+300), grants:i&&window.changedDevice?1:0
                 })),
-                connections:[{src:'device0', dst:'device1', allowed:false, until:now+300}],
+                connections:[{src:'device0', dst:'device1', allowed:!!window.changedConnection,
+                    until:now+300,revision:window.changedConnection?'approved':'pending'}],
                 inviteHistory:window.paged?{page:request.invitePage||0,size:100,total:201}:undefined,
                 invites:window.paged ? [
                     ['b'.repeat(64),null,null,true],
@@ -159,6 +171,8 @@ def checks(page):
     find("#toProcesses").click()
     expect(find("#processSearch")).to_be_focused()
     expect(find("#processes tbody tr")).to_have_count(1)
+    expect(find("#dbSize")).to_have_text("10 MiB")
+    assert find("#processes tbody td").nth(2).evaluate("e=>e.style.getPropertyValue('--share')") == "100%"
     expect(find("#requestMix strong")).to_have_text(["120", "30"])
     expect(find("#serviceMetrics")).to_be_hidden()
     find("#diagnostics > summary").click()
@@ -258,6 +272,7 @@ def checks(page):
         ready()
         expect(history.nth(index)).to_contain_text(state)
     assert page.evaluate("writes") == ["ABCD"] * 3
+    expect(find("#toast")).to_contain_text("不可用于注册")
     assert page.evaluate("calls.filter(x => x === 'copy_invite').length") == 3
 
     page.evaluate("fault = 409")
@@ -355,6 +370,65 @@ def checks(page):
     expect(find("#gate")).to_be_visible()
     login()
     tab("devices")
+    # A changed sibling should not detach a device while the operator is pressing it.
+    page.evaluate("""() => {
+        window.changedDevice=true;
+        window.originalButton=document.querySelector('#devs button');
+        originalButton.focus();
+        document.querySelector('#refresh').click();
+    }""")
+    ready()
+    assert page.evaluate("originalButton.isConnected && originalButton===document.activeElement")
+    expect(find("#devs .entry").last).to_contain_text("好友授权 1 项")
+    # A partial dashboard must not corrupt the state behind the visible rows.
+    page.evaluate("window.partial=true")
+    find("#refresh").click()
+    ready()
+    expect(find("#msg")).to_contain_text("数据不完整")
+    find("#deviceFilter").fill("@user2")
+    expect(find("#devs .entry")).to_have_count(1)
+    find("#deviceFilter").fill("")
+    page.evaluate("window.partial=false;window.hung=true")
+    find("#refresh").click()
+    page.clock.fast_forward(16_000)
+    ready()
+    expect(find("#updated")).to_have_attribute("data-stale", "true")
+    page.evaluate("window.hung=false")
+    find("#refresh").click()
+    ready()
+    expect(find("#updated")).to_have_attribute("data-stale", "false")
+    tab("connections")
+    expect(find("#links .route code")).to_have_text(["#device0","#device1"])
+    find("#links button").click()
+    expect(find("#detail")).to_contain_text("#device1")
+    find("#approve").click()
+    ready()
+    assert page.evaluate("confirmedRevision") == "pending"
+    expect(find("#msg")).to_contain_text("连接状态已变化")
+    expect(find("#links .entry")).to_contain_text("已连接")
+    assert page.evaluate("calls.filter(x=>x==='adminDisconnect').length") == 1
+    # A manual refresh should await the in-flight metric sample, including errors.
+    page.evaluate("window.delaySample=true")
+    tab("overview")
+    page.clock.fast_forward(5_200)
+    assert page.evaluate("typeof finishSample") == "function"
+    n = page.evaluate("calls.filter(x=>x==='metrics').length")
+    burst("#refresh")
+    expect(find("#refresh")).to_have_attribute("aria-busy","true")
+    assert page.evaluate("calls.filter(x=>x==='metrics').length") == n
+    page.evaluate("window.delaySample=false;finishSample(new Response('',{status:503}))")
+    ready()
+    expect(find("#toast")).to_contain_text("监控刷新失败")
+    expect(find("#sampleStatus")).to_contain_text("连接中断")
+    page.clock.fast_forward(5_200)
+    expect(find("#sampleStatus")).to_have_attribute("data-state","live")
+    # A late unauthorized metrics reply after navigation cannot tear down this session.
+    page.evaluate("window.delaySample=true;window.finishSample=null")
+    page.clock.fast_forward(5_200)
+    assert page.evaluate("typeof finishSample") == "function"
+    tab("devices")
+    page.evaluate("window.delaySample=false;finishSample(new Response('',{status:401}))")
+    expect(find("#board")).to_be_visible()
     filters.first.click()
     expect(filters.first).to_have_attribute("aria-pressed", "true")
     filters.first.focus()

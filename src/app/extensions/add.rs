@@ -16,10 +16,15 @@ pub(super) fn tab(ui: &mut Ui, key: &str, title: &str, art: Art, active: bool) -
             .animate_bool(ui.id().with(("extension-tab", key)), active),
     );
     let tint = accent(ui);
+    let focus = res.has_focus();
     let fill = ink(ui)
-        .gamma_multiply(if res.hovered() { 0.115 } else { 0.044 })
+        .gamma_multiply(if res.hovered() || focus { 0.115 } else { 0.044 })
         .lerp_to_gamma(tint.gamma_multiply(0.17), phase);
-    let stroke = Stroke::new(1_f32, line(ui).color.lerp_to_gamma(tint, phase));
+    let stroke = if focus {
+        Stroke::new(2_f32, tint)
+    } else {
+        Stroke::new(1_f32, line(ui).color.lerp_to_gamma(tint, phase))
+    };
     crate::widgets::panel(ui.painter(), r, fill, stroke);
     pixel::paint(ui, art, r.left_center() + vec2(18., -phase), 21., 0.);
     ui.painter().galley_with_override_text_color(
@@ -41,13 +46,34 @@ pub(super) fn tab(ui: &mut Ui, key: &str, title: &str, art: Art, active: bool) -
 }
 
 #[derive(Default)]
+struct ServerDraft {
+    name: String,
+    local: [String; 2],
+    remote: [String; 2],
+}
+
+impl ServerDraft {
+    // Switching the transport is reversible. The inactive endpoint and
+    // arguments must never enter the other transport's request.
+    fn fields(&mut self, http: bool) -> (&mut String, &mut String, &mut String) {
+        let [target, extra] = if http {
+            &mut self.remote
+        } else {
+            &mut self.local
+        };
+        (&mut self.name, target, extra)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Creator {
     skill: [String; 3],
-    server: [String; 3],
+    server: ServerDraft,
     http: bool,
     saving: Option<mpsc::Receiver<Result<()>>>,
     adding_server: Option<String>,
-    message: Option<Result<String>>,
+    skill_message: Option<Result<String>>,
+    server_message: Option<Result<String>>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -144,7 +170,7 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, lines: usize)
 }
 
 impl Creator {
-    pub(super) fn poll(&mut self, chat: &mut Chat, open: &mut bool) {
+    pub(super) fn poll(&mut self, chat: &mut Chat, tab: &str, open: &mut bool) {
         if let Some(rx) = &self.saving {
             let result = match rx.try_recv() {
                 Ok(result) => result,
@@ -154,10 +180,12 @@ impl Creator {
             self.saving = None;
             if result.is_ok() {
                 chat.load_skills(true);
-                *open = false;
+                if tab == "skills" {
+                    *open = false;
+                }
                 self.skill = Default::default();
             }
-            self.message = Some(
+            self.skill_message = Some(
                 result.map(|_| tr("技能已保存，正在刷新", "Skill saved · Refreshing").to_owned()),
             );
         }
@@ -168,13 +196,15 @@ impl Creator {
             let name = self.adding_server.take().unwrap();
             if chat.catalog.mcp_names.contains(&name) {
                 self.server = Default::default();
-                *open = false;
-                self.message = Some(Ok(format!(
+                if tab == "mcp" {
+                    *open = false;
+                }
+                self.server_message = Some(Ok(format!(
                     "{name} · {}",
                     tr("配置已保存", "Configuration saved")
                 )));
             } else {
-                self.message = Some(Err(anyhow::anyhow!(tr(
+                self.server_message = Some(Err(anyhow::anyhow!(tr(
                     "未确认保存，请刷新后重试。",
                     "Save unconfirmed. Refresh and retry."
                 ))));
@@ -182,8 +212,13 @@ impl Creator {
         }
     }
 
-    pub(super) fn feedback(&self, ui: &mut Ui) {
-        match &self.message {
+    pub(super) fn feedback(&self, ui: &mut Ui, skill: bool) {
+        let message = if skill {
+            &self.skill_message
+        } else {
+            &self.server_message
+        };
+        match message {
             Some(Ok(ok)) => {
                 ui.colored_label(accent(ui), ok);
             }
@@ -195,12 +230,16 @@ impl Creator {
     }
 
     pub(super) fn form(&mut self, ui: &mut Ui, skill: bool, chat: &mut Chat, pending: bool) {
-        let writing = self.saving.is_some() || self.adding_server.is_some();
+        let writing = if skill {
+            self.saving.is_some()
+        } else {
+            self.adding_server.is_some()
+        };
         if writing {
             ui.spinner();
         }
         ui.add_enabled_ui(!writing,|ui|{
-            let locked=pending||!chat.ready||chat.waiting("config/read");
+            let locked=pending||!chat.ready||chat.waiting("config/read") || self.saving.is_some() || self.adding_server.is_some();
             if skill {
                 let [name,desc,body]=&mut self.skill;
                 field(ui,tr("技能名称","Skill name"),name,"code-review",1);
@@ -213,7 +252,7 @@ impl Creator {
                     if primary(ui,tr("创建技能","Create skill")).clicked(){
                         let (tx,rx)=mpsc::channel();
                         self.saving=Some(rx);
-                        self.message=None;
+                        self.skill_message=None;
                         let (name,desc,body)=(name.clone(),desc.clone(),body.clone());
                         let ctx=ui.ctx().clone();
                         tokio::task::spawn_blocking(move||{
@@ -223,12 +262,10 @@ impl Creator {
                     }
                 });
             } else {
-                let [name,target,extra]=&mut self.server;
-                let old=self.http;
                 crate::app::providers::controls::segments(ui,"mcp-transport",&mut self.http,["STDIO","HTTP"],false);
-                if old!=self.http {target.clear();extra.clear();}
+                let (name, target, extra) = self.server.fields(self.http);
                 field(ui,tr("服务名称","Server name"),name,"project-tools",1);
-                if self.http {
+                ui.push_id(("transport-fields", self.http), |ui| if self.http {
                     field(ui,tr("服务地址","Server URL"),target,"https://example.com/mcp",1);
                     field(ui,tr("令牌环境变量（可选）","Token environment variable (optional)"),extra,"MCP_API_TOKEN",1);
                     ui.weak(tr("仅接受 HTTPS 或本机 HTTP。填写变量名，请勿粘贴密钥。","Use HTTPS or localhost HTTP. Enter a variable name. Keep secrets out of the form."));
@@ -236,14 +273,21 @@ impl Creator {
                     field(ui,tr("可执行程序","Executable"),target,"node",1);
                     field(ui,tr("参数 · 每行一个","Arguments · One per line"),extra,r"C:\tools\server.js",3);
                     ui.colored_label(ui.visuals().warn_fg_color,tr("保存并载入后，客户端可运行此程序。请核对来源和参数。","Reloading can start this program. Check the executable and arguments."));
-                }
+                });
                 let duplicate=chat.catalog.mcp_names.contains(name)||chat.catalog.servers.iter().any(|s|s["name"]==name.as_str());
                 let valid=validate(ui,name,duplicate);
                 let config=mcp_config(self.http,target,extra);
-                if config.is_none()&&!target.is_empty(){ui.colored_label(ui.visuals().error_fg_color,tr("请核对地址和环境变量名。","Check the URL and variable name."));}
+                if config.is_none() && !target.is_empty() {
+                    let hint = if self.http {
+                        tr("请核对地址和环境变量名。","Check the URL and variable name.")
+                    } else {
+                        tr("请核对可执行程序的名称或路径。","Check the executable name or path.")
+                    };
+                    ui.colored_label(ui.visuals().error_fg_color, hint);
+                }
                 ui.add_enabled_ui(valid&&config.is_some()&&!locked,|ui|{
                     if primary(ui,tr("保存并重新载入","Save and reload")).clicked(){
-                        self.message=None;
+                        self.server_message=None;
                         self.adding_server=Some(name.clone());
                         chat.error.clear();
                         chat.rpc("config/value/write",json!({"keyPath":format!("mcp_servers.{name}"),"mergeStrategy":"upsert","expectedVersion":chat.catalog.config_version,"value":config}));
@@ -299,4 +343,50 @@ fn server_config_keeps_argument_boundaries_and_secrets_out_of_urls() {
         mcp_config(true, "http://127.0.0.1:3845/mcp", "MY_TOKEN").unwrap()["bearer_token_env_var"],
         "MY_TOKEN"
     );
+}
+
+#[test]
+fn switching_mcp_protocol_preserves_each_draft_without_crossing_requests() {
+    let mut draft = ServerDraft::default();
+    let (name, local, args) = draft.fields(false);
+    *name = "my-server".into();
+    *local = "node".into();
+    *args = "tool.js\n--json".into();
+    let (name, remote, token) = draft.fields(true);
+    assert_eq!(name, "my-server");
+    assert!(remote.is_empty() && token.is_empty());
+    *remote = "https://example.com/mcp".into();
+    *token = "MCP_TOKEN".into();
+    let (_, local, args) = draft.fields(false);
+    assert_eq!(
+        mcp_config(false, local, args).unwrap(),
+        json!({"command":"node","args":["tool.js","--json"]})
+    );
+    let (_, remote, token) = draft.fields(true);
+    assert_eq!(
+        mcp_config(true, remote, token).unwrap(),
+        json!({"url":"https://example.com/mcp","bearer_token_env_var":"MCP_TOKEN"})
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn delayed_creation_never_closes_the_other_form_or_replaces_its_feedback() {
+    let (engine, _wire) = crate::engine::Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    let (tx, rx) = mpsc::channel();
+    let mut form = Creator {
+        saving: Some(rx),
+        ..Default::default()
+    };
+    let mut open = true;
+    tx.send(Ok(())).unwrap();
+    form.poll(&mut chat, "mcp", &mut open);
+    assert!(open && form.server_message.is_none());
+    assert!(form.skill_message.as_ref().is_some_and(Result::is_ok));
+    form.adding_server = Some("test".into());
+    chat.catalog.mcp_names.push("test".into());
+    form.poll(&mut chat, "skills", &mut open);
+    assert!(open && form.server_message.as_ref().is_some_and(Result::is_ok));
+    assert!(form.skill_message.as_ref().is_some_and(Result::is_ok));
 }

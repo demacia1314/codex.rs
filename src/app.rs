@@ -240,6 +240,42 @@ impl App {
         }
     }
 
+    fn navigation_feedback(&mut self, ctx: &Context) {
+        let Some((target, reason)) = &self.chat.navigation_error else {
+            return;
+        };
+        let mut retry = false;
+        let mut close = false;
+        TopBottomPanel::top("navigation-error")
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(12, 5)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = tool(ui, Icon::X, tr("关闭", "Dismiss")).clicked();
+                        retry = ui.pixel_button(tr("重试", "Retry")).clicked();
+                        let caption = format!(
+                            "{} · {}",
+                            tr("未能打开对话", "Could not open chat"),
+                            target.title
+                        );
+                        ui.add(
+                            Label::new(RichText::new(caption).color(ui.visuals().warn_fg_color))
+                                .truncate(),
+                        )
+                        .on_hover_text(format!("{}\n{reason}", target.title));
+                    });
+                });
+            });
+        if close {
+            self.chat.navigation_error = None;
+        } else if retry && let Some((thread, _)) = self.chat.navigation_error.take() {
+            self.chat.navigate(thread);
+            if self.chat.loading.is_none() {
+                self.reset_view();
+            }
+        }
+    }
+
     fn engine_status(&self) -> &'static str {
         if self.chat.ready {
             tr("已连接", "Connected")
@@ -375,8 +411,6 @@ impl App {
             && self.chat.approvals.is_empty()
             && self.provider_ui.import.is_none()
             && self.nav.manage.is_none()
-            && self.nav.rename.is_none()
-            && !self.nav.archive
             && self.rewind.is_none()
             && self.picker.confirm.is_none()
             && !self.chat.confirm_full_access;
@@ -450,7 +484,7 @@ impl App {
                 && !self.chat.active.id.is_empty()
                 && ctx.input_mut(|i| i.consume_key(chord, Key::A))
             {
-                self.nav.archive = true;
+                self.request_archive();
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
                 self.save_draft();
@@ -480,6 +514,7 @@ impl App {
         self.header(ctx);
         if self.page == Page::Chat {
             self.update_banner(ctx);
+            self.navigation_feedback(ctx);
         }
         if self.page != self.previous {
             self.entered = Instant::now();
@@ -815,6 +850,17 @@ impl App {
                     self.focus_draft = true;
                 }
                 Ok("devices") => self.link_open = true,
+                Ok("navigation-timeout") => {
+                    self.chat.navigation_error = Some((
+                        Thread {
+                            id: "slow-read".into(),
+                            title: "An unusually long conversation name · 中英文界面同步测试"
+                                .into(),
+                            ..Default::default()
+                        },
+                        "Reading the conversation timed out.".into(),
+                    ));
+                }
                 Ok("control") => self.page = Page::Settings,
                 Ok("account") => self.page = Page::Account,
                 Ok("projects") => self.page = Page::Projects,

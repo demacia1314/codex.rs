@@ -58,7 +58,7 @@ fn discard(path: &Path) {
 }
 
 impl Capture {
-    pub(super) fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         !matches!(self.stage, Stage::Empty)
     }
 

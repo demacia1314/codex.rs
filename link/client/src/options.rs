@@ -219,7 +219,17 @@ impl Link {
             }
         }
     }
-    pub(super) fn synced_view(&mut self, ctx: &Context, view: V, can_control: bool) {
+    pub(super) fn synced_view(&mut self, ctx: &Context, mut view: V, can_control: bool) {
+        // The relay can omit the conversation list on an interim view.
+        // Keep the picker usable only within this same authorized device.
+        if can_control
+            && !self.pin.is_empty()
+            && (view["loading"] == true || view["unavailable"] == true)
+            && !view["threads"].is_array()
+            && self.view["threads"].is_array()
+        {
+            view["threads"] = self.view["threads"].take();
+        }
         let id = txt(&view["thread"]);
         if self.binding_pin()
             && can_control
@@ -253,7 +263,15 @@ impl Link {
             if self.pin.is_empty() {
                 let id = id.to_owned();
                 self.change_view(view);
-                self.select_remote(ctx, &id, false);
+                // The authorized public snapshot already contains this chat.
+                // Keep it readable (and allow drafting) while binding, but
+                // never use it to send or approve an action.
+                self.select_remote(ctx, &id, !id.is_empty());
+                if self.pin.is_empty() {
+                    self.loading_pin();
+                } else if !id.is_empty() {
+                    self.sync_wait = Some(remote_sync::Wait::default());
+                }
                 return;
             }
             if self.pin.starts_with("draft-") && !id.is_empty() {
@@ -282,6 +300,14 @@ impl Link {
                 {
                     // Draft and assigned id identify the same conversation.
                     // Keep edits made after pressing Send in the new chat.
+                    if let Some(edit) = &mut self.edit
+                        && edit.multiline()
+                        && edit.value == self.inputs[5]
+                        && let Some(key) = &mut edit.destination
+                        && *key == *dest
+                    {
+                        key.thread = id.to_owned();
+                    }
                     dest.thread = id.to_owned();
                 }
                 self.change_view(view);

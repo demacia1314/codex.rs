@@ -35,7 +35,9 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
     std::thread::spawn(move || {
         let emit = |e| {
             let _ = events.send(e);
-            ctx.request_repaint();
+            // The root frame drains the transport, including when the desktop
+            // Link viewport has been closed while the request was in flight.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         };
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -118,9 +120,14 @@ async fn run(
                 let Some(body) = cmd else { break };
                 let op = body["op"].as_str().unwrap_or_default();
                 if op == "watch" {
-                    target = body["device"].as_str().unwrap_or("").into();
-                    pin=body["pin"].as_str().unwrap_or_default().into();
-                    refresh = !pin.is_empty() && body["refresh"] == true;
+                    let device = body["device"].as_str().unwrap_or_default();
+                    let chat = body["pin"].as_str().unwrap_or_default();
+                    // A resume/watch can preempt a forced read. Preserve its
+                    // intent only for the exact same pending subscription.
+                    refresh = !chat.is_empty()
+                        && (body["refresh"] == true || (refresh && device == target && chat == pin));
+                    target = device.into();
+                    pin = chat.into();
                     revision = V::Null;
                     cursor = V::Null;
                     continue;
@@ -237,7 +244,12 @@ async fn run(
                 if matches {
                     refresh = false;
                 }
-                revision = if matches && view["loading"] != true && !stale {
+                // A heartbeat may omit an unchanged view. It cannot attest
+                // to a *new* revision the client has never been able to draw.
+                let known = target.is_empty()
+                    || view.is_object()
+                    || (data.get("view").is_none() && data["revision"] == revision);
+                revision = if matches && known && view["loading"] != true && !stale {
                     data["revision"].clone()
                 } else {
                     V::Null
@@ -435,6 +447,71 @@ mod tests {
             Ok(Event::MessageResult(true))
         ));
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resume_while_refresh_is_pending_preserves_only_the_same_subscription() {
+        for (device, pin, same) in [
+            ("pc", "one", true),
+            ("pc", "two", false),
+            ("other", "one", false),
+        ] {
+            let (tx, rx) = queue::channel(8);
+            let (events, mut received) = queue::unbounded_channel();
+            let calls = Cell::new(0);
+            tx.try_send(json!({"op":"watch","device":"pc","pin":"one","refresh":true}))
+                .unwrap();
+            let worker = run(
+                "fixture".into(),
+                rx,
+                |e| events.send(e).unwrap(),
+                async |_, body| {
+                    if body["device"] == "" {
+                        return std::future::pending().await;
+                    }
+                    match calls.replace(calls.get() + 1) {
+                        0 => {
+                            assert_eq!(body["refresh"], true);
+                            tx.try_send(json!({"op":"watch","device":device,"pin":pin}))
+                                .unwrap();
+                            std::future::pending().await
+                        }
+                        1 => {
+                            assert_eq!(body["refresh"] == true, same);
+                            assert_eq!(body["device"], device);
+                            assert_eq!(body["pin"], pin);
+                            Ok(json!({"device":device,"pin":pin,"cursor":42,"revision":6}))
+                        }
+                        2 => {
+                            assert!(body["revision"].is_null());
+                            assert_eq!(body["cursor"], 42);
+                            assert!(body["refresh"].is_null());
+                            Ok(
+                                json!({"device":device,"pin":pin,"cursor":43,"revision":6,"view":{"thread":pin}}),
+                            )
+                        }
+                        3 => {
+                            assert_eq!(body["revision"], 6);
+                            Ok(json!({"device":device,"pin":pin,"cursor":44,"revision":6}))
+                        }
+                        4 => {
+                            assert_eq!(body["revision"], 6);
+                            Ok(json!({}))
+                        }
+                        _ => std::future::pending().await,
+                    }
+                },
+            );
+            let scenario = async {
+                for _ in 0..4 {
+                    assert!(matches!(received.recv().await, Some(Event::State(_))));
+                }
+            };
+            tokio::select! {
+                _ = worker => panic!("worker stopped"),
+                result = tokio::time::timeout(Duration::from_secs(3), scenario) => result.unwrap(),
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -4,13 +4,16 @@ use super::*;
 
 pub(super) struct Wait {
     next: Instant,
+    deadline: Instant,
     retries: u8,
 }
 
 impl Default for Wait {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            next: Instant::now() + Duration::from_secs(5),
+            next: now + Duration::from_secs(5),
+            deadline: now + Duration::from_secs(25),
             retries: 0,
         }
     }
@@ -19,14 +22,16 @@ impl Default for Wait {
 impl Link {
     #[cfg(test)]
     pub(super) fn advance_sync_wait(&mut self, elapsed: Duration) {
-        self.sync_wait.as_mut().unwrap().next -= elapsed;
+        let wait = self.sync_wait.as_mut().unwrap();
+        wait.next -= elapsed;
+        wait.deadline -= elapsed;
     }
     pub(super) fn waiting_for_view(&self) -> bool {
         !self.view.is_object() || self.view["loading"] == true || self.view["unavailable"] == true
     }
 
-    // A draft just acquired a real thread id. Its first snapshot is safe to
-    // display, but the relay may still be subscribed to the draft pin.
+    // The authorized device or draft view already names the selected thread.
+    // Display it while waiting for the private subscription before sending.
     pub(super) fn binding_pin(&self) -> bool {
         self.sync_wait.is_some() && !self.waiting_for_view()
     }
@@ -34,6 +39,8 @@ impl Link {
     pub(super) fn wait_title(&self, en: bool) -> &'static str {
         if !self.online {
             tr(en, "正在重新连接", "Reconnecting")
+        } else if self.view["timedOut"] == true {
+            tr(en, "等待设备响应超时", "Device response timed out")
         } else if self.view["unavailable"] == true {
             tr(en, "此会话不可用", "Conversation unavailable")
         } else if self.can_retry_view() {
@@ -51,7 +58,7 @@ impl Link {
                 || self
                     .sync_wait
                     .as_ref()
-                    .is_some_and(|w| w.retries >= 2 && w.next <= Instant::now()))
+                    .is_some_and(|w| w.deadline <= Instant::now()))
     }
 
     pub(super) fn loading_pin(&mut self) {
@@ -87,16 +94,23 @@ impl Link {
             return;
         }
         let now = Instant::now();
-        if wait.next > now {
-            ctx.request_repaint_after(wait.next - now);
-        } else if wait.retries < 2 {
-            // Space retries from the actual wake-up, even after Android was
-            // suspended. Keep the subscription, draft and pending receipts.
+        if wait.deadline <= now {
+            // Resuming after a long pause must immediately offer Retry, not
+            // replay missed timers or add another twenty seconds of waiting.
+            return;
+        }
+        if wait.next <= now && wait.retries < 2 {
             wait.retries += 1;
-            let delay = Duration::from_secs(10);
-            wait.next = now + delay;
+            wait.next = now + Duration::from_secs(10);
+            ctx.request_repaint_after(wait.next.min(wait.deadline) - now);
             self.reread_view(ctx);
-            ctx.request_repaint_after(delay);
+        } else {
+            let wake = if wait.retries < 2 {
+                wait.next.min(wait.deadline)
+            } else {
+                wait.deadline
+            };
+            ctx.request_repaint_after(wake - now);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Borrow an already-loaded document, or read a historical one through the
 //! existing worker. No native navigation, focus change or draft migration.
 use super::*;
+#[cfg(test)]
 use std::time::Duration;
 
 // Track the worker RPC, not just delivery to the relay. A thread/start or
@@ -78,19 +79,23 @@ impl Chat {
 // Only a Link placeholder can expire. Remove just the matching request, so a
 // delayed response cannot replace a more recent read or finish a running turn.
 fn expire_read(
+    ctx: &Context,
     read: &mut Option<(u64, Instant)>,
     requests: &mut HashMap<u64, &'static str>,
     busy: &mut bool,
-) {
-    if let Some((id, start)) = *read
-        && start.elapsed() >= Duration::from_secs(10)
-    {
-        if requests.get(&id) == Some(&"thread/read") {
-            requests.remove(&id);
-            *busy = false;
-        }
-        *read = None;
+) -> Option<u64> {
+    let (id, start) = (*read)?;
+    let left = READ_TIMEOUT.saturating_sub(start.elapsed());
+    if !left.is_zero() {
+        ctx.request_repaint_after(left);
+        return None;
     }
+    if requests.get(&id) == Some(&"thread/read") {
+        requests.remove(&id);
+        *busy = false;
+    }
+    *read = None;
+    Some(id)
 }
 
 fn matches_pin(id: &str, owner: &str, device: &str, pin: &str) -> bool {
@@ -102,6 +107,26 @@ fn matches_pin(id: &str, owner: &str, device: &str, pin: &str) -> bool {
 }
 
 impl Chat {
+    pub(super) fn poll_link_reads(&mut self, ctx: &Context) {
+        if self.link_loading && self.turn.is_empty() {
+            expire_read(ctx, &mut self.link_read, &mut self.pending, &mut self.busy);
+        }
+        let mut failed = None;
+        for doc in &mut self.background {
+            if doc.link_loading
+                && doc.turn.is_empty()
+                && let Some(id) =
+                    expire_read(ctx, &mut doc.link_read, &mut doc.pending, &mut doc.busy)
+                && let Some((_, thread)) = self.loading.take_if(|(request, _)| *request == id)
+            {
+                failed = Some(thread);
+            }
+        }
+        if let Some(thread) = failed {
+            self.read_failed(thread, &Value::Null);
+        }
+    }
+
     pub(crate) fn pin_link_documents(&mut self, watchers: &[Value]) {
         let watching = |device: &String, pin: &String| {
             watchers
@@ -113,18 +138,12 @@ impl Chat {
             .retain(|device, r| watching(device, &r.pin));
         self.link_refreshes
             .retain(|device, (pin, _)| watching(device, pin));
-        if self.link_loading && self.turn.is_empty() {
-            expire_read(&mut self.link_read, &mut self.pending, &mut self.busy);
-        }
         let held = |id: &str, key: &str| {
             watchers.iter().take(4).any(|w|
             matches!((w["id"].as_str(),w["pin"].as_str()),(Some(d),Some(p)) if matches_pin(id,key,d,p)))
         };
         self.link_hold = held(&self.active.id, &self.link_origin);
         for doc in &mut self.background {
-            if doc.link_loading && doc.turn.is_empty() {
-                expire_read(&mut doc.link_read, &mut doc.pending, &mut doc.busy);
-            }
             doc.link_hold = held(&doc.active.id, &doc.link_origin);
             if doc.link_hold {
                 doc.cached = false;
@@ -183,7 +202,7 @@ impl Chat {
             index
         } else {
             if !load
-                || self.history_read.as_ref().is_some_and(|(_, id)| id == pin)
+                || self.reading_history(pin)
                 || self
                     .background
                     .iter()
@@ -275,6 +294,7 @@ async fn stalled_link_read_retries_once_per_refresh_without_accepting_a_late_rep
     })
     .unwrap();
     let old = wire.try_recv().unwrap();
+    c.poll(&Context::default());
     c.pin_link_documents(&watchers);
     assert!(!c.background[0].busy);
     watchers[0]["refreshId"] = json!(42);

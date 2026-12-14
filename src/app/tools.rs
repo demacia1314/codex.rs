@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::Routine;
-use serde_json::json;
 use tokio::process::Command;
 
 #[derive(Default)]
@@ -70,6 +69,129 @@ async fn execute(cwd: &str, exe: &str, args: &[&str]) -> String {
     }
 }
 
+// Keep a single, constant-height header across tabs. A wrapped search
+// field used to shift all tabs when switching to or from AGENTS.md.
+fn extension_header(ui: &mut Ui, filter: &mut String, tab: &str) -> bool {
+    let title = crate::i18n::text("插件与技能");
+    let full = ui.painter().layout_no_wrap(
+        title.into(),
+        TextStyle::Heading.resolve(ui.style()),
+        ink(ui),
+    );
+    let height = (ui.text_style_height(&TextStyle::Body) + 14.)
+        .max(36.)
+        .max(full.size().y);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
+            let (slot, art) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+            pixel::paint(ui, Art::Plugin, slot.center(), 28., 0.);
+            art.on_hover_text(title);
+            let room = ui.available_width();
+            let reserve = if tab == "agents.md" { 42. } else { 218. };
+            if room >= full.size().x + reserve {
+                ui.heading(title);
+            } else if room >= reserve + 92. {
+                ui.heading(tr("插件", "Plugins"));
+            }
+            if tab != "agents.md" {
+                let width = (ui.available_width() - 90.).clamp(30., 294.);
+                let search = ui
+                    .push_id(("extension-filter", tab), |ui| {
+                        ui.add(
+                            crate::widgets::TextEdit::singleline(filter)
+                                .hint_text(if width < 175. {
+                                    tr("搜索", "Search")
+                                } else {
+                                    tr("搜索当前列表", "Search this list")
+                                })
+                                .desired_width(width),
+                        )
+                    })
+                    .inner;
+                let shortcut = !Popup::is_any_open(ui.ctx())
+                    && ui.memory(|m| m.top_modal_layer().is_none())
+                    && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F));
+                let clear = if filter.is_empty() {
+                    if pixel::button(
+                        ui,
+                        Art::Search,
+                        tr("搜索当前列表 · Ctrl+F", "Search this list · Ctrl+F"),
+                    )
+                    .clicked()
+                        || shortcut
+                    {
+                        search.request_focus();
+                    }
+                    false
+                } else {
+                    if shortcut {
+                        search.request_focus();
+                    }
+                    tool(ui, Icon::X, tr("清除搜索", "Clear search")).clicked()
+                };
+                if clear {
+                    filter.clear();
+                    search.request_focus();
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                tool(ui, Icon::RefreshCw, tr("刷新当前页", "Refresh this tab")).clicked()
+            })
+            .inner
+        },
+    )
+    .inner
+}
+
+#[cfg(test)]
+#[test]
+fn extension_tabs_stay_put_and_filter_keeps_keyboard_focus() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut filter = String::new();
+    let frame = |width, tab, events, filter: &mut String| {
+        let mut bottom = 0.;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    assert!(!extension_header(ui, filter, tab));
+                    bottom = ui.next_widget_position().y;
+                    assert!(ui.min_rect().width() <= width + 1., "{width} / {tab}");
+                });
+            },
+        );
+        bottom
+    };
+    for width in [190., 230., 310., 398., 470., 640.] {
+        let baseline = frame(width, "agents.md", vec![], &mut filter);
+        for tab in ["plugins", "market", "mcp"] {
+            assert_eq!(frame(width, tab, vec![], &mut filter), baseline);
+        }
+    }
+    frame(
+        640.,
+        "mcp",
+        vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }],
+        &mut filter,
+    );
+    frame(640., "mcp", vec![Event::Text("测试".into())], &mut filter);
+    assert_eq!(filter, "测试");
+}
+
 impl App {
     pub(super) fn extensions(&mut self) {
         if self.chat.waiting("initialize") {
@@ -107,30 +229,21 @@ impl App {
                 if self.page.is_plugins() {
                     // Lists own their scroll state. The heading and tab bar stay
                     // put as the number of matches changes underneath them.
-                    let tab = self.extensions_ui.tab;
-                    let width = (ui.available_width() - 250.).clamp(130., 294.);
-                    ui.horizontal_wrapped(|ui| {
-                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
-                        pixel::paint(ui, Art::Plugin, slot.center(), 28., 0.);
-                        ui.heading(crate::i18n::text("插件与技能"));
-                        if tab != "agents.md" {
-                            ui.add(
-                                crate::widgets::TextEdit::singleline(&mut self.tools.filter)
-                                    .hint_text(tr("搜索当前列表", "Search this list"))
-                                    .desired_width(width),
-                            );
+                    let tab = if self.extensions_ui.tab.is_empty() {
+                        "plugins"
+                    } else {
+                        self.extensions_ui.tab
+                    };
+                    if extension_header(ui, &mut self.tools.filter, tab) {
+                        if tab == "agents.md" {
+                            self.instructions.refresh();
+                        } else if self.chat.ready {
+                            self.extensions_ui.close_confirmation();
+                            self.chat.refresh_catalog(tab);
+                        } else {
+                            self.extensions();
                         }
-                        if tool(ui, Icon::RefreshCw, tr("刷新当前页", "Refresh this tab")).clicked()
-                        {
-                            if tab == "agents.md" {
-                                self.instructions.refresh();
-                            } else if self.chat.ready {
-                                self.chat.refresh_catalog(tab);
-                            } else {
-                                self.extensions();
-                            }
-                        }
-                    });
+                    }
                     self.extension_panel(ui);
                 } else {
                     ScrollArea::vertical()
@@ -314,45 +427,6 @@ impl App {
 
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         self.history_dialog(ctx);
-        if let Some(name) = &mut self.nav.rename {
-            let mut close = false;
-            crate::app::overlay(ctx, Id::new("rename")).show(ctx, |ui| {
-                crate::app::dialog_title(ui, Art::Write, crate::i18n::text("重命名会话"));
-                ui.add(crate::widgets::TextEdit::singleline(name).desired_width(320.0));
-                ui.horizontal(|ui| {
-                    if ui.pixel_button(crate::i18n::text("取消")).clicked() {
-                        close = true;
-                    }
-                    if primary(ui, crate::i18n::text("保存")).clicked() && !name.trim().is_empty()
-                    {
-                        let id = self.chat.active.id.clone();
-                        self.chat
-                            .change_history(&id, "thread/name/set", name.trim());
-                        close = true;
-                    }
-                });
-            });
-            if close {
-                self.nav.rename = None;
-            }
-        }
-        if self.nav.archive {
-            crate::app::overlay(ctx, Id::new("archive")).show(ctx, |ui| {
-                crate::app::dialog_title(ui, Art::Folder, crate::i18n::text("归档当前会话？"));
-                ui.label(short(&self.chat.active.title, 36));
-                ui.horizontal(|ui| {
-                    if ui.pixel_button(crate::i18n::text("取消")).clicked() {
-                        self.nav.archive = false;
-                    }
-                    if primary(ui, crate::i18n::text("归档")).clicked() {
-                        self.chat.busy = true;
-                        self.chat
-                            .rpc("thread/archive", json!({"threadId":self.chat.active.id}));
-                        self.nav.archive = false;
-                    }
-                });
-            });
-        }
     }
     pub(super) fn open_git(&mut self) {
         if self.chat.active.cwd.is_empty() {

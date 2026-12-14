@@ -12,6 +12,10 @@ pub struct Catalog {
     requested: HashSet<&'static str>,
     cursors: HashMap<&'static str, HashSet<String>>,
     warnings_by_request: BTreeMap<&'static str, Vec<String>>,
+    // A manual refresh can take many pages. Keep the last complete list on
+    // screen while reading, but never carry it over an account/context change.
+    refreshing_pages: HashMap<&'static str, Vec<Value>>,
+    replacing_plugins: bool,
     skills_again: bool,
     server_thread: Option<String>,
     account: String,
@@ -43,6 +47,7 @@ impl Catalog {
     }
 
     pub(super) fn replace_apps(&mut self, apps: Vec<Value>) {
+        self.refreshing_pages.remove("app/list");
         self.cursors.remove("app/list");
         if !self.authorizations.is_empty() {
             let accessible: HashSet<_> = apps
@@ -86,6 +91,9 @@ impl Catalog {
     }
 
     fn merge_plugins(&mut self, result: &Value, installed: bool) {
+        if std::mem::take(&mut self.replacing_plugins) {
+            self.plugins.clear();
+        }
         // Either request can finish first. Merge once by ID; the installed
         // snapshot wins over marketplace metadata regardless of arrival order.
         let mut ids: HashMap<_, _> = self
@@ -250,6 +258,7 @@ impl Chat {
     }
 
     pub(super) fn catalog_failed(&mut self, method: &str) {
+        self.catalog.refreshing_pages.remove(method);
         // A tab is marked requested even on failure. Only explicit refreshes
         // or a later change may retry it, never the next paint pass.
         if method == "skills/list" && self.catalog.skills_again {
@@ -258,11 +267,24 @@ impl Chat {
     }
 
     pub fn reload_servers(&mut self) {
+        self.list_servers(false);
+    }
+
+    fn list_servers(&mut self, manual: bool) {
+        let same_thread =
+            self.catalog.server_thread.as_ref() == self.loaded.then_some(&self.active.id);
         self.catalog.server_thread = self.loaded.then(|| self.active.id.clone());
         self.catalog.requested.insert("mcpServerStatus/list");
         self.catalog.cursors.remove("mcpServerStatus/list");
-        self.catalog.servers.clear();
-        self.catalog.changed();
+        if manual && same_thread && !self.catalog.servers.is_empty() {
+            self.catalog
+                .refreshing_pages
+                .insert("mcpServerStatus/list", Vec::new());
+        } else {
+            self.catalog.refreshing_pages.remove("mcpServerStatus/list");
+            self.catalog.servers.clear();
+            self.catalog.changed();
+        }
         self.pending
             .retain(|_, method| *method != "mcpServerStatus/list");
         self.server_page(None);
@@ -321,8 +343,12 @@ impl Chat {
         }
         if self.catalog.account != self.account {
             self.catalog.account.clone_from(&self.account);
-            self.invalidate_plugins();
+            self.invalidate_plugins(false);
             self.invalidate_apps();
+            self.catalog.refreshing_pages.clear();
+            self.pending
+                .retain(|_, method| *method != "mcpServerStatus/list");
+            self.catalog.servers.clear();
             self.catalog.authorizations.clear();
             self.catalog.oauth.clear();
             self.catalog.requested.remove("mcpServerStatus/list");
@@ -364,21 +390,27 @@ impl Chat {
         }
     }
 
-    fn invalidate_plugins(&mut self) {
+    fn invalidate_plugins(&mut self, manual: bool) {
         self.pending.retain(|_, method| {
             !matches!(*method, "plugin/list" | "plugin/installed" | "plugin/read")
         });
         self.catalog.requested.remove("plugin/list");
         self.catalog.requested.remove("plugin/installed");
-        self.catalog.plugins.clear();
+        self.catalog.replacing_plugins = manual && !self.catalog.plugins.is_empty();
+        if !manual {
+            self.catalog.plugins.clear();
+        }
         self.catalog.detail = Value::Null;
-        self.search_plugins("", false);
+        if !manual || !self.catalog.search.is_empty() || !self.catalog.matches.is_empty() {
+            self.search_plugins("", false);
+        }
     }
 
     fn invalidate_apps(&mut self) {
         self.pending.retain(|_, method| *method != "app/list");
         self.catalog.requested.remove("app/list");
         self.catalog.cursors.remove("app/list");
+        self.catalog.refreshing_pages.remove("app/list");
         self.catalog.apps.clear();
         self.catalog.apps_loaded = false;
         self.catalog.changed();
@@ -388,6 +420,10 @@ impl Chat {
         if !self.ready {
             return;
         }
+        if self.catalog.account != self.account {
+            self.ensure_catalog(tab);
+            return;
+        }
         match tab {
             "skills" if !self.waiting("skills/list") => self.load_skills(true),
             "mcp"
@@ -395,17 +431,23 @@ impl Chat {
                     && !self.waiting("mcpServerStatus/list") =>
             {
                 self.read_layers();
-                self.reload_servers();
+                self.list_servers(true);
             }
-            "apps" if !self.waiting("app/list") => self.invalidate_apps(),
+            "apps" if !self.waiting("app/list") => {
+                self.catalog.requested.remove("app/list");
+                self.catalog.cursors.remove("app/list");
+                if !self.catalog.apps.is_empty() {
+                    self.catalog.refreshing_pages.insert("app/list", Vec::new());
+                }
+            }
             "hooks" if !self.waiting("hooks/list") => {
                 self.catalog.requested.remove("hooks/list");
             }
             "market" if !self.waiting("plugin/list") => {
-                self.invalidate_plugins();
+                self.invalidate_plugins(true);
                 self.read_layers();
             }
-            "" | "plugins" if !self.waiting("plugin/installed") => self.invalidate_plugins(),
+            "" | "plugins" if !self.waiting("plugin/installed") => self.invalidate_plugins(true),
             _ => return,
         }
         self.ensure_catalog(tab);
@@ -418,7 +460,7 @@ impl Chat {
             || self.catalog.requested.contains("plugin/installed");
         self.read_layers();
         if plugins {
-            self.invalidate_plugins();
+            self.invalidate_plugins(false);
             self.ensure_catalog("plugins");
             self.ensure_catalog("market");
             self.load_skills(true);
@@ -520,6 +562,9 @@ impl Chat {
                 catalog.changed();
             }
             "plugin/list" | "plugin/installed" => {
+                if !result["marketplaces"].is_array() {
+                    return true;
+                }
                 let installed = method == "plugin/installed";
                 catalog.merge_plugins(result, installed);
                 catalog.warnings(
@@ -571,19 +616,43 @@ impl Chat {
                 }
             }
             "app/list" | "mcpServerStatus/list" => {
-                let (target, name) = if method == "app/list" {
-                    (&mut catalog.apps, "app/list")
+                let name = if method == "app/list" {
+                    "app/list"
                 } else {
-                    (&mut catalog.servers, "mcpServerStatus/list")
+                    "mcpServerStatus/list"
                 };
-                let rows = take_array(result.to_mut(), "data");
-                if target.is_empty() {
-                    *target = rows;
-                } else {
-                    target.extend(rows);
+                if !result["data"].is_array() {
+                    catalog.refreshing_pages.remove(name);
+                    return true;
                 }
-                catalog.changed();
-                if let Some(cursor) = catalog.next(name, result) {
+                let rows = take_array(result.to_mut(), "data");
+                let cursor = catalog.next(name, result);
+                let target = if name == "app/list" {
+                    &mut catalog.apps
+                } else {
+                    &mut catalog.servers
+                };
+                if let Some(mut refresh) = catalog.refreshing_pages.remove(name) {
+                    if refresh.is_empty() {
+                        refresh = rows;
+                    } else {
+                        refresh.extend(rows);
+                    }
+                    if cursor.is_some() {
+                        catalog.refreshing_pages.insert(name, refresh);
+                    } else if result["nextCursor"].as_str().is_none_or(str::is_empty) {
+                        *target = refresh;
+                        catalog.changed();
+                    }
+                } else {
+                    if target.is_empty() {
+                        *target = rows;
+                    } else {
+                        target.extend(rows);
+                    }
+                    catalog.changed();
+                }
+                if let Some(cursor) = cursor {
                     if name == "mcpServerStatus/list" {
                         self.server_page(Some(cursor));
                     } else {
@@ -678,6 +747,98 @@ mod tests {
         );
         reply(&mut chat, &next, stale);
         assert_eq!(chat.skills[0].0, "current");
+    }
+
+    #[tokio::test]
+    async fn manual_refresh_keeps_complete_pages_until_replacement_and_discards_stale_data() {
+        for (tab, method) in [("apps", "app/list"), ("mcp", "mcpServerStatus/list")] {
+            let (mut chat, mut wire) = fixture();
+            let request = |wire: &mut tokio::sync::mpsc::UnboundedReceiver<Value>| {
+                std::iter::from_fn(|| wire.try_recv().ok())
+                    .find(|v| v["method"] == method)
+                    .unwrap()
+            };
+            let rows = |c: &Chat| {
+                if tab == "apps" {
+                    c.catalog.apps.clone()
+                } else {
+                    c.catalog.servers.clone()
+                }
+            };
+            let old = json!({"id":"old","name":"Old"});
+            chat.ensure_catalog(tab);
+            reply(&mut chat, &request(&mut wire), json!({"data":[old]}));
+            for _ in 0..30 {
+                chat.refresh_catalog(tab);
+            }
+            let first = request(&mut wire);
+            assert!(wire.try_recv().is_err());
+            assert_eq!(rows(&chat), std::slice::from_ref(&old));
+            let rev = chat.catalog.revision;
+            reply(
+                &mut chat,
+                &first,
+                json!({"data":[{"id":"new"}],"nextCursor":"2"}),
+            );
+            assert_eq!(chat.catalog.revision, rev);
+            assert_eq!(rows(&chat), std::slice::from_ref(&old));
+            let second = request(&mut wire);
+            chat.receive_packet(
+                &Context::default(),
+                json!({"id":second["id"],"error":{"message":"offline"}}),
+            );
+            assert_eq!(rows(&chat), [old]);
+            assert!(chat.catalog.refreshing_pages.is_empty());
+            chat.refresh_catalog(tab);
+            reply(
+                &mut chat,
+                &request(&mut wire),
+                json!({"data":[{"id":"one"}],"nextCursor":"2"}),
+            );
+            reply(
+                &mut chat,
+                &request(&mut wire),
+                json!({"data":[{"id":"two"}]}),
+            );
+            assert_eq!(rows(&chat), [json!({"id":"one"}), json!({"id":"two"})]);
+            chat.refresh_catalog(tab);
+            let stale = request(&mut wire);
+            chat.account = "another".into();
+            chat.ensure_catalog(tab);
+            reply(&mut chat, &stale, json!({"data":[{"id":"stale"}]}));
+            assert!(rows(&chat).is_empty() && chat.catalog.refreshing_pages.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_refresh_replaces_the_old_catalog_without_a_blank_frame() {
+        let (mut chat, mut wire) = fixture();
+        let batch = |id: &str| json!({"marketplaces":[{"name":"demo","plugins":[{"id":id,"name":id,"installed":true}]}]});
+        chat.ensure_catalog("plugins");
+        reply(&mut chat, &wire.try_recv().unwrap(), batch("first"));
+        for _ in 0..10 {
+            chat.refresh_catalog("plugins");
+        }
+        let fresh = wire.try_recv().unwrap();
+        assert!(wire.try_recv().is_err());
+        assert_eq!(chat.catalog.plugins[0].id, "first");
+        reply(&mut chat, &fresh, batch("second"));
+        assert_eq!(chat.catalog.plugins.len(), 1);
+        assert_eq!(chat.catalog.plugins[0].id, "second");
+        chat.refresh_catalog("plugins");
+        let lost = wire.try_recv().unwrap();
+        chat.receive_packet(
+            &Context::default(),
+            json!({"id":lost["id"],"error":{"message":"offline"}}),
+        );
+        assert_eq!(chat.catalog.plugins[0].id, "second");
+        chat.refresh_catalog("plugins");
+        reply(
+            &mut chat,
+            &wire.try_recv().unwrap(),
+            json!({"marketplaces":[]}),
+        );
+        assert!(chat.catalog.plugins.is_empty());
     }
 
     #[tokio::test]

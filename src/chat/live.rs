@@ -3,6 +3,14 @@ use super::*;
 mod linked;
 pub(super) use linked::LinkReceipt;
 
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+pub(super) struct HistoryRead {
+    id: u64,
+    thread: String,
+    started: Instant,
+}
+
 macro_rules! session_fields {
     ($($name:ident : $ty:ty),+ $(,)?) => {
         pub struct Session {
@@ -59,7 +67,69 @@ impl Chat {
         // A sent read cannot be cancelled on the wire. Let it drain so a
         // rapid sequence of open / back never queues unbounded full histories.
         self.loading = None;
+        self.navigation_error = None;
     }
+
+    pub(crate) fn reading_history(&self, pin: &str) -> bool {
+        self.history_read.as_ref().is_some_and(|r| r.thread == pin)
+    }
+
+    pub(crate) fn opening_thread(&self, ctx: &Context) -> Option<&Thread> {
+        let (request, target) = self.loading.as_ref()?;
+        let started = self
+            .history_read
+            .as_ref()
+            .filter(|r| r.id == *request)
+            .map(|r| r.started)
+            .or_else(|| {
+                self.background
+                    .iter()
+                    .filter_map(|s| s.link_read)
+                    .find_map(|(id, start)| (id == *request).then_some(start))
+            })?;
+        let delay = std::time::Duration::from_millis(350).saturating_sub(started.elapsed());
+        if delay.is_zero() {
+            Some(target)
+        } else {
+            ctx.request_repaint_after(delay);
+            None
+        }
+    }
+
+    // Both local and remote reads must wake an otherwise idle UI. Expiration
+    // only drops a read id. A write, turn or queued follow-up is never replayed.
+    pub(super) fn poll_reads(&mut self, ctx: &Context) {
+        if let Some(read) = self.history_read.as_ref() {
+            let left = READ_TIMEOUT.saturating_sub(read.started.elapsed());
+            if left.is_zero() {
+                let id = read.id;
+                self.pending.remove(&id);
+                self.finish_navigation(id, &Value::Null);
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+        self.poll_link_reads(ctx);
+    }
+
+    fn read_failed(&mut self, thread: Thread, message: &Value) {
+        let reason = if !message["error"].is_null() {
+            error_message(&message["error"])
+        } else if message.is_null() {
+            if crate::i18n::english() {
+                "Reading the conversation timed out."
+            } else {
+                "读取对话超时。"
+            }
+            .into()
+        } else if crate::i18n::english() {
+            "The reply did not match the requested conversation.".into()
+        } else {
+            "返回的内容与所选对话不匹配。".into()
+        };
+        self.navigation_error = Some((thread, reason));
+    }
+
     // Keep the current document visible until the requested snapshot is complete.
     pub fn navigate(&mut self, thread: Thread) {
         if !self.ready || thread.id.is_empty() || self.managing(&thread.id) {
@@ -87,8 +157,8 @@ impl Chat {
             self.activate(pos);
             return;
         }
-        if let Some((id, _)) = &self.history_read {
-            self.loading = Some((*id, thread));
+        if let Some(read) = &self.history_read {
+            self.loading = Some((read.id, thread));
             return;
         }
         self.rpc(
@@ -97,24 +167,28 @@ impl Chat {
         );
         if self.ready {
             self.pending.insert(self.serial, "history/read");
-            self.history_read = Some((self.serial, thread.id.clone()));
+            self.history_read = Some(HistoryRead {
+                id: self.serial,
+                thread: thread.id.clone(),
+                started: Instant::now(),
+            });
             self.loading = Some((self.serial, thread));
         }
     }
     pub(super) fn finish_navigation(&mut self, id: u64, message: &Value) {
-        let Some((_, requested)) = self.history_read.take_if(|r| r.0 == id) else {
+        let Some(requested) = self.history_read.take_if(|r| r.id == id) else {
             return;
         };
         let Some((_, thread)) = self.loading.take_if(|r| r.0 == id) else {
             return;
         };
-        if requested != thread.id {
+        if requested.thread != thread.id {
             // Superseded replies (including errors) never enter the document.
             self.navigate(thread);
             return;
         }
-        if message["result"]["thread"]["id"] != thread.id {
-            self.error = error_message(&message["error"]);
+        if !message["error"].is_null() || message["result"]["thread"]["id"] != thread.id {
+            self.read_failed(thread, message);
             return;
         }
         self.cache_idle();
@@ -192,6 +266,18 @@ impl Chat {
             && self.ready
             && (in_flight(&self.pending) || self.background.iter().any(|s| in_flight(&s.pending)))
     }
+    // Public presence counts real work and approvals. Read-only Link history
+    // placeholders still count as busy for operations that must wait for I/O.
+    pub(crate) fn link_working(&self) -> bool {
+        let working = |busy, loading: bool, turn: &str, approvals: &VecDeque<Value>| {
+            !approvals.is_empty() || (busy && (!loading || !turn.is_empty()))
+        };
+        working(self.busy, self.link_loading, &self.turn, &self.approvals)
+            || self
+                .background
+                .iter()
+                .any(|d| working(d.busy, d.link_loading, &d.turn, &d.approvals))
+    }
     pub fn any_busy(&self) -> bool {
         self.busy
             || self
@@ -226,6 +312,15 @@ impl Chat {
             return;
         }
         self.cancel_navigation();
+        let doc = &self.background[index];
+        if doc.link_loading
+            && let Some((id, _)) = doc.link_read
+        {
+            // The phone already requested this history. Join that read and
+            // keep the current conversation visible until the document exists.
+            self.loading = Some((id, doc.active.clone()));
+            return;
+        }
         let mut next = self.background.remove(index);
         // An unsuccessful remote history read is only a placeholder. Keep
         // the current document on screen while retrying a local selection.
@@ -285,6 +380,14 @@ impl Chat {
         };
         if let Some(i) = target {
             let mut bg = self.background.swap_remove(i);
+            let joined = bg.link_read.is_some_and(|(id, _)| {
+                message.get("method").is_none()
+                    && message["id"] == id
+                    && self
+                        .loading
+                        .as_ref()
+                        .is_some_and(|(request, _)| *request == id)
+            });
             // Deltas never touch request routing. No map allocation per chunk.
             if message.get("id").is_none()
                 && matches!(
@@ -313,6 +416,19 @@ impl Chat {
             self.background.push(bg);
             if i < last {
                 self.background.swap(i, last);
+            }
+            if joined && let Some((_, thread)) = self.loading.take() {
+                let doc = &self.background[i];
+                if doc.link_loading || doc.active.id != thread.id {
+                    let failure = if doc.error.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"error":doc.error})
+                    };
+                    self.read_failed(thread, &failure);
+                } else {
+                    self.activate(i);
+                }
             }
         } else {
             self.receive_packet(ctx, message);
@@ -394,6 +510,116 @@ async fn burst_navigation_reads_only_first_and_last_and_never_reopens_on_cancel(
     chat.navigate(thread(0));
     assert_eq!(chat.active.id, "t0");
     assert_eq!(chat.draft, "untouched");
+}
+
+#[tokio::test]
+async fn expired_history_advances_only_to_the_last_choice_and_drops_stale_replies() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    let ctx = Context::default();
+    let thread = |id: &str| Thread {
+        id: id.into(),
+        cwd: "C:/work".into(),
+        ..Default::default()
+    };
+    c.active = thread("home");
+    c.draft = "keep me".into();
+    c.ready = true;
+    c.navigate(thread("one"));
+    let first = wire.try_recv().unwrap();
+    assert!(c.opening_thread(&ctx).is_none());
+    for id in ["two", "three", "four"] {
+        c.navigate(thread(id));
+    }
+    assert!(wire.try_recv().is_err());
+    c.history_read.as_mut().unwrap().started -= READ_TIMEOUT;
+    assert_eq!(c.opening_thread(&ctx).unwrap().id, "four");
+    c.poll(&ctx);
+    let last = wire.try_recv().unwrap();
+    assert_eq!(last["params"]["threadId"], "four");
+    assert!(wire.try_recv().is_err());
+    assert!(c.navigation_error.is_none());
+    c.history_read.as_mut().unwrap().started -= READ_TIMEOUT;
+    c.poll(&ctx);
+    assert!(c.loading.is_none() && c.history_read.is_none());
+    assert_eq!(c.navigation_error.as_ref().unwrap().0.id, "four");
+    assert!(c.error.is_empty() && c.outcome("home").is_none());
+    assert_eq!(c.draft, "keep me");
+    let retry = c.navigation_error.as_ref().unwrap().0.clone();
+    c.navigate(retry);
+    let fresh = wire.try_recv().unwrap();
+    let reply = |q: &Value| json!({"id":q["id"],"result":{"thread":{"id":q["params"]["threadId"],"cwd":"C:/work","turns":[]}}});
+    c.dispatch_packet(&ctx, reply(&last));
+    c.dispatch_packet(&ctx, reply(&first));
+    assert_eq!(c.active.id, "home");
+    assert_eq!(c.loading.as_ref().unwrap().0, fresh["id"].as_u64().unwrap());
+    c.dispatch_packet(&ctx, reply(&fresh));
+    assert_eq!(c.active.id, "four");
+    assert!(c.loading.is_none() && c.navigation_error.is_none());
+    c.navigate(thread("home"));
+    assert_eq!(c.draft, "keep me");
+    c.navigate(thread("cancel"));
+    c.cancel_navigation();
+    c.history_read.as_mut().unwrap().started -= READ_TIMEOUT;
+    c.poll(&ctx);
+    assert!(c.history_read.is_none() && c.navigation_error.is_none());
+    assert_eq!(c.active.id, "home");
+}
+
+#[tokio::test]
+async fn joining_a_phone_read_never_displays_a_placeholder_or_steals_navigation() {
+    for outcome in ["ok", "cancel", "timeout", "wrong", "error"] {
+        let (engine, mut wire) = Engine::test_channel();
+        let mut c = Chat::with_engine(engine, &Settings::default());
+        let ctx = Context::default();
+        let thread = |id: &str| Thread {
+            id: id.into(),
+            cwd: "C:/work".into(),
+            ..Default::default()
+        };
+        c.active = thread("home");
+        c.draft = "keep me".into();
+        c.ready = true;
+        c.history.push(thread("other"));
+        c.with_link_document("phone", "other", true, |_| ())
+            .unwrap();
+        let first = wire.try_recv().unwrap();
+        assert!(c.outcome("other").is_none());
+        c.navigate(thread("other"));
+        assert!(wire.try_recv().is_err());
+        assert_eq!(c.active.id, "home");
+        assert!(c.loading.is_some());
+        assert_eq!(c.draft, "keep me");
+        if outcome == "cancel" {
+            c.cancel_navigation();
+        }
+        if outcome == "timeout" {
+            c.background[0].link_read.as_mut().unwrap().1 -= READ_TIMEOUT;
+            c.poll(&ctx);
+            assert!(!c.background[0].busy);
+        }
+        let mut reply =
+            json!({"id":first["id"],"result":{"thread":{"id":"other","cwd":"C:/work","turns":[]}}});
+        if outcome == "wrong" {
+            reply["result"]["thread"]["id"] = json!("unrelated");
+        }
+        if outcome == "error" {
+            reply["error"] = json!({"message":"unavailable"});
+        }
+        c.dispatch_packet(&ctx, reply);
+        assert!(c.loading.is_none());
+        if outcome == "ok" {
+            assert_eq!(c.active.id, "other");
+            assert!(!c.link_loading);
+            c.navigate(thread("home"));
+        }
+        assert_eq!(
+            c.navigation_error.is_some(),
+            !matches!(outcome, "ok" | "cancel")
+        );
+        assert_eq!(c.active.id, "home");
+        assert_eq!(c.draft, "keep me");
+    }
 }
 
 #[tokio::test]

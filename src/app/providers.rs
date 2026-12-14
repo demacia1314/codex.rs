@@ -83,13 +83,17 @@ pub(super) struct Editor {
 #[derive(Default)]
 struct Filtered {
     id: String,
+    editing: Option<Id>,
     query: String,
     count: usize,
     indices: Vec<usize>,
 }
 impl Filtered {
-    fn rows(&mut self, p: &Provider, query: &str) -> &[usize] {
-        if self.id != p.id || self.query != query || self.count != p.models.len() {
+    fn rows(&mut self, p: &Provider, query: &str, focus: Option<Id>) -> &[usize] {
+        // Removing the last matching character must not remove the editor itself.
+        let blurred = self.editing.is_some() && self.editing != focus;
+        if blurred || self.id != p.id || self.query != query || self.count != p.models.len() {
+            self.editing = None;
             self.id.clone_from(&p.id);
             self.query.clear();
             self.query.push_str(query);
@@ -108,6 +112,28 @@ impl Filtered {
 }
 
 #[test]
+fn changing_a_filtered_alias_keeps_it_visible_until_blur() {
+    let mut filtered = Filtered::default();
+    let mut p = Provider {
+        models: vec![
+            Mapping::parse("coding=model-1"),
+            Mapping::parse("design=art"),
+        ],
+        ..Default::default()
+    };
+    let alias = Some(Id::new("alias"));
+    assert_eq!(filtered.rows(&p, "coding", alias), [0]);
+    p.models[0].alias = "draft".into();
+    filtered.editing = alias;
+    assert_eq!(filtered.rows(&p, "coding", alias), [0]);
+    assert!(filtered.rows(&p, "coding", None).is_empty());
+    assert_eq!(filtered.rows(&p, "draft", alias), [0]);
+    filtered.editing = alias;
+    assert_eq!(filtered.rows(&p, "design", alias), [1]);
+    assert_eq!(filtered.editing, None);
+}
+
+#[test]
 fn mapping_filter_tracks_provider_edits_and_model_count() {
     let mut filtered = Filtered::default();
     let mut p = Provider {
@@ -118,17 +144,17 @@ fn mapping_filter_tracks_provider_edits_and_model_count() {
         ..Default::default()
     };
     p.models[0].enabled = false;
-    assert_eq!(filtered.rows(&p, "model"), [0]);
-    assert_eq!(filtered.rows(&p, "design"), [1]);
+    assert_eq!(filtered.rows(&p, "model", None), [0]);
+    assert_eq!(filtered.rows(&p, "design", None), [1]);
     let mut other = p.clone();
     other.id = "another-provider".into();
     other.models.swap(0, 1);
-    assert_eq!(filtered.rows(&other, "design"), [0]);
+    assert_eq!(filtered.rows(&other, "design", None), [0]);
     other.models.remove(0);
-    assert!(filtered.rows(&other, "design").is_empty());
+    assert!(filtered.rows(&other, "design", None).is_empty());
     other.models[0].alias = "Design".into();
     filtered.id.clear();
-    assert_eq!(filtered.rows(&other, "design"), [0]);
+    assert_eq!(filtered.rows(&other, "design", None), [0]);
 }
 
 #[cfg(feature = "ui-smoke")]
@@ -269,7 +295,9 @@ fn mappings(ui: &mut Ui, provider: &mut Provider, editor: &mut Editor) {
         }
     });
     let query = editor.search.trim().to_lowercase();
-    let visible = editor.filtered.rows(provider, &query);
+    let visible = editor
+        .filtered
+        .rows(provider, &query, ui.memory(|m| m.focused()));
     if visible.is_empty() {
         ui.weak(if provider.models.is_empty() {
             tr(
@@ -416,8 +444,12 @@ fn mappings(ui: &mut Ui, provider: &mut Provider, editor: &mut Editor) {
             });
         }
     });
-    if changed {
-        editor.filtered.id.clear();
+    if changed && !query.is_empty() {
+        if let Some(focus) = ui.memory(|m| m.focused()) {
+            editor.filtered.editing = Some(focus);
+        } else {
+            editor.filtered = Filtered::default();
+        }
     }
     if let Some(index) = star {
         for row in &mut provider.models {

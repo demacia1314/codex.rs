@@ -17,8 +17,6 @@ pub(super) struct Navigation {
     expanded: HashMap<String, bool>,
     history: Vec<Thread>,
     forward: Vec<Thread>,
-    pub rename: Option<String>,
-    pub archive: bool,
     pub git: bool,
 }
 
@@ -712,20 +710,17 @@ impl App {
                 }
             },
         );
-        let n = self
-            .chat
-            .background
+        let tasks = self.task_rows();
+        let n = tasks
             .iter()
-            .filter(|s| s.busy || !s.approvals.is_empty())
-            .count()
-            + usize::from(self.chat.busy);
-        let count = self
-            .chat
-            .background
-            .iter()
-            .filter(|s| !s.cached || s.tracked)
-            .count()
-            + usize::from(self.chat.tracked || self.chat.busy);
+            .filter(|task| {
+                matches!(
+                    task.state,
+                    crate::chat::Outcome::Running | crate::chat::Outcome::Review
+                )
+            })
+            .count();
+        let count = tasks.len();
         let max = panes.space(ui, 1, after - 1, reserve);
         panes.panel(
             ui,
@@ -733,7 +728,7 @@ impl App {
             (max, 33. * count.clamp(1, 3) as f32),
             n,
             |_| {},
-            |ui| self.background_rows(ui),
+            |ui| self.background_rows(ui, tasks),
         );
         if self.nav.searching {
             ui.horizontal(|ui| {
@@ -1113,8 +1108,23 @@ impl App {
                         });
                     }
                     let wide = ui.available_width() > 670.0;
+                    // A fast switch keeps its normal header. A slow read gets a
+                    // cancellable target here without shifting the transcript.
+                    let opening = if self.page == Page::Chat {
+                        self.chat
+                            .opening_thread(ctx)
+                            .map(|t| format!("{} · {}", tr("正在打开", "Opening"), t.title))
+                    } else {
+                        None
+                    };
+                    if opening.is_some()
+                        && tool(ui, Icon::X, tr("取消打开", "Cancel opening chat")).clicked()
+                    {
+                        self.chat.cancel_navigation();
+                        ctx.request_repaint();
+                    }
                     let title = match self.page {
-                        Page::Chat => self.chat.active.title.as_str(),
+                        Page::Chat => opening.as_deref().unwrap_or(&self.chat.active.title),
                         Page::Plugins => crate::i18n::text("插件"),
                         Page::Routines => crate::i18n::text("自动化"),
                         _ => crate::i18n::text("设置"),
@@ -1124,7 +1134,11 @@ impl App {
                         (ui.available_width() - if wide { 351.0 } else { 274.0 }).clamp(44., 640.);
                     let (rect, _) = ui.allocate_exact_size(vec2(space, 33.), Sense::hover());
                     let mut start = rect.left();
-                    if !name.is_empty() && self.page == Page::Chat && space > 158. {
+                    if !name.is_empty()
+                        && self.page == Page::Chat
+                        && opening.is_none()
+                        && space > 158.
+                    {
                         let label = WidgetText::from(RichText::new(name).size(14.0)).into_galley(
                             ui,
                             Some(TextWrapMode::Truncate),
@@ -1170,6 +1184,7 @@ impl App {
                         vec2(label.size().x, rect.height()),
                     );
                     let can_rename = self.page == Page::Chat
+                        && opening.is_none()
                         && !self.chat.active.id.is_empty()
                         && self.chat.loading.is_none();
                     let hit = ui.interact(
@@ -1181,7 +1196,11 @@ impl App {
                     ui.painter().galley(
                         area.left_center() - vec2(0., label.size().y * 0.5),
                         label,
-                        if hot { accent(ui) } else { ink(ui) },
+                        if hot || opening.is_some() {
+                            accent(ui)
+                        } else {
+                            ink(ui)
+                        },
                     );
                     let drag = ui.interact(
                         Rect::from_min_max(area.right_top(), rect.max),

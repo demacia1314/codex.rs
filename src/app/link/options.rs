@@ -37,7 +37,7 @@ fn levels(c: &Chat, id: &str, pool: bool) -> Vec<String> {
         .cloned()
         .collect()
 }
-pub(super) fn advertise(c: &Chat, s: &Settings, view: &mut V) {
+pub(super) fn advertise<'a>(c: &'a Chat, s: &Settings, view: &mut V, pool_models: &'a [String]) {
     let follow_up = c.link_can_follow_up();
     view["queueSupported"] = json!(follow_up);
     view["steerSupported"] = json!(follow_up);
@@ -46,14 +46,9 @@ pub(super) fn advertise(c: &Chat, s: &Settings, view: &mut V) {
     let mut choices = Vec::new();
     let mut budget = 24000usize;
     let draft = c.active.id.is_empty();
-    let mut option = |pool: bool, id: &str| {
-        if id.len() > 256
-            || choices.len() >= 128
-            || budget < 80
-            || choices
-                .iter()
-                .any(|v: &V| v["pool"] == pool && v["id"] == id)
-        {
+    let mut seen = std::collections::HashSet::new();
+    let mut option = |pool: bool, id: &'a str| {
+        if id.len() > 256 || choices.len() >= 128 || budget < 80 || !seen.insert((pool, id)) {
             return;
         }
         let levels = levels(c, id, pool);
@@ -88,8 +83,8 @@ pub(super) fn advertise(c: &Chat, s: &Settings, view: &mut V) {
         if c.pool {
             option(true, c.effective_model());
         }
-        for id in s.models() {
-            option(true, &id);
+        for id in pool_models {
+            option(true, id);
         }
     }
     view["adjustable"] = json!(c.adjustable());

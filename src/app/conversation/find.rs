@@ -276,8 +276,7 @@ impl App {
     pub(super) fn find_bar(&mut self, ctx: &Context) {
         let enabled = !self.console.focused(ctx)
             && self.chat.approvals.is_empty()
-            && self.nav.rename.is_none()
-            && !self.nav.archive
+            && self.nav.manage.is_none()
             && !self.chat.confirm_full_access
             && self.slash.dialog.is_empty()
             && self.side.is_none()

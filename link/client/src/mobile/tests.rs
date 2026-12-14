@@ -27,6 +27,9 @@ impl Phone {
             "friends":[{"user":"alice","accepted":true,"online":true,"level":0}]}));
     }
     fn draw(&mut self, events: Vec<egui::Event>) -> FullOutput {
+        self.draw_language(events, true)
+    }
+    fn draw_language(&mut self, events: Vec<egui::Event>, en: bool) -> FullOutput {
         self.ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -36,7 +39,7 @@ impl Phone {
             |ctx| {
                 CentralPanel::default()
                     .frame(Frame::NONE)
-                    .show(ctx, |ui| self.app.show(ui, true));
+                    .show(ctx, |ui| self.app.show(ui, en));
             },
         )
     }
@@ -248,7 +251,13 @@ fn only_independent_hosts_offer_chat_switching_and_sync_views_cannot_send() {
             "threads":[{"title":"Choose me","id":"two"}]});
         state[flag] = true.into();
         p.app.change_view(state);
-        p.find(label);
+        let center = p.find(label);
+        if flag == "loading" {
+            assert!(
+                (center.x - p.size.x / 2.).abs() < 3.,
+                "misaligned loading label at {center:?}"
+            );
+        }
         let out = p.draw(vec![]);
         assert!(
             !out.shapes
@@ -699,6 +708,102 @@ fn pc_snapshot(pin: &str, view: V) -> Event {
 }
 
 #[test]
+fn initial_authorized_view_is_readable_but_cannot_send_before_private_sync() {
+    let mut p = attachment_phone();
+    let file = reply_path("pending-view.bin");
+    p.app.capture.restore(file.clone(), "manual.pdf".into());
+    p.tap("Back");
+    assert_eq!(p.rx.try_recv().unwrap()["device"], "");
+    p.tap("Studio PC");
+    assert_eq!(p.rx.try_recv().unwrap()["device"], "pc");
+    let public = json!({"independent":true,"thread":"one","title":"Studio",
+        "rows":[{"text":"Already authorized"}],"approval":"A","request":"example",
+        "threads":[{"title":"Studio","id":"one"}]});
+    network_event(&mut p, pc_snapshot("", public.clone()));
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "one");
+    network_event(
+        &mut p,
+        pc_snapshot("one", json!({"independent":true,"loading":true})),
+    );
+    p.find("Already authorized");
+    p.tap("Message Codex");
+    p.app.inline_changed(&p.ctx, "正在输入".into(), 50, false);
+    p.tap("Wait");
+    p.app.action(&p.ctx, "allow", "");
+    p.app.action(&p.ctx, "message", "do not send");
+    assert!(p.app.binding_pin() && p.app.confirm.is_none());
+    assert!(!p.app.capture.active() && p.rx.try_recv().is_err());
+    let mut private = public;
+    private["uploads"] = true.into();
+    network_event(&mut p, pc_snapshot("one", private));
+    assert!(!p.app.binding_pin());
+    assert_eq!(p.app.inputs[5], "正在输入");
+    assert!(p.app.capture.ready());
+    p.app.account(V::Null);
+    assert!(!file.exists());
+}
+
+#[test]
+fn long_suspend_and_missing_revision_keep_the_picker_and_bounded_retry_available() {
+    let mut p = attachment_phone();
+    p.app.view["threads"] = json!([{"title":"Studio","id":"one"}]);
+    p.app.action(&p.ctx, "open", "two");
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "two");
+    let Event::State(mut data) = pc_snapshot("two", V::Null) else {
+        unreachable!()
+    };
+    data["revision"] = V::Null;
+    p.app.advance_sync_wait(Duration::from_secs(45));
+    network_event(&mut p, Event::State(data));
+    p.find("Retry sync");
+    p.find("Switch chat");
+    assert!(
+        p.rx.try_recv().is_err(),
+        "missed refresh timers cannot burst"
+    );
+    network_event(
+        &mut p,
+        pc_snapshot(
+            "two",
+            json!({"independent":true,"unavailable":true,"timedOut":true}),
+        ),
+    );
+    assert_eq!(p.app.wait_title(false), "等待设备响应超时");
+    for size in [vec2(280., 450.), vec2(620., 230.)] {
+        p.size = size;
+        for (en, labels) in [
+            (true, ["Retry sync", "Switch chat"]),
+            (false, ["重新同步", "切换会话"]),
+        ] {
+            let out = p.draw_language(vec![], en);
+            let [retry, switch] = labels.map(|label| {
+                out.shapes
+                    .iter()
+                    .find_map(|item| {
+                        if let Shape::Text(t) = &item.shape
+                            && t.galley.text() == label
+                        {
+                            let rect = t.visual_bounding_rect();
+                            assert!(
+                                item.clip_rect.contains_rect(rect),
+                                "{label} clipped at {size:?}"
+                            );
+                            return Some(rect);
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {size:?}"))
+            });
+            assert!(retry.right() < switch.left());
+        }
+    }
+    p.size = vec2(300., 690.);
+    p.tap("Switch chat");
+    p.tap("Studio");
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "one");
+}
+
+#[test]
 fn wait_retries_only_reads_with_backoff_then_offers_same_pin_retry_or_switch() {
     let mut p = Phone::new(vec2(284., 520.));
     p.signed();
@@ -916,6 +1021,24 @@ fn unconfirmed_text_keeps_the_draft_and_does_not_replay() {
         assert_eq!(p.app.inputs[5], "keep until receipt");
         assert!(p.app.send_pending.is_none() && p.rx.try_recv().is_err());
     }
+}
+
+#[test]
+fn assigning_a_thread_keeps_the_follow_up_editor_bound_to_the_same_chat() {
+    let mut p = attachment_phone();
+    p.app.pin = "draft-next".into();
+    p.app
+        .change_view(json!({"thread":"","scope":"draft","independent":true}));
+    p.tap("Message Codex");
+    p.app.inline_changed(&p.ctx, "正在输".into(), 50, false);
+    network_event(&mut p, pc_snapshot("draft-next", running_chat()));
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "one");
+    p.draw(vec![]);
+    assert!(p.app.take_inline_bounds(&p.ctx).is_some());
+    p.app.inline_changed(&p.ctx, "正在输入".into(), 50, false);
+    network_event(&mut p, pc_snapshot("one", running_chat()));
+    assert_eq!(p.app.inputs[5], "正在输入");
+    assert!(p.rx.try_recv().is_err());
 }
 
 #[test]

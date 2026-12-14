@@ -57,6 +57,7 @@ svg{width:20px;height:20px;flex:none;shape-rendering:crispEdges;fill:currentColo
 #msg:not(:empty){background:#2b141a;padding:12px 16px;margin-bottom:12px;border-left:3px solid var(--red);overflow-wrap:anywhere}
 #toast{position:fixed;bottom:clamp(14px,4vh,35px);left:50%;translate:-50%;width:max-content;max-width:90%;pointer-events:none;background:#10281e;color:var(--mint);clip-path:var(--cut);border:1px solid #337a57;padding:10px 18px;z-index:5}
 #toast:empty{display:none}
+#toast[data-warn=true]{background:#2a2110;color:var(--gold);border-color:#76602c}
 #toast:not(:empty){animation:show .15s ease-out}
 #toast:before{content:"";display:inline-block;background:currentColor;height:8px;width:8px;margin-right:9px}
 #board>.bar{align-items:baseline;gap:4px 16px}
@@ -167,6 +168,11 @@ dialog form{gap:8px}
 #devs .entry:before,#links .entry:before{content:"";position:absolute;top:calc(50% - 10px);left:2px;width:23px;height:20px;background:#88c6ff;clip-path:polygon(evenodd,0 0,100% 0,100% 76%,59% 76%,59% 90%,80% 90%,80% 100%,20% 100%,20% 90%,41% 90%,41% 76%,0 76%,0 0,10% 0,10% 12%,90% 12%,90% 64%,10% 64%,10% 0)}
 #links .entry:before{background:var(--mint);clip-path:polygon(0 20%,69% 20%,69% 0,81% 0,81% 10%,90% 10%,90% 20%,100% 20%,100% 32%,90% 32%,90% 42%,81% 42%,81% 52%,69% 52%,69% 32%,0 32%,0 20%,0 68%,10% 68%,10% 58%,19% 58%,19% 48%,31% 48%,31% 68%,100% 68%,100% 80%,31% 80%,31% 100%,19% 100%,19% 90%,10% 90%,10% 80%,0 80%)}
 #links .entry small,#devs .entry small{white-space:pre-line}
+#links .route{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:5px 10px;align-items:baseline;width:fit-content;max-width:100%}
+#links .route span,#links .route code{font-size:12px;color:var(--dim);font-weight:400;white-space:nowrap}
+#links .route bdi{color:var(--ink);overflow-wrap:anywhere}
+#links .route span:nth-of-type(2){color:var(--mint)}
+#links .entry .grow>small{margin-top:8px}
 #eventCount{margin:10px 0 0}
 #refresh[aria-busy=true]{color:var(--mint)}
 #refresh[aria-busy=true]:after{content:"";position:absolute;bottom:4px;left:10%;width:80%;height:2px;background:var(--mint);animation:sync .9s ease-in-out infinite;animation-delay:.2s;animation-fill-mode:backwards}
@@ -238,6 +244,7 @@ dialog form{gap:8px}
 }
 @media(max-width:310px){nav svg{display:none}}
 @media(max-height:680px){#gate{margin:10px auto 0}#scene{height:52px}#scene svg{height:50px}}
+@media(max-height:500px){#scene{display:none}#gate #login{gap:8px}#gate p{margin-bottom:10px}}
 @media(pointer:coarse){button,.entry button,.pager button{min-height:44px}}
 
 /* System monitor. Give each plot and value a fixed footprint while sampling. */
@@ -411,12 +418,15 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 @media(pointer:coarse){
  .ranges button,#monitorLive,#processes th button{min-height:42px}
 }
+@media(max-width:460px){
+ #processes th:nth-child(2),#processes td:nth-child(2){display:none}
+ #processes td:first-child:after{content:attr(data-pid);display:block;font-size:11px;color:var(--dim);margin-top:3px}
+ #processes td:first-child{white-space:normal;overflow-wrap:anywhere}
+}
 @media(max-width:370px){
  .monitor-head h2 svg,#resourceDetail>summary svg{display:none}
  #monitorLive{padding:4px 7px}
  .monitor-head{gap:5px}
- #processes th:nth-child(2),#processes td:nth-child(2){display:none}
- #processes td:first-child:after{content:attr(data-pid);display:block;font-size:11px;color:var(--dim);margin-top:3px}
  #serverVer{font-size:12px}
  .detail-grid strong{font-size:14px}
  .meter{gap:4px}
@@ -594,6 +604,17 @@ button.warn{border-color:#52323a;background:#23171b}
  #sampleStatus{order:0}
  #logs .entry small,#feed .entry small{grid-template-columns:minmax(0,auto) minmax(0,1fr)}
 }
+@media(max-width:460px){
+ #links .route{width:100%;grid-template-columns:auto minmax(0,1fr);gap:0 8px}
+ #links .route code{grid-column:2}
+ #links .route span:nth-of-type(2),#links .route bdi:nth-of-type(2){margin-top:6px}
+ #links .entry .grow>small{display:flex;align-items:center}
+ #links .entry .state{flex-shrink:0}
+}
+@media(max-width:350px){
+ #devices>.bar input,#accounts>.bar input,#connections>.bar input{flex:1 0 100%}
+ #deviceState,#accountState,#linkState{max-width:100%;width:100%}
+}
 @media(pointer:coarse){.shortcuts button,.presets button{min-height:40px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -687,7 +708,7 @@ button.warn{border-color:#52323a;background:#23171b}
     <article class="capacity" id="capacity" tabindex="-1">
       <div class="bar"><h3>主机资源</h3><small id="hostInfo"></small></div>
       <div id="meters"></div>
-      <div id="storageInfo"><span>存储可用 <strong id="freeDisk">—</strong></span><span>数据库 <strong id="dbSize">—</strong></span></div>
+      <div id="storageInfo"><span>存储可用 <strong id="freeDisk">—</strong></span><span><span id="dbLabel">数据库合计</span> <strong id="dbSize">—</strong></span></div>
       <div class="load"><small>平均负载</small><div id="loadAvg" title="每条以主机核心数为满格"></div></div>
     </article>
   </div>
@@ -819,17 +840,19 @@ const color={good:'var(--mint)',bad:'var(--red)',idle:'var(--dim)',busy:'var(--g
 let operator=null,version=0,snapshot=null,clockOffset=0,issued='',editing='',current='overview';
 let expiryTimer,manualTimer,issueTimer,toastTimer,activity=0,writing=false,loading=null,filterFrame=0;
 const viewState=new Map();
-let renderVersion=0;
+let renderVersion=0,sessionEpoch=0;
+const requests=new Set();
 const pageNames={overview:'管理总览',accounts:'账号管理',codes:'邀请码',devices:'设备管理',connections:'连接管理',audit:'操作记录'};
 const fieldIds={accounts:['filter','accountState'],devices:['deviceFilter','deviceState'],connections:['linkFilter','linkState'],audit:['logFilter','logState']};
 function setText(id,value){
   const node=$(id),text=String(value);
   if(node.textContent!==text)node.textContent=text;
 }
-const flash=text=>{
+const flash=(text,warn=false)=>{
   clearTimeout(toastTimer);
+  $('toast').dataset.warn=String(warn);
   $('toast').textContent=text;
-  toastTimer=setTimeout(()=>$('toast').textContent='',2100);
+  toastTimer=setTimeout(()=>$('toast').textContent='',warn?4200:2100);
 };
 function report(error){
   const box=$('resume').hidden?$(operator?'msg':'loginError'):$('resumeState');
@@ -839,13 +862,13 @@ function report(error){
 function run(fn,write=false){
   return async e=>{
     e.preventDefault();
-    const t=e.currentTarget;
+    const t=e.currentTarget,epoch=sessionEpoch;
     if(t.hasAttribute('aria-busy'))return;
     if(write&&writing){flash('正在保存上一项操作，请稍候');return}
     t.setAttribute('aria-busy','true');
     if(write)writing=true;
     activity++;
-    try{await fn()}catch(error){if(error.name!=='AbortError')report(error)}
+    try{await fn()}catch(error){if(epoch===sessionEpoch&&error.name!=='AbortError')report(error)}
     finally{activity--;t.removeAttribute('aria-busy');if(write)writing=false}
   };
 }
@@ -889,6 +912,7 @@ for(const b of document.querySelectorAll('[data-open]')){
   }
 }
 document.addEventListener('keydown',e=>{
+  if(e.isComposing)return;
   if(e.key==='Enter'&&e.repeat)e.preventDefault();
   if($('confirm').open&&e.key==='Enter'&&!e.repeat&&!$('resetFields').hidden){
     if(e.target===$('password')){e.preventDefault();$('repeat').focus()}
@@ -906,7 +930,9 @@ document.addEventListener('keydown',e=>{
   }
 });
 async function api(op,data={},controller=new AbortController()){
-  const session=operator;
+  const session=operator,epoch=sessionEpoch;
+  const superseded=()=>epoch!==sessionEpoch||session!==operator;
+  requests.add(controller);
   if(op!=='admin'&&op!=='metrics')$('msg').textContent=$('loginError').textContent='';
   const timer=setTimeout(()=>controller.abort(),15000);
   try{
@@ -914,7 +940,7 @@ async function api(op,data={},controller=new AbortController()){
     const r=await fetch(path,{method:'POST',redirect:'error',credentials:'same-origin',cache:'no-store',
       signal:controller.signal,headers:{'Content-Type':'application/json','X-Codex-Admin':'1'},
       body:JSON.stringify({op,...data})});
-    if(session!==operator||controller.signal.aborted)throw new DOMException('','AbortError');
+    if(superseded()||controller.signal.aborted)throw new DOMException('','AbortError');
     if(r.status===401){
       const quiet=session?.restoring||op==='logout';
       clear();
@@ -923,22 +949,24 @@ async function api(op,data={},controller=new AbortController()){
     }
     if(op==='save_invite'&&[400,403,404,409].includes(r.status))throw Error('原码不匹配或记录已更新，请核对后重试');
     if(op==='copy_invite'&&[400,404,409].includes(r.status))throw Error('无法取回邀请码，请刷新发放记录');
+    if(op==='adminDisconnect'&&r.status===409)throw Object.assign(Error('连接状态已变化，未执行操作。请核对最新状态后再试。'),{staleConnection:true});
     if(!r.ok)throw Error(({400:'请检查输入内容',
       403:op==='login'?'账号或密码错误，或没有管理权限':'操作未获允许，目标状态可能已变，请刷新',
-      409:op==='login'?'登录次数已达上限，请稍后重试':'此邀请码已使用、撤销或过期，请刷新',
+      409:op==='login'?'管理端会话数已达上限。请从已登录的后台退出其他会话。':'此邀请码已使用、撤销或过期，请刷新',
       429:'请求频繁，请稍后再试'})[r.status]||'请求失败 · '+r.status);
     const result=r.status===204?{}:await r.json();
-    if(session!==operator||controller.signal.aborted)throw new DOMException('','AbortError');
+    if(superseded()||controller.signal.aborted)throw new DOMException('','AbortError');
     return result;
   }catch(e){
-    if(session!==operator)throw new DOMException('','AbortError');
+    if(superseded())throw new DOMException('','AbortError');
     if(controller.signal.aborted||e instanceof TypeError)throw Error(op==='login'?'登录请求超时，请检查连接后重试':'连接中断，请刷新确认操作结果');
+    if(e instanceof SyntaxError)throw Error('服务器返回的数据不完整，请刷新后确认结果');
     throw e;
-  }finally{clearTimeout(timer)}
+  }finally{requests.delete(controller);clearTimeout(timer)}
 }
 
 const clock=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
-const time=v=>clock.format(v*1000);
+const time=v=>Number.isSafeInteger(v)&&Math.abs(v)<8640000000000?clock.format(v*1000):'—';
 const timeOnly=v=>time(v).split(' ').pop();
 const now=()=>Math.floor((Date.now()+clockOffset)/1000);
 const active=([,until,who])=>!who&&(until===null||until>now());
@@ -957,7 +985,8 @@ function deviceName(id){
 function readable([t,u,e,v]){
   let target=v;
   if(['invite','retime'].includes(e))target=v==='never'?'永不过期':Number(v)>0?'至 '+time(Number(v)):'';
-  else if(e==='cancel'||e==='copy_invite'||e==='save_invite')target='';
+  else if(e==='cancel')target='';
+  else if(e==='copy_invite'||e==='save_invite')target=/^[0-9a-f]{12}$/i.test(v)?'记录 #'+v.slice(0,10):'';
   else if(e==='registration')target=v==='enabled'?'已恢复':'已暂停';
   else if(e==='adminDisconnect')target=v.split(' / ').map(deviceName).join(' → ');
   else if(['logout','revoke','adminRevoke','permit','disconnect','connect','leave','message','new','open','allow','deny','stop','note','settings'].includes(e))
@@ -1034,7 +1063,7 @@ const monitor=(()=>{
     ['常驻内存',s=>bytes(s.service?.rss)],
     ['进程读取',s=>rate(s.service?.read)],
     ['进程写入',s=>rate(s.service?.write)],
-    ['数据库',s=>bytes(s.database?.size)],
+    ['数据库主文件',s=>bytes(s.database?.size)],
     ['WAL / SHM',s=>bytes(s.database?.wal)+' / '+bytes(s.database?.shm)]
   ].map(([label,format,tip])=>{
     const slot=append($('serviceMetrics'),'div');
@@ -1054,7 +1083,7 @@ const monitor=(()=>{
       return (numeric(x)?direction*(x-y):0)||a.pid-b.pid;
     });
     const body=$('processes').tBodies[0];
-    const peaks=['cpu','rss'].map(key=>Math.max(1,...all.map(p=>numeric(p[key])?p[key]:0)));
+    const peaks=['cpu','rss'].map(key=>Math.max(0,...all.map(p=>numeric(p[key])?p[key]:0))||1);
     rows.forEach((p,i)=>{
       const row=body.rows[i]||body.insertRow();
       const name=String(p.name||'—');
@@ -1078,6 +1107,7 @@ const monitor=(()=>{
       b.parentElement.setAttribute('aria-sort',b.dataset.sort!==key?'none':direction===1?'ascending':'descending');
     }
     set($('sortHint'),'按'+(order==='cpu'?' CPU ':'内存')+(direction===1?'从低到高':'从高到低'));
+    $('processScroll').scrollTop=0;
     if(!reset)renderProcesses();
   }
   for(const b of document.querySelectorAll('[data-sort]'))b.onclick=()=>sortBy(b.dataset.sort);
@@ -1213,7 +1243,11 @@ const monitor=(()=>{
     set($('serviceSummary'),summary.join(' · ')||'暂无进程统计');
     for(const update of meters)update(s);
     set($('freeDisk'),bytes(s.disk?.available));
-    set($('dbSize'),bytes(s.database?.size));
+    const {size,wal,shm}=s.database||{};
+    const complete=[size,wal,shm].every(numeric);
+    set($('dbLabel'),complete?'数据库合计':'数据库主文件');
+    set($('dbSize'),bytes(complete?size+wal+shm:size));
+    $('dbSize').title=complete?'主文件 '+bytes(size)+' · WAL '+bytes(wal)+' · SHM '+bytes(shm):'暂无完整的 WAL 和 SHM 大小';
     if($('resourceDetail').open)renderDetails();
     plot();
   }
@@ -1254,9 +1288,9 @@ const monitor=(()=>{
   function status(){
     const el=$('sampleStatus'),live=$('monitorLive');
     const stale=validTime(data?.ts)&&now()-data.ts>20;
-    const state=paused?'已暂停':error?'连接中断 · 将重试':data?.available===false?'主机数据不可用':
+    const state=error?(paused?'刷新失败 · 已暂停':'连接中断 · 将重试'):paused?'已暂停':data?.available===false?'主机数据不可用':
       !data?'等待读取':stale?'数据延迟':numeric(data.ts)?stamp(data.ts):'暂无采样';
-    el.dataset.state=paused||!data&&!error?'idle':error||stale||data?.available===false?'warn':'live';
+    el.dataset.state=error?'warn':paused||!data?'idle':stale||data?.available===false?'warn':'live';
     set(el,state);
     el.title=validTime(data?.ts)?'上次采样 '+time(data.ts):state;
     live.setAttribute('aria-pressed',String(!paused));
@@ -1267,26 +1301,35 @@ const monitor=(()=>{
   const visible=()=>operator&&current==='overview'&&!$('board').hidden&&!document.hidden&&!$('exit').hasAttribute('aria-busy');
   function stop(){
     clearTimeout(timer);
-    pending?.abort();
+    pending?.controller.abort();
     pending=null;
     if(picked!==null||inspectFrame)resumeLive();
   }
-  async function poll(force=false){
-    if(!visible()||pending||(paused&&!force))return;
+  function poll(force=false){
+    if(!visible()||(paused&&!force))return;
+    if(pending)return pending.task;
     clearTimeout(timer);
-    const request=new AbortController();
+    const request={controller:new AbortController()};
     pending=request;
+    request.task=sample(request);
+    return request.task;
+  }
+  async function sample(request){
     try{
-      const next=await api('metrics',{},request);
+      const next=await api('metrics',{},request.controller);
       if(request!==pending||!visible())return;
-      if(!next||typeof next!=='object')throw Error();
+      if(!next||(!validTime(next.ts)&&!next.relay))throw Error();
       if(validTime(data?.ts)&&!validTime(next.ts))throw Error();
-      if(!validTime(data?.ts)||next.ts>=data.ts){data=next;render()}
+      // Only the current single-flight request can commit. A restarted or
+      // clock-corrected host can legitimately report an earlier timestamp.
+      data=next;render();
       error=false;
+      return true;
     }catch(e){
       if(request!==pending||!visible())return;
       error=true;
       if(!data)plot();
+      return false;
     }finally{
       if(pending===request){
         pending=null;status();
@@ -1365,7 +1408,11 @@ async function action(title,label,op,arg){
   const session=operator;
   const extra=await ask(title,label,op,op==='enable'||arg.enabled===true);
   if(!extra||!session||session!==operator)return;
-  await api(op,{...arg,...extra});
+  try{await api(op,{...arg,...extra})}
+  catch(error){
+    if(error.staleConnection)await load(true);
+    throw error;
+  }
   if(op==='cancel'&&issued===arg.code)showCode();
   flash(title+'成功');
   await load(true);
@@ -1378,7 +1425,7 @@ function jumpToList(tab,field,term){
   viewState.delete(tab);
   openTab(tab,true);
 }
-function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing,device}){
+function entry({key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing,device,connection}){
   const r=document.createElement('div');r.className='entry';
   const name=document.createElement('div');name.className='grow';
   const title=document.createElement('span');title.textContent=label;
@@ -1419,7 +1466,19 @@ function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,sta
       }
     }
   }
-  if(device&&device.label.length>20){
+  if(connection){
+    const route=document.createElement('div');
+    route.className='route';
+    for(const [index,id] of connection.entries()){
+      const side=document.createElement('span'),value=document.createElement('bdi');
+      side.textContent=index?'目标':'发起';
+      value.textContent=deviceName(id);
+      const code=document.createElement('code');
+      code.textContent='#'+id.slice(0,8);
+      route.append(side,value,code);
+    }
+    name.append(route,detail);
+  }else if(device&&device.label.length>20){
     const expand=document.createElement('details'),toggle=document.createElement('summary');
     toggle.dataset.key=key+'-label';
     toggle.title=device.label;
@@ -1453,7 +1512,7 @@ function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,sta
     }
     r.append(actions);
   }
-  parent.append(r);
+  return r;
 }
 function pager(id,count,page,max,bottom=false){
   const bar=document.createElement('div');bar.className='pager';
@@ -1469,8 +1528,11 @@ function pager(id,count,page,max,bottom=false){
     };
     bar.append(go);
   }
-  $(id).append(bar);
+  return bar;
 }
+// Compare only visible items (at most twelve). Keep unchanged nodes attached
+// through a poll, including a button being pressed or an expanded device name.
+const rowStamps=new WeakMap();
 function list(id,rows,format,empty){
   const per=12,container=$(id);
   const max=Math.max(1,Math.ceil(rows.length/per)),page=Math.min(max,pages.get(id)||1);
@@ -1482,19 +1544,32 @@ function list(id,rows,format,empty){
   last.set(id,stamp);
   const key=container.contains(document.activeElement)&&document.activeElement.dataset.key;
   const open=new Set([...container.querySelectorAll('details[open] summary')].map(n=>n.dataset.key));
-  container.replaceChildren();
-  if(max>1)pager(id,rows.length,page,max);
-  for(const item of batch)entry(container,item);
-  if(max>1)pager(id,rows.length,page,max,true);
-  if(!rows.length){
-    const p=document.createElement('p');p.className='empty';p.textContent=empty;container.append(p);
+  const previous=new Map([...container.children].map(n=>[rowStamps.get(n),n]));
+  const next=batch.map((item,i)=>{
+    const signature=JSON.stringify([item.key??i,item]);
+    const row=previous.get(signature)||entry(item);
+    rowStamps.set(row,signature);
+    return row;
+  });
+  if(max>1){
+    next.unshift(pager(id,rows.length,page,max));
+    next.push(pager(id,rows.length,page,max,true));
   }
+  if(!rows.length){
+    const p=document.createElement('p');p.className='empty';p.textContent=empty;next.push(p);
+  }
+  for(const child of [...container.children])if(!next.includes(child))child.remove();
+  next.forEach((node,i)=>{
+    const here=container.children[i];
+    if(node!==here)container.insertBefore(node,here||null);
+  });
   if(open.size)for(const n of container.querySelectorAll('details summary')){
     if(open.has(n.dataset.key))n.parentElement.open=true;
   }
   if(key){
     const matches=[...container.querySelectorAll('button:enabled,summary')];
-    (matches.find(b=>b.dataset.key===key)||matches[0])?.focus({preventScroll:true});
+    // Do not send Enter to a different user's destructive action after removal.
+    matches.find(b=>b.dataset.key===key)?.focus({preventScroll:true});
   }
 }
 // Shares are computed from the same snapshot as the lists. Keep the legend
@@ -1595,9 +1670,10 @@ function renderConnections(){
   const approved=valid.filter(c=>c.allowed).length;
   setText('linkStats',q||state?'匹配 '+rows.length+' / '+valid.length+' 条':approved+' 条已连接 · '+(valid.length-approved)+' 条待同意');
   list('links',rows,c=>({
-    key:c.src+'/'+c.dst,label:deviceName(c.src)+' → '+deviceName(c.dst),
+    key:c.src+'/'+c.dst,connection:[c.src,c.dst],
+    label:deviceName(c.src)+' #'+c.src.slice(0,8)+' → '+deviceName(c.dst)+' #'+c.dst.slice(0,8),
     tone:c.allowed?color.good:color.busy,state:c.allowed?'已连接':'待同意',hint:'有效至 '+time(c.until),
-    buttons:[[c.allowed?'断开连接':'取消申请','adminDisconnect',{src:c.src,dst:c.dst}]]
+    buttons:[[c.allowed?'断开连接':'取消申请','adminDisconnect',{src:c.src,dst:c.dst,revision:c.revision}]]
   }),q||state?'未找到匹配的连接':'暂无连接或申请。好友连接须由目标设备同意。');
 }
 function renderInvites(){
@@ -1714,14 +1790,31 @@ function scheduleExpiry(){
   for(const c of snapshot.connections)if(c.until>now())next=Math.min(next,c.until);
   if(isFinite(next))expiryTimer=setTimeout(scheduleExpiry,Math.max(50,Math.min(2147483647,next*1000-Date.now()-clockOffset+50)));
 }
+function validateDashboard(data){
+  // Refuse a partial response before it replaces an actionable snapshot.
+  if(!Number.isSafeInteger(data?.now)||data.now<0||data.now>=8640000000000||!data.stats||
+     !['users','devices','invites','connections','logs'].every(k=>Array.isArray(data[k]))||
+     !['users','disabled','online','working','devices'].every(k=>Number.isSafeInteger(data.stats[k]))||
+     typeof data.stats.registration!=='boolean'||
+     !data.devices.every(d=>typeof d?.id==='string'&&typeof d.label==='string'&&typeof d.user==='string')||
+     !data.connections.every(c=>typeof c?.src==='string'&&typeof c.dst==='string'&&
+       typeof c.allowed==='boolean'&&Number.isSafeInteger(c.until))||
+     !data.users.every(r=>Array.isArray(r)&&typeof r[0]==='string')||
+     !data.invites.every(r=>Array.isArray(r)&&typeof r[0]==='string')||
+     !data.logs.every(r=>Array.isArray(r)&&r.length===4&&Number.isSafeInteger(r[0])&&
+       typeof r[1]==='string'&&typeof r[2]==='string'&&typeof r[3]==='string')){
+    throw Error('后台数据不完整，请重新刷新');
+  }
+}
 // Manual refresh and the timer share a request. A completed mutation always
 // supersedes a snapshot started before the write, including on a slow network.
 function load(afterWrite=false,invitePage=snapshot?.inviteHistory?.page||0){
   if(loading&&!afterWrite)return loading.task;
   if(loading)loading.controller.abort();
   const seq=++version,controller=new AbortController();
-  const task=api('admin',invitePage?{invitePage}:{},controller).then(data=>{
+  const task=api('admin',{invitePage,renew:!snapshot},controller).then(data=>{
     if(seq!==version||!operator)return;
+    validateDashboard(data);
     if(snapshot?.inviteHistory?.page!==data.inviteHistory?.page)pages.delete('invites');
     snapshot=data;
     setText('msg','');
@@ -1790,6 +1883,8 @@ function edit(id=''){
   }
 }
 function clear(showLogin=true){
+  sessionEpoch++;
+  for(const request of requests)request.abort();
   operator=null;snapshot=null;version++;monitor.reset();
   hideCodes();
   loading?.controller.abort();loading=null;
@@ -1836,7 +1931,7 @@ $('login').onsubmit=run(async()=>{
   try{
     result=await api('login',{user,password,admin:true,label:'Admin console'});
   }catch(e){
-    $('adminPassword').focus();
+    if(e.name!=='AbortError')$('adminPassword').focus();
     throw e;
   }finally{setText('signIn','登录后台 →')}
   if(result?.authenticated!==true)throw Error('未能确认管理员身份，请重新登录');
@@ -1865,7 +1960,11 @@ async function connect(restoring){
   }
 }
 $('retry').onclick=run(()=>connect(true));
-$('refresh').onclick=run(async()=>{await Promise.all([load(),monitor.refresh()]);if(operator)flash('已刷新')});
+$('refresh').onclick=run(async()=>{
+  const session=operator;
+  const [,sample]=await Promise.all([load(),monitor.refresh()]);
+  if(session&&session===operator)flash(sample===false?'列表已更新，监控刷新失败':'已刷新',sample===false);
+});
 async function logout(all){
   const session=operator;
   if(all&&!(await ask('退出所有管理端','当前管理员账号','logout_all',false)))return;
@@ -1931,7 +2030,9 @@ async function copyInvite(id,displayed){
       await navigator.clipboard.writeText(value);
       if(stillVisible()){
         if(displayed&&id===issued)setText('copy','已复制');
-        flash('已复制邀请码');
+        const row=snapshot?.invites.find(record=>record[0]===id);
+        const inactive=row&&!active(row);
+        flash(inactive?'已复制历史邀请码，当前不可用于注册':'已复制邀请码',inactive);
       }
     }catch{
       if(!stillVisible())return;

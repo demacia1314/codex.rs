@@ -507,7 +507,8 @@ pub struct Chat {
     restoring: bool,
     worker_focus: String,
     pub loading: Option<(u64, Thread)>,
-    history_read: Option<(u64, String)>,
+    history_read: Option<live::HistoryRead>,
+    pub(crate) navigation_error: Option<(Thread, String)>,
     pub busy: bool,
     pub tracked: bool,
     pub approvals: VecDeque<Value>,
@@ -631,6 +632,7 @@ impl Chat {
             worker_focus: String::new(),
             loading: None,
             history_read: None,
+            navigation_error: None,
             busy: false,
             tracked: false,
             approvals: VecDeque::new(),
@@ -1026,6 +1028,9 @@ impl Chat {
                 !self.error.is_empty(),
             )
         } else if let Some(other) = self.background.iter().find(|s| s.active.id == id) {
+            if other.link_loading && other.turn.is_empty() && other.approvals.is_empty() {
+                return self.outcomes.get(id).copied();
+            }
             (
                 other.busy,
                 !other.approvals.is_empty(),
@@ -1140,6 +1145,7 @@ impl Chat {
         }
         self.loading = None;
         self.history_read = None;
+        self.navigation_error = None;
         self.pending.clear();
         self.library = Default::default();
         self.login = None;
@@ -1270,6 +1276,7 @@ impl Chat {
                 break;
             }
         }
+        self.poll_reads(ctx);
         self.trim_finished();
         if self.engine.persistent && self.worker_focus != self.active.id {
             self.worker_focus.clone_from(&self.active.id);

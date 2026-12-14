@@ -37,6 +37,36 @@ fn approval(c: &Chat) -> Option<(String, String)> {
         request.into(),
     ))
 }
+// Keep a complete UTF-8 suffix within both budgets. Count only the payload
+// of a JSON string. Delimiters, attachments and flags are charged separately.
+fn text_suffix(text: &str, raw: usize, mut wire: usize) -> (&str, usize) {
+    let mut start = text.len();
+    for (at, ch) in text.char_indices().rev() {
+        if text.len() - at > raw {
+            break;
+        }
+        let cost = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        let Some(left) = wire.checked_sub(cost) else {
+            break;
+        };
+        wire = left;
+        start = at;
+    }
+    (&text[start..], wire)
+}
+
+fn thread_list(c: &Chat) -> Vec<V> {
+    c.history
+        .iter()
+        .take(24)
+        .map(|t| json!({"id":t.id,"title":t.title.chars().take(70).collect::<String>()}))
+        .collect()
+}
+
 fn snapshot(c: &Chat) -> V {
     let mut remaining = 16000;
     let mut encoded = 35000usize;
@@ -60,26 +90,7 @@ fn snapshot(c: &Chat) -> V {
         } else {
             &entry.body
         };
-        let mut start = body.len().saturating_sub(remaining);
-        while !body.is_char_boundary(start) {
-            start += 1;
-        }
-        let mut tail = &body[start..];
-        // A control character may need six wire bytes. Keep each of the five
-        // possible projections small enough to publish together.
-        while !tail.is_empty()
-            && serde_json::to_string(tail).map_or(usize::MAX, |s| s.len()) > encoded
-        {
-            start += tail.len().div_ceil(4);
-            while !body.is_char_boundary(start) {
-                start += 1;
-            }
-            tail = &body[start..];
-        }
-        if tail.is_empty() && !body.is_empty() {
-            break;
-        }
-        let mut row = json!({"text":tail,"user":entry.user});
+        let mut row = json!({"text":"","user":entry.user});
         if entry.user && !entry.media.is_empty() {
             // A remote thumbnail needs a name, never a local directory, data URI or URL.
             let files: Vec<_> = entry
@@ -109,34 +120,43 @@ fn snapshot(c: &Chat) -> V {
                 .collect();
             row["files"] = json!(files);
         }
-        if start != 0 {
-            row["truncated"] = true.into();
-        }
         if entry.file_change {
             row["kind"] = "diff".into();
         } else if !entry.label.is_empty() {
             row["kind"] = "output".into();
         }
-        let Some(left) = encoded.checked_sub(row.to_string().len() + 1) else {
+        let Some(space) = encoded.checked_sub(row.to_string().len() + 1) else {
             break;
         };
+        // Reserve the marker before cutting a row. Otherwise even the newest
+        // message can disappear if metadata pushes its size past the limit.
+        let (mut tail, mut left) = text_suffix(body, remaining, space);
+        let truncated = tail.len() != body.len();
+        if truncated {
+            const MARKER: usize = r#","truncated":true"#.len();
+            if left < MARKER {
+                (tail, left) = text_suffix(tail, remaining, space.saturating_sub(MARKER));
+            } else {
+                left -= MARKER;
+            }
+            if tail.is_empty() {
+                break;
+            }
+            row["truncated"] = true.into();
+        }
+        row["text"] = tail.into();
         encoded = left;
         rows.push(row);
         remaining -= tail.len();
-        if start != 0 || remaining == 0 {
+        if truncated || remaining == 0 {
             break;
         }
     }
     rows.reverse();
-    let threads: Vec<_> = c
-        .history
-        .iter()
-        .take(24)
-        .map(|t| json!({"id":t.id,"title":t.title.chars().take(70).collect::<String>()}))
-        .collect();
+    let threads = thread_list(c);
     let (approval, request) = approval(c).unzip();
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
- "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
+ "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.link_working(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
 }
 #[tokio::test]
 async fn linked_thread_titles_match_the_host_without_sending_search_excerpts() {
@@ -170,6 +190,19 @@ async fn remote_subagent_labels_match_the_desktop_and_keep_task_details() {
     assert_eq!(view["thread"], "root");
 }
 
+#[test]
+fn text_budgets_count_json_escapes_and_never_split_unicode() {
+    let test = "☃中a\"\\\t\u{08}\r\n\u{0c}\0\u{01}🌊".to_owned() + &"🌈\u{1f}".repeat(3);
+    for limit in 0..=100 {
+        let (suffix, left) = text_suffix(&test, 100, limit);
+        assert!(test.ends_with(suffix));
+        assert_eq!(
+            serde_json::to_string(suffix).unwrap().len() - 2 + left,
+            limit
+        );
+    }
+}
+
 #[tokio::test]
 async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
     let (engine, _rx) = crate::engine::Engine::test_channel();
@@ -200,6 +233,12 @@ async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
     let view = snapshot(&c);
     assert_eq!(view["rows"][0]["files"][0], "数学.pdf");
     assert!(!view["rows"].to_string().contains("private"));
+    c.entries[0].body = "\0".repeat(5831) + "🌈";
+    let rows = snapshot(&c)["rows"].clone();
+    assert!(rows.to_string().len() <= 35001);
+    assert!(rows[0]["text"].as_str().unwrap().ends_with("🌈"));
+    assert_eq!(rows[0]["truncated"], true);
+    assert_eq!(rows[0]["files"][0], "数学.pdf");
 }
 
 mod options;
@@ -419,14 +458,33 @@ impl App {
         }
         let chat = &mut self.chat;
         let settings = &self.settings;
-        self.devices
-            .publish(ctx, || shared_snapshot(chat, settings, &watchers));
+        self.devices.publish(ctx, || {
+            build_snapshot(chat, settings, &watchers, &self.cache_models)
+        });
     }
 }
 
+#[cfg(test)]
 fn shared_snapshot(chat: &mut Chat, settings: &Settings, watchers: &[V]) -> V {
-    let mut main = snapshot(chat);
-    main["supportsRefresh"] = true.into();
+    build_snapshot(chat, settings, watchers, &settings.models())
+}
+
+fn build_snapshot(
+    chat: &mut Chat,
+    settings: &Settings,
+    watchers: &[V],
+    pool_models: &[String],
+) -> V {
+    let mut main = if chat.temporary {
+        // The first, public frame is shown before a private subscription is
+        // ready. Apply the same temporary-chat rule here as on private reads.
+        json!({"independent":true,"unavailable":true,"working":chat.link_working(),"threads":thread_list(chat)})
+    } else {
+        snapshot(chat)
+    };
+    // Keep receipts out of the reusable projection, even for two devices
+    // reading the same thread. Draft ids are local to each device.
+    let mut private = V::Null;
     for w in watchers.iter().take(4) {
         let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
             continue;
@@ -436,19 +494,33 @@ fn shared_snapshot(chat: &mut Chat, settings: &Settings, watchers: &[V]) -> V {
                 if c.link_loading {
                     return json!({"independent":true,"loading":c.busy,"unavailable":!c.busy});
                 }
-                let mut v = snapshot(c);
-                options::advertise(c, settings, &mut v);
+                let mut v = if !pin.starts_with("draft-") && main["thread"] == pin {
+                    main.clone()
+                } else {
+                    snapshot(c)
+                };
+                options::advertise(c, settings, &mut v, pool_models);
                 v
             })
-            .unwrap_or_else(|| json!({"independent":true,"unavailable":true}));
+            .unwrap_or_else(|| {
+                if chat.reading_history(pin) || (!chat.ready && chat.waiting("initialize")) {
+                    json!({"independent":true,"loading":true})
+                } else {
+                    json!({"independent":true,"unavailable":true})
+                }
+            });
         if !view["threads"].is_array() {
             view["threads"] = main["threads"].clone();
         }
         chat.attach_link_receipt(source, pin, &mut view);
-        main["private"][source] = json!({"pin":pin,"view":view});
+        private[source] = json!({"pin":pin,"view":view});
         if let Some(id) = w["refreshId"].as_u64() {
-            main["private"][source]["refreshId"] = json!(id);
+            private[source]["refreshId"] = json!(id);
         }
+    }
+    main["supportsRefresh"] = true.into();
+    if !private.is_null() {
+        main["private"] = private;
     }
     main
 }
@@ -526,6 +598,69 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn phone_waits_on_the_desktop_read_without_a_second_request_or_wrong_chat() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "home".into();
+        let target = Thread {
+            id: "target".into(),
+            ..Default::default()
+        };
+        c.history.push(target.clone());
+        c.navigate(target);
+        let first = wire.try_recv().unwrap();
+        let watchers = [json!({"id":"phone","pin":"target"})];
+        let before = shared_snapshot(&mut c, &s, &watchers);
+        let view = &before["private"]["phone"]["view"];
+        assert_eq!(view["loading"], true);
+        assert!(view["unavailable"].is_null() && view["rows"].is_null());
+        assert!(wire.try_recv().is_err());
+        c.dispatch_packet(&Context::default(),json!({"id":first["id"],"result":{"thread":{"id":"target","cwd":"C:/test","turns":[]}}}));
+        let after = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(after["private"]["phone"]["view"]["thread"], "target");
+        assert!(std::iter::from_fn(|| wire.try_recv().ok()).all(|q| q["method"] != "thread/read"));
+    }
+
+    #[tokio::test]
+    async fn shared_history_keeps_capabilities_and_receipts_private() {
+        let (engine, _wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "a".into();
+        c.use_model(false, "selected");
+        c.models = vec!["selected".into(), "fallback".into(), "selected".into()];
+        c.record_link_result(
+            &json!({"source":"one","pin":"a","action":{"kind":"message","messageId":"m1"}}),
+            false,
+        );
+        let watchers = [
+            json!({"id":"one","pin":"a","refreshId":12}),
+            json!({"id":"two","pin":"a"}),
+        ];
+        let out = shared_snapshot(&mut c, &s, &watchers);
+        let one = &out["private"]["one"];
+        let two = &out["private"]["two"];
+        assert_eq!(one["refreshId"], 12);
+        assert_eq!(one["view"]["messageAck"]["id"], "m1");
+        assert!(two["refreshId"].is_null() && two["view"]["messageAck"].is_null());
+        assert!(out["messageAck"].is_null() && out["choices"].is_null());
+        for record in [one, two] {
+            let view = &record["view"];
+            assert!(view["private"].is_null());
+            assert_eq!(view["thread"], "a");
+            assert_eq!(view["choices"].as_array().unwrap().len(), 2);
+            assert_eq!(view["choices"][1]["id"], "fallback");
+        }
+        c.temporary = true;
+        let hidden = shared_snapshot(&mut c, &s, &watchers);
+        assert!(hidden["rows"].is_null() && hidden["thread"].is_null());
+        assert_eq!(hidden["private"]["two"]["view"]["unavailable"], true);
+    }
+
+    #[tokio::test]
     async fn private_read_and_send_do_not_navigate_or_consume_local_input() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();
         let settings = Settings::default();
@@ -555,6 +690,8 @@ mod tests {
             chat.with_link_document("phone", "b", true, |c| c.link_loading)
                 .unwrap()
         );
+        assert!(chat.any_busy() && !chat.link_working());
+        assert_eq!(snapshot(&chat)["working"], false);
         let request = wire.try_recv().unwrap();
         assert_eq!(request["params"]["threadId"], "b");
         chat.dispatch_packet(&Context::default(),json!({"id":request["id"],"result":{"thread":{"id":"b","cwd":"C:/projectB","turns":[]}}}));
@@ -723,7 +860,7 @@ mod tests {
         c.use_model(false, "abc");
         let mut v = snapshot(&c);
         assert!(v["prefs"].is_null());
-        options::advertise(&c, &s, &mut v);
+        options::advertise(&c, &s, &mut v, &s.models());
         assert_eq!(v["choices"][1]["id"], "xyz");
         let mut p =
             json!({"model":"xyz","pool":false,"tier":"fast","plan":true,"effort":"invalid"});

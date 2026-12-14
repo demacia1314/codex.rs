@@ -110,6 +110,11 @@ fn valid_source(source: &str) -> bool {
 }
 
 impl Browser {
+    pub(super) fn close_confirmation(&mut self) {
+        self.confirm = None;
+        self.source_action = None;
+    }
+
     fn source_panel(
         &mut self,
         ui: &mut Ui,
@@ -242,29 +247,33 @@ impl App {
                     && browser.tab != key
                 {
                     browser.tab = key;
-                    browser.confirm = None;
-                    browser.source_action = None;
+                    browser.close_confirmation();
                     browser.adding = false;
                     self.tools.filter.clear();
                 }
             }
         });
         ui.add_space(4.);
-        browser.creator.poll(&mut self.chat, &mut browser.adding);
+        browser
+            .creator
+            .poll(&mut self.chat, browser.tab, &mut browser.adding);
         let tab = browser.tab;
         self.chat.ensure_catalog(tab);
         let mut area = ScrollArea::vertical()
             .id_salt(("extensions", tab))
             .auto_shrink([false, false]);
         if tab != "agents.md" && browser.index.new_filter(self.tools.filter.trim()) {
+            browser.confirm = None;
             area = area.vertical_scroll_offset(0.);
         }
         area.show(ui, |ui| {
-            if tab == "agents.md" {
-                self.instructions.show(ui, &self.chat);
-            } else {
-                self.extension_content(ui, tab);
-            }
+            ui.push_id(("extension-content", tab), |ui| {
+                if tab == "agents.md" {
+                    self.instructions.show(ui, &self.chat);
+                } else {
+                    self.extension_content(ui, tab);
+                }
+            });
         });
     }
 
@@ -343,7 +352,7 @@ impl App {
                     browser.creator.form(ui, skill, &mut self.chat, pending);
                 });
             }
-            browser.creator.feedback(ui);
+            browser.creator.feedback(ui, skill);
             ui.add_space(6.);
         }
         if tab == "market" {
@@ -519,7 +528,7 @@ impl App {
                     &self.chat,
                     &mut browser.index,
                     &mut browser.tool,
-                    pending,
+                    pending || loading,
                     calling,
                     &details_anchor,
                 ) {
@@ -744,7 +753,7 @@ impl App {
                     .show(ui, layout, |ui| {
                         if ui
                             .add_enabled(
-                                !pending && rpc.is_none(),
+                                !pending && !loading && rpc.is_none(),
                                 crate::widgets::Button::new(
                                     if !plugin.installed && plugin.available {
                                         tr("查看并安装", "View & install")
@@ -828,8 +837,7 @@ impl App {
                             .clicked()
                     {
                         browser.tab = "market";
-                        browser.confirm = None;
-                        browser.source_action = None;
+                        browser.close_confirmation();
                     }
                 });
             });

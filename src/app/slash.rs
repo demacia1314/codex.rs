@@ -1602,7 +1602,7 @@ impl App {
                     self.search = args.to_owned();
                     self.focus_search = true;
                 }
-                "archive" => self.nav.archive = true,
+                "archive" => self.request_archive(),
                 "subagents" if !args.is_empty() => {
                     self.chat.draft = format!(
                         "{}\n\n{args}",
@@ -1630,13 +1630,7 @@ impl App {
                     self.chat
                         .rpc("experimentalFeature/list", json!({"limit":500}));
                 }
-                "rename" => {
-                    self.nav.rename = Some(if args.is_empty() {
-                        self.chat.active.title.clone()
-                    } else {
-                        args.to_owned()
-                    })
-                }
+                "rename" => self.request_rename(args),
                 "pin" => {
                     if self.settings.pinned.contains(&id) {
                         self.settings.pinned.retain(|item| item != &id);
