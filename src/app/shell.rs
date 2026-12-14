@@ -10,7 +10,6 @@ pub(super) use library::Scope;
 #[derive(Default)]
 pub(super) struct Navigation {
     pub manage: Option<actions::Manage>,
-    plugins_parent: Option<Page>,
     avatar_login: bool,
     pub search_scope: Scope,
     search_time: Option<Instant>,
@@ -558,26 +557,36 @@ impl App {
         }
         // Keep the catalog, its selected tab, and any unfinished form intact.
         // Only explicit navigation sets the destination, never a catalog reply.
-        self.nav.plugins_parent = Some(self.page);
         self.page = Page::SettingsPlugins;
         self.notice.clear();
         self.extensions();
     }
 
-    fn leave_settings(&mut self) {
-        self.page = if self.page == Page::SettingsPlugins {
-            self.nav.plugins_parent.take().unwrap_or(Page::Settings)
-        } else {
-            Page::Chat
-        };
+    fn back_button(&mut self, ui: &mut Ui) {
+        // Settings tabs are peers. Leaving any of them resumes the same chat
+        // without walking the tab sequence or popping conversation history.
+        if tool(ui, Icon::ArrowLeft, tr("返回主页", "Back to chat")).clicked() {
+            self.page = Page::Chat;
+        }
+    }
+
+    pub(super) fn page_back_shortcut(&mut self, ctx: &Context) {
+        if self.page != Page::Chat
+            && !Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::ALT, Key::ArrowLeft)
+                    || i.pointer.button_pressed(PointerButton::Extra1)
+            })
+        {
+            self.page = Page::Chat;
+        }
     }
 
     fn settings_navigation(&mut self, ui: &mut Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if tool(ui, Icon::ArrowLeft, tr("返回", "Back")).clicked() {
-                self.leave_settings();
-            }
+            self.back_button(ui);
             ui.heading(crate::i18n::text("设置"));
         });
         ui.add_space(14.0);
@@ -608,7 +617,6 @@ impl App {
                     if row(ui, art, label, self.page == page, None).navigated() && self.page != page
                     {
                         self.page = page;
-                        self.nav.plugins_parent = None;
                         self.notice.clear();
                     }
                 }
@@ -1081,11 +1089,8 @@ impl App {
                         }
                         self.sidebar = true;
                     }
-                    if self.page != Page::Chat
-                        && !self.page.is_settings()
-                        && tool(ui, Icon::ArrowLeft, tr("返回", "Back")).clicked()
-                    {
-                        self.page = Page::Chat;
+                    if self.page != Page::Chat && !self.page.is_settings() {
+                        self.back_button(ui);
                     }
                     let mut open_project = false;
                     if !self.page.is_settings() {
@@ -1366,7 +1371,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn plugins_keep_their_navigation_origin_and_ignore_late_catalog_replies() {
+    async fn every_plugin_tab_returns_to_chat_in_one_click_and_ignores_late_replies() {
         use serde_json::json;
 
         let ctx = Context::default();
@@ -1378,7 +1383,6 @@ mod tests {
         app.chat.dispatch_packet(&ctx, json!({"id":0,"result":{}}));
         ctx.style_mut(|s| s.animation_time = 0.);
         app.sidebar = false;
-        app.page = Page::Account;
 
         let frame = |app: &mut App, click: Option<Pos2>| {
             let events = click
@@ -1420,36 +1424,128 @@ mod tests {
                 .unwrap_or_else(|| panic!("Missing navigation target: {label}"))
         };
         let plugins = tr("插件、MCP 与技能", "Plugins, MCP & skills");
-        let from_settings = at(&frame(&mut app, None), plugins);
-        let _ = frame(&mut app, Some(from_settings));
-        assert!(app.page.is_plugins() && app.page.is_settings());
-        let installed = std::iter::from_fn(|| wire.try_recv().ok())
-            .find(|p| p["method"] == "plugin/installed")
-            .unwrap();
-        let panel = frame(&mut app, None);
-        let mcp = at(&panel, "MCP");
-        let _ = frame(&mut app, Some(mcp));
-        app.tools.filter = "local".into();
-        let _ = frame(&mut app, Some(at(&panel, plugins)));
-        assert_eq!(app.extensions_ui.tab, "mcp");
-        assert_eq!(app.tools.filter, "local");
-        app.leave_settings();
-        assert!(app.page == Page::Account);
+        let back = char::from(Icon::ArrowLeft).to_string();
+        app.chat.active.id = "current".into();
+        app.chat.draft = "unsent".into();
+        let mut requests = Vec::new();
+        for (origin, key, label) in [
+            (Page::Account, "market", tr("插件市场", "Marketplace")),
+            (Page::Settings, "plugins", tr("已安装", "Installed")),
+            (Page::Shortcuts, "mcp", "MCP"),
+            (Page::Providers, "skills", tr("技能", "Skills")),
+            (Page::Projects, "agents.md", "AGENTS.md"),
+            (Page::Log, "apps", tr("连接器", "Apps")),
+            (Page::Updates, "hooks", "Hooks"),
+        ] {
+            app.page = origin;
+            let from_settings = at(&frame(&mut app, None), plugins);
+            let _ = frame(&mut app, Some(from_settings));
+            assert!(app.page == Page::SettingsPlugins);
+            let tab = at(&frame(&mut app, None), label);
+            let _ = frame(&mut app, Some(tab));
+            assert_eq!(app.extensions_ui.tab, key);
+            let panel = frame(&mut app, None);
+            if key == "mcp" {
+                app.tools.filter = "local".into();
+                let _ = frame(&mut app, Some(at(&panel, plugins)));
+                assert_eq!(app.extensions_ui.tab, key);
+                assert_eq!(app.tools.filter, "local");
+            }
+            let _ = frame(&mut app, Some(at(&panel, &back)));
+            assert!(
+                app.page == Page::Chat,
+                "Back from {key} must go straight to chat"
+            );
+            if key == "market" {
+                requests.extend(std::iter::from_fn(|| wire.try_recv().ok()));
+                let request = requests
+                    .iter()
+                    .find(|p| p["method"] == "plugin/list")
+                    .unwrap();
+                app.chat.dispatch_packet(
+                    &ctx,
+                    json!({"id":request["id"],"result":{"marketplaces":[]}}),
+                );
+            }
+            let _ = frame(&mut app, None);
+            assert!(app.page == Page::Chat && !app.sidebar);
+            assert_eq!(app.chat.active.id, "current");
+            assert_eq!(app.chat.draft, "unsent");
+        }
 
+        app.page = Page::Settings;
         app.open_settings_plugins();
         let panel = frame(&mut app, None);
         let _ = frame(&mut app, Some(at(&panel, tr("项目", "Projects"))));
+        let installed = requests
+            .iter()
+            .find(|p| p["method"] == "plugin/installed")
+            .unwrap();
         app.chat.dispatch_packet(
             &ctx,
             json!({"id":installed["id"],"result":{"marketplaces":[]}}),
         );
         assert!(app.page == Page::Projects);
-        app.leave_settings();
+        let arrow = at(&frame(&mut app, None), &back);
+        let _ = frame(&mut app, Some(arrow));
         assert!(app.page == Page::Chat && !app.sidebar);
         app.chat.draft = "/mcp".into();
         app.submit_draft();
         assert!(app.page.is_plugins() && !app.page.is_settings());
         assert_eq!(app.extensions_ui.tab, "mcp");
+        let arrow = at(&frame(&mut app, None), &back);
+        let _ = frame(&mut app, Some(arrow));
+        assert!(app.page == Page::Chat);
+    }
+
+    #[tokio::test]
+    async fn page_back_shortcuts_leave_chat_history_and_popups_alone() {
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let gateway = Gateway::new(settings.clone()).unwrap();
+        let mut app = App::new(&ctx, settings, gateway);
+        app.nav.history.push(app.chat.active.clone());
+        let back = |app: &mut App, event, popup| {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    if popup {
+                        Popup::open_id(ctx, Id::new("menu"));
+                    }
+                    app.page_back_shortcut(ctx);
+                },
+            );
+        };
+        let key = Event::Key {
+            key: Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        };
+        app.page = Page::SettingsPlugins;
+        back(&mut app, key.clone(), false);
+        assert!(app.page == Page::Chat);
+        app.page = Page::Settings;
+        back(
+            &mut app,
+            Event::PointerButton {
+                pos: pos2(120., 40.),
+                pressed: true,
+                button: PointerButton::Extra1,
+                modifiers: Modifiers::NONE,
+            },
+            false,
+        );
+        assert!(app.page == Page::Chat);
+        assert_eq!(app.nav.history.len(), 1);
+        assert!(app.nav.forward.is_empty());
+        app.page = Page::Plugins;
+        back(&mut app, key, true);
+        assert!(app.page == Page::Plugins);
     }
 
     #[test]

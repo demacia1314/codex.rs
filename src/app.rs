@@ -464,6 +464,8 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Slash)) {
                 self.show_command("keymap");
             }
+        } else if can_type && !terminal_focus {
+            self.page_back_shortcut(ctx);
         }
         if self.chat.busy {
             ctx.request_repaint_after(Duration::from_millis(250));
