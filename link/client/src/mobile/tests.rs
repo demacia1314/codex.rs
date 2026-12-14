@@ -156,7 +156,7 @@ fn compact_chat_keeps_picker_and_send_separate_across_rotation() {
     p.signed();
     p.tap("Studio PC");
     assert_eq!(p.rx.try_recv().unwrap()["op"], "watch");
-    p.app.change_view(json!({"title":"Task","thread":"one","threads":[{"title":"Other","id":"two"}],"rows":[{"text":"Test ".repeat(800)}]}));
+    p.app.change_view(json!({"title":"Task","thread":"one","independent":true,"threads":[{"title":"Other","id":"two"}],"rows":[{"text":"Test ".repeat(800)}]}));
     p.tap("Task");
     p.find("Other");
     assert!(p.app.back(&p.ctx));
@@ -173,6 +173,93 @@ fn compact_chat_keeps_picker_and_send_separate_across_rotation() {
     p.tap("Stop");
     p.tap("Cancel");
     assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn inline_composition_follows_the_keyboard_and_sends_the_latest_text_once() {
+    let mut p = Phone::new(vec2(304., 640.));
+    p.signed();
+    p.tap("Studio PC");
+    p.rx.try_recv().unwrap();
+    p.app
+        .change_view(json!({"title":"Chat","thread":"one","rows":[]}));
+    p.tap("Message Codex");
+    let initial = p.app.take_inline_bounds(&p.ctx).unwrap();
+    assert!(initial[2] >= 170 && initial[3] >= 48);
+    for text in ["ni", "你", "你好", "你好\n第二行😀", "你好\n第二行"] {
+        p.app.inline_changed(&p.ctx, text.into(), 320, false);
+        assert_eq!(p.app.inputs[5], text);
+    }
+    for height in [350., 268., 202., 152., 96.] {
+        p.size.y = height;
+        p.draw(vec![]);
+        let [x, y, w, h] = p.app.take_inline_bounds(&p.ctx).unwrap();
+        assert!(y >= 0 && y + h <= height as i32 && (50..=150).contains(&h));
+        let send = p.find("Send");
+        assert!(send.x > (x + w) as f32 && send.y < height);
+    }
+    p.tap("Send");
+    assert_eq!(p.rx.try_recv().unwrap()["action"]["text"], "你好\n第二行");
+    assert!(p.app.take_inline_bounds(&p.ctx).is_none());
+    p.size.y = 640.;
+    p.tap("Send");
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn inline_close_and_switch_preserve_drafts_without_crossing_threads() {
+    let mut p = Phone::new(vec2(360., 655.));
+    p.signed();
+    p.tap("Studio PC");
+    let one = json!({"thread":"one","rows":[]});
+    p.app.change_view(one.clone());
+    p.tap("Message Codex");
+    p.app.inline_changed(&p.ctx, "原草稿".into(), 50, true);
+    assert!(p.app.edit.is_none());
+    p.tap("原草稿");
+    p.app.inline_changed(&p.ctx, "编辑后".into(), 70, false);
+    p.app.change_view(json!({"thread":"two","rows":[]}));
+    p.app.inline_changed(&p.ctx, "迟到的输入".into(), 70, true);
+    assert!(p.app.inputs[5].is_empty() && p.app.edit.is_none());
+    p.app.change_view(one);
+    assert_eq!(p.app.inputs[5], "编辑后");
+    p.tap("编辑后");
+    p.app.account(V::Null);
+    p.app.inline_changed(&p.ctx, "过期消息".into(), 70, true);
+    assert!(p.app.inputs[5].is_empty() && p.app.drafts.is_empty());
+}
+
+#[test]
+fn only_independent_hosts_offer_chat_switching_and_sync_views_cannot_send() {
+    let mut p = Phone::new(vec2(375., 720.));
+    p.signed();
+    p.tap("Studio PC");
+    p.rx.try_recv().unwrap();
+    p.app
+        .change_view(json!({"title":"Main","thread":"one","rows":[]}));
+    p.tap("Main");
+    p.find("Message Codex");
+    assert!(!dismiss_threads(&p.ctx));
+    for (flag, label) in [
+        ("loading", "Syncing independent chat…"),
+        ("unavailable", "Conversation unavailable"),
+    ] {
+        let mut state = json!({"title":"Main","thread":"one","independent":true,
+            "threads":[{"title":"Choose me","id":"two"}]});
+        state[flag] = true.into();
+        p.app.change_view(state);
+        p.find(label);
+        let out = p.draw(vec![]);
+        assert!(
+            !out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="Send"))
+        );
+        p.tap("Main");
+        p.find("Choose me");
+        p.tap("Cancel");
+        assert!(p.rx.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -349,4 +436,476 @@ fn compact_shell_copy_hit_target_is_separate_from_the_single_visible_line() {
     let events = p.tap_at(pos2(p.size.x - 43., line.y));
     assert!(matches!(events.as_slice(), [OutputCommand::CopyText(value)] if value=="pwd\r\n"));
     assert!(p.rx.try_recv().is_err() && p.app.edit.is_none());
+}
+
+fn attachment_phone() -> Phone {
+    let mut p = Phone::new(vec2(300., 690.));
+    p.signed();
+    p.tap("Studio PC");
+    p.rx.try_recv().unwrap();
+    p.app.pin = "one".into();
+    p.app.change_view(json!({"thread":"one","independent":true,"uploads":true,"stats":{"count":1},"prefs":{},"rows":[]}));
+    p
+}
+
+fn reply_path(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("pocket-capture-{}-{name}", std::process::id()))
+        .join("link-attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("link-{name}"));
+    std::fs::write(&file, [0; 4096]).unwrap();
+    file
+}
+
+fn command(p: &mut Phone) -> V {
+    serde_json::from_str(&p.app.take_capture_command().expect("native command")).unwrap()
+}
+
+#[test]
+fn attachment_picker_closes_ime_and_rejects_callbacks_for_previous_thread() {
+    let mut p = attachment_phone();
+    p.tap("Message Codex");
+    p.app.inline_changed(&p.ctx, "unsent".into(), 60, false);
+    p.tap("+");
+    assert!(p.app.take_inline_bounds(&p.ctx).is_none());
+    p.find("Photo");
+    p.find("Video");
+    assert!(p.app.back(&p.ctx));
+    assert!(p.app.take_capture_command().is_none());
+    p.tap("+");
+    p.tap("File");
+    let request = command(&mut p);
+    assert_eq!(request[0], "file");
+    p.tap("Send");
+    assert!(p.rx.try_recv().is_err());
+    p.app
+        .change_view(json!({"thread":"two","independent":true,"uploads":true}));
+    assert_eq!(command(&mut p), json!(["cancel", request[1]]));
+    let file = reply_path("stale.bin");
+    let reply = json!([
+        request[1],
+        "ready",
+        file,
+        "paper.pdf",
+        4096,
+        "application/pdf",
+        0,
+        []
+    ]);
+    p.app.capture_event(&p.ctx, &reply.to_string(), true);
+    assert!(!p.app.capture.active() && !file.exists());
+    assert!(p.app.inputs[5].is_empty());
+    p.app.change_view(json!({"thread":"one"}));
+    assert_eq!(p.app.inputs[5], "unsent");
+}
+
+#[test]
+fn voice_finish_listen_remove_and_permission_failure_are_local() {
+    let mut p = attachment_phone();
+    p.tap("+");
+    p.tap("Voice");
+    let request = command(&mut p);
+    assert_eq!(request[0], "voice");
+    p.app.capture_event(
+        &p.ctx,
+        &json!([request[1], "error", "permission"]).to_string(),
+        true,
+    );
+    assert!(!p.app.capture.active());
+    assert!(p.app.error.contains("microphone"));
+    assert_eq!(command(&mut p)[0], "cancel");
+    p.tap("+");
+    p.tap("Voice");
+    let id = command(&mut p)[1].clone();
+    p.app
+        .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
+    p.tap("Done");
+    assert_eq!(command(&mut p), json!(["finish", id]));
+    let file = reply_path("sample.wav");
+    p.app.capture_event(
+        &p.ctx,
+        &json!([id, "ready", file, "voice.wav", 4096, "audio/wav", 2, []]).to_string(),
+        true,
+    );
+    p.tap("Play");
+    assert_eq!(command(&mut p), json!(["play", id, file]));
+    p.app
+        .capture_event(&p.ctx, &json!([id, "playing"]).to_string(), true);
+    p.tap("Stop");
+    assert_eq!(command(&mut p), json!(["stop", id, file]));
+    p.tap("Remove");
+    assert!(!p.app.capture.active() && !file.exists());
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn non_media_preview_is_visible_and_retry_never_overwrites_another_attachment() {
+    let mut p = attachment_phone();
+    let file = reply_path("paper.bin");
+    p.app.capture.restore(file.clone(), "paper.pdf".to_owned());
+    let later = reply_path("later.bin");
+    p.app.capture.restore(later.clone(), "later.bin".to_owned());
+    assert!(file.exists() && !later.exists());
+    for size in [vec2(280., 636.), vec2(562., 226.)] {
+        p.size = size;
+        let name = p.find("paper.pdf");
+        let size = p.find("PDF · 4 KiB");
+        assert!(size.y > name.y && name.x < p.find("Remove").x);
+        assert!(p.find("Send").y > size.y);
+    }
+    p.tap("Remove");
+    assert!(!file.exists() && p.rx.try_recv().is_err());
+}
+
+#[test]
+fn thumbnail_preview_is_bounded_and_oversized_files_are_discarded() {
+    let mut p = attachment_phone();
+    for size in [4096, (48 << 20) + 1] {
+        p.tap("+");
+        p.tap("Photo");
+        let request = command(&mut p);
+        let file = reply_path("photo.bin");
+        let reply = json!([
+            request[1],
+            "ready",
+            file,
+            "shot.jpg",
+            size,
+            "image/jpeg",
+            0,
+            vec![-1; 4096]
+        ]);
+        p.app.capture_event(&p.ctx, &reply.to_string(), true);
+        if size == 4096 {
+            assert!(p.app.capture.ready());
+            let output = p.draw(vec![]);
+            assert!(
+                output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .any(|(_, delta)| delta.image.size() == [64, 64])
+            );
+            p.tap("Remove");
+        } else {
+            assert!(p.app.error.contains("48 MiB") && !p.app.capture.active());
+        }
+        assert!(!file.exists());
+        assert_eq!(command(&mut p)[0], "cancel");
+    }
+}
+
+#[test]
+fn revoking_control_stops_recording_and_invalid_names_never_start_uploads() {
+    let mut p = attachment_phone();
+    p.tap("+");
+    p.tap("File");
+    let id = command(&mut p)[1].clone();
+    let file = reply_path("bad.bin");
+    let reply = json!([id, "ready", file, "NUL.txt", 4096, "text/plain", 0, []]);
+    p.app.capture_event(&p.ctx, &reply.to_string(), true);
+    assert!(p.app.error.contains("Rename") && !file.exists());
+    assert_eq!(command(&mut p), json!(["cancel", id]));
+    p.tap("+");
+    p.tap("Voice");
+    let id = command(&mut p)[1].clone();
+    p.app
+        .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
+    p.find("Recording");
+    p.tap("Message Codex");
+    assert!(p.app.edit.is_none());
+    Arc::make_mut(&mut p.app.data)["devices"][0]["level"] = 1.into();
+    p.draw(vec![]);
+    assert_eq!(command(&mut p), json!(["cancel", id]));
+    assert!(!p.app.capture.active() && p.rx.try_recv().is_err());
+}
+
+#[test]
+fn upload_cancel_keeps_draft_and_prevents_the_last_chunk_from_submitting() {
+    for back in [false, true] {
+        let mut p = attachment_phone();
+        let file = reply_path("cancel-upload.bin");
+        p.app.inputs[5] = "attached text".into();
+        let (ready, mut commit) = p.app.mock_upload(file.clone());
+        p.app.action(&p.ctx, "new", "");
+        p.app.action(&p.ctx, "open", "two");
+        assert_eq!(p.app.pin, "one");
+        assert!(p.rx.try_recv().is_err());
+        p.find("37%");
+        ready
+            .send(Some(json!({"id":"job-1","name":"paper.pdf"})))
+            .unwrap();
+        if back {
+            assert!(p.app.back(&p.ctx));
+        } else {
+            p.size = vec2(284., 167.);
+            p.tap("Cancel");
+        }
+        p.app.poll_upload(&p.ctx);
+        assert!(matches!(
+            commit.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(p.app.send_pending.is_none() && p.app.capture.ready());
+        assert_eq!(p.app.inputs[5], "attached text");
+        assert_eq!(p.app.target, "pc");
+        assert!(p.rx.try_recv().is_err() && file.exists());
+        p.size = vec2(300., 690.);
+        switch_chat(&mut p, "two");
+        assert!(file.exists() && !p.app.capture.active());
+        assert!(p.app.inputs[5].is_empty());
+        switch_chat(&mut p, "one");
+        assert_eq!(p.app.inputs[5], "attached text");
+        p.find("paper.pdf");
+        p.tap("Remove");
+        assert!(!file.exists());
+    }
+}
+
+fn submit_to_relay(p: &mut Phone, name: &str) -> std::path::PathBuf {
+    let file = reply_path(name);
+    p.app.inputs[5] = "attachment text".into();
+    let (ready, mut commit) = p.app.mock_upload(file.clone());
+    ready
+        .send(Some(json!({"id":"job-1","name":"paper.pdf"})))
+        .unwrap();
+    p.app.poll_upload(&p.ctx);
+    assert_eq!(
+        p.rx.try_recv().unwrap()["action"]["attachment"]["id"],
+        "job-1"
+    );
+    assert!(commit.try_recv().is_ok() && p.app.upload_percent().is_none());
+    assert!(!p.app.cancel_upload() && p.app.delivery_id() == Some("job-1"));
+    file
+}
+
+fn network_event(p: &mut Phone, event: Event) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    p.app.net.as_mut().unwrap().events = rx;
+    p.app.published = json!({"mobile":true,"title":"Android"});
+    tx.send(event).unwrap();
+    p.app.tick(&p.ctx);
+}
+
+#[test]
+fn submitted_file_waits_for_exact_desktop_receipt_while_navigation_requires_consent() {
+    let mut p = attachment_phone();
+    let file = submit_to_relay(&mut p, "submitted.bin");
+    p.find("Waiting for PC");
+    p.tap("Wait");
+    assert!(p.rx.try_recv().is_err());
+    assert!(p.app.back(&p.ctx));
+    p.tap("Keep waiting");
+    assert!(p.app.confirm.is_none() && p.app.delivery_id().is_some());
+    p.app.action(&p.ctx, "open", "two");
+    assert_eq!(p.app.pin, "one");
+    assert_eq!(p.app.confirm.as_ref().unwrap().1["op"], "leave_upload");
+    p.app
+        .change_view(json!({"thread":"one","independent":true,"uploads":true,
+        "turn":"another","busy":true,"rows":[{"text":"not this file"}],
+        "uploadAck":{"id":"another","accepted":true}}));
+    network_event(&mut p, Event::MessageResult(true));
+    assert!(p.app.delivery_id().is_some() && !p.app.queued);
+    assert!(p.app.confirm.is_some() && file.exists() && p.rx.try_recv().is_err());
+    p.app
+        .change_view(json!({"thread":"one","independent":true,"uploads":true,
+        "uploadAck":{"id":"job-1","accepted":true}}));
+    assert!(p.app.confirm.is_none() && p.app.delivery_id().is_none());
+    assert!(!file.exists() && p.app.inputs[5].is_empty() && p.app.send_pending.is_none());
+    switch_chat(&mut p, "two");
+    switch_chat(&mut p, "one");
+    assert!(!p.app.capture.active());
+}
+
+#[test]
+fn early_desktop_ack_releases_draft_pin_and_late_upload_failure_cannot_consume_new_text() {
+    let mut p = attachment_phone();
+    p.app.pin = "draft-example".into();
+    p.app
+        .change_view(json!({"thread":"","independent":true,"uploads":true}));
+    let file = submit_to_relay(&mut p, "draft-ack.bin");
+    let mut v = json!({"thread":"new-id","independent":true,"uploads":true});
+    p.app.synced_view(&p.ctx, v.clone(), true);
+    assert_eq!(p.app.pin, "draft-example");
+    assert!(file.exists() && p.rx.try_recv().is_err());
+    v["uploadAck"] = json!({"id":"job-1","accepted":true});
+    p.app.synced_view(&p.ctx, v, true);
+    assert_eq!(p.rx.try_recv().unwrap()["pin"], "new-id");
+    assert!(p.app.delivery_id().is_none() && !file.exists());
+    p.app.inputs[5] = "next".into();
+    p.app.action(&p.ctx, "message", "next");
+    assert_eq!(p.rx.try_recv().unwrap()["action"]["text"], "next");
+    network_event(
+        &mut p,
+        Event::UploadRejected {
+            id: "job-1".into(),
+            definite: true,
+        },
+    );
+    assert_eq!(p.app.inputs[5], "next");
+    assert!(p.app.send_pending.is_some() && p.app.error.is_empty());
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn explicit_leave_timeout_rejection_or_disconnect_cannot_replay_a_submitted_file() {
+    for case in ["leave", "switch", "timeout", "offline", "reject", "relay"] {
+        let mut p = attachment_phone();
+        let file = submit_to_relay(&mut p, "end-delivery.bin");
+        match case {
+            "leave" => {
+                assert!(p.app.back(&p.ctx));
+                p.tap("Leave anyway");
+                assert_eq!(p.rx.try_recv().unwrap()["device"], "");
+                assert!(p.app.target.is_empty());
+            }
+            "switch" => {
+                p.app.action(&p.ctx, "open", "two");
+                p.tap("Leave anyway");
+                assert_eq!(p.rx.try_recv().unwrap()["pin"], "two");
+            }
+            "timeout" => {
+                p.app.expire_delivery();
+                p.app.poll_upload(&p.ctx);
+            }
+            "offline" => network_event(&mut p, Event::SyncLost),
+            "reject" => p
+                .app
+                .change_view(json!({"thread":"one","independent":true,"uploads":true,
+                "uploadAck":{"id":"job-1","accepted":false}})),
+            _ => network_event(
+                &mut p,
+                Event::UploadRejected {
+                    id: "job-1".into(),
+                    definite: true,
+                },
+            ),
+        }
+        assert!(p.app.delivery_id().is_none() && !p.app.queued && p.app.send_pending.is_none());
+        assert!(p.rx.try_recv().is_err() && !p.app.error.is_empty());
+        if matches!(case, "reject" | "relay") {
+            assert!(file.exists() && p.app.capture.ready());
+            assert_eq!(p.app.inputs[5], "attachment text");
+        } else {
+            assert!(!file.exists() && !p.app.capture.active());
+        }
+    }
+}
+
+#[test]
+fn revoked_control_or_changed_scope_stops_upload_and_dismisses_approval() {
+    for key in ["level", "scope", "uploads", "online"] {
+        let mut p = attachment_phone();
+        let file = reply_path("revoked.bin");
+        let (ready, mut commit) = p.app.mock_upload(file);
+        ready
+            .send(Some(json!({"id":"job-1","name":"paper.pdf"})))
+            .unwrap();
+        match key {
+            "level" => {
+                p.app.action(&p.ctx, "allow", "");
+                assert!(p.app.confirm.is_some());
+                Arc::make_mut(&mut p.app.data)["devices"][0]["level"] = 1.into();
+            }
+            "online" => p.app.online = false,
+            "scope" => p.app.view["scope"] = "changed".into(),
+            _ => p.app.view["uploads"] = false.into(),
+        }
+        p.app.poll_upload(&p.ctx);
+        p.draw(vec![]);
+        assert!(commit.try_recv().is_err() && p.app.upload_percent().is_none());
+        assert!(p.app.confirm.is_none() && p.app.send_pending.is_none());
+        assert!(p.rx.try_recv().is_err());
+    }
+}
+
+fn switch_chat(p: &mut Phone, thread: &str) {
+    p.app.action(&p.ctx, "open", thread);
+    let request = p.rx.try_recv().unwrap();
+    assert_eq!(request["op"], "watch");
+    assert_eq!(request["pin"], thread);
+    assert_eq!(p.app.view["loading"], true);
+    assert!(!p.app.capture.active());
+    p.app.synced_view(
+        &p.ctx,
+        json!({"thread":thread,"independent":true,"uploads":true}),
+        true,
+    );
+}
+
+#[test]
+fn attachment_drafts_isolate_devices_and_clear_on_revocation_or_sign_out() {
+    let mut p = attachment_phone();
+    let a = reply_path("keep-on-pc.bin");
+    let b = reply_path("keep-on-laptop.bin");
+    p.app.capture.restore(a.clone(), "A.pdf".into());
+    p.app.change_view(V::Null);
+    p.app.target = "laptop".into();
+    p.app.change_view(json!({"thread":"one","uploads":true}));
+    assert!(!p.app.capture.active());
+    p.app.capture.restore(b.clone(), "B.pdf".into());
+    p.app.update_roster(json!({"devices":[
+        {"id":"pc","connected":true,"level":1},
+        {"id":"laptop","connected":true,"level":2}
+    ]}));
+    assert!(!a.exists() && b.exists() && p.app.capture.ready());
+    p.app.change_view(V::Null);
+    p.app.account(V::Null);
+    assert!(!b.exists() && !p.app.capture.active());
+}
+
+#[test]
+fn draft_files_are_lru_bounded_by_count_and_combined_size() {
+    for large in [false, true] {
+        let mut p = attachment_phone();
+        let limit = if large { 2 } else { 3 };
+        let files: Vec<_> = (0..=limit)
+            .map(|i| {
+                let file = reply_path(&format!("draft-{large}-{i}.bin"));
+                if large {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&file)
+                        .unwrap()
+                        .set_len(48 << 20)
+                        .unwrap();
+                }
+                p.app.capture.restore(file.clone(), format!("{i}.bin"));
+                switch_chat(&mut p, &format!("thread-{i}"));
+                file
+            })
+            .collect();
+        assert!(!files[0].exists());
+        assert!(files[1..].iter().all(|f| f.exists()));
+        switch_chat(&mut p, "one");
+        assert!(!p.app.capture.active());
+        switch_chat(&mut p, "thread-0");
+        p.find("1.bin");
+        drop(p);
+        assert!(files.iter().all(|f| !f.exists()));
+    }
+}
+
+#[test]
+fn recording_or_inflight_attachment_never_becomes_a_parked_draft() {
+    let mut p = attachment_phone();
+    p.tap("+");
+    p.tap("Voice");
+    let id = command(&mut p)[1].clone();
+    p.app
+        .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
+    switch_chat(&mut p, "two");
+    assert_eq!(command(&mut p), json!(["cancel", id]));
+    switch_chat(&mut p, "one");
+    assert!(!p.app.capture.active());
+    let file = reply_path("during-switch.bin");
+    let (_ready, mut commit) = p.app.mock_upload(file.clone());
+    p.app.change_view(json!({"loading":true}));
+    p.app.change_view(json!({"thread":"one","uploads":true}));
+    assert!(!p.app.capture.active() && !file.exists());
+    assert!(matches!(
+        commit.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
 }

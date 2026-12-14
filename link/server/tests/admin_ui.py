@@ -52,20 +52,33 @@ window.fetch = async (url, options) => {
             return Response.json({});
         case 'metrics': return Response.json({
             ts:now, version:'test', disk:{used:20, total:100, available:80},
+            cpu:24,cores:4,load:[1.5,4,5],
+            history:[{ts:now-300,cpu:52},{ts:now-295,cpu:38},{ts:now-290,cpu:28}],
+            relay:{requests:150,errors:30,pending:1,inflight:2,latencyMs:2.25},
             processes:[{pid:123, name:'fixture', cpu:1, rss:12345}]
         });
         case 'admin': {
             if (window.hold) return new Promise(resolve => {window.late = resolve});
+            if(window.emptyData)return Response.json({
+                now,stats:{users:0, devices:0, online:0, disabled:0, working:0, registration:false},
+                logs:[],users:[],devices:[],connections:[],invites:[]
+            });
             return Response.json({
                 now, stats:{users:2, devices:2, online:1, disabled:0, working:1, registration:true},
-                logs:Array.from({length:2000}, (_,i) => [now-i,'user','login','Workstation']),
+                logs:Array.from({length:2000}, (_,i) => i===1999?[now-i,'user','settings','device0']:[now-i,'user','login','Workstation']),
                 users:[['user',false,1],['user2',false,1]],
                 devices:['user','user2'].map((user,i) => ({
-                    user, id:'device'+i, label:'Workstation', online:!i,
+                    user, id:'device'+i, label:!i?'Workstation':'工作室-'+('LongName'.repeat(7)), online:!i,
                     working:!i, expires:now+300, grants:0
                 })),
                 connections:[{src:'device0', dst:'device1', allowed:false, until:now+300}],
-                invites:[
+                inviteHistory:window.paged?{page:request.invitePage||0,size:100,total:201}:undefined,
+                invites:window.paged ? [
+                    ['b'.repeat(64),null,null,true],
+                    ...Array.from({length:request.invitePage===2?1:100},(_,i)=>[
+                        String(i+(request.invitePage||0)*100).padEnd(64,'a'),0,null,true
+                    ]),
+                ]:[
                     ...window.created ? [['a'.repeat(64),null,null,true]] : [],
                     ['b'.repeat(64),null,null,!!window.saved],
                     ['c'.repeat(64),0,null,true],
@@ -123,14 +136,46 @@ def checks(page):
     expect(find("#serverVer")).to_have_text("vtest")
     assert page.evaluate("calls") == ["admin", "metrics"]
     expect(find("#processes tbody tr")).to_have_count(0)
+    expect(find("#activeWork strong")).to_have_text(["1", "0", "1"])
+    expect(find("#pendingCount strong")).to_have_text(["0", "1"])
+    expect(find("#inviteTypes strong")).to_have_text(["0", "1"])
+    expect(find("#loadAvg strong")).to_have_text(["1.50", "4.00", "5.00"])
+    # Inspection should move only the marker. The fixed timeline keeps its
+    # origin and midpoint, including when the oldest/newest sample is picked.
+    graph = find("#graph")
+    midpoint = find("#axisMid").text_content()
+    graph.press("Home")
+    expect(find("#value0")).to_have_text("52.0%")
+    expect(find("#sampleTime")).to_have_text(find("#axisStart").text_content())
+    assert find("#axisMid").text_content() == midpoint
+    graph.press("End")
+    expect(find("#sampleTime")).to_have_text(find("#axisEnd").text_content())
+    graph.press("Escape")
+    expect(find("#sampleTime")).to_be_hidden()
+    expect(find("#value0")).to_have_text("24.0%")
+    find('[data-plot="net"]').click()
+    expect(find("#plotText")).to_contain_text("暂无")
+    find('[data-plot="host"]').click()
     find("#toProcesses").click()
     expect(find("#processSearch")).to_be_focused()
     expect(find("#processes tbody tr")).to_have_count(1)
+    expect(find("#requestMix strong")).to_have_text(["120", "30"])
+    expect(find("#serviceMetrics")).to_be_hidden()
+    find("#diagnostics > summary").click()
+    expect(find("#serviceMetrics")).to_be_visible()
     for width in (284, 320, 390, 570, 640, 780, 781, 1140):
         page.set_viewport_size({"width": width, "height": 820})
         for name in ("overview", "accounts", "devices", "connections", "codes", "audit"):
             tab(name)
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), (width, name)
+            if name == "overview":
+                assert page.evaluate("""Array.from(document.querySelectorAll(
+                    '.metrics button,.metrics .distribution,#requestStats'
+                )).every(n=>n.scrollWidth<=n.clientWidth+1)"""), (width, name)
+            if name == "devices":
+                assert page.evaluate("""Array.from(document.querySelectorAll('#devs .entry')).every(
+                    n=>n.querySelector('.grow').getBoundingClientRect().right <=
+                       n.querySelector('button').getBoundingClientRect().left)"""), width
 
     # Run a burst after a sample is due. Cycling tabs must preserve visible
     # DOM nodes and prevent a fresh metrics request for every tab switch.
@@ -143,6 +188,31 @@ def checks(page):
     }""")
     assert page.evaluate("firstLog === document.querySelector('#logs .entry')")
     assert page.evaluate("calls.length - before <= 1")
+    find("#logState").select_option("remote")
+    expect(find("#logs .entry")).to_have_count(1)
+    expect(find("#logs .entry")).to_contain_text("调整会话设置")
+    expect(find("#logs .entry")).to_contain_text("@user · Workstation")
+    find("#logState").select_option("")
+    tab("devices")
+    filters = find("#deviceMix button")
+    expect(filters).to_have_count(3)
+    for index, (state, count) in enumerate([("working", 1), ("idle", 0), ("offline", 1)]):
+        filters.nth(index).click()
+        expect(filters.nth(index)).to_have_attribute("aria-pressed", "true")
+        expect(find("#deviceState")).to_have_value(state)
+        expect(find("#devs .entry")).to_have_count(count)
+    filters.last.click()
+    expect(find("#devs .entry")).to_have_count(2)
+    page.set_viewport_size({"width": 320, "height": 820})
+    title = find("#devs summary")
+    closed_height = title.bounding_box()["height"]
+    title.click()
+    assert title.bounding_box()["height"] > closed_height
+    title.click()
+    page.set_viewport_size({"width": 1140, "height": 820})
+    tab("connections")
+    find("#linkFilter").fill("Workstation")
+    expect(find("#linkStats")).to_contain_text("匹配 1 / 1")
     tab("accounts")
     find("#users .grow a").first.click()
     expect(find("#devs .entry")).to_have_count(1)
@@ -221,6 +291,38 @@ def checks(page):
     expect(history.nth(1).locator(".copy-invite")).to_be_visible()
     assert not page.evaluate("protocolErrors")
 
+    # Old records are server-paged. An automatic refresh must retain the
+    # selected history block while active codes remain available separately.
+    page.evaluate("paged = true; blocked = false")
+    page.set_viewport_size({"width": 320, "height": 820})
+    find("#refresh").click()
+    ready()
+    expect(find("#historyRange")).to_contain_text("1–100 / 201")
+    burst("#older")
+    ready()
+    expect(find("#historyRange")).to_contain_text("101–200 / 201")
+    find("#older").click()
+    ready()
+    find("#refresh").click()
+    ready()
+    expect(find("#historyRange")).to_contain_text("201–201 / 201")
+    expect(history).to_have_count(1)
+    expect(history.first).to_contain_text("200aaaaaaa")
+    expect(find("#older")).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    history.first.locator(".copy-invite").click()
+    ready()
+    assert page.evaluate("writes") == ["ABCD"] * 4
+    find("#activeOnly").check()
+    expect(history.first).to_contain_text("可用")
+    expect(find("#inviteHistory")).to_be_hidden()
+    find("#activeOnly").uncheck()
+    find("#newest").click()
+    ready()
+    expect(history.first).to_contain_text("可用")
+    page.evaluate("paged = false")
+    page.set_viewport_size({"width": 1140, "height": 820})
+
     # Failed logout must leave the account usable for a retry.
     page.evaluate("fault = 500")
     find("#exit").click()
@@ -252,11 +354,28 @@ def checks(page):
     assert "logout_all" in page.evaluate("calls")
     expect(find("#gate")).to_be_visible()
     login()
+    tab("devices")
+    filters.first.click()
+    expect(filters.first).to_have_attribute("aria-pressed", "true")
+    filters.first.focus()
+    page.evaluate("window.previous = document.querySelector('#deviceMix button')")
+    page.clock.fast_forward(31_000)
+    ready()
+    assert page.evaluate("document.activeElement===previous")
+    expect(find("#deviceState")).to_have_value("working")
+    page.evaluate("emptyData = true")
+    find("#refresh").click()
+    ready()
+    expect(find("#deviceMix strong")).to_have_text(["0", "0", "0"])
+    expect(find("#devs .entry")).to_have_count(0)
+    tab("overview")
+    assert page.evaluate("""Array.from(document.querySelectorAll('.metrics .segments i')).every(
+        n=>n.getBoundingClientRect().width===0)""")
     page.evaluate("fault = 401")
     find("#refresh").click()
     ready()
     expect(find("#loginError")).not_to_be_empty()
-    for selector in ("#out", "#logs", "#devs", "#processes tbody"):
+    for selector in ("#out", "#logs", "#devs", "#deviceMix", "#requestMix", "#processes tbody"):
         expect(find(selector)).to_be_empty()
     assert not errors, errors
 

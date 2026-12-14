@@ -12,7 +12,14 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
             snippet::highlighted(ui, job, language, crate::i18n::english());
         }
     });
+    // Wrapped list items use horizontal_wrapped, whose initial row otherwise
+    // comes from the button hit height. Keep bullets, links and body text on
+    // the same type line, including when the user changes their font size.
+    let old = ui.spacing().interact_size.y;
+    let line = ui.text_style_height(&TextStyle::Body);
+    ui.spacing_mut().interact_size.y = line;
     CommonMarkViewer::new().show(ui, cache, text);
+    ui.spacing_mut().interact_size.y = old;
 }
 
 pub(super) fn literal(ui: &mut Ui, text: &str, kind: Kind<'_>) {
@@ -81,6 +88,25 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+    #[test]
+    fn mixed_inline_links_share_the_body_baseline() {
+        for prefix in ["", "- ", "1. "] {
+            for pixels in [1.0, 1.25, 1.5] {
+                let ctx = Context::default();
+                ctx.set_pixels_per_point(pixels);
+                ctx.style_mut(|style| style.spacing.interact_size.y = 34.);
+                let text = format!(
+                    "{prefix}[Reference](https://example.org) matches the text **beside** it."
+                );
+                let out = frame(&ctx, &text, 620., vec![]);
+                let links = bounds(&out, "Reference");
+                let body = bounds(&out, "matches");
+                assert_eq!((links.len(), body.len()), (1, 1));
+                let delta = (links[0].center().y - body[0].center().y).abs();
+                assert!(delta <= 1.01, "{prefix} at {pixels} scale, offset {delta}");
+            }
+        }
     }
     fn click(ctx: &Context, text: &str, width: f32, pos: Pos2) -> Vec<String> {
         [true, false]

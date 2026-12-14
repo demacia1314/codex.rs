@@ -203,7 +203,7 @@ impl Link {
                 &mut layout_job,
                 ui.style(),
                 egui::FontSelection::Default,
-                egui::Align::LEFT,
+                ui.text_valign(),
             );
         }
         if cache.link_hooks().contains_key(&destination) {

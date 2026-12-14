@@ -1,5 +1,7 @@
 use super::*;
 
+mod typography;
+
 pub(super) fn shortcuts(ui: &mut Ui) {
     for (name, key) in [
         (tr("新建对话", "New chat"), "Ctrl + N"),
@@ -258,166 +260,139 @@ impl App {
         }
     }
 
-    fn typography(&mut self, ui: &mut Ui) {
-        section(ui, tr("字体与输入框", "Fonts & composer"), |ui| {
-            let fonts = &mut self.edit.typography;
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(tr("微软雅黑 · 实时预览", "Microsoft YaHei · Live preview"));
-                if ui
-                    .pixel_small_button(tr("恢复默认", "Restore defaults"))
-                    .clicked()
-                {
-                    *fonts = Default::default();
+    fn engine_settings(&mut self, ui: &mut Ui) {
+        let pending = self.chat.waiting("initialize")
+            || self.chat.waiting("account/login/start")
+            || self.chat.waiting("account/login/cancel")
+            || self.chat.waiting("account/logout")
+            || self.chat.external_auth.refreshing()
+            || self.chat.waiting("account/read");
+        let signed = !self.chat.account.is_empty() || self.chat.external_auth.active().is_some();
+        let can_change = !pending && !self.chat.any_busy() && self.chat.login.is_none();
+        let mut reconnect = false;
+        let mut logout = false;
+        settings_card(ui, |ui| {
+            let wide = ui.available_width() >= 505.;
+            let mut actions = |ui: &mut Ui| {
+                ui.add_enabled_ui(can_change, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        reconnect = ui
+                            .pixel_button(tr("重连引擎", "Reconnect"))
+                            .on_hover_text(crate::i18n::text("重新连接引擎"))
+                            .clicked();
+                        if signed && self.chat.ready {
+                            logout = ui.pixel_small_button(tr("退出登录", "Sign out")).clicked();
+                        }
+                    });
+                });
+            };
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
+                pixel::paint(ui, Art::Avatar, r.center(), 39., 0.);
+                let width = (ui.available_width() - if wide { 212. } else { 0. }).max(36.);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let account = if !self.chat.account.is_empty() {
+                        self.chat.account.as_str()
+                    } else if signed {
+                        tr("已登录 ChatGPT", "Signed in to ChatGPT")
+                    } else {
+                        tr("未登录", "Signed out")
+                    };
+                    ui.add(Label::new(RichText::new(account).strong().size(16.)).truncate())
+                        .on_hover_text(account);
+                    ui.horizontal_wrapped(|ui| {
+                        let color = if self.chat.ready {
+                            accent(ui)
+                        } else if pending {
+                            muted(ui)
+                        } else {
+                            ui.visuals().error_fg_color
+                        };
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.), Sense::hover());
+                        ui.painter().rect_filled(dot, 0, color);
+                        ui.label(RichText::new(self.engine_status()).size(13.).color(color));
+                        ui.label(
+                            RichText::new("Codex 0.177.4")
+                                .monospace()
+                                .size(12.)
+                                .color(muted(ui)),
+                        )
+                        .on_hover_text(r"%LOCALAPPDATA%\codex.rs\home");
+                    });
+                });
+                if wide {
+                    actions(ui);
                 }
             });
-            for (label, value, low, high) in [
-                (
-                    tr("界面字号", "Interface size"),
-                    &mut fonts.interface,
-                    12,
-                    19,
-                ),
-                (
-                    tr("聊天和输入字号", "Chat & input size"),
-                    &mut fonts.chat,
-                    12,
-                    24,
-                ),
-                (tr("代码字号", "Code size"), &mut fonts.code, 11, 22),
-                (tr("终端字号", "Terminal size"), &mut fonts.terminal, 11, 22),
-                (
-                    tr("输入框起始行数", "Initial input rows"),
-                    &mut fonts.draft_rows,
-                    1,
-                    10,
-                ),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(label);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(ui, Icon::Plus, tr("增大", "Increase")).clicked() {
-                            *value = (*value + 1).min(high);
-                        }
-                        ui.add_sized([40.0, 26.0], Label::new(value.to_string()));
-                        if tool(ui, Icon::Minus, tr("减小", "Decrease")).clicked() {
-                            *value = (*value - 1).max(low);
-                        }
-                    });
-                });
+            if !wide {
+                actions(ui);
             }
-            ui.add_space(6.0);
-            Frame::NONE
-                .fill(ui.visuals().faint_bg_color)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(tr(
-                            "检查输入框的最后一行。",
-                            "Check the last line of the composer.",
-                        ))
-                        .size(fonts.chat.into()),
-                    );
-                    ui.monospace("fn main() { println!(\"codex.rs\"); }");
-                    ui.label(
-                        RichText::new("PS > cargo run")
-                            .font(FontId::monospace(fonts.terminal.into()))
-                            .color(accent(ui)),
-                    );
-                });
-        });
-    }
-
-    fn engine_settings(&mut self, ui: &mut Ui) {
-        section(
-            ui,
-            tr("内置引擎与账号", "Built-in engine & account"),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!("Rust  0.177.4  ·  {}", self.engine_status()));
-                    if !self.chat.account.is_empty() {
-                        ui.label(&self.chat.account);
-                    }
-                });
-                if !self.chat.error.is_empty() {
-                    ui.colored_label(ui.visuals().error_fg_color, &self.chat.error);
+            if !self.chat.error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &self.chat.error);
+            }
+            if pending {
+                ui.spinner();
+            } else if let Some(login) = &self.chat.login {
+                if let Some(code) = &login.code {
+                    ui.monospace(code);
+                    ui.small(tr("仅在自己打开的 OpenAI 登录页输入此码，请勿分享。", "Enter this code only on the OpenAI sign-in page you opened. Do not share it."));
                 }
-                if self.chat.waiting("initialize")
-                    || self.chat.waiting("account/login/start")
-                    || self.chat.waiting("account/login/cancel")
-                    || self.chat.waiting("account/logout")
-                    || self.chat.external_auth.refreshing()
-                    || self.chat.waiting("account/read")
-                {
-                    ui.spinner();
-                } else if let Some(login) = &self.chat.login {
-                    if let Some(code) = &login.code {
-                        ui.monospace(code);
-                        ui.small(tr("仅在自己打开的 OpenAI 登录页输入此码，请勿分享。", "Enter this code only on the OpenAI sign-in page you opened. Do not share it."));
+                let cancel = ui
+                    .horizontal_wrapped(|ui| {
+                        if ui
+                            .pixel_button(tr("打开浏览器登录", "Continue in browser"))
+                            .clicked()
+                        {
+                            ui.ctx().open_url(OpenUrl::new_tab(login.url.clone()));
+                        }
+                        ui.pixel_button(tr("取消登录", "Cancel sign-in")).clicked()
+                    })
+                    .inner;
+                if cancel {
+                    self.chat.rpc(
+                        "account/login/cancel",
+                        serde_json::json!({"loginId":login.id}),
+                    );
+                }
+            } else if self.chat.ready && !signed {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.chat.any_busy(),
+                            crate::widgets::Button::new(tr("登录 ChatGPT", "Sign in with ChatGPT")),
+                        )
+                        .clicked()
+                    {
+                        self.chat.error.clear();
+                        self.chat
+                            .rpc("account/login/start", serde_json::json!({"type":"chatgpt"}));
                     }
-                    let cancel = ui
-                        .horizontal_wrapped(|ui| {
-                            if ui
-                                .pixel_button(tr("打开浏览器登录", "Continue in browser"))
-                                .clicked()
-                            {
-                                ui.ctx().open_url(OpenUrl::new_tab(login.url.clone()));
-                            }
-                            ui.pixel_button(tr("取消登录", "Cancel sign-in")).clicked()
-                        })
-                        .inner;
-                    if cancel {
+                    if ui
+                        .add_enabled(
+                            !self.chat.any_busy(),
+                            crate::widgets::Button::new(tr("设备码登录", "Use device code")),
+                        )
+                        .clicked()
+                    {
+                        self.chat.error.clear();
                         self.chat.rpc(
-                            "account/login/cancel",
-                            serde_json::json!({"loginId":login.id}),
+                            "account/login/start",
+                            serde_json::json!({"type":"chatgptDeviceCode"}),
                         );
                     }
-                } else if self.chat.ready
-                    && self.chat.account.is_empty()
-                    && self.chat.external_auth.active().is_none()
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.chat.any_busy(),
-                                crate::widgets::Button::new(tr(
-                                    "登录 ChatGPT",
-                                    "Sign in with ChatGPT",
-                                )),
-                            )
-                            .clicked()
-                        {
-                            self.chat.error.clear();
-                            self.chat
-                                .rpc("account/login/start", serde_json::json!({"type":"chatgpt"}));
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.chat.any_busy(),
-                                crate::widgets::Button::new(tr("设备码登录", "Use device code")),
-                            )
-                            .clicked()
-                        {
-                            self.chat.error.clear();
-                            self.chat.rpc(
-                                "account/login/start",
-                                serde_json::json!({"type":"chatgptDeviceCode"}),
-                            );
-                        }
-                    });
-                    ui.small(tr(
-                        "使用聚合供应商无需登录。",
-                        "No sign-in required for pooled providers.",
-                    ));
-                } else if self.chat.ready
-                    && !self.chat.any_busy()
-                    && ui.pixel_button(tr("退出登录", "Sign out")).clicked()
-                {
-                    self.show_command("logout");
-                }
-                ui.small(r"%LOCALAPPDATA%\codex.rs\home");
-            },
-        );
+                });
+                ui.small(tr(
+                    "使用聚合供应商无需登录。",
+                    "No sign-in required for pooled providers.",
+                ));
+            }
+        });
+        if reconnect {
+            self.reconnect(ui.ctx());
+        } else if logout {
+            self.show_command("logout");
+        }
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
@@ -449,6 +424,8 @@ impl App {
         ui.add_space(8.);
         settings_card(ui, |ui| self.appearance(ui));
         ui.add_space(8.);
+        typography::show(ui, &mut self.edit.typography);
+        ui.add_space(8.);
         section(
             ui,
             tr(
@@ -477,7 +454,6 @@ impl App {
                 }
             },
         );
-        self.typography(ui);
     }
 
     fn projects_page(&mut self, ui: &mut Ui) {
@@ -597,27 +573,14 @@ impl App {
     }
 
     fn account_page(&mut self, ui: &mut Ui) {
-        Self::title(ui, Art::Avatar, tr("账号与引擎", "Account & engine"));
+        Self::title(ui, Art::Chip, tr("账号与引擎", "Account & engine"));
         self.engine_settings(ui);
+        ui.add_space(6.);
         if self.chat.quota.active {
-            ui.add_space(9.);
-            settings_card(ui, |ui| self.quota_panel(ui));
-            ui.add_space(9.);
+            self.quota_panel(ui);
+            ui.add_space(6.);
         }
         self.imported_accounts(ui);
-        if ui
-            .add_enabled(
-                !self.chat.any_busy()
-                    && !self.chat.waiting("initialize")
-                    && !self.chat.waiting("account/login/start")
-                    && !self.chat.waiting("account/logout")
-                    && !self.chat.external_auth.refreshing(),
-                crate::widgets::Button::new(crate::i18n::text("重新连接引擎")),
-            )
-            .clicked()
-        {
-            self.reconnect(ui.ctx());
-        }
     }
 
     fn log_page(&mut self, ui: &mut Ui) {
@@ -629,6 +592,7 @@ impl App {
             if tool(ui, Icon::Trash2, crate::i18n::text("清空日志")).clicked() {
                 self.gateway.clear_events();
                 self.chat.worker_request("clearEvents");
+                route_stats::invalidate(ui.ctx());
             }
         });
         ui.add_space(10.0);
@@ -642,23 +606,6 @@ impl App {
             ui.ctx().data_mut(|d| d.insert_temp(tick, Instant::now()));
         }
         route_stats::show(ui, &self.gateway, &self.chat);
-        let events = self.gateway.events();
-        if events.is_empty() {
-            settings_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
-                    pixel::paint(ui, Art::Files, slot.center(), 25., 0.);
-                    ui.weak(tr("当前日志为空", "The request log is empty"));
-                });
-            });
-        } else {
-            for event in events {
-                ui.horizontal(|ui| {
-                    ui.label(icon(Icon::CircleDot, 13.0).color(accent(ui)));
-                    ui.label(RichText::new(event).font(FontId::monospace(12.5)));
-                });
-            }
-        }
     }
 }
 

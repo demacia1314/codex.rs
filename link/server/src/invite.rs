@@ -260,6 +260,7 @@ mod tests {
             rate: Default::default(),
             seq: 0,
             invitations: Codes::test(),
+            files: Default::default(),
         };
         let admin = Identity {
             user: "operator".into(),

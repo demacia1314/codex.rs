@@ -8,8 +8,39 @@ mod find;
 mod heights;
 #[cfg(test)]
 mod recovery_tests;
+pub(super) use children::AgentPane;
 pub(super) use find::Find;
 pub(super) use heights::Heights;
+
+// consume_key permits extra Alt and Shift modifiers. Draft commands must
+// leave Shift+Enter for TextEdit and Shift+Tab for focus traversal.
+pub(super) fn take_draft_key(input: &mut InputState, key: Key) -> bool {
+    if input
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::Ime(_)))
+    {
+        return false;
+    }
+    let mut pressed = false;
+    input.events.retain(|e| {
+        if let Event::Key {
+            key: k,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = e
+            && *k == key
+            && modifiers.is_none()
+        {
+            pressed |= !repeat;
+            return false;
+        }
+        true
+    });
+    pressed
+}
 
 fn elapsed_label(s: u64) -> String {
     let (major, unit, minor, subunit) = match s {
@@ -451,7 +482,7 @@ impl App {
     pub fn conversation(&mut self, ctx: &Context) {
         self.details(ctx);
         self.find_bar(ctx);
-        self.agent_strip(ctx);
+        self.agent_rail(ctx);
         // Keep the welcome block centered when the footer appears or wraps.
         let main_height = ctx.available_rect().height();
         self.status_strip(ctx);
@@ -660,10 +691,19 @@ impl App {
                                     self.chat.entries.len(),
                                 ));
                             } else {
-                                append_to_draft(
-                                    &mut self.chat.draft,
-                                    &self.chat.entries[index].body,
-                                );
+                                let message = &self.chat.entries[index];
+                                if !message.body.is_empty() {
+                                    append_to_draft(&mut self.chat.draft, &message.body);
+                                }
+                                if message.user && !message.media.is_empty() {
+                                    let paths = message
+                                        .media
+                                        .iter()
+                                        .filter(|p| crate::media::local_path(p))
+                                        .map(std::path::PathBuf::from)
+                                        .collect();
+                                    self.add_files(paths);
+                                }
                                 self.focus_draft = true;
                             }
                             ui.ctx().request_repaint();
@@ -711,6 +751,7 @@ impl App {
                                     .clicked()
                                 {
                                     self.details = true;
+                                    self.agent_pane.open = false;
                                     self.nav.git = false;
                                 }
                                 ui.colored_label(accent(ui), format!("+{added}"));
@@ -722,6 +763,7 @@ impl App {
                                     .clicked()
                                 {
                                     self.details = true;
+                                    self.agent_pane.open = false;
                                     self.nav.git = false;
                                 }
                             });
@@ -736,6 +778,10 @@ impl App {
     fn details(&mut self, ctx: &Context) {
         let amount = ease(ctx.animate_bool(Id::new("detail_motion"), self.details));
         if amount <= 0.0 {
+            if !self.details && self.agent_pane.open {
+                self.chat.clear_agent_preview();
+                self.agent_pane = Default::default();
+            }
             return;
         }
         let full = ctx.available_rect().width();
@@ -755,6 +801,10 @@ impl App {
                 child.set_clip_rect(bounds);
                 child.multiply_opacity(amount);
                 let ui = &mut child;
+                if self.agent_pane.open {
+                    self.agent_sidebar(ui);
+                    return;
+                }
                 if self.nav.git {
                     self.git_panel(ui);
                     return;
@@ -917,8 +967,15 @@ fn transcript(
             || (entries[index].activity.is_some() && heights.head(index) != index);
         let writing = heights.writing.filter(|_| index + 1 == entries.len());
         let entry = &mut entries[index];
-        let (append, rewind, anchor) =
-            message(ui, entry, cache, raw, hit, media, (nested, writing));
+        let (append, rewind, anchor) = message(
+            ui,
+            entry,
+            cache,
+            raw,
+            hit,
+            media,
+            (nested, writing, heights.read_only),
+        );
         if let Some((_, height)) = entry.size {
             heights.measure(index, height + title_height);
         }
@@ -998,7 +1055,7 @@ fn message(
     raw: bool,
     hit: Option<find::Hit>,
     media: &mut crate::media::Media,
-    (nested, writing): (bool, Option<u64>),
+    (nested, writing, read_only): (bool, Option<u64>, bool),
 ) -> (bool, bool, Option<Rect>) {
     let mut rewind = false;
     let mut reuse = false;
@@ -1068,8 +1125,10 @@ fn message(
                     if action(ui, Icon::Copy, tr("复制消息", "Copy message")) {
                         ui.ctx().copy_text(entry.body.clone());
                     }
-                    reuse = action(ui, Icon::Plus, tr("追加到草稿", "Append to draft"));
-                    if !entry.turn_id.is_empty() {
+                    if !read_only {
+                        reuse = action(ui, Icon::Plus, tr("追加到草稿", "Append to draft"));
+                    }
+                    if !read_only && !entry.turn_id.is_empty() {
                         rewind = action(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"));
                     }
                     if focused != had_focus {
@@ -1226,9 +1285,13 @@ fn message(
                     for path in &entry.media {
                         super::attachments::thumbnail(ui, media, path, false);
                     }
-                    if entry.body.is_empty() && !entry.turn_id.is_empty() {
-                        rewind = tool(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"))
-                            .clicked();
+                    if !read_only && entry.body.is_empty() {
+                        reuse = tool(ui, Icon::Plus, tr("追加到草稿", "Append to draft")).clicked();
+                        if !entry.turn_id.is_empty() {
+                            rewind =
+                                tool(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"))
+                                    .clicked();
+                        }
                     }
                 },
             );
@@ -1503,32 +1566,31 @@ impl App {
                 ui.set_width(ui.available_width());
                 self.attachment_strip(ui);
                 let id = Id::new("draft");
-                if !self.chat.turn.is_empty()
-                    && self.chat.has_input()
-                    && !self.chat.draft.trim_start().starts_with('/')
-                    && ui.memory(|memory| memory.has_focus(id))
-                    && ui.input_mut(|input| {
-                        !input
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, Event::Ime(_)))
-                            && input.consume_key(Modifiers::NONE, Key::Tab)
-                    })
-                {
-                    self.chat.follow_up(true);
-                }
-                if ui.memory(|memory| memory.has_focus(id))
+                let focused = ui.memory(|memory| memory.has_focus(id));
+                if focused
                     && !send
                     && (!self.chat.busy || !self.chat.turn.is_empty())
                     && self.chat.approvals.is_empty()
                 {
-                    send = ui.input_mut(|input| {
-                        !input
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, Event::Ime(_)))
-                            && input.consume_key(Modifiers::NONE, Key::Enter)
-                    });
+                    send = ui.input_mut(|input| take_draft_key(input, Key::Enter));
+                }
+                let queue_requested = focused
+                    && !send
+                    && !self.chat.turn.is_empty()
+                    && self.chat.approvals.is_empty()
+                    && !self.chat.draft.trim_start().starts_with('/')
+                    && (self.chat.has_input()
+                        || ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                        }))
+                    && ui.input_mut(|input| take_draft_key(input, Key::Tab));
+                if queue_requested {
+                    // egui schedules focus traversal before the first widget.
+                    // Consuming the key alone still blurs the editor mid-frame.
+                    ui.memory_mut(|m| m.move_focus(FocusDirection::None));
                 }
                 let font = FontId::proportional(self.settings.typography.chat.into());
                 let line = ui.fonts_mut(|fonts| fonts.row_height(&font)).ceil();
@@ -1636,11 +1698,16 @@ impl App {
                             );
                         }
                     });
+                // Text and Tab can arrive in one native frame. Snapshot the
+                // queue payload only after TextEdit has applied the new text.
+                if queue_requested && !self.chat.draft.trim_start().starts_with('/') {
+                    self.chat.follow_up(true);
+                }
                 ui.visuals_mut().clip_rect_margin = previous_margin;
                 divider = ui.next_widget_position().y + if short_window { 1. } else { 2. };
                 ui.add_space(if short_window { 5.0 } else { 7.0 });
-                let compact = ui.available_width() < 600.0
-                    || self.settings.typography.interface >= 18 && ui.available_width() < 710.0;
+                let compact = ui.available_width() < 632.0
+                    || self.settings.typography.interface >= 18 && ui.available_width() < 742.0;
                 let toolbar = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if tool(
@@ -1651,6 +1718,19 @@ impl App {
                     .clicked()
                     {
                         self.pick(Pick::Attachments);
+                    }
+                    if tool(
+                        ui,
+                        Icon::Mic,
+                        tr(
+                            "录音 · 可试听，需模型支持音频",
+                            "Record voice · requires audio input support",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                        self.start_voice(ui.ctx());
                     }
                     if tool(
                         ui,

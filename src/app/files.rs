@@ -10,6 +10,11 @@ use tokio::io::AsyncReadExt;
 mod formats;
 mod links;
 
+enum Insert {
+    Attachment(PathBuf),
+    Text(String),
+}
+
 // Dropping a picker job cancels queued work. Keep the permit on the blocking
 // thread itself, so even a timed out codec cannot flood the worker pool.
 async fn read_local<T: Send + 'static>(
@@ -447,7 +452,7 @@ impl Browser {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui) -> Option<String> {
+    fn show(&mut self, ui: &mut Ui) -> Option<Insert> {
         let w = (ui.ctx().content_rect().width() - 72.0).min(990.0);
         let h = (ui.ctx().content_rect().height() - 252.0).clamp(190.0, 515.0);
         ui.set_width(w);
@@ -810,11 +815,8 @@ impl Browser {
                 ui.ctx()
                     .copy_text(Path::new(&self.cwd).join(&hit.name).display().to_string());
             }
-            if ui.pixel_button(tr("引用文件", "Mention file")).clicked() {
-                insert = Some(format!(
-                    "@\"{}\" ",
-                    Path::new(&self.cwd).join(&hit.name).display()
-                ));
+            if ui.pixel_button(tr("添加附件", "Attach file")).clicked() {
+                insert = Some(Insert::Attachment(Path::new(&self.cwd).join(&hit.name)));
             }
             if let Some(preview) = &self.preview
                 && preview.info.visual.is_none()
@@ -826,7 +828,7 @@ impl Browser {
                     ui.ctx().copy_text(preview.selected());
                 }
                 if primary(ui, tr("追加选中行到输入框", "Append selection")).clicked() {
-                    insert = Some(if preview.info.transformed {
+                    insert = Some(Insert::Text(if preview.info.transformed {
                         format!(
                             "{} · {}\n{}",
                             preview.name,
@@ -835,7 +837,7 @@ impl Browser {
                         )
                     } else {
                         preview.snippet()
-                    });
+                    }));
                 }
             }
         });
@@ -906,8 +908,11 @@ impl App {
         let window = crate::app::overlay(ctx, Id::new("project-files")).show(ctx, |ui| {
             insert = self.files.show(ui);
         });
-        if let Some(text) = insert {
-            append(&mut self.chat.draft, &text);
+        if let Some(item) = insert {
+            match item {
+                Insert::Attachment(path) => self.add_files(vec![path]),
+                Insert::Text(text) => append(&mut self.chat.draft, &text),
+            }
             self.files.open = false;
         }
         if !self.files.open || window.should_close() {
@@ -933,21 +938,18 @@ impl App {
                 continue;
             }
             let Some(name) = path.to_str() else { continue };
-            if crate::media::TYPES.contains(&crate::media::ext(name).as_str()) {
-                if self.chat.images.len() >= 16 {
-                    self.notice = tr(
-                        "每次最多添加 16 个媒体文件。",
-                        "Up to 16 media files per message.",
-                    )
-                    .into();
-                    break;
-                }
-                if !self.chat.images.iter().any(|img| img == name) {
-                    self.chat.images.push(name.to_owned());
-                }
-            } else {
-                append(&mut self.chat.draft, &format!("@\"{name}\" "));
+            if self.chat.images.iter().any(|img| Path::new(img) == path) {
+                continue;
             }
+            if self.chat.images.len() >= crate::media::MAX_ATTACHMENTS {
+                self.notice = tr(
+                    "每条消息最多添加 16 个附件。",
+                    "Up to 16 attachments per message.",
+                )
+                .into();
+                break;
+            }
+            self.chat.images.push(name.to_owned());
             self.focus_draft = true;
         }
     }

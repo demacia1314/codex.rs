@@ -350,6 +350,104 @@ async fn chat_completions_tool_roundtrip() {
 }
 
 #[tokio::test]
+async fn save_and_use_routes_the_same_alias_only_to_the_selected_chat_endpoint() {
+    // Two separate servers advertise the same alias. The Chat Completions
+    // provider was added with just the origin, the API lives under /v1.
+    let (mut edit, gateway) = fixture(&[&["first"]], Strategy::Priority).await;
+    let (other, _) = fixture(&[&["second"]], Strategy::Priority).await;
+    let mut chat_provider = other.providers[0].clone();
+    chat_provider.base = chat_provider.base.trim_end_matches("/v1").to_owned();
+    chat_provider.chat_api = true;
+    chat_provider.name = "chat-only".into();
+    let id = chat_provider.id.clone();
+    assert_eq!(
+        gateway.discover(chat_provider.clone()).await.unwrap(),
+        ["mock-v1"]
+    );
+    edit.providers.push(chat_provider);
+    let mut selected = Settings::default()
+        .provider_changes(&edit, Some(&id))
+        .unwrap();
+    assert_eq!(selected.model, format!("cpx-{id}/native-test"));
+    let home = tempfile::tempdir().unwrap();
+    selected
+        .projects
+        .push(home.path().to_string_lossy().into_owned());
+    gateway.configure(selected.clone());
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(
+            Default::default(),
+            gateway.clone(),
+            Some(home.path().into()),
+        ),
+        &selected,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "local chat only".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(
+        chat.entries.iter().any(|e| e.body == "测试成功"),
+        "{}",
+        chat.error
+    );
+    let events = gateway.events();
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.starts_with("Chat Completions") && e.contains("chat-only"))
+    );
+}
+
+#[tokio::test]
+async fn missing_alias_and_chat_cooldown_are_distinct_and_never_replay_on_rate_limits() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let calls = Arc::new(AtomicU32::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let marker = calls.clone();
+    let app = Router::new()
+        .route(
+            "/chat/completions",
+            post(move || async move {
+                marker.fetch_add(1, Ordering::Relaxed);
+                StatusCode::TOO_MANY_REQUESTS
+            }),
+        )
+        .fallback(|| async { panic!("Unexpected endpoint") });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let settings = Settings {
+        providers: vec![Provider {
+            base,
+            chat_api: true,
+            models: vec![crate::config::Mapping::parse("qa=mock")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let gateway = Gateway::new(settings).unwrap();
+    let (base, _task) = gateway.serve().await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = |model: &str| {
+        client
+            .post(format!("{base}/responses"))
+            .bearer_auth(&gateway.token)
+            .json(&json!({"model":model,"input":"test"}))
+            .send()
+    };
+    let result = send("qa").await.unwrap();
+    assert_eq!(result.status(), 429);
+    assert!(result.text().await.unwrap().contains("Chat Completions"));
+    assert_eq!(send("qa").await.unwrap().status(), 503);
+    assert_eq!(send("no-such-alias").await.unwrap().status(), 400);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn gateway_auth_discovery_failover_and_cooldown() {
     let (settings, gateway) = fixture(&[&["down"], &["cold", "live"]], Strategy::Priority).await;
     assert_eq!(

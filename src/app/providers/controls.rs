@@ -93,11 +93,15 @@ pub(in crate::app) fn segments(
 }
 
 pub(super) fn switch(ui: &mut Ui, on: &mut bool) {
-    let label = tr("启用", "Enabled");
+    let label = if *on {
+        tr("已启用", "Enabled")
+    } else {
+        tr("已停用", "Disabled")
+    };
     let font = TextStyle::Button.resolve(ui.style());
     let w = ui
         .painter()
-        .layout_no_wrap(label.into(), font.clone(), ink(ui))
+        .layout_no_wrap(tr("已停用", "Disabled").into(), font.clone(), ink(ui))
         .size()
         .x;
     let (r, mut res) = ui.allocate_exact_size(vec2(48. + w, 32.), Sense::click());
@@ -124,6 +128,168 @@ pub(super) fn switch(ui: &mut Ui, on: &mut bool) {
     ui.painter()
         .text(r.right_center(), Align2::RIGHT_CENTER, label, font, ink(ui));
     res.on_hover_cursor(CursorIcon::PointingHand);
+}
+
+fn bars(ui: &Ui, r: Rect, fraction: f32, tone: Color32) {
+    let count = (r.width() / 8.).round().clamp(1., 30.) as usize;
+    let length = r.width() / count as f32;
+    for i in 0..count {
+        let cell = Rect::from_min_size(
+            r.min + vec2(i as f32 * length, 0.),
+            vec2((length - 1.5).max(0.), r.height()),
+        );
+        ui.painter()
+            .rect_filled(cell, 0, ink(ui).gamma_multiply(0.12));
+        let fill = (fraction * count as f32 - i as f32).clamp(0., 1.);
+        if fill > 0. {
+            ui.painter()
+                .rect_filled(cell.with_max_x(cell.left() + cell.width() * fill), 0, tone);
+        }
+    }
+}
+
+// Keep the number field for precise keyboard entry and add a wide drag target.
+pub(super) fn weight(ui: &mut Ui, value: &mut u8) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(tr("路由权重", "Routing weight"));
+        ui.add(DragValue::new(value).range(1..=100));
+        let w = (ui.available_width() - 6.).clamp(96., 245.);
+        let (r, mut response) = ui.allocate_exact_size(vec2(w, 26.), Sense::click_and_drag());
+        let track = r.shrink2(vec2(6., 10.));
+        if (response.clicked() || response.dragged())
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let next =
+                1 + (((p.x - track.left()) / track.width()).clamp(0., 1.) * 99.).round() as u8;
+            if next != *value {
+                *value = next;
+                response.mark_changed();
+                ui.ctx().request_repaint();
+            }
+        }
+        let level = (value.saturating_sub(1) as f32 / 99.).min(1.);
+        let tint = accent(ui);
+        bars(ui, track, level, tint);
+        let handle = Rect::from_center_size(
+            track.left_center() + vec2(track.width() * level, 0.),
+            vec2(11., 17.),
+        );
+        crate::widgets::panel(ui.painter(), handle, tint, Stroke::NONE);
+        response
+            .on_hover_cursor(CursorIcon::ResizeHorizontal)
+            .on_hover_text(tr(
+                "拖动以设置 1–100 的权重",
+                "Drag to set a weight from 1 to 100",
+            ));
+        ui.small(tr(
+            "仅对可用的同名模型加权。",
+            "Weighted across available routes for the same alias.",
+        ));
+    });
+}
+
+pub(super) fn summary(ui: &mut Ui, p: &Provider) {
+    let enabled = p.models.iter().filter(|m| m.enabled).count();
+    let total = p.models.len();
+    let key_count = p.keys.iter().filter(|k| !k.trim().is_empty()).count();
+    let default = p.preferred().filter(|s| !s.is_empty()).unwrap_or("—");
+    let items = [
+        (
+            Art::Chip,
+            tr("已启用模型", "Enabled models"),
+            format!("{enabled} / {total}"),
+        ),
+        (
+            Art::Shield,
+            tr("已填密钥", "Keys entered"),
+            key_count.to_string(),
+        ),
+        (
+            Art::Star,
+            tr("默认模型", "Default model"),
+            default.to_owned(),
+        ),
+    ];
+    let narrow = ui.available_width() < 418.;
+    let (r, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if narrow { 94. } else { 57. }),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let tone = if p.enabled { accent(ui) } else { muted(ui) };
+    let base = ui.visuals().panel_fill.lerp_to_gamma(tone, 0.034);
+    crate::widgets::panel(
+        ui.painter(),
+        r,
+        base,
+        Stroke::new(1_f32, base.lerp_to_gamma(tone, 0.18)),
+    );
+    let split = if narrow {
+        [0., 0.55, 1., 1.]
+    } else {
+        [0., 0.32, 0.59, 1.]
+    };
+    for (i, (art, title, number)) in items.into_iter().enumerate() {
+        let compact_row = narrow && i == 2;
+        let row = if compact_row {
+            r.with_min_y(r.top() + 57.)
+        } else {
+            r.with_min_x(r.left() + r.width() * split[i])
+                .with_max_x(r.left() + r.width() * split[i + 1])
+                .with_max_y(r.top() + 57.)
+        };
+        if compact_row {
+            ui.painter()
+                .hline(row.x_range().shrink(9.), row.top(), line(ui));
+        } else if i > 0 {
+            ui.painter()
+                .vline(row.left(), row.y_range().shrink(10.), line(ui));
+        }
+        pixel::paint(ui, art, row.left_center() + vec2(19., 0.), 20., 0.);
+        let x = row.left() + 35.;
+        let caption = FontId::proportional(12.);
+        let title_g = WidgetText::from(RichText::new(title).font(caption).color(muted(ui)))
+            .into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                (row.width() - 43.).max(1.),
+                TextStyle::Body,
+            );
+        let title_y = if compact_row {
+            row.center().y - title_g.size().y * 0.5
+        } else {
+            row.top() + 6.
+        };
+        let value_x = if compact_row {
+            x + title_g.size().x + 9.
+        } else {
+            x
+        };
+        ui.painter().galley(pos2(x, title_y), title_g, muted(ui));
+        let value = WidgetText::from(RichText::new(&number).size(15.).strong()).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (row.right() - value_x - 9.).max(1.),
+            TextStyle::Body,
+        );
+        let y = if compact_row {
+            row.center().y - value.size().y * 0.5
+        } else {
+            row.top() + 24.
+        };
+        ui.painter().galley(pos2(value_x, y), value, ink(ui));
+        if i == 0 && total > 0 {
+            let meter = Rect::from_min_max(
+                pos2(x, row.bottom() - 10.),
+                row.right_bottom() - vec2(11., 6.),
+            );
+            bars(ui, meter, enabled as f32 / total as f32, tone);
+        }
+        ui.interact(row, ui.id().with(("provider-summary", i)), Sense::hover())
+            .on_hover_text(format!("{title}  {number}"));
+    }
 }
 
 pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut Editor) {
@@ -155,11 +321,19 @@ pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut E
                                 let full_name = label(p);
                                 let name = short(&full_name, 18);
                                 let count = if p.enabled {
-                                    p.mappings().count().to_string()
+                                    let n = p.models.iter().filter(|m| m.enabled).count();
+                                    format!(
+                                        "{n} {}",
+                                        if n == 1 {
+                                            tr("模型", "model")
+                                        } else {
+                                            tr("模型", "models")
+                                        }
+                                    )
                                 } else {
                                     tr("关", "Off").into()
                                 };
-                                let title = format!("{name}  ·  {count}");
+                                let title = format!("{name}   {count}");
                                 let font = FontId::proportional(14.5);
                                 let caption =
                                     ui.painter()

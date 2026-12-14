@@ -49,11 +49,11 @@ impl App {
         let dialog = self.native_picker.parent.clone();
         let dialog = if attachments {
             dialog
+                .add_filter(tr("所有文件", "All files"), &["*"])
                 .add_filter(
                     tr("图片、视频与音频", "Images, video & audio"),
                     crate::media::TYPES,
                 )
-                .add_filter(tr("所有文件", "All files"), &["*"])
         } else {
             dialog.set_title(crate::i18n::text("选择工作目录"))
         };
@@ -235,5 +235,19 @@ mod tests {
         assert_eq!(app.chat.draft, "changed");
         app.finish_pick(pick(Pick::Attachments), vec![file.clone()]);
         assert_eq!(app.chat.images, [file.display().to_string()]);
+        let dir = std::env::temp_dir();
+        let pdf = dir.join("文档 project.pdf");
+        app.finish_pick(pick(Pick::Attachments), vec![pdf.clone(), pdf.clone()]);
+        assert_eq!(app.chat.images.len(), 2);
+        assert_eq!(app.chat.images[1], pdf.display().to_string());
+        app.notice.clear();
+        app.add_files((0..32).map(|n| dir.join(format!("x-{n}.txt"))).collect());
+        assert_eq!(app.chat.images.len(), 16);
+        assert_eq!(
+            app.chat.images[15],
+            dir.join("x-13.txt").display().to_string()
+        );
+        assert!(!app.notice.is_empty());
+        assert_eq!(app.chat.draft, "changed");
     }
 }

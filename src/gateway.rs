@@ -50,6 +50,47 @@ struct Route {
     generation: usize,
 }
 
+impl Route {
+    fn protocol(&self) -> &'static str {
+        if self.chat_api {
+            "Chat Completions"
+        } else {
+            "Responses"
+        }
+    }
+}
+
+// A root-only Chat Completions base can expose /chat/completions (some
+// native APIs) or /v1/chat/completions (OpenAI-compatible gateways).
+// Only a missing endpoint may trigger a second, same-origin attempt. Never
+// replay on timeout, authentication, rate limit or an ambiguous server error.
+async fn send_upstream(
+    client: &Client,
+    request: reqwest::RequestBuilder,
+    chat: bool,
+) -> reqwest::Result<reqwest::Response> {
+    let request = request.build()?;
+    let alternative = if chat && matches!(request.url().path(), "/chat/completions" | "/models") {
+        request.try_clone().map(|mut alt| {
+            let path = format!("/v1{}", alt.url().path());
+            alt.url_mut().set_path(&path);
+            alt
+        })
+    } else {
+        None
+    };
+    let original = client.execute(request).await?;
+    if matches!(
+        original.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) && let Some(alt) = alternative
+    {
+        drop(original);
+        return client.execute(alt).await;
+    }
+    Ok(original)
+}
+
 impl RouterState {
     fn next(&mut self, key: &str, count: usize) -> usize {
         let cursor = self.cursor.entry(key.to_owned()).or_default();
@@ -127,12 +168,65 @@ impl RouterState {
         groups
     }
 
+    fn unavailable(&self, model: &str) -> Response {
+        let (pin, alias) =
+            crate::config::split_model(model).map_or((None, model), |(p, a)| (Some(p), a));
+        let mut retry = None;
+        let mut protocol = None;
+        let now = Instant::now();
+        for p in self
+            .settings
+            .routes(pin)
+            .filter(|p| p.mappings().any(|m| m.0 == alias))
+        {
+            protocol = Some(if p.chat_api {
+                "Chat Completions"
+            } else {
+                "Responses"
+            });
+            let next = self.down.get(&p.id).copied().or_else(|| {
+                self.cooldown
+                    .iter()
+                    .filter(|((id, _), _)| *id == p.id)
+                    .map(|(_, v)| *v)
+                    .min()
+            });
+            retry = retry.into_iter().chain(next).min();
+        }
+        if let Some(until) = retry {
+            let seconds = until
+                .saturating_duration_since(now)
+                .as_secs()
+                .saturating_add(1);
+            let label = if pin.is_some() {
+                protocol.unwrap_or_default()
+            } else {
+                crate::i18n::text("聚合")
+            };
+            let reason = if crate::i18n::english() {
+                format!("{label} · Cooling down. Retry in {seconds}s or check Routing logs.")
+            } else {
+                format!("{label} · 线路冷却中，{seconds} 秒后重试。可在路由日志查看上次请求。")
+            };
+            return error(StatusCode::SERVICE_UNAVAILABLE, &reason);
+        }
+        error(
+            StatusCode::BAD_REQUEST,
+            if crate::i18n::english() {
+                "No enabled route for this model. Reselect the provider and model in this chat."
+            } else {
+                "当前模型没有可用映射，请在本对话重新选择供应商和模型。"
+            },
+        )
+    }
+
     fn record(&mut self, route: &Route, status: StatusCode, elapsed: Duration, retry: u64) {
         if route.generation != self.generation {
             return;
         }
         self.recent.push_front(format!(
-            "{}  ·  {}  ·  Key {}  ·  {}  ·  {} ms",
+            "{}  ·  {}  ·  {}  ·  Key {}  ·  {}  ·  {} ms",
+            route.protocol(),
             route.name,
             route.model,
             route.slot + 1,
@@ -220,7 +314,9 @@ impl Gateway {
         if let Some(key) = provider.keys.first().filter(|key| !key.is_empty()) {
             request = request.bearer_auth(key);
         }
-        let mut response = request.send().await?.error_for_status()?;
+        let mut response = send_upstream(&self.client, request, provider.chat_api)
+            .await?
+            .error_for_status()?;
         let mut body = Vec::new();
         while let Some(bytes) = response.chunk().await? {
             if crate::i18n::english() {
@@ -256,6 +352,37 @@ impl Gateway {
     }
 }
 
+fn upstream_reason(protocol: &str, status: StatusCode) -> String {
+    let (zh, en) = match status.as_u16() {
+        401 | 403 => (
+            "请检查供应商密钥和模型权限",
+            "Check the provider key and model access",
+        ),
+        402 => ("请检查供应商余额", "Check the provider balance"),
+        404 | 405 => (
+            "请检查供应商基础地址和上游模型名",
+            "Check the provider base URL and upstream model ID",
+        ),
+        429 => (
+            "供应商限流，请稍后重试",
+            "Provider rate limit reached. Try again later",
+        ),
+        500..=599 | 408 => (
+            "上游连接失败或服务暂不可用",
+            "Upstream connection failed or service unavailable",
+        ),
+        _ => (
+            "上游拒绝请求，请检查模型、协议及请求参数",
+            "Check the model, protocol and request parameters",
+        ),
+    };
+    format!(
+        "{protocol} · HTTP {} · {}",
+        status.as_u16(),
+        if crate::i18n::english() { en } else { zh }
+    )
+}
+
 fn error(status: StatusCode, message: &str) -> Response {
     (
         status,
@@ -286,8 +413,16 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
     let Some(alias) = body["model"].as_str() else {
         return error(StatusCode::BAD_REQUEST, crate::i18n::text("未指定模型"));
     };
-    let routes = gateway.inner.lock().unwrap().routes(alias);
+    let routes = {
+        let mut state = gateway.inner.lock().unwrap();
+        let routes = state.routes(alias);
+        if routes.is_empty() {
+            return state.unavailable(alias);
+        }
+        routes
+    };
     let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
+    let mut last_protocol = "";
     for mut group in routes {
         let start = gateway
             .inner
@@ -296,6 +431,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             .next(&group[0].id, group.len());
         group.rotate_left(start);
         for route in group {
+            last_protocol = route.protocol();
             body["model"] = json!(route.model);
             let mut request = gateway.client.post(&route.url);
             let mut tool_names = None;
@@ -318,7 +454,11 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             }
             let mut attempt = stats::Attempt::start(&gateway, &route);
             let started = Instant::now();
-            let upstream = tokio::time::timeout(Duration::from_secs(45), request.send()).await;
+            let upstream = tokio::time::timeout(
+                Duration::from_secs(45),
+                send_upstream(&gateway.client, request, route.chat_api),
+            )
+            .await;
             let response = match upstream {
                 Ok(Ok(response)) => response,
                 _ => {
@@ -354,10 +494,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 continue;
             }
             if !status.is_success() {
-                return error(
-                    status,
-                    crate::i18n::text("上游拒绝请求，请检查模型、协议及请求参数"),
-                );
+                return error(status, &upstream_reason(route.protocol(), status));
             }
             if let Some(names) = tool_names {
                 return attempt.observe(crate::compat::stream(response, names), true);
@@ -384,10 +521,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             crate::i18n::text("当前输入需要 Responses 协议"),
         );
     }
-    error(
-        last_status,
-        crate::i18n::text("匹配的供应商均不可用或正在冷却，请检查路由记录及模型配置"),
-    )
+    error(last_status, &upstream_reason(last_protocol, last_status))
 }
 
 #[cfg(test)]

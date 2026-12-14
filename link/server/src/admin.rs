@@ -41,14 +41,30 @@ pub(super) fn manage(
                     ]))
                 },
             )?;
+            // Active codes must always be present for expiry and total counts.
+            // Page only the inactive records; never send vault contents here.
+            const HISTORY_SIZE: u64 = 100;
+            let t = now();
+            let archived: u64 = db
+                .query_row(
+                    "SELECT count(*) FROM invites WHERE used IS NOT NULL OR expires<=?1",
+                    [t],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            let page = b
+                .get("invitePage")
+                .map_or(Ok(0), |v| v.as_u64().ok_or(BAD))?
+                .min(archived.saturating_sub(1) / HISTORY_SIZE);
             let invites = list(
                 db,
                 "SELECT code,expires,used,EXISTS(SELECT 1 FROM invite_vault WHERE id=invites.code)
                  FROM invites
-                 WHERE (used IS NULL AND (expires IS NULL OR expires>unixepoch()))
-                 OR rowid IN (SELECT rowid FROM invites ORDER BY rowid DESC LIMIT 100)
-                 ORDER BY (used IS NULL AND (expires IS NULL OR expires>unixepoch())) DESC, rowid DESC",
-                [],
+                 WHERE (used IS NULL AND (expires IS NULL OR expires>?1))
+                 OR rowid IN (SELECT rowid FROM invites WHERE used IS NOT NULL OR expires<=?1
+                              ORDER BY rowid DESC LIMIT ?2 OFFSET ?3)
+                 ORDER BY (used IS NULL AND (expires IS NULL OR expires>?1)) DESC, rowid DESC",
+                params![t, HISTORY_SIZE, page * HISTORY_SIZE],
                 |r| {
                     Ok(json!([
                         r.get::<_, String>(0)?,
@@ -71,7 +87,6 @@ pub(super) fn manage(
                     ]))
                 },
             )?;
-            let t = now();
             let devices=list(db,
                 "SELECT id,owner,label,expires,(SELECT count(*) FROM grants WHERE device=d.id)
                  FROM devices d JOIN users u ON u.name=d.owner WHERE u.admin=0 AND d.expires>unixepoch()
@@ -103,7 +118,8 @@ pub(super) fn manage(
               "invites":invites.iter().filter(|i|i[2].is_null() && i[1].as_i64().is_none_or(|v|v>t)).count(),
               "registration":registration(db)?});
             return Ok(
-                json!({"users":users,"invites":invites,"logs":logs,"now":t,"devices":devices,"connections":connections,"stats":stats}),
+                json!({"users":users,"invites":invites,"logs":logs,"now":t,"devices":devices,"connections":connections,"stats":stats,
+                       "inviteHistory":{"page":page,"size":HISTORY_SIZE,"total":archived}}),
             );
         }
         "invite" | "retime" | "cancel" | "copy_invite" | "save_invite" => {

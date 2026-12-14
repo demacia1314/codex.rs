@@ -3,6 +3,139 @@
 use super::*;
 use eframe::egui::emath::GuiRounding;
 
+// Each protocol level has a stable identity regardless of which other stops
+// the model advertises. The shape carries the same information without color.
+const LEVELS: [&str; 10] = [
+    "",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "ultra",
+    "max",
+    "persistent",
+];
+const SIGNS: [[u8; 7]; 10] = [
+    [28, 34, 65, 127, 65, 65, 65], // automatic
+    [0, 0, 62, 62, 62, 0, 0],      // off
+    [0, 0, 8, 28, 8, 0, 0],        // minimal
+    [0, 6, 6, 54, 54, 54, 0],      // low
+    [0, 3, 3, 27, 27, 123, 123],
+    [1, 1, 5, 5, 21, 21, 85],
+    [8, 28, 54, 99, 8, 28, 54],   // double chevron
+    [8, 28, 62, 119, 34, 42, 8],  // rocket
+    [8, 73, 107, 127, 62, 0, 62], // crown
+    [0, 34, 85, 73, 85, 34, 0],   // infinity
+];
+
+fn rank(name: &str) -> usize {
+    LEVELS.iter().position(|level| *level == name).unwrap_or(0)
+}
+
+fn tone(ui: &Ui, level: usize) -> Color32 {
+    let [r, g, b] = [
+        [158, 189, 230],
+        [179, 179, 187],
+        [126, 228, 221],
+        [82, 192, 255],
+        [67, 229, 142],
+        [255, 192, 64],
+        [196, 143, 255],
+        [255, 143, 84],
+        [255, 101, 145],
+        [139, 149, 255],
+    ][level];
+    let color = Color32::from_rgb(r, g, b);
+    if ui.visuals().dark_mode {
+        color
+    } else {
+        color.lerp_to_gamma(Color32::BLACK, 0.46)
+    }
+}
+
+fn sprite(p: &Painter, at: Pos2, bits: &[u8; 7], pitch: f32, tint: Color32) {
+    let mut mesh = Mesh::default();
+    let ppp = p.pixels_per_point();
+    let pitch = pitch.max(1. / ppp);
+    for (y, mask) in bits.iter().enumerate() {
+        let mut x = 0;
+        while x < 7 {
+            if mask & (64 >> x) == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < 7 && mask & (64 >> x) != 0 {
+                x += 1;
+            }
+            let pos = at + vec2(start as f32 - 3.5, y as f32 - 3.5) * pitch;
+            let run = Rect::from_min_size(pos, vec2((x - start) as f32 * pitch, pitch));
+            mesh.add_colored_rect(run.round_to_pixels(ppp), tint);
+        }
+    }
+    p.add(mesh);
+}
+
+pub(super) fn badge(ui: &Ui, at: Pos2, level: usize, boost: u8, tint: Color32, energy: f32) {
+    let center = at - vec2(if boost > 0 { 4. } else { 0. }, (energy * 2.).round());
+    let pitch = if boost > 0 { 1.5 } else { 2. };
+    sprite(ui.painter(), center, &SIGNS[level], pitch, tint);
+    if boost > 0 {
+        let bolt = if boost == 2 {
+            [9, 18, 36, 54, 18, 36, 72]
+        } else {
+            [12, 24, 48, 60, 12, 24, 16]
+        };
+        sprite(ui.painter(), at + vec2(6., 0.), &bolt, 1.5, color(ui, 3));
+    }
+}
+
+// One bounded pass of light on a change or deliberate hover. No timer,
+// steady-state animation, delayed queue or replay on the first paint.
+fn charge(ui: &Ui, id: Id, mode: (usize, u8), hover: bool) -> f32 {
+    let motion = ui.style().animation_time > 0.;
+    let now = ui.input(|i| i.time);
+    let phase = ui.data_mut(|d| {
+        let state =
+            d.get_temp_mut_or_insert_with(id.with("charge"), || (mode, hover, f64::NEG_INFINITY));
+        if !motion {
+            state.2 = f64::NEG_INFINITY;
+        } else if state.0 != mode || (!state.1 && hover) {
+            state.2 = now;
+        }
+        state.0 = mode;
+        state.1 = hover;
+        ((now - state.2) / 0.34).clamp(0., 1.) as f32
+    });
+    if phase < 1. {
+        ui.ctx().request_repaint();
+    }
+    phase
+}
+
+fn sweep(p: &Painter, strip: Rect, tint: Color32, phase: f32) {
+    if phase >= 1. || strip.width() < 12. {
+        return;
+    }
+    let x = strip.left() + ease(phase) * (strip.width() + 23.);
+    for i in 0..5 {
+        let segment = Rect::from_min_size(
+            pos2(x - 5. * i as f32, strip.top()),
+            vec2(4., strip.height()),
+        )
+        .intersect(strip);
+        if segment.is_positive() {
+            p.rect_filled(
+                segment.round_to_pixels(p.pixels_per_point()),
+                0,
+                tint.gamma_multiply(1. - 0.18 * i as f32),
+            );
+        }
+    }
+}
+
 // Positions are in model stops. Follow the pointer synchronously. Only a click,
 // key press or release runs the short, critically damped return to a stop.
 #[derive(Clone, Copy)]
@@ -13,6 +146,7 @@ struct Detent {
     held: Option<usize>,
     grab: f32,
     pulse: f64,
+    engaged: Option<usize>,
 }
 
 impl Detent {
@@ -24,6 +158,7 @@ impl Detent {
             held: None,
             grab: 0.,
             pulse: f64::NEG_INFINITY,
+            engaged: Some(slot),
         }
     }
 
@@ -45,7 +180,10 @@ impl Detent {
 
     fn settle(&mut self, slot: usize, now: f64, motion: bool) {
         if self.held.is_some() || slot != self.target {
-            self.pulse = now;
+            if self.engaged != Some(slot) {
+                self.pulse = now;
+            }
+            self.engaged = Some(slot);
             self.from = self.sample(now, motion);
             self.held = None;
             self.target = slot;
@@ -63,15 +201,33 @@ impl Detent {
             Some(old) if (pos - old as f32).abs() <= 0.5 + (2.5 / stride).min(0.085) => old,
             _ => nearest,
         };
-        if self.held.unwrap_or(self.target) != slot {
+        // Resist motion at the tick itself. The sine meets the outer
+        // smoothstep with zero slope, so the grip rolls out without a jump.
+        // This is spatial rather than timed: no queued springs on a flick.
+        let delta = (pos - nearest as f32) * stride;
+        let core = 3.2_f32.min(stride * 0.14);
+        let radius = 12_f32.min(stride * 0.42);
+        let pull = if delta.abs() < core {
+            (std::f32::consts::FRAC_PI_2 * (delta / core)).sin()
+        } else {
+            delta.signum() * (1. - ease((delta.abs() - core) / (radius - core)))
+        };
+
+        // Pulse on entry, not half a step early when the label changes.
+        // Latch through small reversals and release, including frames
+        // that cross a whole notch without sampling its center.
+        let crossed = (self.from - nearest as f32) * delta < 0.;
+        if self.engaged != Some(nearest) && (delta.abs() <= core || crossed) {
+            self.engaged = Some(nearest);
             self.pulse = now;
+        } else if self
+            .engaged
+            .is_some_and(|i| (pos - i as f32).abs() * stride > core * 2.)
+        {
+            self.engaged = None;
         }
         self.held = Some(slot);
-        // Magnetic only near a notch. A wide two-stop scale should not pull
-        // the grip away from the pointer by a fraction of the whole track.
-        let distance = pos - nearest as f32;
-        let radius = (12. / stride).min(0.44);
-        self.from = pos - distance * 0.56 * (1. - ease(distance.abs() / radius));
+        self.from = pos - (0.60 * core / stride) * pull;
         slot
     }
 }
@@ -96,7 +252,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     let stride = ((width - pad * 2.) / last.max(1) as f32).max(1.);
     let (rect, mut r) = ui.allocate_exact_size(vec2(width, 44.), Sense::click_and_drag());
     let from = rect.left() + pad;
-    let at = |value: f32| pos2(from + stride * value, rect.top() + 12.);
+    let at = |value: f32| pos2(from + stride * value, rect.top() + 13.);
     let id = r.id.with(("detent", levels));
     let mut slider = ui
         .data(|d| d.get_temp::<Detent>(id))
@@ -117,7 +273,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             let origin = origin.unwrap_or(pos);
             let thumb = at(slider.sample(now, motion));
             let offset = origin - thumb;
-            if offset.x.abs() <= 12. && offset.y.abs() <= 11. {
+            if offset.x.abs() < (0.5 * stride).min(14.) && offset.y.abs() <= 13. {
                 slider.grab = offset.x / stride;
             }
             r.request_focus();
@@ -148,12 +304,17 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         r.mark_changed();
     }
     let value = slider.sample(now, motion).clamp(0., last as f32);
+    let wave = if motion {
+        ((now - slider.pulse) as f32 / 0.235).clamp(0., 1.)
+    } else {
+        1.
+    };
     let pulse = if motion {
         (1. - (now - slider.pulse) as f32 / 0.115).clamp(0., 1.)
     } else {
         0.
     };
-    if motion && (pulse > 0. || (slider.held.is_none() && value != index as f32)) {
+    if motion && (wave < 1. || (slider.held.is_none() && value != index as f32)) {
         ui.ctx().request_repaint();
     }
     ui.data_mut(|d| d.insert_temp(id, slider));
@@ -194,7 +355,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         r.clone().on_hover_text(tip);
     }
     let pointer = at(value).round_to_pixels(ui.painter().pixels_per_point());
-    let tone = |i: usize| color(ui, rank(&levels[i]));
+    let tone = |i: usize| tone(ui, rank(&levels[i]));
     let tint = tone(value.floor() as usize)
         .lerp_to_gamma(tone(value.ceil() as usize), ease(value.fract()));
     let active = ease(ui.ctx().animate_bool(
@@ -208,10 +369,10 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     ));
     let p = ui.painter();
     let bg = ui.visuals().panel_fill;
-    // Fill a recessed 14 pt rail with 10 pt cells. Rounded physical edges
+    // Fill a recessed 16 pt rail with 12 pt cells. Rounded physical edges
     // and a single mesh keep the separators crisp at fractional DPI.
     let ppp = p.pixels_per_point();
-    let track = Rect::from_two_pos(at(0.) - vec2(5., 5.), at(last as f32) + vec2(5., 5.));
+    let track = Rect::from_two_pos(at(0.) - vec2(6., 6.), at(last as f32) + vec2(6., 6.));
     let bed = bg.lerp_to_gamma(tint, 0.08);
     crate::widgets::panel(
         p,
@@ -237,6 +398,18 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         } else {
             rim
         };
+        // A short wave travels out from the actual crossed tick, leaving
+        // the grip, stops, and hit geometry untouched.
+        let crest = if wave < 1. {
+            let distance = (cell.center().x - at(slider.engaged.unwrap_or(index) as f32).x).abs();
+            let reach = (stride * 1.5).clamp(32., 80.);
+            let envelope = (1. - (distance - reach * ease(wave)).abs() / 15.).max(0.);
+            envelope * (1. - wave) * 0.75
+        } else {
+            0.
+        };
+        let flash = if lit { Color32::WHITE } else { tint };
+        let face = face.lerp_to_gamma(flash, crest);
         rail.add_colored_rect(cell, face);
         if lit {
             let mut bevel = cell;
@@ -264,17 +437,17 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         } else if preview {
             ink(ui)
         } else {
-            muted(ui)
+            muted(ui).lerp_to_gamma(ink(ui), 0.28)
         };
         let notch = if preview || selected {
             tone(i)
         } else {
-            muted(ui)
+            bg.lerp_to_gamma(tone(i), 0.78)
         };
-        for dy in [-6., 6.] {
+        for dy in [-7.5, 7.5] {
             let tick = Rect::from_center_size(
                 stop + vec2(0., dy),
-                vec2(if preview { 4. } else { 2. }, if preview { 4. } else { 2. }),
+                vec2(if preview { 6. } else { 4. }, if preview { 5. } else { 3. }),
             );
             p.rect_filled(tick.round_to_pixels(ppp), 0, notch);
         }
@@ -283,6 +456,14 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         if galley.size().x > room {
             // Model-specific names must remain recognizable even on a dense scale.
             let short = match name.as_str() {
+                "" if room < 24. => tr("自", "A"),
+                "none" if room < 24. => tr("关", "–"),
+                "minimal" if room < 24. => tr("微", "M−"),
+                "low" if room < 24. => tr("低", "L"),
+                "medium" if room < 24. => tr("中", "M"),
+                "high" if room < 24. => tr("高", "H"),
+                "xhigh" if room < 24. => tr("极", "X"),
+                "max" if room < 24. => tr("满", "M+"),
                 "minimal" => tr("最低", "Min"),
                 "medium" => tr("中", "Med"),
                 "xhigh" if room < 38. => tr("极高", "XH"),
@@ -298,13 +479,13 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             job.wrap.break_anywhere = true;
             galley = p.layout_job(job);
         }
-        let pos = stop + vec2(0., 21.);
+        let pos = stop + vec2(0., 21.5);
         p.galley(pos - galley.size() * 0.5, galley, col);
     }
-    // A notched, solid grip with three grooves. The press changes the
+    // A solid grip with the same glyph as its composer button. The press changes the
     // silhouette but never the position of its center or nearby text.
-    let width = (21. + 2. * active + grip).min(pad * 2.);
-    let thumb = Rect::from_center_size(pointer, vec2(width, 20. - 2. * grip)).round_to_pixels(ppp);
+    let width = (25. + 2. * active + grip).min(pad * 2.);
+    let thumb = Rect::from_center_size(pointer, vec2(width, 22. - 2. * grip)).round_to_pixels(ppp);
     let pulse_width = 2. + pulse * 3.;
     let halo = thumb.expand2(vec2(pulse_width, 2.)).intersect(rect);
     crate::widgets::panel(
@@ -333,13 +514,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     } else {
         Color32::WHITE
     };
-    for dx in [-4., 0., 4.] {
-        let groove = Rect::from_center_size(
-            pointer + vec2(dx, 0.),
-            vec2(2., if dx == 0. { 8. } else { 6. }),
-        );
-        p.rect_filled(groove.round_to_pixels(ppp), 0, grooves);
-    }
+    sprite(p, pointer, &SIGNS[rank(&levels[index])], 1.5, grooves);
     changed.then_some(index)
 }
 
@@ -371,6 +546,10 @@ impl<'a> Speeds<'a> {
 
     fn active(self) -> bool {
         self.ultrafast() || (self.fast.is_some() && self.fast == self.current)
+    }
+
+    fn boost(self) -> u8 {
+        u8::from(self.active()) + u8::from(self.ultrafast())
     }
 
     fn label(self) -> &'static str {
@@ -491,7 +670,12 @@ fn speed_toggle<'a>(ui: &mut Ui, mut tiers: Speeds<'a>) -> Option<&'a str> {
         enabled && r.is_pointer_button_down_on(),
         ui.style().animation_time * 0.35,
     );
-    let pulse = 4. * lit * (1. - lit);
+    let charge = charge(ui, r.id, (0, tiers.boost()), false);
+    let pulse = if tiers.active() {
+        4. * charge * (1. - charge)
+    } else {
+        0.
+    };
     let p = ui.painter();
     let ppp = p.pixels_per_point();
     let bg = ui.visuals().panel_fill;
@@ -517,11 +701,20 @@ fn speed_toggle<'a>(ui: &mut Ui, mut tiers: Speeds<'a>) -> Option<&'a str> {
         );
         p.galley(left - vec2(0., label.size().y * 0.5), label, ink(ui));
         if end + 24. < hit.left() {
+            let left = end + 10.;
+            let right = hit.left() - 10.;
             p.hline(
-                end + 10. ..=hit.left() - 10.,
+                left..=right,
                 bar.center().y,
                 Stroke::new(1_f32, bg.lerp_to_gamma(muted(ui), 0.17)),
             );
+            if tiers.active() {
+                let strip = Rect::from_min_max(
+                    pos2(left, bar.center().y - 1.),
+                    pos2(right, bar.center().y + 1.),
+                );
+                sweep(p, strip, color(ui, 3), (charge * 1.8).min(1.));
+            }
         }
     }
 
@@ -591,19 +784,29 @@ impl App {
         let r = launch(
             ui,
             if compact { "" } else { name },
-            if tiers.active() {
-                Mark::Bolt(tiers.ultrafast())
-            } else {
-                Mark::Power(power)
-            },
-            color(ui, if tiers.active() { 3 } else { power }),
+            Mark::Power(power, tiers.boost()),
+            tone(ui, power),
             power > 0 || tiers.active(),
             210.,
         );
+        let energized = power >= rank("high") || tiers.active();
+        if ui.is_rect_visible(r.rect) {
+            let flash = charge(ui, r.id, (power, tiers.boost()), energized && r.hovered());
+            let glow = if tiers.active() {
+                color(ui, 3)
+            } else {
+                tone(ui, power)
+            };
+            let strip = Rect::from_min_max(
+                r.rect.min + vec2(5., 1.),
+                r.rect.right_top() + vec2(-5., 3.),
+            );
+            sweep(ui.painter(), strip, glow, flash);
+        }
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), &tip));
         let r = r.on_hover_text(tip);
         let focus_boost = tiers.available() && r.clicked() && !r.clicked_by(PointerButton::Primary);
-        let width = (ui.ctx().content_rect().width() - 60.).clamp(240., 366.);
+        let width = (ui.ctx().content_rect().width() - 60.).clamp(180., 488.);
         menu(ui, &r, width + 20., "effort-picker").show(|ui| {
             ui.set_width(width);
             self.effort_picker(ui);
@@ -617,17 +820,11 @@ impl App {
     pub(in crate::app) fn effort_picker(&mut self, ui: &mut Ui) {
         let mut levels = self.chat.levels();
         levels.retain(|s| !s.is_empty());
-        levels.sort_by_key(|s| match s.as_str() {
-            "none" => 0,
-            "minimal" => 1,
-            "low" => 2,
-            "medium" => 3,
-            "high" => 4,
-            "xhigh" => 5,
-            "ultra" => 6,
-            "max" => 7,
-            "persistent" => 8,
-            _ => 9,
+        levels.sort_by_key(|s| {
+            LEVELS
+                .iter()
+                .position(|name| name == s)
+                .unwrap_or(LEVELS.len())
         });
         levels.dedup();
         levels.insert(0, String::new());
@@ -652,6 +849,55 @@ impl App {
         }
         ui.spacing_mut().item_spacing.y = previous;
     }
+}
+
+#[test]
+fn level_glyphs_and_ink_are_distinct_in_both_themes() {
+    let ctx = Context::default();
+    for theme in [Visuals::light(), Visuals::dark()] {
+        ctx.set_visuals(theme);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                for (i, name) in LEVELS.iter().enumerate() {
+                    assert_eq!(rank(name), i);
+                    assert!(!SIGNS[..i].contains(&SIGNS[i]));
+                    assert!((0..i).all(|j| tone(ui, i) != tone(ui, j)));
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn animated_tier_feedback_is_short_interruptible_and_never_idle() {
+    let ctx = Context::default();
+    let frame = |t, boost, hover, motion| {
+        ctx.style_mut(|s| s.animation_time = if motion { 0.2 } else { 0. });
+        let mut phase = 0.;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    phase = charge(ui, Id::new("trigger"), (5, boost), hover);
+                });
+            },
+        );
+        phase
+    };
+    assert_eq!(frame(0., 0, false, true), 1.);
+    assert_eq!(frame(0.1, 1, false, true), 0.);
+    assert!((0.45..0.55).contains(&frame(0.27, 1, false, true)));
+    assert_eq!(frame(0.28, 2, false, true), 0.);
+    assert_eq!(frame(0.65, 2, false, true), 1.);
+    assert_eq!(frame(0.7, 2, true, true), 0.);
+    assert_eq!(frame(1.2, 2, true, true), 1.);
+    assert_eq!(frame(2.1, 2, true, true), 1.);
+    assert_eq!(frame(3., 0, true, false), 1.);
+    assert_eq!(frame(3.1, 1, true, false), 1.);
+    assert_eq!(frame(3.11, 1, true, true), 1.);
 }
 
 #[test]
@@ -902,6 +1148,48 @@ fn compact_effort_keeps_the_hand_during_capture_and_commits_only_on_release() {
 }
 
 #[test]
+fn every_tick_brakes_locally_and_rolls_out_in_both_directions() {
+    for stride in [18., 24., 45., 90., 292.] {
+        for direction in [-1., 1.] {
+            let mut slider = Detent::new(if direction > 0. { 0 } else { 7 });
+            for i in 1..=6 {
+                let stop = if direction > 0. { i } else { 7 - i };
+                let t = stop as f32;
+                let at = |points: f32| t + direction * points / stride;
+                let start = slider.pulse;
+                slider.drag(at(-stride * 0.32), stride, 7, 0.);
+                assert_eq!(slider.pulse, start);
+                assert_eq!(slider.drag(at(-1.), stride, 7, 1.), stop);
+                assert_eq!(slider.pulse, 1.);
+                for dx in [-1., 0., 1., -0.5, 0.5] {
+                    slider.drag(at(dx), stride, 7, 2.);
+                    assert!((slider.from - t).abs() * stride < 0.14);
+                    assert_eq!(slider.pulse, 1.);
+                }
+                let outside = at(stride * 0.45);
+                slider.drag(outside, stride, 7, 3.);
+                assert_eq!(slider.from, outside);
+            }
+        }
+    }
+}
+
+#[test]
+fn crossed_tick_flashes_once_without_a_second_pulse_on_release() {
+    let mut s = Detent::new(1);
+    s.drag(1.8, 45., 7, 0.);
+    assert_eq!(s.pulse, f64::NEG_INFINITY);
+    s.drag(2.1, 45., 7, 1.);
+    assert_eq!(s.pulse, 1.);
+    s.drag(2.0, 45., 7, 2.);
+    s.settle(2, 3., true);
+    assert_eq!(s.pulse, 1.);
+    s.drag(2.2, 45., 7, 4.);
+    s.drag(2., 45., 7, 5.);
+    assert_eq!(s.pulse, 5.);
+}
+
+#[test]
 fn magnetic_pull_is_bounded_in_points_even_with_only_two_stops() {
     for stride in [22., 45., 90., 292.] {
         let mut slider = Detent::new(0);
@@ -1011,7 +1299,7 @@ async fn compact_picker_keeps_height_for_dense_levels_and_three_speeds() {
             }
         });
     });
-    for width in [240., 292., 366.] {
+    for width in [180., 240., 292., 366., 488.] {
         for effort in ["high", "persistent"] {
             app.chat.effort = effort.into();
             let _ = ctx.run(RawInput::default(), |ctx| {

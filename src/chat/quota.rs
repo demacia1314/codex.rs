@@ -18,6 +18,7 @@ pub struct Quota {
     membership: Option<mpsc::Receiver<Option<i64>>>,
     pub limits: Value,
     pub usage: Value,
+    pub usage_version: Option<Instant>,
     pub breakdown: Value,
     pub thread: String,
     pub limits_failed: bool,
@@ -94,6 +95,7 @@ impl Quota {
             USAGE => {
                 self.usage_failed = failed;
                 if !failed {
+                    self.usage_version = Some(Instant::now());
                     self.usage =
                         json!({"summary":r["summary"],"dailyUsageBuckets":r["dailyUsageBuckets"]});
                 }

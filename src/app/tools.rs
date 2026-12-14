@@ -342,6 +342,7 @@ impl App {
         }
         self.page = Page::Chat;
         self.nav.git = true;
+        self.agent_pane.open = false;
         self.details = true;
         self.run_command("status");
     }

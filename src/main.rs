@@ -95,7 +95,7 @@ fn run() -> anyhow::Result<()> {
             .with_icon(pixel::logo()),
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows;
-            builder.with_msg_hook(|msg| app::Desktop::message(msg) || media::message(msg));
+            builder.with_msg_hook(app::Desktop::message);
         })),
         centered: true,
         renderer: eframe::Renderer::Wgpu,

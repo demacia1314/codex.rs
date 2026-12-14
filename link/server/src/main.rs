@@ -1,9 +1,11 @@
 mod admin;
+mod attachments;
 mod console;
 mod invite;
 mod monitor;
 #[path = "../../password.rs"]
 mod password;
+mod subscriptions;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
@@ -18,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -96,10 +98,15 @@ struct Live {
     rev: u64,
     view: V,
     pending: VecDeque<Pending>,
+    // Independent snapshots are never part of the public device view.
+    watchers: BTreeMap<String, subscriptions::Viewer>,
+    watching: Option<String>,
+    poll: u64,
 }
 struct Pending {
     sent: i64,
     source: String,
+    pin: String,
     action: V,
     receipt: String,
     consent: String,
@@ -110,6 +117,7 @@ struct Hub {
     rate: HashMap<String, (Instant, u32)>,
     seq: u64,
     invitations: invite::Codes,
+    files: attachments::Budget,
 }
 // Counters are independent of the database lock. The timer starts after
 // long-poll waiting. No request bodies, account names or addresses are stored.
@@ -159,6 +167,7 @@ impl App {
                 rate: HashMap::new(),
                 seq: rand::random(),
                 invitations,
+                files: Default::default(),
             })),
             signals: Default::default(),
             slots: Arc::new(Semaphore::new(3)),
@@ -180,6 +189,46 @@ impl App {
             .chain(other)
             .chain(recipients.iter().filter_map(V::as_str))
         {
+            if let Some(tx) = senders.get(name) {
+                tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
+        }
+        Ok(())
+    }
+    // Ordinary streaming updates are visible only to the owner's devices and
+    // currently admitted viewers. Presence changes still wake all friends.
+    fn wake_viewers(&self, db: &Connection, me: &Identity) -> Result<()> {
+        let mut query = db
+            .prepare_cached(
+                "SELECT DISTINCT d.owner FROM connections c
+             JOIN devices d ON d.id=c.src
+             JOIN grants g ON g.device=c.dst AND g.friend=d.owner
+             WHERE c.dst=?1 AND c.allowed=1 AND c.until>unixepoch()
+               AND d.expires>unixepoch() AND g.level>0",
+            )
+            .map_err(sql)?;
+        let names = query
+            .query_map([&me.id], |r| r.get::<_, String>(0))
+            .map_err(sql)?;
+        let senders = self.signals.lock().map_err(|_| DB)?;
+        for name in std::iter::once(Ok(me.user.clone())).chain(names) {
+            if let Some(tx) = senders.get(&name.map_err(sql)?) {
+                tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
+        }
+        Ok(())
+    }
+    // Selection changes affect only the old and new host. Broadcasting them
+    // to every friend would interrupt unrelated long polls on each click.
+    fn wake_hosts(&self, db: &Connection, old: Option<&str>, new: Option<&str>) -> Result<()> {
+        let owners = list(
+            db,
+            "SELECT DISTINCT owner FROM devices WHERE id=?1 OR id=?2",
+            params![old, new],
+            |row| Ok(V::String(row.get(0)?)),
+        )?;
+        let senders = self.signals.lock().map_err(|_| DB)?;
+        for name in owners.iter().filter_map(V::as_str) {
             if let Some(tx) = senders.get(name) {
                 tx.send_modify(|n| *n = n.wrapping_add(1));
             }
@@ -468,14 +517,7 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
     ) {
         return Err(DENY);
     } else if op == "publish" {
-        if !b["view"].is_object() || b["view"].to_string().len() > 196608 {
-            return Err(BAD);
-        }
-        h.seq = h.seq.wrapping_add(1);
-        let live = h.live.entry(me.id.clone()).or_default();
-        live.rev = h.seq;
-        live.seen = now();
-        live.view = b["view"].clone();
+        subscriptions::publish(h, me, &b["view"])?;
     } else if op == "send" {
         let device = field(b, "device", 32)?;
         let consent = connection(&h.db, user, &me.id, device).ok_or(DENY)?;
@@ -486,11 +528,12 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         let kind = field(action, "kind", 24)?;
         if !matches!(
             kind,
-            "message" | "stop" | "allow" | "deny" | "new" | "open" | "note"
+            "message" | "stop" | "allow" | "deny" | "new" | "open" | "note" | "settings"
         ) || action.to_string().len() > 20000
         {
             return Err(BAD);
         }
+        let pin = subscriptions::action_pin(h, me, device, b, &consent)?;
         let peer = h
             .live
             .get_mut(device)
@@ -499,9 +542,11 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         if peer.pending.len() >= 16 {
             return Err(BUSY);
         }
+        attachments::queue(peer, &me.id, b, &pin)?;
         peer.pending.push_back(Pending {
             sent: now(),
             source: me.id.clone(),
+            pin,
             action: action.clone(),
             receipt: key(),
             consent,
@@ -533,7 +578,16 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
  }
  _=>return Err(BAD)
  }
-        if matches!(op, "remove" | "grant") {
+        if op == "grant" {
+            // A grant belongs to this destination device. A change invalidates
+            // its incoming consents, never other hosts or the reverse direction.
+            tx.execute(
+                "DELETE FROM connections WHERE dst=?1 AND src IN
+                 (SELECT id FROM devices WHERE owner=?2)",
+                params![me.id, other],
+            )
+            .map_err(sql)?;
+        } else if op == "remove" {
             tx.execute("DELETE FROM connections WHERE (src IN(SELECT id FROM devices WHERE owner=?1) AND dst IN(SELECT id FROM devices WHERE owner=?2)) OR (src IN(SELECT id FROM devices WHERE owner=?2) AND dst IN(SELECT id FROM devices WHERE owner=?1))", params![a,z]).map_err(sql)?;
         }
         audit(&tx, user, op, &other)?;
@@ -549,12 +603,19 @@ fn connection(db: &Connection, user: &str, src: &str, dst: &str) -> Option<Strin
         params![dst,user,src], |r|r.get(0)
     ).ok()
 }
+#[cfg(test)]
 fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
+    synchronize(h, me, b, None)
+}
+fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V> {
     if me.admin {
         return Err(DENY);
     }
     let user = &me.user;
     let t = now();
+    let pin = subscriptions::pin(b)?;
+    let target = b["device"].as_str().unwrap_or_default();
+    subscriptions::prune(h, &me.id);
     let mut actions = Vec::new();
     let live = h.live.entry(me.id.clone()).or_default();
     live.seen = t;
@@ -564,36 +625,52 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
         if p.sent < t - 20 || b["ack"].as_array().is_some_and(|ids| ids.contains(&json!(p.receipt))) {
             return false;
         }
-        let Ok(owner) = h.db.query_row(
-            "SELECT owner FROM devices JOIN users ON owner=name WHERE id=? AND expires>unixepoch() AND disabled=0",
-            [&p.source], |r| r.get::<_,String>(0)
-        ) else { return false };
-        if level(&h.db, &owner, &me.id) != 2
-            || connection(&h.db, &owner, &p.source, &me.id).as_ref() != Some(&p.consent)
-        {
+        let Some(owner) = subscriptions::controller(&h.db, &p.source, &me.id, &p.consent)
+        else { return false };
+        if !subscriptions::still_bound(&live.watchers, p)
+            || !attachments::deliver(&mut live.watchers, p) {
             return false;
         }
-        actions.push(json!({"from":owner,"action":p.action,"receipt":p.receipt}));
+        actions.push(json!({"from":owner,"source":p.source,"pin":p.pin,"action":p.action,"receipt":p.receipt}));
         true
     });
     // Snapshots are held in memory. A connected client must republish even an
     // unchanged conversation after a relay restart or an idle eviction.
-    let needs_publish = live.view.is_null();
+    let needs_publish = live.view.is_null() || live.watchers.values().any(|s| s.awaiting_publish());
+    let watchers = subscriptions::watchers(live);
+    let previous = live.watching.clone();
     let devices = list(
         &h.db,
-        "SELECT id,label,owner,coalesce(level,0) FROM devices LEFT JOIN grants ON device=id AND friend=?1 JOIN users ON owner=name WHERE expires>unixepoch() AND disabled=0 AND (owner=?1 OR level>0) ORDER BY owner,label,id LIMIT 256",
-        [user],
+        "SELECT d.id,d.label,d.owner,coalesce(g.level,0),c.allowed
+         FROM devices d JOIN users u ON d.owner=u.name
+         LEFT JOIN grants g ON g.device=d.id AND g.friend=?1
+         LEFT JOIN connections c ON c.src=?2 AND c.dst=d.id AND c.until>unixepoch()
+         WHERE d.expires>unixepoch() AND u.disabled=0 AND (d.owner=?1 OR g.level>0)
+         ORDER BY d.owner,d.label,d.id LIMIT 256",
+        params![user, me.id],
         |r| {
             let id = r.get::<_, String>(0)?;
             let u = r.get::<_, String>(2)?;
             let active = h.live.get(&id).filter(|p| p.seen > t - 40);
-            let ok = connection(&h.db, user, &me.id, &id).is_some();
-            let waiting=h.db.query_row("SELECT 1 FROM connections WHERE src=? AND dst=? AND until>unixepoch() AND allowed=0",params![me.id,id],|_|Ok(())).is_ok();
+            let consent: Option<bool> = r.get(4)?;
+            let ok = &u == user || consent == Some(true);
+            let waiting = consent == Some(false);
             Ok(
                 json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"mobile":ok&&active.is_some_and(|p|p.view["mobile"]==true),"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
             )
         },
     )?;
+    let visible = devices
+        .iter()
+        .find(|p| p["id"] == target && p["online"] == true && p["connected"] == true);
+    let changed = subscriptions::bind(h, me, target, pin, visible.is_some_and(|p| p["level"] == 2));
+    if changed && let Some(app) = app {
+        app.wake_hosts(
+            &h.db,
+            previous.as_deref(),
+            h.live[&me.id].watching.as_deref(),
+        )?;
+    }
     // Presence is per accepted friend, independent of device sharing. Never
     // include private device names, counts, tasks or messages in this map.
     let mut presence = HashMap::<String, bool>::new();
@@ -626,15 +703,9 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
             )
         },
     )?;
-    let target = b["device"].as_str().unwrap_or_default();
-    let view = if devices
-        .iter()
-        .any(|p| p["id"] == target && p["online"] == true && p["connected"] == true)
-    {
-        h.live.get(target)
-    } else {
-        None
-    };
+    let view = visible
+        .filter(|p| pin.is_empty() || (target != me.id && p["level"] == 2))
+        .and_then(|_| h.live.get(target));
     let links = list(
         &h.db,
         "SELECT src,owner,label,allowed,level,request FROM connections JOIN devices ON id=src JOIN grants ON device=dst AND friend=owner WHERE dst=? AND until>unixepoch() AND expires>unixepoch() ORDER BY until",
@@ -645,15 +716,18 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
             )
         },
     )?;
-    let mut result = json!({"needsPublish":needs_publish,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"revision":view.map(|p|p.rev)});
+    let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev)});
     if let Some(p) = view
-        && b["revision"] != p.rev
+        && (changed || b["revision"] != p.rev)
     {
-        result["view"] = p.view.clone()
+        result["view"] = subscriptions::snapshot(p, &me.id, pin)
     }
     Ok(result)
 }
 fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
+    dispatch(app, body, token, ip, None)
+}
+fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Result<V> {
     let op = field(body, "op", 24)?;
     if matches!(op, "register" | "login") {
         return login(app, body, ip);
@@ -697,19 +771,31 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     };
     let mut h = app.lock()?;
     let me = identity(&h.db, token)?;
+    if let Some(poll) = poll
+        && h.live.get(&me.id).map(|p| p.poll) != Some(poll)
+    {
+        return Err((StatusCode::CONFLICT, "Superseded sync"));
+    }
     // An offline device must obtain fresh consent before accessing another account.
     if !me.admin && !h.live.get(&me.id).is_some_and(|p| p.seen > now() - 40) {
         h.db.execute("DELETE FROM connections WHERE src=?1 OR dst=?1", [&me.id])
             .map_err(sql)?;
-        h.live.entry(me.id.clone()).or_default().seen = now();
+        subscriptions::reconnect(&mut h, &me.id);
+        app.wake(&h.db, &me.user, None)?;
     }
     if op == "connect" {
         h.db.execute("DELETE FROM connections WHERE until<=unixepoch()", [])
             .map_err(sql)?;
     }
+    if matches!(op, "upload" | "download" | "discard") {
+        // The binary transfer has a separate request budget. Only sending a
+        // message wakes the host, never each individual attachment chunk.
+        h.limit(format!("transfer:{}", me.id), 1800)?;
+        return attachments::request(&mut h, &me, body, op);
+    }
     h.limit(format!("session:{}", me.id), 600)?;
     if op == "sync" {
-        return sync(&mut h, &me, body);
+        return synchronize(&mut h, &me, body, Some(app));
     }
     if op == "publish" {
         h.limit(format!("publish:{}", me.id), 240)?
@@ -735,15 +821,38 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
             }
         }
     }
+    let working = |v: &V| v["busy"] == true || v["working"] == true;
+    let stable_publish = op == "publish"
+        && h.live.get(&me.id).is_some_and(|s| {
+            !s.view.is_null() && s.seen > now() - 40 && working(&s.view) == working(&body["view"])
+        });
     let r = if reset.is_some() {
         admin::manage(&mut h, &me, body, op, reset)?
     } else {
         mutate(&mut h, &me, body, op)?
     };
+    if matches!(
+        op,
+        "logout"
+            | "revoke"
+            | "disconnect"
+            | "leave"
+            | "remove"
+            | "grant"
+            | "disable"
+            | "kick"
+            | "adminRevoke"
+            | "adminDisconnect"
+            | "resetPassword"
+    ) {
+        attachments::collect(&mut h);
+    }
     for owner in notify {
         app.wake(&h.db, &owner, None)?;
     }
-    if op != "admin" {
+    if stable_publish {
+        app.wake_viewers(&h.db, &me)?;
+    } else if op != "admin" {
         app.wake(&h.db, &me.user, body["user"].as_str())?;
     }
     Ok(r)
@@ -777,13 +886,19 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
         .to_owned();
     let ip = header("x-real-ip").to_owned();
     let mut cursor = 0;
+    let mut poll = None;
     if body["op"] == "sync" {
         let mut rx = {
-            let h = app.lock()?;
+            let mut h = app.lock()?;
             let me = identity(&h.db, &token)?;
             if me.admin {
                 return Err(DENY);
             }
+            // HTTP cancellation can leave an earlier long poll alive. It
+            // must never restore an old pin after the next poll has started.
+            let ticket = rand::random();
+            h.live.entry(me.id.clone()).or_default().poll = ticket;
+            poll = Some(ticket);
             app.signals
                 .lock()
                 .map_err(|_| DB)?
@@ -797,7 +912,7 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
         cursor = *rx.borrow();
     }
     *start = Instant::now();
-    let mut result = tokio::task::spawn_blocking(move || call(&app, &body, &token, &ip))
+    let mut result = tokio::task::spawn_blocking(move || dispatch(&app, &body, &token, &ip, poll))
         .await
         .map_err(|_| DB)??;
     result["cursor"] = json!(cursor);
@@ -826,6 +941,7 @@ async fn main() {
             tokio::time::sleep(Duration::from_secs(25)).await;
             if let Ok(mut h) = gc.lock() {
                 h.live.retain(|_, p| p.seen > now() - 45);
+                attachments::collect(&mut h);
                 let _ =
                     h.db.execute("DELETE FROM connections WHERE until<=unixepoch()", []);
                 if let Ok(mut signals) = gc.signals.lock() {
@@ -843,7 +959,9 @@ async fn main() {
             get(|| async { Html(include_str!("../admin.html")) }),
         )
         .route("/health", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(220 * 1024))
+        .layer(DefaultBodyLimit::max(
+            subscriptions::MAX_VIEW_BYTES + 8 * 1024,
+        ))
         .layer(axum::middleware::map_response(
             |mut response: axum::response::Response| async move {
                 response.headers_mut().insert(
@@ -1037,6 +1155,56 @@ mod tests {
         };
         let mut h = app.lock()?;
         manage(&mut h, &me, &data, op)
+    }
+
+    #[test]
+    fn operator_can_page_old_invites_without_losing_active_codes_or_exposing_secrets() {
+        let app = boot();
+        let request = |op, data| admin_request(&app, op, data).unwrap();
+        let first = request("invite", json!({"neverExpires":true}));
+        let active = request("invite", json!({"neverExpires":true}));
+        request("cancel", json!({"code":first["id"]}));
+        {
+            let h = app.lock().unwrap();
+            for i in 0..200 {
+                h.db.execute(
+                    "INSERT INTO invites VALUES(?,?,?)",
+                    params![
+                        format!("fixture{i}"),
+                        if i % 2 == 0 { Some(1) } else { None },
+                        (i % 2 != 0).then_some("user")
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let mut viewed = std::collections::HashSet::new();
+        for page in 0..=2 {
+            let data = request("admin", json!({"invitePage":page}));
+            assert_eq!(
+                data["inviteHistory"],
+                json!({"page":page,"size":100,"total":201})
+            );
+            assert_eq!(data["stats"]["invites"], 1);
+            assert_eq!(data["invites"][0][0], active["id"]);
+            let rows = data["invites"].as_array().unwrap();
+            assert!(rows.len() <= 101);
+            for row in &rows[1..] {
+                assert!(viewed.insert(row[0].clone()));
+                assert_eq!(row.as_array().unwrap().len(), 4);
+            }
+        }
+        assert_eq!(viewed.len(), 201);
+        let oldest = request("admin", json!({"invitePage":u64::MAX}));
+        assert_eq!(oldest["invites"][1], json!([first["id"], 0, null, true]));
+        assert_eq!(
+            request("copy_invite", json!({"id":oldest["invites"][1][0]}))["code"],
+            first["code"]
+        );
+        assert_eq!(
+            admin_request(&app, "admin", json!({"invitePage":-1})),
+            Err(BAD)
+        );
     }
 
     #[test]

@@ -78,6 +78,8 @@ nav button[aria-pressed=true]:focus-visible{outline:1px dashed var(--mint);outli
 #codes>.bar label{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:14px;cursor:pointer}
 #activeOnly{width:16px;min-height:16px;height:16px;padding:0;margin:0;cursor:pointer}
 #available{font-variant-numeric:tabular-nums}
+#inviteHistory{flex-wrap:wrap}
+#inviteHistory span{flex-basis:166px}
 #codes>.bar label:has(input:checked){color:var(--mint)}
 #issued{flex-wrap:nowrap}
 #issued:not([hidden]){animation:show .18s cubic-bezier(.18,.84,.3,1) both}
@@ -135,7 +137,7 @@ dialog::backdrop{background:#000c}
 .metrics button{display:grid;grid-template-columns:1fr auto;align-content:space-between;text-align:left;gap:7px;padding:18px 17px;min-width:0;background:var(--bg);border-color:var(--line);color:var(--ink)}
 .metrics button:hover{border-color:var(--tone);background:color-mix(in srgb,var(--tone) 8%,var(--bg))}
 .metrics button svg{color:var(--tone);width:24px;height:24px;align-self:start}
-.metrics strong{grid-column:1/-1;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;font:600 30px/1.2 Consolas,ui-monospace,monospace;color:var(--tone)}
+.metrics button>strong{grid-column:1/-1;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;font:600 30px/1.2 Consolas,ui-monospace,monospace;color:var(--tone)}
 .metrics small{grid-column:1/-1}
 #policy{margin:8px 0 18px;border-left:3px solid var(--mint);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 #policy p{margin-top:5px}
@@ -176,7 +178,7 @@ dialog form{gap:8px}
  #issue,section{scroll-margin-top:100px}
  .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
  .metrics button{padding:12px}
- .metrics strong{font-size:clamp(20px,6.6vw,26px)}
+ .metrics button>strong{font-size:clamp(20px,6.6vw,26px)}
  .metrics button svg{width:18px;height:18px}
 }
 @media(max-width:570px){
@@ -191,10 +193,9 @@ dialog form{gap:8px}
  #users .entry .grow{padding-left:39px}
  #users .entry .actions{justify-content:space-between}
  #users .entry button{padding-inline:7px;flex:auto}
- #links .entry,#devs .entry{grid-template-columns:minmax(0,1fr)}
+ #links .entry{grid-template-columns:minmax(0,1fr)}
  #links .entry:before,#devs .entry:before{top:15px}
- #links .entry .actions,#devs .entry .actions{padding-left:34px}
- #links .entry .actions button,#devs .entry .actions button{width:100%}
+ #links .entry .actions{justify-content:flex-end}
  #policy .grow{min-width:100%}
  #policy button{flex:1}
  #updated{font-size:12px}
@@ -247,7 +248,22 @@ nav{margin:14px 0 18px;display:grid;grid-template-columns:repeat(6,minmax(0,1fr)
 nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,box-shadow .14s}
 @media(max-width:780px){nav{grid-template-columns:repeat(3,minmax(0,1fr))}}
 .metrics button{padding:12px 16px;gap:4px}
-.metrics strong{font-size:26px}
+.metrics button>strong{font-size:26px}
+#deviceTotal{font-size:.65em;color:var(--dim);font-weight:400}
+@media(min-width:781px) and (max-width:940px){.metrics button{padding-inline:10px}}
+.distribution{display:flex;flex-wrap:wrap;align-items:center;gap:3px 12px;font-weight:400}
+.distribution .segments{display:flex;flex-basis:100%;height:6px;background:#2b343b;overflow:hidden;margin:3px 0}
+.segments i{flex:0 1 0;transition:flex-grow .22s ease-out}
+.distribution>:not(.segments){display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:var(--dim)}
+.distribution>:not(.segments)::before{content:"";width:6px;height:6px;background:var(--swatch)}
+.distribution strong{font:600 14px/1.4 Consolas,ui-monospace,monospace;color:var(--ink)}
+.metrics .distribution{align-self:start}
+.metrics .distribution>:not(.segments){min-width:0;max-width:100%}
+.metrics .distribution strong{min-width:0;overflow-wrap:anywhere;white-space:normal}
+.metrics button{grid-template-rows:auto auto 1fr}
+#deviceMix{margin:0 0 12px;gap:6px}
+#deviceMix button{padding:5px 10px;min-height:36px;background:transparent;border:1px solid transparent;gap:7px}
+#deviceMix button[aria-pressed=true],#deviceMix button:hover{background:color-mix(in srgb,var(--swatch) 10%,transparent);border-color:color-mix(in srgb,var(--swatch) 33%,transparent);color:var(--ink)}
 #monitor{--sky:#81c7ff;--mono:Consolas,ui-monospace,monospace;margin:20px 0 14px;min-width:0}
 #monitor h3{font-size:15px;margin:0}
 .monitor-head{margin:0 0 10px;gap:9px}
@@ -272,18 +288,16 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 .ranges small{margin-left:auto;font-size:12px}
 .legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:baseline;gap:12px;margin:12px 0 15px}
 .legend div{display:flex;align-items:baseline;gap:9px;color:var(--mint)}
-.legend div+div,#point1,#resourceDetail summary svg{color:var(--sky)}
+.legend div+div,#point1,#resourceDetail>summary svg{color:var(--sky)}
 .legend small:before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;background:var(--tone,var(--mint));vertical-align:1px}
 .legend div+div small{--tone:var(--sky)}
 .legend strong{font:600 clamp(18px,2vw,24px)/1.2 var(--mono);white-space:nowrap}
 #graph{position:relative;height:125px;margin:0 5px 27px 48px;cursor:crosshair;outline:none;touch-action:pan-y;background-image:linear-gradient(to right,#292d2e 1px,transparent 1px),linear-gradient(to bottom,#303536 1px,transparent 1px);background-size:10% 100%,100% 25%;box-shadow:inset -1px -1px #303536}
 #graph:focus-visible{outline:1px dashed var(--mint);outline-offset:3px}
 #graph svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;shape-rendering:geometricPrecision}
-#graph path[stroke]{fill:none;stroke-width:1.8;vector-effect:non-scaling-stroke;transition:d .32s cubic-bezier(.2,.8,.2,1)}
-#graph path[fill]{transition:d .32s cubic-bezier(.2,.8,.2,1)}
+#graph path[stroke]{fill:none;stroke-linecap:square;stroke-width:1.8;vector-effect:non-scaling-stroke}
 #graph i{position:absolute;width:6px;height:6px;color:var(--mint);background:currentColor;translate:-50% -50%;box-shadow:0 0 0 2px #0b0d0f;pointer-events:none}
 #graph #point1{color:var(--sky)}
-#graph:not(:hover,:focus) i{transition:top .32s cubic-bezier(.2,.8,.2,1)}
 #graph span,#graph small{position:absolute;color:var(--dim);font:12px var(--mono);white-space:nowrap;pointer-events:none}
 #graph span{right:calc(100% + 8px);translate:0 -50%}
 #graphMid{top:50%}#graphBase{top:100%}
@@ -291,7 +305,9 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 #axisMid{left:50%;translate:-50%}#axisEnd{right:0}
 #graph #plotText{top:50%;right:50%;translate:50% -50%;font:13px system-ui,sans-serif;background:#121718;padding:4px 9px}
 #hair{position:absolute;top:0;bottom:0;border-left:1px dashed #c4e2f5;pointer-events:none}
-#graph:has(#hair:not([hidden])) #axisMid{color:var(--ink)}
+#graph:has(#hair:not([hidden])) small:not(#sampleTime){visibility:hidden}
+#graph #sampleTime{translate:-50% 0;color:var(--ink);background:#234038;top:calc(100% + 6px);padding:2px 6px;left:clamp(37px,var(--pos),100% - 37px)}
+@media(max-width:315px){#axisMid{display:none}}
 .capacity{display:flex;flex-direction:column;justify-content:space-between}
 .capacity .bar{justify-content:space-between;gap:6px}
 .capacity small{font-size:12px}
@@ -300,13 +316,17 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 .meter strong{color:var(--tone);font:600 15px var(--mono)}
 .track{grid-column:1/-1;background:#292d2f;height:8px;mask:repeating-linear-gradient(90deg,#000 0 calc(100% / 26 - 3px),transparent 0 calc(100% / 26))}
 .track i{display:block;background:var(--tone);height:100%;transform-origin:left;transition:transform .5s cubic-bezier(.22,.8,.2,1)}
-.load{border-top:1px solid var(--line);padding-top:10px}
+.load{border-top:1px solid var(--line);padding-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .load strong,#serverVer{font:14px var(--mono)}
+#loadAvg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;flex:1 1 200px}
+#loadAvg>span{display:grid;gap:3px;min-width:0}
+#loadAvg strong{overflow-wrap:anywhere}
+#loadAvg i{height:4px;background:linear-gradient(to right,var(--tone,var(--mint)) var(--load),#29343c var(--load))}
 #resourceDetail{margin-top:12px;border:1px solid var(--line);background:var(--bg);clip-path:var(--cut)}
-#resourceDetail summary{display:flex;align-items:center;gap:9px;padding:14px 18px;cursor:pointer;font-size:14px;list-style:none;transition:background .16s}
-#resourceDetail summary::-webkit-details-marker{display:none}
-#resourceDetail summary:focus-visible{outline:2px solid var(--mint);outline-offset:-3px}
-#resourceDetail summary:hover{background:#131e1b}
+#resourceDetail>summary{display:flex;align-items:center;gap:9px;padding:14px 18px;cursor:pointer;font-size:14px;list-style:none;transition:background .16s}
+#resourceDetail>summary::-webkit-details-marker{display:none}
+#resourceDetail>summary:focus-visible{outline:2px solid var(--mint);outline-offset:-3px}
+#resourceDetail>summary:hover{background:#131e1b}
 #serviceSummary{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
 .expand{margin-left:auto;color:var(--mint);font-size:13px;white-space:nowrap}
 .expand:after{content:"";display:inline-block;width:6px;height:6px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg);margin-inline:10px 3px;transition:transform .18s ease-out}
@@ -315,7 +335,21 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 [open] .details-body{animation:show .18s ease-out}
 .detail-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px 10px}
 .detail-grid small,.detail-grid strong{display:block;overflow-wrap:anywhere}
-.detail-grid strong{font:600 16px/1.4 var(--mono);margin-top:3px}
+.detail-grid strong,#requestStats>div>strong{display:block;font:600 16px/1.4 var(--mono);margin-top:3px;overflow-wrap:anywhere}
+#requestStats{display:grid;grid-template-columns:minmax(220px,1.7fr) repeat(3,minmax(0,1fr));gap:14px}
+#requestStats>div+div{padding-left:14px;border-left:1px solid var(--line)}
+#requestMix{gap:3px 12px;margin-top:4px}
+#requestMix>span{font-size:13px}
+#diagnostics{margin-top:12px}
+#diagnostics summary{width:fit-content;padding:8px 0;color:var(--dim);font-size:13px;cursor:pointer}
+#diagnostics summary:hover,#diagnostics[open] summary{color:var(--mint)}
+#serviceMetrics{margin-top:10px}
+@media(max-width:640px){
+ #requestStats{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 6px}
+ #requestStats>div:first-child{grid-column:1/-1}
+ #requestStats>div+div{padding-left:0;border-left:0}
+ #requestStats>div>strong{font-size:14px}
+}
 .proc-head{margin:20px 0 8px;padding-top:16px;border-top:1px solid var(--line)}
 #processSearch{width:min(48%,245px);margin-left:auto}
 #processScroll{max-height:328px;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
@@ -343,7 +377,7 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
 @media(max-width:920px){
  .legend div{display:grid;gap:4px}
  .capacity{justify-content:space-around}
- #resourceDetail summary{flex-wrap:wrap;gap:5px 9px}
+ #resourceDetail>summary{flex-wrap:wrap;gap:5px 9px}
  #serviceSummary{flex-basis:100%;order:2}
 }
 @media(max-width:780px){
@@ -351,11 +385,11 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
  .legend div{display:flex}
  .detail-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
  .metrics button{padding:10px 12px}
- .metrics strong{font-size:22px}
+ .metrics button>strong{font-size:22px}
  .metrics small{font-size:12px;text-wrap:balance}
 }
 @media(max-width:570px){
- .monitor-grid article,.details-body,#resourceDetail summary{padding:12px}
+ .monitor-grid article,.details-body,#resourceDetail>summary{padding:12px}
  .legend div{display:grid;gap:4px}
  .legend{gap:5px}
  .legend div+div{text-align:right}
@@ -378,7 +412,7 @@ nav button{padding:12px 0;min-height:44px;transition:background .14s,color .14s,
  .ranges button,#monitorLive,#processes th button{min-height:42px}
 }
 @media(max-width:370px){
- .monitor-head h2 svg,#resourceDetail summary svg{display:none}
+ .monitor-head h2 svg,#resourceDetail>summary svg{display:none}
  #monitorLive{padding:4px 7px}
  .monitor-head{gap:5px}
  #processes th:nth-child(2),#processes td:nth-child(2){display:none}
@@ -419,6 +453,54 @@ header #exit:hover{background:#321b22;color:var(--red)}
 button.warn{border-color:#52323a;background:#23171b}
 .entry button[aria-busy=true],#regToggle[aria-busy=true]{box-shadow:inset 0 -2px currentColor}
 #users,#devs,#logs,#links,#invites{margin-top:12px}
+#devs .entry{grid-template-columns:minmax(0,1fr) minmax(135px,.4fr) minmax(174px,.6fr) auto}
+#devs .entry:before{background:var(--presence)}
+#devs .device-owner{display:flex;flex-wrap:wrap;gap:0 10px}
+#devs summary{cursor:pointer;display:flex;gap:8px;align-items:baseline;list-style:none}
+#devs summary::-webkit-details-marker{display:none}
+#devs summary:after{content:"";flex:none;width:6px;height:6px;border:solid var(--dim);border-width:0 2px 2px 0;transform:translateY(-3px) rotate(45deg)}
+#devs [open] summary:after{transform:rotate(225deg)}
+#devs summary:focus-visible{outline:1px dashed var(--mint)}
+#devs summary span{unicode-bidi:isolate}
+#devs details:not([open]) summary span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#devs .device-owner bdi{color:var(--sky)}
+#devs code{font:12px/1.95 Consolas,ui-monospace,monospace}
+#devs .device-state,#devs .device-expiry{display:grid;gap:2px;justify-items:start;margin:0}
+#devs time{color:var(--ink)}
+#devs .entry .state{margin:0;line-height:1.45}
+@media(max-width:780px){
+ #devs .entry{grid-template-columns:minmax(0,1fr) auto;gap:5px 8px}
+ #devs .entry:before{top:16px}
+ #devs .device-state,#devs .device-expiry{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ #devs .device-state{grid-row:2;grid-column:1/3}
+ #devs .device-expiry{grid-row:3;grid-column:1/3}
+ #devs .actions{align-self:start}
+ #devs .actions button{padding-inline:9px}
+ #devs .device-state,#devs .device-expiry{padding-left:34px}
+}
+@media(max-width:400px){
+ .distribution{gap:2px 7px}
+ .distribution>:not(.segments){gap:3px}
+ #deviceMix{gap:3px}
+ #deviceMix button{padding:5px;flex:auto;font-size:13px;gap:4px}
+}
+@media(max-width:465px),(min-width:781px) and (max-width:980px){
+ #activeWork{gap:2px 6px;justify-content:space-between;font-size:12px}
+ #activeWork>:not(.segments){gap:3px}
+ #activeWork>:not(.segments)::before{display:none}
+ #activeWork strong{color:var(--swatch)}
+}
+@media(max-width:359px){
+ .metrics .distribution>:not(.segments){display:grid;gap:0;text-align:center}
+ .metrics .distribution>:not(.segments)::before{display:none}
+ .metrics .distribution strong{color:var(--swatch)}
+ .metrics .distribution{justify-content:space-between}
+}
+@media(max-width:326px){
+ .metrics button{padding-inline:8px}
+ #devs .device-state,#devs .device-expiry{padding-left:0}
+}
+@media(pointer:coarse){#deviceMix button{min-height:44px}}
 #logs .entry .grow,#feed .entry .grow{display:grid;align-items:baseline;grid-template-columns:minmax(125px,1fr) 3fr;gap:4px 12px;grid-column:1/-1}
 #feed .entry{padding:9px 2px}
 #logs .entry small,#feed .entry small{display:grid;grid-template-columns:150px minmax(100px,1fr) minmax(0,1.6fr);gap:4px 12px;margin:0}
@@ -497,7 +579,7 @@ button.warn{border-color:#52323a;background:#23171b}
  #issued>span{grid-row:2;grid-column:1/-1}
  #issued #copy{grid-area:1/2}
  #updated{order:2;margin-left:auto;min-width:0}
- #summary{width:auto;font-size:12px}
+ #summary{display:none}
  #autoLabel{font-size:12px}
  header #exit{padding-inline:4px}
  #monitorLive{padding-inline:6px}
@@ -510,7 +592,7 @@ button.warn{border-color:#52323a;background:#23171b}
  #issue .presets{grid-template-columns:repeat(2,minmax(0,1fr))}
  #monitorLive{font-size:12px}
  #sampleStatus{order:0}
- #logs .entry small,#feed .entry small{grid-template-columns:minmax(0,1fr)}
+ #logs .entry small,#feed .entry small{grid-template-columns:minmax(0,auto) minmax(0,1fr)}
 }
 @media(pointer:coarse){.shortcuts button,.presets button{min-height:40px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
@@ -565,9 +647,9 @@ button.warn{border-color:#52323a;background:#23171b}
 <div id="overview">
 <div class="metrics">
 <button data-open="accounts" style="--tone:#8cbfff">账号总数<strong id="totalUsers">—</strong><small id="disabledUsers">—</small></button>
-<button data-open="devices" style="--tone:var(--mint)">在线设备<strong id="totalOnline">—</strong><small id="activeWork">—</small></button>
+<button data-open="devices" style="--tone:var(--mint)">在线设备<strong><span id="totalOnline">—</span><span id="deviceTotal"></span></strong><small id="activeWork">—</small></button>
 <button data-open="connections" style="--tone:var(--violet)">设备连接<strong id="totalLinks">—</strong><small id="pendingCount">—</small></button>
-<button data-open="codes" style="--tone:var(--gold)">可用邀请码<strong id="totalInvites">—</strong><small>生成与管理 →</small></button>
+<button data-open="codes" style="--tone:var(--gold)">可用邀请码<strong id="totalInvites">—</strong><small id="inviteTypes">—</small></button>
 </div>
 <div id="monitor">
   <div class="bar monitor-head">
@@ -598,7 +680,7 @@ button.warn{border-color:#52323a;background:#23171b}
           <path id="line0" stroke="var(--mint)"/><path id="line1" stroke="var(--sky)"/>
         </svg>
         <i id="point0" hidden></i><i id="point1" hidden></i>
-        <div id="hair" hidden></div><span id="plotText">等待采样</span>
+        <div id="hair" hidden></div><small id="sampleTime" hidden></small><span id="plotText">等待采样</span>
         <small id="axisStart">−5 分</small><small id="axisMid">−2 分 30 秒</small><small id="axisEnd">现在</small>
       </div>
     </article>
@@ -606,7 +688,7 @@ button.warn{border-color:#52323a;background:#23171b}
       <div class="bar"><h3>主机资源</h3><small id="hostInfo"></small></div>
       <div id="meters"></div>
       <div id="storageInfo"><span>存储可用 <strong id="freeDisk">—</strong></span><span>数据库 <strong id="dbSize">—</strong></span></div>
-      <div class="bar load"><small>平均负载</small><strong id="loadAvg">—</strong><small>1 / 5 / 15 分</small></div>
+      <div class="load"><small>平均负载</small><div id="loadAvg" title="每条以主机核心数为满格"></div></div>
     </article>
   </div>
   <details id="resourceDetail">
@@ -617,8 +699,17 @@ button.warn{border-color:#52323a;background:#23171b}
       <span class="expand">展开详情与进程</span>
     </summary>
     <div class="details-body">
-      <div class="detail-grid" id="serviceMetrics"></div>
-      <p class="footnote">自服务启动起统计，不含监控请求。失败含鉴权和客户端错误，平均耗时不含长轮询等待。</p>
+      <div id="requestStats">
+        <div><small>已完成请求</small><strong id="requestCount">—</strong><div id="requestMix" hidden></div></div>
+        <div><small>处理中</small><strong id="inflight">—</strong></div>
+        <div><small>待送达</small><strong id="pending">—</strong></div>
+        <div><small>平均耗时</small><strong id="latency">—</strong></div>
+      </div>
+      <details id="diagnostics">
+        <summary>服务进程、存储与统计口径</summary>
+        <div class="detail-grid" id="serviceMetrics"></div>
+        <p class="footnote">请求自启动起累计，排除监控请求。失败含鉴权和客户端错误。处理中含长轮询，平均耗时扣除等待时间。待送达按操作条数统计。</p>
+      </details>
       <div class="bar proc-head">
         <h3>高占用进程</h3><small id="processCount"></small><small id="sortHint">按 CPU 从高到低</small>
         <input type="search" id="processSearch" aria-label="搜索进程名或 PID" aria-keyshortcuts="/" placeholder="进程名或 PID" title="按 / 搜索进程">
@@ -663,6 +754,12 @@ button.warn{border-color:#52323a;background:#23171b}
 </article></form>
 <div class="bar reveal" id="issued" hidden><div><small>新邀请码 · 显示 1 分钟</small><output id="out"></output></div><span class="grow"><small id="issuedId"></small><span id="deadline"></span></span><button id="copy">复制</button></div>
 <div class="bar"><h2 class="grow">发放记录</h2><small id="available"></small><label><input type="checkbox" id="activeOnly">仅看可用</label></div>
+<div class="pager" id="inviteHistory" hidden>
+  <span id="historyRange" aria-live="polite"></span>
+  <button id="newest" type="button">最新</button>
+  <button id="newer" type="button">较新记录</button>
+  <button id="older" type="button">更早记录</button>
+</div>
 <section id="invites"></section>
 </div>
 <div id="accounts" hidden>
@@ -672,8 +769,9 @@ button.warn{border-color:#52323a;background:#23171b}
 <section id="users"></section></div>
 <div id="devices" hidden>
 <div class="list-title"><h2>已登录设备</h2><span id="deviceStats"></span></div>
+<div id="deviceMix" role="group" aria-label="全部设备状态分布，点击图例筛选"></div>
 <div class="bar"><input type="search" id="deviceFilter" aria-label="搜索设备" placeholder="设备名、账号或编号">
-<select id="deviceState" aria-label="设备状态"><option value="">全部设备</option><option value="online">在线</option><option value="working">工作中</option><option value="offline">离线</option></select></div>
+<select id="deviceState" aria-label="设备状态"><option value="">全部设备</option><option value="online">全部在线</option><option value="working">工作中</option><option value="idle">空闲</option><option value="offline">离线</option></select></div>
 <section id="devs"></section></div>
 <div id="connections" hidden>
 <div class="list-title"><h2>发起设备 → 目标设备</h2><span id="linkStats"></span></div>
@@ -851,7 +949,7 @@ const eventName={logout_all:'退出所有管理端',save_invite:'补录原码',c
   register:'注册',login:'登录',logout:'退出',revoke:'移除设备',grant:'调整权限',permit:'允许连接',disconnect:'断开连接',
   connect:'申请连接',leave:'结束连接',request:'申请好友',accept:'接受好友',remove:'移除好友',registration:'调整注册策略',
   adminDisconnect:'管理员断开连接',adminRevoke:'管理员移除设备',resetPassword:'重置密码',
-  message:'发送消息',new:'新建会话',open:'打开会话',allow:'允许操作',deny:'拒绝操作',stop:'停止任务',note:'发送便笺'};
+  message:'发送消息',new:'新建会话',open:'打开会话',allow:'允许操作',deny:'拒绝操作',stop:'停止任务',note:'发送便笺',settings:'调整会话设置'};
 function deviceName(id){
   const d=deviceNames.get(id);
   return d?d.title:'设备 #'+id.slice(0,8);
@@ -862,11 +960,11 @@ function readable([t,u,e,v]){
   else if(e==='cancel'||e==='copy_invite'||e==='save_invite')target='';
   else if(e==='registration')target=v==='enabled'?'已恢复':'已暂停';
   else if(e==='adminDisconnect')target=v.split(' / ').map(deviceName).join(' → ');
-  else if(['logout','revoke','adminRevoke','permit','disconnect','connect','leave','message','new','open','allow','deny','stop','note'].includes(e))
+  else if(['logout','revoke','adminRevoke','permit','disconnect','connect','leave','message','new','open','allow','deny','stop','note','settings'].includes(e))
     target=deviceName(v);
   return [time(t),'@'+u,eventName[e]||e,target];
 }
-const matches=(q,...values)=>!q||values.some(s=>s.toLowerCase().includes(q));
+const matches=(q,...values)=>!q||values.some(s=>s?.toLowerCase().includes(q));
 const query=id=>$(id).value.trim().toLowerCase();
 // Monitoring has its own lifecycle. No requests or retained process data outside
 // an authenticated session. Sampling never replaces the focused controls.
@@ -916,15 +1014,24 @@ const monitor=(()=>{
       fill.style.transform='scaleX('+Math.min(1,(value||0)/100)+')';
     };
   });
+  const loads=[1,5,15].map(minutes=>{
+    const slot=append($('loadAvg'),'span');
+    append(slot,'small',minutes+' 分');
+    const value=append(slot,'strong'),track=append(slot,'i');
+    return (v,cores)=>{
+      set(value,numeric(v)?v.toFixed(2):'—');
+      track.hidden=!numeric(v)||!numeric(cores)||cores===0;
+      if(!track.hidden){
+        track.style.setProperty('--load',Math.min(v/cores,1)*100+'%');
+        track.style.setProperty('--tone',v>=cores?'var(--gold)':'var(--mint)');
+      }
+    };
+  });
   const fields=[
     ['服务运行时间',s=>duration(s.service?.uptime)],
     ['进程 PID',s=>numeric(s.service?.pid)?String(s.service.pid):'—'],
     ['线程 / 文件描述符',s=>count(s.service?.threads)+' / '+count(s.service?.fds)],
     ['常驻内存',s=>bytes(s.service?.rss)],
-    ['已完成请求',s=>count(s.relay?.requests)],
-    ['失败请求',s=>count(s.relay?.errors),'含客户端错误和鉴权失败'],
-    ['处理中 / 待送达',s=>count(s.relay?.inflight)+' / '+count(s.relay?.pending),'处理中含长轮询，待送达按操作条数统计'],
-    ['平均耗时',s=>numeric(s.relay?.latencyMs)?Number(s.relay.latencyMs.toFixed(2))+' ms':'—','不含长轮询等待时间'],
     ['进程读取',s=>rate(s.service?.read)],
     ['进程写入',s=>rate(s.service?.write)],
     ['数据库',s=>bytes(s.database?.size)],
@@ -1001,9 +1108,13 @@ const monitor=(()=>{
     const p=t===null?null:history.reduce((best,s)=>!best||Math.abs(s.ts-t)<Math.abs(best.ts-t)?s:best,null);
     picked=p?.ts??null;
     const at=p||history.at(-1),fmt=mode==='net'||mode==='disk'?rate:pct;
-    $('hair').hidden=!p;
-    if(p)$('hair').style.left=xOf(p.ts)/6+'%';
-    set($('axisMid'),!history.length?'−2 分 30 秒':p?stamp(p.ts):stamp(baseline+150));
+    $('hair').hidden=$('sampleTime').hidden=!p;
+    if(p){
+      const pos=xOf(p.ts)/6+'%';
+      $('hair').style.left=pos;
+      $('sampleTime').style.setProperty('--pos',pos);
+      set($('sampleTime'),stamp(p.ts));
+    }else set($('sampleTime'),'');
     for(const [i,[key,label]] of groups[mode].entries()){
       set($('key'+i),label);
       const value=at?.[key],mark=$('point'+i);
@@ -1027,8 +1138,9 @@ const monitor=(()=>{
     set($('graphBase'),'0');
     for(const [i,k] of keys.entries())drawSeries(history,k,i);
     set($('axisStart'),history.length?stamp(baseline):'−5 分');
+    set($('axisMid'),history.length?stamp(baseline+150):'−2 分 30 秒');
     set($('axisEnd'),history.length?stamp(baseline+300):'现在');
-    $('plotText').hidden=values.length>0&&history.length>=3;
+    $('plotText').hidden=history.filter(p=>keys.some(k=>numeric(p[k]))).length>=3;
     set($('plotText'),values.length?'正在收集趋势':data?'暂无该项采样':error?'暂时无法读取监测数据':'等待采样');
     inspect(picked!==null&&picked>=baseline?picked:null);
   }
@@ -1092,7 +1204,7 @@ const monitor=(()=>{
     if(numeric(s.cores))hostInfo.push(count(s.cores)+' 核');
     if(numeric(s.uptime))hostInfo.push('已运行 '+duration(s.uptime));
     set($('hostInfo'),hostInfo.join(' · ')||'暂无主机信息');
-    set($('loadAvg'),[0,1,2].map(i=>numeric(s.load?.[i])?s.load[i].toFixed(2):'—').join('  /  '));
+    loads.forEach((update,i)=>update(s.load?.[i],s.cores));
     set($('serverVer'),s.version?'v'+s.version:'');
     const summary=[];
     if(numeric(svc.cpu))summary.push('CPU '+pct(svc.cpu));
@@ -1106,6 +1218,15 @@ const monitor=(()=>{
     plot();
   }
   function renderDetails(){
+    const r=data?.relay||{};
+    set($('requestCount'),count(r.requests));
+    set($('inflight'),count(r.inflight));
+    set($('pending'),count(r.pending));
+    set($('latency'),numeric(r.latencyMs)?Number(r.latencyMs.toFixed(2))+' ms':'—');
+    const mix=$('requestMix');
+    mix.hidden=!numeric(r.requests)||!numeric(r.errors)||r.errors>r.requests;
+    if(mix.hidden)mix.replaceChildren();
+    else distribution('requestMix',[['成功',r.requests-r.errors,color.good],['失败',r.errors,color.bad]]);
     for(const update of fields)update(data||{});
     renderProcesses();
   }
@@ -1187,7 +1308,7 @@ const monitor=(()=>{
   function reset(){
     stop();paused=false;error=false;data=null;nextAuto=checkAfter=0;
     $('processSearch').value='';
-    $('resourceDetail').open=false;
+    $('diagnostics').open=$('resourceDetail').open=false;
     sortBy('cpu',true);selectPlot('host',true);
     render();renderDetails();status();
   }
@@ -1257,13 +1378,20 @@ function jumpToList(tab,field,term){
   viewState.delete(tab);
   openTab(tab,true);
 }
-function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing}){
+function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing,device}){
   const r=document.createElement('div');r.className='entry';
   const name=document.createElement('div');name.className='grow';
   const title=document.createElement('span');title.textContent=label;
   if(parent.id==='invites')title.className=fresh?'id fresh':'id';
   const detail=document.createElement('small');
-  if(log){
+  if(device){
+    title.textContent=device.label;
+    const account=document.createElement('bdi'),id=document.createElement('code');
+    account.textContent='@'+device.user;
+    id.textContent='#'+key.slice(0,8);
+    detail.className='device-owner';detail.append(account,id);
+    r.style.setProperty('--presence',tone);
+  }else if(log){
     for(const [i,value] of log.entries()){
       const field=document.createElement(i===0?'time':'span');
       field.className=['logTime','logUser','logTarget'][i];
@@ -1291,7 +1419,24 @@ function entry(parent,{key,label,hint,tone=color.idle,buttons=[],fresh=false,sta
       }
     }
   }
-  name.append(title,detail);r.append(name);
+  if(device&&device.label.length>20){
+    const expand=document.createElement('details'),toggle=document.createElement('summary');
+    toggle.dataset.key=key+'-label';
+    toggle.title=device.label;
+    toggle.append(title);expand.append(toggle);name.append(expand,detail);
+  }else name.append(title,detail);
+  r.append(name);
+  if(device){
+    const presence=document.createElement('small'),badge=document.createElement('span');
+    presence.className='device-state';
+    badge.className='state';badge.style.setProperty('--tone',tone);badge.textContent=state;
+    presence.append(badge,device.grants?'好友授权 '+device.grants+' 项':'无好友授权');
+    const expires=document.createElement('small'),deadline=document.createElement('time');
+    expires.className='device-expiry';
+    deadline.textContent=time(device.expires);
+    expires.append('登录有效至 ',deadline);
+    r.append(presence,expires);
+  }
   if(buttons.length){
     const actions=document.createElement('div');actions.className='actions';
     for(const [caption,op,arg] of buttons){
@@ -1336,6 +1481,7 @@ function list(id,rows,format,empty){
   if(last.get(id)===stamp)return;
   last.set(id,stamp);
   const key=container.contains(document.activeElement)&&document.activeElement.dataset.key;
+  const open=new Set([...container.querySelectorAll('details[open] summary')].map(n=>n.dataset.key));
   container.replaceChildren();
   if(max>1)pager(id,rows.length,page,max);
   for(const item of batch)entry(container,item);
@@ -1343,22 +1489,72 @@ function list(id,rows,format,empty){
   if(!rows.length){
     const p=document.createElement('p');p.className='empty';p.textContent=empty;container.append(p);
   }
+  if(open.size)for(const n of container.querySelectorAll('details summary')){
+    if(open.has(n.dataset.key))n.parentElement.open=true;
+  }
   if(key){
-    const matches=[...container.querySelectorAll('button:enabled')];
+    const matches=[...container.querySelectorAll('button:enabled,summary')];
     (matches.find(b=>b.dataset.key===key)||matches[0])?.focus({preventScroll:true});
   }
+}
+// Shares are computed from the same snapshot as the lists. Keep the legend
+// controls and their keyboard focus across polling, including empty samples.
+function distribution(id,parts,filter=null){
+  const node=$(id);
+  if(!node.firstElementChild){
+    node.classList.add('distribution');
+    const track=document.createElement('span');
+    track.className='segments';track.setAttribute('aria-hidden','true');
+    node.replaceChildren(track);
+    for(const [label,,tone,key] of parts){
+      const segment=document.createElement('i');
+      segment.style.background=tone;track.append(segment);
+      const item=document.createElement(filter?'button':'span');
+      item.style.setProperty('--swatch',tone);
+      const count=document.createElement('strong');
+      item.append(label+' ',count);node.append(item);
+      if(filter)item.onclick=()=>{
+        const select=$(filter);
+        select.value=select.value===key?'':key;
+        select.dispatchEvent(new Event('input'));
+      };
+    }
+  }
+  parts.forEach(([,n,,key],i)=>{
+    const item=node.children[i+1],part=node.firstElementChild.children[i];
+    if(part.style.flexGrow!==String(n)){
+      item.lastElementChild.textContent=n.toLocaleString('zh-CN');
+      part.style.flexGrow=String(n);
+    }
+    if(filter){
+      const pressed=String($(filter).value===key);
+      if(item.getAttribute('aria-pressed')!==pressed)item.setAttribute('aria-pressed',pressed);
+    }
+  });
+}
+function deviceStates(s){
+  return [['工作中',s.working,color.busy,'working'],['空闲',s.online-s.working,color.good,'idle'],['离线',s.devices-s.online,color.idle,'offline']];
 }
 function renderOverview(){
   const s=snapshot.stats;
   setText('totalUsers',s.users);
-  setText('disabledUsers',s.disabled+' 个已停用');
+  distribution('disabledUsers',[['正常',s.users-s.disabled,'var(--sky)'],['停用',s.disabled,color.bad]]);
   setText('totalOnline',s.online);
-  setText('activeWork','工作中 '+s.working+' · 共 '+s.devices+' 台');
-  const links=snapshot.connections.filter(c=>c.until>now());
-  const allowed=links.filter(c=>c.allowed).length;
-  setText('totalLinks',allowed);
-  setText('pendingCount',(links.length-allowed)+' 条待同意');
-  setText('totalInvites',snapshot.invites.filter(active).length);
+  setText('deviceTotal',' / '+s.devices);
+  distribution('activeWork',deviceStates(s));
+  let allowed=0,pending=0;
+  const t=now();
+  for(const c of snapshot.connections)if(c.until>t)c.allowed?allowed++:pending++;
+  setText('totalLinks',allowed+pending);
+  distribution('pendingCount',[['已连接',allowed,'var(--violet)'],['待同意',pending,color.busy]]);
+  let timed=0,permanent=0;
+  for(const [,until,who] of snapshot.invites){
+    if(who)continue;
+    if(until===null)permanent++;
+    else if(until>t)timed++;
+  }
+  setText('totalInvites',timed+permanent);
+  distribution('inviteTypes',[['限时',timed,color.busy],['长期',permanent,'var(--sky)']]);
   $('policy').dataset.off=String(!s.registration);
   $('regInfo').textContent=s.registration?'已开放 · 仅限持有邀请码的新用户':'已暂停 · 已有账号可继续登录';
   $('regToggle').disabled=false;
@@ -1378,13 +1574,17 @@ function renderUsers(){
 }
 function renderDevices(){
   const q=query('deviceFilter'),state=$('deviceState').value;
-  const rows=snapshot.devices.filter(d=>(q.startsWith('@')?d.user.toLowerCase()===q.slice(1):matches(q,d.user,d.label,d.id,'#'+d.id))
-    &&(!state||(state==='working'?d.working:d.online===(state==='online'))));
+  const rows=snapshot.devices.filter(d=>{
+    const activity=d.working?'working':d.online?'idle':'offline';
+    if(state&&!(state==='online'?d.online:state===activity))return false;
+    return q.startsWith('@')?d.user.toLowerCase()===q.slice(1):matches(q,d.user,d.label,d.id,'#'+d.id);
+  });
   const s=snapshot.stats;
-  setText('deviceStats',q||state?'匹配 '+rows.length+' / '+s.devices+' 台':s.online+' 台在线 · '+s.working+' 台工作中 · '+(s.devices-s.online)+' 台离线');
+  distribution('deviceMix',deviceStates(s),'deviceState');
+  setText('deviceStats',q||state?'匹配 '+rows.length+' / '+s.devices+' 台':'在线 '+s.online+' / '+s.devices+' 台');
   list('devs',rows,d=>({
-    key:d.id,label:deviceName(d.id),tone:d.working?color.busy:d.online?color.good:color.idle,state:d.working?'工作中':d.online?'在线':'离线',
-    hint:d.grants+' 项好友授权 · #'+d.id.slice(0,8)+'\n登录有效至 '+time(d.expires),
+    key:d.id,label:deviceName(d.id)+' · #'+d.id.slice(0,8),device:d,
+    tone:d.working?color.busy:d.online?color.good:color.idle,state:d.working?'工作中':d.online?'空闲':'离线',
     buttons:[['移除设备','adminRevoke',{device:d.id}]]
   }),q||state?'未找到匹配的设备，请检查搜索内容和设备状态':'暂无已登录设备。用户登录客户端后会在这里显示。');
 }
@@ -1402,9 +1602,17 @@ function renderConnections(){
 }
 function renderInvites(){
   const all=snapshot.invites,valid=all.filter(active);
+  const only=$('activeOnly').checked;
+  const {page=0,size=100,total=0}=snapshot.inviteHistory||{};
+  $('inviteHistory').hidden=only||total<=size;
+  $('newest').hidden=page<2;
+  $('newer').disabled=page===0;
+  $('older').disabled=(page+1)*size>=total;
+  setText('historyRange',(page?'':'全部可用 · ')+'历史 '+(page*size+1)+'–'+Math.min(total,(page+1)*size)+' / '+total);
   setText('available',valid.length+' 个可用');
   $('pauseHint').hidden=snapshot.stats.registration;
-  list('invites',$('activeOnly').checked?valid:all,row=>{
+  const rows=only?valid:page?all.filter(row=>!active(row)):all;
+  list('invites',rows,row=>{
     const [id,until,who,canCopy]=row,ok=active(row);
     const state=ok?'可用':who?'已使用':until===0?'已撤销':'已过期';
     const hint=who?'@'+who:until===0?'':ok?status(row):time(until);
@@ -1429,7 +1637,7 @@ function logGroup(op){
   switch(op){
     case 'invite':case 'save_invite':case 'copy_invite':case 'retime':case 'cancel':case 'registration':case 'register':return 'invite';
     case 'kick':case 'enable':case 'disable':case 'login':case 'logout':case 'logout_all':case 'resetPassword':return 'access';
-    case 'message':case 'new':case 'open':case 'allow':case 'deny':case 'stop':case 'note':return 'remote';
+    case 'message':case 'new':case 'open':case 'allow':case 'deny':case 'stop':case 'note':case 'settings':return 'remote';
     default:return 'link';
   }
 }
@@ -1441,7 +1649,9 @@ function events(){
 function renderLogs(){
   const logs=events();
   $('export').disabled=!logs.length;
-  setText('eventCount','匹配 '+logs.length+' / '+snapshot.logs.length+' 条 · 最近 2,000 条内筛选，导出包含全部匹配项');
+  const total=snapshot.logs.length,limit=total===2000?'最近 2,000 条':'共 '+total+' 条';
+  setText('eventCount',logs.length===total?limit:limit+'中匹配 '+logs.length+' 条');
+  $('export').title='导出全部 '+logs.length+' 条匹配记录';
   list('logs',logs,logItem,snapshot.logs.length?'暂无匹配的操作记录':'暂无操作记录');
 }
 function viewKey(){
@@ -1506,12 +1716,13 @@ function scheduleExpiry(){
 }
 // Manual refresh and the timer share a request. A completed mutation always
 // supersedes a snapshot started before the write, including on a slow network.
-function load(afterWrite=false){
+function load(afterWrite=false,invitePage=snapshot?.inviteHistory?.page||0){
   if(loading&&!afterWrite)return loading.task;
   if(loading)loading.controller.abort();
   const seq=++version,controller=new AbortController();
-  const task=api('admin',{},controller).then(data=>{
+  const task=api('admin',invitePage?{invitePage}:{},controller).then(data=>{
     if(seq!==version||!operator)return;
+    if(snapshot?.inviteHistory?.page!==data.inviteHistory?.page)pages.delete('invites');
     snapshot=data;
     setText('msg','');
     clockOffset=data.now*1000-Date.now();
@@ -1529,6 +1740,13 @@ function load(afterWrite=false){
   }).finally(()=>{if(loading?.controller===controller)loading=null});
   loading={controller,task};
   return task;
+}
+for(const [id,delta] of [['newest',0],['newer',-1],['older',1]]){
+  $(id).onclick=run(async()=>{
+    if(!snapshot||!operator)return;
+    const page=snapshot.inviteHistory?.page||0;
+    await load(true,delta?Math.max(0,page+delta):0);
+  },true);
 }
 const presets=[...document.querySelectorAll('[data-expiry]')];
 function unit(){
@@ -1587,7 +1805,8 @@ function clear(showLogin=true){
   $('adminPassword').type='password';
   $('caps').hidden=true;
   $('updated').dataset.stale='false';
-  for(const id of ['userStats','deviceStats','linkStats'])setText(id,'');
+  for(const id of ['userStats','deviceStats','linkStats','deviceTotal','deviceMix','inviteTypes','historyRange'])setText(id,'');
+  $('inviteHistory').hidden=true;
   for(const id of ['totalUsers','disabledUsers','totalOnline','activeWork','totalLinks','pendingCount','totalInvites','updated','eventCount'])$(id).textContent='—';
   $('regToggle').disabled=true;
   $('regToggle').textContent='设置';
@@ -1679,7 +1898,7 @@ $('issue').onsubmit=run(async()=>{
       if(current==='codes'&&!document.hidden&&validCode(result.id,result.code))showCode(result.id,result.code,result.expires);
       pages.delete('invites');
     }
-    await load(true);
+    await load(true,0);
   }finally{setText('create',editing?'保存时长':'＋ 生成邀请码')}
 },true);
 let copying=null,recordId='';

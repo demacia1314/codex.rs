@@ -295,7 +295,7 @@ fn text(ui: &mut Ui, body: &Arc<Galley>, touch: bool) -> Option<std::ops::Range<
         .filter(|r| !r.is_empty())
 }
 
-fn copy_button(
+pub(super) fn copy_button(
     ui: &mut Ui,
     r: Rect,
     id: Id,

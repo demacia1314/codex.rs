@@ -1,6 +1,7 @@
 //! Android shell. The transaction and draft state lives in Link alongside the
 //! desktop client. This renderer owns only transient touch and layout state.
 use super::*;
+pub(super) mod capture;
 mod controls;
 mod home;
 mod remote;
@@ -147,6 +148,31 @@ fn skyline(ui: &mut Ui, h: f32, busy: bool) {
 }
 
 impl Link {
+    pub(super) fn confirm_delivery(&mut self, ui: &Ui, en: bool, b: &V) {
+        if self.delivery_id() != b["id"].as_str() {
+            self.confirm = None;
+            return;
+        }
+        let prompt = tr(en, "离开当前对话？", "Leave this chat?");
+        let why = tr(
+            en,
+            "电脑还没确认收到附件。现在离开可能中断传输，消息不会自动重发。",
+            "The PC has not confirmed receipt. Leaving may interrupt the transfer. Your message will not be resent.",
+        );
+        if let Some(leave) = confirm(ui, en, Art::Clock, prompt, why, None, b) {
+            self.confirm = None;
+            if leave {
+                self.delivery_unknown();
+                match txt(&b["kind"]) {
+                    "back" => self.leave(ui.ctx()),
+                    kind @ ("new" | "open") => self.action(ui.ctx(), kind, txt(&b["thread"])),
+                    _ => {}
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn show_mobile(&mut self, ui: &mut Ui, en: bool) {
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         ui.spacing_mut().interact_size.y = 22.;
@@ -343,6 +369,19 @@ impl Link {
 }
 
 fn notice(ui: &mut Ui, en: bool, message: &str) {
+    let message = match message {
+        "Attachment unconfirmed" => tr(
+            en,
+            "电脑未确认接收。再次发送前请核对会话。",
+            "No receipt from the PC. Check the chat before resending.",
+        ),
+        "Attachment declined" => tr(
+            en,
+            "附件未被接收，请检查连接和权限。",
+            "Attachment not accepted. Check access and connection.",
+        ),
+        _ => message,
+    };
     Frame::NONE
         .fill(FACE.lerp_to_gamma(ROSE, 0.08))
         .inner_margin(10)
@@ -364,6 +403,7 @@ pub(super) fn confirm(
 ) -> Option<bool> {
     let l = |a, b| tr(en, a, b);
     let (accept, tone) = match txt(&b["op"]) {
+        "leave_upload" => (l("仍然离开", "Leave anyway"), Tone::Danger),
         "remove" => (l("移除", "Remove"), Tone::Danger),
         "revoke" => (l("移除设备", "Revoke"), Tone::Danger),
         "logout" => (l("退出", "Sign out"), Tone::Danger),
@@ -419,7 +459,11 @@ pub(super) fn confirm(
                     ui,
                     cancel,
                     "cancel",
-                    l("取消", "Cancel"),
+                    if b["op"] == "leave_upload" {
+                        l("继续等待", "Keep waiting")
+                    } else {
+                        l("取消", "Cancel")
+                    },
                     Tone::Subtle,
                     true,
                 ) {

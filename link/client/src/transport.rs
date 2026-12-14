@@ -11,6 +11,13 @@ pub enum Event {
     Published(Result<(), Duration>),
     Done,
     MessageResult(bool),
+    // Relay acceptance is not a desktop receipt. Include the upload id so a
+    // late network failure can never consume a subsequently submitted draft.
+    #[cfg(any(target_os = "android", test))]
+    UploadRejected {
+        id: String,
+        definite: bool,
+    },
     FriendResult(bool),
     Error(String),
     Expired,
@@ -56,7 +63,7 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
     Transport { tx, events: read }
 }
 
-enum Failure {
+pub(super) enum Failure {
     Temporary,
     Limited(u64),
     Rejected(String),
@@ -89,14 +96,14 @@ async fn run(
 ) {
     let mut ack: Vec<V> = Vec::new();
     let mut target = String::new();
+    let mut pin = String::new();
     let mut cursor = V::Null;
     let mut revision = V::Null;
     let mut sync = Retry::default();
     let mut publish = Retry::default();
     let mut resume = tokio::time::Instant::now();
     loop {
-        let req =
-            json!({"op":"sync","ack":ack,"device":target,"cursor":cursor,"revision":revision});
+        let req = json!({"op":"sync","ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
         let reply = tokio::select! {
             data = async {
                 if sync.0 > 0 { tokio::time::sleep_until(resume).await; }
@@ -107,6 +114,7 @@ async fn run(
                 let op = body["op"].as_str().unwrap_or_default();
                 if op == "watch" {
                     target = body["device"].as_str().unwrap_or("").into();
+                    pin=body["pin"].as_str().unwrap_or_default().into();
                     revision = V::Null;
                     cursor = V::Null;
                     continue;
@@ -116,6 +124,8 @@ async fn run(
                 }
                 let message = op == "send"
                     && matches!(body["action"]["kind"].as_str(), Some("message" | "note"));
+                #[cfg(any(target_os = "android", test))]
+                let upload = body["action"]["attachment"]["id"].as_str().filter(|_| message);
                 // Also block commands already queued between the first failed
                 // poll and the UI learning that its last snapshot is stale.
                 let result = if sync.0 > 0 && matches!(op, "send" | "permit" | "publish") {
@@ -130,6 +140,12 @@ async fn run(
                         emit(Event::Account(account));
                     }
                     Ok(_) => {
+                        #[cfg(any(target_os = "android", test))]
+                        if upload.is_some() {
+                            // Only the host can confirm receipt of the complete file.
+                            cursor = V::Null;
+                            continue;
+                        }
                         if message {
                             emit(Event::MessageResult(true));
                         } else if op == "request" {
@@ -159,6 +175,14 @@ async fn run(
                             }
                             continue;
                         }
+                        #[cfg(any(target_os = "android", test))]
+                        if let Some(id) = upload {
+                            emit(Event::UploadRejected {
+                                id: id.to_owned(),
+                                definite: !matches!(e, Failure::Temporary),
+                            });
+                            continue;
+                        }
                         if message {
                             emit(Event::MessageResult(false));
                         } else if op == "request" {
@@ -173,6 +197,7 @@ async fn run(
                     }
                 }
                 target.clear();
+                pin.clear();
                 ack.clear();
                 sync = Retry::default();
                 publish = Retry::default();
@@ -199,6 +224,7 @@ async fn run(
             Err(Failure::Expired) => {
                 token.clear();
                 target.clear();
+                pin.clear();
                 ack.clear();
                 sync = Retry::default();
                 publish = Retry::default();
@@ -222,7 +248,7 @@ async fn run(
     }
 }
 
-async fn post(client: &Client, token: &str, body: &V) -> Result<V, Failure> {
+pub(super) async fn post(client: &Client, token: &str, body: &V) -> Result<V, Failure> {
     let mut req = client.post(ENDPOINT).bearer_auth(token).json(body);
     if body["op"] == "publish" || (body["op"] == "sync" && body["cursor"].is_null()) {
         req = req.timeout(Duration::from_secs(8));
@@ -334,6 +360,49 @@ mod tests {
             _ = worker => panic!("worker stopped"),
             result = tokio::time::timeout(Duration::from_secs(3),scenario) => result.unwrap(),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn attachment_relay_success_is_not_a_receipt_and_late_errors_are_scoped() {
+        let (tx, rx) = queue::channel(4);
+        let (events, mut received) = queue::unbounded_channel();
+        let worker = run(
+            "fixture".into(),
+            rx,
+            |e| events.send(e).unwrap(),
+            async |_, body| match body["op"].as_str() {
+                Some("sync") => std::future::pending().await,
+                Some("send") => match body["action"]["attachment"]["id"].as_str() {
+                    Some("rejected") => Err(Failure::Rejected("expired".into())),
+                    Some("lost") => Err(Failure::Temporary),
+                    _ => Ok(V::Null),
+                },
+                _ => panic!("unexpected command"),
+            },
+        );
+        for id in ["uploaded", "rejected", "lost"] {
+            tx.send(json!({"op":"send","action":{"kind":"message","attachment":{"id":id}}}))
+                .await
+                .unwrap();
+        }
+        tx.send(json!({"op":"send","action":{"kind":"message","text":"next"}}))
+            .await
+            .unwrap();
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap();
+        assert!(
+            matches!(received.try_recv(),Ok(Event::UploadRejected { id, definite: true }) if id == "rejected")
+        );
+        assert!(
+            matches!(received.try_recv(),Ok(Event::UploadRejected { id, definite: false }) if id == "lost")
+        );
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Event::MessageResult(true))
+        ));
+        assert!(received.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]

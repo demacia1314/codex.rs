@@ -1237,8 +1237,19 @@ impl App {
                         ui.separator();
                         if tool(ui, Icon::PanelRight, crate::i18n::text("工作详情")).clicked() {
                             self.page = Page::Chat;
-                            self.details = !self.details;
+                            self.details = !self.details || self.agent_pane.open;
+                            self.agent_pane.open = false;
                             self.nav.git = false;
+                        }
+                        if !self.chat.children.is_empty()
+                            && self.page == Page::Chat
+                            && pixel::button(ui, Art::Network, tr("子代理", "Subagents")).clicked()
+                        {
+                            if self.agent_pane.open && self.details {
+                                self.hide_agents();
+                            } else {
+                                self.show_agents();
+                            }
                         }
                         let terminal = pixel::button(ui, Art::Terminal, "PowerShell  ·  Ctrl+`");
                         let energy = ctx.animate_bool(

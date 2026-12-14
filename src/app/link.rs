@@ -12,6 +12,42 @@ pub fn init() -> codex_link::Link {
     };
     codex_link::Link::new(session, false)
 }
+// The relay's send acknowledgement means "enqueued". A controller must keep
+// its subscription while the host downloads, verifies and submits the file.
+// Publish only the latest result in that controller's own private view.
+#[derive(Default)]
+pub(super) struct FileReceipts(std::collections::HashMap<String, (String, V)>);
+
+impl FileReceipts {
+    fn record(&mut self, envelope: &V, accepted: bool) {
+        if let (Some(device), Some(pin), Some(id)) = (
+            envelope["source"].as_str(),
+            envelope["pin"].as_str(),
+            envelope["action"]["attachment"]["id"].as_str(),
+        ) && !pin.is_empty()
+            && !id.is_empty()
+        {
+            self.0.insert(
+                device.into(),
+                (pin.into(), json!({"id":id,"accepted":accepted})),
+            );
+        }
+    }
+    fn retain(&mut self, watchers: &[V]) {
+        self.0.retain(|device, (pin, _)| {
+            watchers
+                .iter()
+                .any(|w| w["id"] == device.as_str() && w["pin"] == pin.as_str())
+        });
+    }
+    fn add_to_view(&self, device: &str, pin: &str, view: &mut V) {
+        if let Some((original, receipt)) = self.0.get(device)
+            && original == pin
+        {
+            view["uploadAck"] = receipt.clone();
+        }
+    }
+}
 fn scope(c: &Chat) -> String {
     let a = &c.active;
     format!(
@@ -39,23 +75,68 @@ fn approval(c: &Chat) -> Option<(String, String)> {
 }
 fn snapshot(c: &Chat) -> V {
     let mut remaining = 16000;
+    let mut encoded = 35000usize;
     let mut rows = Vec::new();
     for entry in c
         .entries
         .iter()
         .rev()
-        .filter(|r| r.activity.is_none() && !r.summary && !r.body.trim().is_empty())
+        .filter(|r| {
+            r.activity.is_none()
+                && !r.summary
+                && (!r.body.trim().is_empty() || (r.user && !r.media.is_empty()))
+        })
         .take(36)
     {
         let mut start = entry.body.len().saturating_sub(remaining);
         while !entry.body.is_char_boundary(start) {
             start += 1;
         }
-        let tail = &entry.body[start..];
-        if tail.is_empty() {
+        let mut tail = &entry.body[start..];
+        // A control character may need six wire bytes. Keep each of the five
+        // possible projections small enough to publish together.
+        while !tail.is_empty()
+            && serde_json::to_string(tail).map_or(usize::MAX, |s| s.len()) > encoded
+        {
+            start += tail.len().div_ceil(4);
+            while !entry.body.is_char_boundary(start) {
+                start += 1;
+            }
+            tail = &entry.body[start..];
+        }
+        if tail.is_empty() && !entry.body.is_empty() {
             break;
         }
         let mut row = json!({"text":tail,"user":entry.user});
+        if entry.user && !entry.media.is_empty() {
+            // A remote thumbnail needs a name, never a local directory, data URI or URL.
+            let files: Vec<_> = entry
+                .media
+                .iter()
+                .take(crate::media::MAX_ATTACHMENTS)
+                .map(|path| {
+                    if !crate::media::local_path(path) {
+                        return tr("图片", "Image").to_owned();
+                    }
+                    let name = crate::theme::file_name(path);
+                    if name.chars().count() > 96 {
+                        let tail = name
+                            .char_indices()
+                            .rev()
+                            .nth(15)
+                            .map_or(name.len(), |(i, _)| i);
+                        format!(
+                            "{}…{}",
+                            name.chars().take(79).collect::<String>(),
+                            &name[tail..]
+                        )
+                    } else {
+                        name.to_owned()
+                    }
+                })
+                .collect();
+            row["files"] = json!(files);
+        }
         if start != 0 {
             row["truncated"] = true.into();
         }
@@ -64,6 +145,10 @@ fn snapshot(c: &Chat) -> V {
         } else if !entry.label.is_empty() {
             row["kind"] = "output".into();
         }
+        let Some(left) = encoded.checked_sub(row.to_string().len() + 1) else {
+            break;
+        };
+        encoded = left;
         rows.push(row);
         remaining -= tail.len();
         if start != 0 || remaining == 0 {
@@ -79,7 +164,7 @@ fn snapshot(c: &Chat) -> V {
         .collect();
     let (approval, request) = approval(c).unzip();
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
- "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.model})
+ "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
 }
 #[tokio::test]
 async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
@@ -99,8 +184,21 @@ async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
         ..Default::default()
     });
     assert_eq!(snapshot(&c)["rows"].as_array().unwrap().len(), 1);
+    c.entries.clear();
+    c.entries.push(crate::chat::Entry {
+        user: true,
+        media: vec![
+            r"C:\private\数学.pdf".into(),
+            "data:image/png;base64,private".into(),
+        ],
+        ..Default::default()
+    });
+    let view = snapshot(&c);
+    assert_eq!(view["rows"][0]["files"][0], "数学.pdf");
+    assert!(!view["rows"].to_string().contains("private"));
 }
 
+mod options;
 mod placement;
 
 fn link_id() -> ViewportId {
@@ -218,54 +316,31 @@ impl App {
             self.link_open = true;
         }
     }
-    fn remote(&mut self, a: &V) -> bool {
-        let c = &mut self.chat;
-        if a["scope"] != scope(c)
-            || a["thread"] != c.active.id
-            || a["turn"] != c.turn
-            || c.loading.is_some()
-            || !c.ready
+    fn remote(&mut self, watchers: &[V], envelope: &V, file: Option<&str>) -> bool {
+        let a = &envelope["action"];
+        let pin = envelope["pin"].as_str().unwrap_or_default();
+        let source = envelope["source"].as_str().unwrap_or_default();
+        let settings = &self.settings;
+        if pin.is_empty() {
+            return file.is_none()
+                && a["preferences"].is_null()
+                && apply_link(&mut self.chat, settings, a, None);
+        }
+        if !watchers
+            .iter()
+            .any(|w| w["id"] == source && w["pin"] == pin)
         {
             return false;
         }
-        let text = a["text"].as_str().unwrap_or_default();
-        match a["kind"].as_str().unwrap_or_default() {
-            "message"
-                if !c.busy
-                    && c.draft.is_empty()
-                    && c.images.is_empty()
-                    && !text.trim().is_empty()
-                    && text.len() <= 16000 =>
-            {
-                c.draft = text.into();
-                c.send();
-                if !c.busy {
-                    c.draft.clear();
-                    return false;
-                }
-            }
-            "open" if c.draft.is_empty() && c.images.is_empty() && !c.submitting() => {
-                let Some(t) = c.history.iter().find(|t| t.id == text).cloned() else {
-                    return false;
-                };
-                c.navigate(t);
-                self.reset_view();
-            }
-            "new" if !c.submitting() && c.draft.is_empty() && c.images.is_empty() => {
-                let cwd = c.active.cwd.clone();
-                self.new_chat(cwd);
-            }
-            "stop" if c.busy && !c.turn.is_empty() => c.stop_via_link(),
-            "allow" | "deny" if approval(c).is_some_and(|(id, _)| a["approval"] == id) => {
-                c.approve(a["kind"] == "allow")
-            }
-            _ => return false,
-        }
-        true
+        self.chat
+            .with_link_document(source, pin, false, |c| apply_link(c, settings, a, file))
+            .unwrap_or(false)
     }
     pub(super) fn link_tick(&mut self, ctx: &Context) {
         let before = self.devices.pending();
         let actions = self.devices.tick(ctx);
+        let watchers = self.devices.watchers().to_vec();
+        self.chat.pin_link_documents(&watchers);
         if self.devices.needs_save() && continuity::write(FILE, &self.devices.session).is_err() {
             self.devices
                 .error(tr("登录状态保存失败", "Could not save sign-in state"));
@@ -278,7 +353,27 @@ impl App {
             .into();
         }
         for action in actions {
-            let ok = self.remote(&action["action"]);
+            let ok = if action["action"]["attachment"].is_object() {
+                // File jobs run independently of the UI, worker and long poll.
+                if let Ok(home) = crate::runtime::home()
+                    && self.devices.receive_attachment(
+                        ctx,
+                        &action,
+                        home.join("media").join("link"),
+                        prepare_link_file,
+                    )
+                {
+                    self.notice = tr("Link · 正在接收附件…", "Link · Receiving attachment…").into();
+                    continue;
+                }
+                self.file_receipts.record(&action, false);
+                false
+            } else {
+                self.remote(&watchers, &action, None)
+            };
+            if ok && action["from"].is_string() && action["from"] == self.devices.session["user"] {
+                continue;
+            }
             self.notice = format!(
                 "Link · {} · {}",
                 action["from"].as_str().unwrap_or_default(),
@@ -292,6 +387,237 @@ impl App {
                 }
             );
         }
-        self.devices.publish(ctx, || snapshot(&self.chat));
+        for (action, file) in self.devices.downloads() {
+            let Some(file) = file else {
+                self.file_receipts.record(&action, false);
+                self.notice = tr(
+                    "附件接收失败，检查格式、连接和权限",
+                    "Attachment failed. Check format, connection and access.",
+                )
+                .into();
+                continue;
+            };
+            let accepted = self.remote(&watchers, &action, Some(file.path()));
+            self.file_receipts.record(&action, accepted);
+            if accepted {
+                file.keep();
+                self.notice = tr("已发送附件", "Attachment sent").into();
+            } else {
+                self.notice = tr(
+                    "会话已变化，未发送附件",
+                    "Conversation changed. Attachment not sent.",
+                )
+                .into();
+            }
+        }
+        self.file_receipts.retain(&watchers);
+        let receipts = &self.file_receipts;
+        let chat = &mut self.chat;
+        let settings = &self.settings;
+        self.devices.publish(ctx, || {
+            let mut main = snapshot(chat);
+            for w in watchers.iter().take(4) {
+                let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
+                    continue;
+                };
+                let mut view = chat.with_link_document(source, pin, true, |c| {
+                    if c.link_loading {
+                        return json!({"independent":true,"loading":c.busy,"unavailable":!c.busy});
+                    }
+                    let mut v=snapshot(c);
+                    options::advertise(c,settings,&mut v);
+                    v
+                }).unwrap_or_else(||json!({"independent":true,"unavailable":true}));
+                if !view["threads"].is_array() {
+                    view["threads"] = main["threads"].clone();
+                }
+                receipts.add_to_view(source, pin, &mut view);
+                main["private"][source] = json!({"pin":pin,"view":view});
+            }
+            main
+        });
+    }
+}
+
+fn prepare_link_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let name = path.to_str()?;
+    if crate::media::video(name) {
+        // Decode in the transfer thread rather than blocking egui.
+        return crate::media::video_sheet(name, false)
+            .ok()
+            .map(|(_, file)| file.into());
+    }
+    Some(path.into())
+}
+
+fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
+    if a["scope"] != scope(c)
+        || a["thread"] != c.active.id
+        || a["turn"] != c.turn
+        || c.loading.is_some()
+        || c.link_loading
+        || !c.ready
+        || c.managing(&c.active.id)
+    {
+        return false;
+    }
+    let text = a["text"].as_str().unwrap_or_default();
+    match a["kind"].as_str().unwrap_or_default() {
+        "message"
+            if !c.busy
+                && c.draft.is_empty()
+                && c.images.is_empty()
+                && (!text.trim().is_empty() || file.is_some())
+                && text.len() <= 16000
+                && a["attachment"].is_object() == file.is_some() =>
+        {
+            if !options::apply(c, s, &a["preferences"]) {
+                return false;
+            }
+            c.draft = text.into();
+            if let Some(file) = file {
+                c.images.push(file.into());
+            }
+            c.send();
+            if !c.busy {
+                c.draft.clear();
+                c.images.clear();
+                return false;
+            }
+        }
+        "settings" if a["preferences"].is_object() => {
+            return options::apply(c, s, &a["preferences"]);
+        }
+        "stop" if c.busy && !c.turn.is_empty() => c.stop_via_link(),
+        "allow" | "deny" if approval(c).is_some_and(|(id, _)| a["approval"] == id) => {
+            c.approve(a["kind"] == "allow")
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_receipt_is_private_and_cannot_be_reused_after_unsubscribing() {
+        let mut receipts = FileReceipts::default();
+        let action = json!({"pin":"draft-1","source":"one","action":{"attachment":{"id":"test"}}});
+        let view = |receipts: &FileReceipts, device, pin| {
+            let mut v = json!({});
+            receipts.add_to_view(device, pin, &mut v);
+            v
+        };
+        receipts.record(&action, true);
+        assert_eq!(
+            view(&receipts, "one", "draft-1")["uploadAck"],
+            json!({"id":"test","accepted":true})
+        );
+        assert_eq!(view(&receipts, "two", "draft-1"), json!({}));
+        assert_eq!(view(&receipts, "one", "other"), json!({}));
+        receipts.record(&action, false);
+        receipts.retain(&[json!({"id":"one","pin":"draft-1"})]);
+        assert_eq!(
+            view(&receipts, "one", "draft-1")["uploadAck"]["accepted"],
+            false
+        );
+        receipts.retain(&[json!({"id":"one","pin":"other"})]);
+        assert_eq!(view(&receipts, "one", "draft-1"), json!({}));
+    }
+    #[tokio::test]
+    async fn private_read_and_send_do_not_navigate_or_consume_local_input() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let settings = Settings::default();
+        let mut chat = Chat::with_engine(engine, &settings);
+        chat.ready = true;
+        chat.active = Thread {
+            id: "a".into(),
+            cwd: "C:/projectA".into(),
+            ..Default::default()
+        };
+        chat.draft = "desktop text".into();
+        chat.history.push(Thread {
+            id: "b".into(),
+            cwd: "C:/projectB".into(),
+            ..Default::default()
+        });
+        let watchers = [
+            json!({"id":"phone","pin":"b"}),
+            json!({"id":"laptop","pin":"draft-abc_b"}),
+        ];
+        chat.pin_link_documents(&watchers);
+        assert!(
+            chat.with_link_document("phone", "missing", true, |_| ())
+                .is_none()
+        );
+        assert!(
+            chat.with_link_document("phone", "b", true, |c| c.link_loading)
+                .unwrap()
+        );
+        let request = wire.try_recv().unwrap();
+        assert_eq!(request["params"]["threadId"], "b");
+        chat.dispatch_packet(&Context::default(),json!({"id":request["id"],"result":{"thread":{"id":"b","cwd":"C:/projectB","turns":[]}}}));
+        let local =
+            chat.with_link_document("laptop", "draft-abc_b", true, |c| c.active.cwd.clone());
+        assert_eq!(local.as_deref(), Some("C:/projectB"));
+        assert_eq!(
+            chat.with_link_document("phone", "draft-abc_b", false, |_| ()),
+            None
+        );
+        chat.with_link_document("phone","b",false,|c|{
+            assert!(!c.busy && !c.link_loading);
+            let mut action=json!({"kind":"message","scope":scope(c),"thread":"b","turn":"","text":"from phone"});
+            assert!(apply_link(c,&settings,&action,None));
+            assert!(!apply_link(c,&settings,&action,None));
+            action["kind"]=json!("open");
+            assert!(!apply_link(c,&settings,&action,None));
+        }).unwrap();
+        let mut resumed = false;
+        while let Ok(msg) = wire.try_recv() {
+            if msg["method"] == "thread/resume" {
+                assert_eq!(msg["params"]["threadId"], "b");
+                resumed = true;
+            }
+        }
+        assert!(resumed);
+        assert_eq!(chat.active.id, "a");
+        assert_eq!(chat.draft, "desktop text");
+        assert!(!chat.busy && chat.running("b"));
+        chat.pin_link_documents(&[]);
+        assert_eq!(chat.background.len(), 1);
+    }
+    #[tokio::test]
+    async fn preferences_validate_capability_route_and_approval_boundaries() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "a".into();
+        c.turn = "t".into();
+        c.busy = true;
+        c.models = vec!["abc".into(), "xyz".into()];
+        c.efforts.insert("xyz".into(), vec!["high".into()]);
+        c.fast_tiers.insert("xyz".into(), "priority".into());
+        c.use_model(false, "abc");
+        let mut v = snapshot(&c);
+        assert!(v["prefs"].is_null());
+        options::advertise(&c, &s, &mut v);
+        assert_eq!(v["choices"][1]["id"], "xyz");
+        let mut p =
+            json!({"model":"xyz","pool":false,"tier":"fast","plan":true,"effort":"invalid"});
+        assert!(!options::apply(&mut c, &s, &p));
+        assert_eq!(c.model, "abc");
+        p["effort"] = "high".into();
+        p["pool"] = true.into();
+        assert!(!options::apply(&mut c, &s, &p));
+        p["pool"] = false.into();
+        assert!(options::apply(&mut c, &s, &p));
+        let msg = wire.try_recv().unwrap();
+        assert_eq!(msg["method"], "thread/settings/update");
+        assert_eq!(msg["params"]["threadId"], "a");
+        assert_eq!(msg["params"]["serviceTier"], "priority");
+        assert!(c.plan_mode);
+        assert_eq!(c.effort, "high");
     }
 }

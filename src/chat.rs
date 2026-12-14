@@ -194,7 +194,7 @@ fn summary_label() -> &'static str {
 }
 
 fn error_message(error: &Value) -> String {
-    error["message"]
+    let message = error["message"]
         .as_str()
         .or_else(|| error.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -202,8 +202,20 @@ fn error_message(error: &Value) -> String {
             "The turn failed without an error description."
         } else {
             "本轮执行失败，引擎未返回详细原因。"
-        })
-        .into()
+        });
+    // The engine appends its local transport URL to upstream errors. Only
+    // remove the known, exact relay suffix. Preserve real service URLs.
+    if let Some((reason, address)) = message.rsplit_once(", url: ")
+        && let Some(port) = address
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.strip_suffix("/v1/responses"))
+        && port.parse::<u16>().is_ok()
+        && !reason.is_empty()
+    {
+        return reason.to_owned();
+    }
+    message.into()
 }
 
 impl Entry {
@@ -229,12 +241,19 @@ impl Entry {
                                 crate::i18n::text("图片").into()
                             }
                         }
-                        Some("localAudio" | "audio") => if crate::i18n::english() {
-                            "Audio"
-                        } else {
-                            "音频"
+                        Some("localAudio" | "audio") => {
+                            if let Some(path) = part["path"].as_str().filter(|path| {
+                                crate::media::local_path(path) && crate::media::audio(path)
+                            }) {
+                                entry.media.push(path.to_owned());
+                                String::new()
+                            } else if crate::i18n::english() {
+                                "Audio".into()
+                            } else {
+                                "音频".into()
+                            }
                         }
-                        .into(),
+                        Some("text") => crate::media::user_text(&part["text"], &mut entry.media),
                         Some("skill") => String::new(),
                         Some("mention") => format!("${}", text(&part["name"])),
                         _ => text(&part["text"]),
@@ -448,6 +467,8 @@ pub struct Chat {
     pub agents: Vec<Thread>,
     pub children: Vec<Thread>,
     agent_request: Option<u64>,
+    listing_children: bool,
+    pub agent_error: String,
     agent_read: Option<u64>,
     pub preview_agent: String,
     pub agent_messages: Vec<Entry>,
@@ -460,6 +481,9 @@ pub struct Chat {
     /// Earliest changed text for incremental search. Appends are visible by length.
     pub search_dirty_from: usize,
     pub turn: String,
+    link_origin: String,
+    link_hold: bool,
+    pub(crate) link_loading: bool,
     pub background: Vec<live::Session>,
     sample: timing::Sample,
     averages: HashMap<String, timing::Average>,
@@ -562,6 +586,8 @@ impl Chat {
             agents: Vec::new(),
             children: Vec::new(),
             agent_request: None,
+            listing_children: false,
+            agent_error: String::new(),
             agent_read: None,
             preview_agent: String::new(),
             agent_messages: Vec::new(),
@@ -573,6 +599,9 @@ impl Chat {
             entries: Vec::new(),
             search_dirty_from: 0,
             turn: String::new(),
+            link_origin: String::new(),
+            link_hold: false,
+            link_loading: false,
             background: Vec::new(),
             sample: Default::default(),
             averages: Default::default(),
@@ -670,6 +699,9 @@ impl Chat {
     pub fn reset(&mut self, cwd: String) {
         self.cancel_navigation();
         self.park();
+        self.link_origin.clear();
+        self.link_hold = false;
+        self.link_loading = false;
         self.rewind_turn = None;
         self.progress = Default::default();
         self.tuning = Default::default();
@@ -782,21 +814,33 @@ impl Chat {
             self.pending.remove(&id);
         }
         self.preview_agent.clear();
+        self.agent_error.clear();
         self.agent_messages.clear();
     }
 
+    pub fn agent_pending(&self) -> bool {
+        self.agent_read.is_some() || self.listing_children && self.agent_request.is_some()
+    }
     pub fn read_agent(&mut self, id: &str) {
         if !self.agents.iter().any(|a| a.id == id) && !self.child_threads.contains(id) {
             return;
         }
-        self.clear_agent_preview();
-        self.preview_agent = id.into();
+        if self.preview_agent == id {
+            if self.agent_read.is_some() {
+                return;
+            }
+            self.agent_error.clear();
+        } else {
+            self.clear_agent_preview();
+            self.preview_agent = id.into();
+        }
         self.rpc("thread/read", json!({"threadId": id,"includeTurns":true}));
         self.agent_read = Some(self.serial);
     }
 
     pub fn list_agents(&mut self, subagents: bool) {
         self.clear_agent_preview();
+        self.listing_children = subagents;
         let mut params = json!({"limit":100,"modelProviders":[]});
         if subagents {
             params["ancestorThreadId"] = json!(self.active.id);
@@ -832,6 +876,10 @@ impl Chat {
             return;
         }
         self.select_thread(thread);
+        self.reload_current();
+    }
+    fn reload_current(&mut self) {
+        self.error.clear();
         self.busy = true;
         self.since = Instant::now();
         self.rpc(
@@ -841,21 +889,28 @@ impl Chat {
     }
     fn select_thread(&mut self, thread: Thread) {
         self.reset(thread.cwd.clone());
-        if !thread.id.is_empty()
-            && let Some(idx) = self
-                .recent_drafts
-                .iter()
-                .position(|d| d.thread == thread.id && d.cwd == thread.cwd)
-        {
-            let d = self.recent_drafts.remove(idx);
-            self.draft = d.text;
-            self.images = d.images;
-        }
         self.pool = thread.provider == POOL;
         self.model.clear();
         self.effort.clear();
         self.tier = None;
         self.active = thread;
+        self.restore_input();
+    }
+
+    fn restore_input(&mut self) {
+        if !self.active.id.is_empty()
+            && !self.temporary
+            && self.draft.is_empty()
+            && self.images.is_empty()
+            && let Some(idx) = self
+                .recent_drafts
+                .iter()
+                .position(|d| d.thread == self.active.id && d.cwd == self.active.cwd)
+        {
+            let d = self.recent_drafts.remove(idx);
+            self.draft = d.text;
+            self.images = d.images;
+        }
     }
 
     pub fn send(&mut self) {
@@ -864,6 +919,7 @@ impl Chat {
 
     pub fn submit(&mut self, command: bool) {
         if self.busy
+            || self.link_loading
             || !self.ready
             || self.loading.is_some()
             || self.managing(&self.active.id)
@@ -1212,6 +1268,9 @@ impl Chat {
                     self.restore = message["workerState"].clone();
                     self.serial = self.restore["serial"].as_u64().unwrap_or_default();
                     if self.restore["returning"] == true {
+                        // A session may outlive a client upgrade. Synchronize
+                        // the saved relay routes before resuming any work.
+                        self.worker_request("configure");
                         if let Ok(Some(_)) = self.external_auth.resume() {
                             let _ = self.external_auth.finish(true, true);
                         }
@@ -1287,9 +1346,15 @@ impl Chat {
                     self.agent_read = None;
                     let child = &message["result"]["thread"];
                     if !message["error"].is_null() {
-                        self.error = error_message(&message["error"]);
+                        self.agent_error = error_message(&message["error"]);
                     } else if child["id"] == self.preview_agent {
-                        self.agent_messages =
+                        let expanded: std::collections::HashSet<_> = self
+                            .agent_messages
+                            .iter()
+                            .filter(|e| e.expanded)
+                            .map(|e| (&e.turn_id, &e.id))
+                            .collect();
+                        let mut fresh: Vec<_> =
                             child["turns"]
                                 .as_array()
                                 .into_iter()
@@ -1302,6 +1367,10 @@ impl Chat {
                                     )
                                 })
                                 .collect();
+                        for entry in &mut fresh {
+                            entry.expanded = expanded.contains(&(&entry.turn_id, &entry.id));
+                        }
+                        self.agent_messages = fresh;
                     }
                     return;
                 }
@@ -1363,6 +1432,35 @@ impl Chat {
                         .flatten()
                         .map(Thread::from)
                         .collect();
+                    if self.listing_children {
+                        for row in self.agents.clone() {
+                            if let Some(child) = self.children.iter_mut().find(|t| t.id == row.id) {
+                                if child.title.is_empty() {
+                                    child.title = row.title;
+                                }
+                                if child.agent.is_empty() {
+                                    child.agent = row.agent;
+                                }
+                                if child.status.is_empty() {
+                                    child.status = row.status;
+                                } else if matches!(child.status.as_str(), "active" | "running")
+                                    && matches!(
+                                        row.status.as_str(),
+                                        "completed"
+                                            | "systemError"
+                                            | "failed"
+                                            | "interrupted"
+                                            | "idle"
+                                    )
+                                {
+                                    self.observe_agent(&row.id, "", "", &row.status, false);
+                                }
+                            } else if !row.id.is_empty() && row.id != self.active.id {
+                                self.child_threads.insert(row.id.clone());
+                                self.children.push(row);
+                            }
+                        }
+                    }
                 } else {
                     self.accept_response(method, std::borrow::Cow::Owned(message["result"].take()));
                 }
@@ -1622,6 +1720,11 @@ impl Chat {
                     self.draft.clear();
                     self.images.clear();
                 }
+                if self.link_loading && result["thread"]["id"] != self.active.id {
+                    self.finish();
+                    return;
+                }
+                self.link_loading = false;
                 self.loaded = method == "thread/fork";
                 let thread = &result["thread"];
                 self.active = Thread::from(thread);
@@ -1756,6 +1859,9 @@ impl Chat {
                                 "音频"
                             }
                             .into(),
+                            Some(path) if crate::media::file(path) => {
+                                crate::theme::file_name(path).to_owned()
+                            }
                             Some(_) => crate::i18n::text("图片").into(),
                             None => String::new(),
                         }

@@ -6,8 +6,8 @@ use image::{DynamicImage, ImageReader};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
 };
+use tokio::sync::mpsc;
 use windows::{
     Foundation::TimeSpan,
     Media::Editing::{MediaClip, MediaComposition, VideoFramePrecision},
@@ -20,6 +20,7 @@ pub const TYPES: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov", "mkv", "avi", "webm", "wmv",
     "wav", "mp3",
 ];
+pub const MAX_ATTACHMENTS: usize = 16;
 const MAX: u64 = 48 * 1024 * 1024;
 const MAX_TEXTURES: usize = 40;
 static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -141,6 +142,66 @@ pub fn video(path: &str) -> bool {
 pub fn audio(path: &str) -> bool {
     matches!(ext(path).as_str(), "wav" | "mp3")
 }
+/// Documents and unsupported formats are local path references. Never ask
+/// the image decoder or audio codec to open them.
+pub fn file(path: &str) -> bool {
+    !TYPES.contains(&ext(path).as_str())
+}
+
+/// Only recognise literal drive paths in user history, never network shares,
+/// URLs, device namespaces or the contents of an assistant response. This
+/// check is syntactic and doesn't stat files or resolve links.
+pub fn local_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !path[2..].contains(['"', ':'])
+        && !path.chars().any(char::is_control)
+}
+
+// Keep a single editable text input for the queue and the engine's existing
+// @"path" syntax. File-only messages also require a non-empty text part.
+pub fn with_files(text: &str, paths: &[String]) -> String {
+    let mut body = text.to_owned();
+    for path in paths.iter().filter(|p| file(p)) {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("@\"");
+        body.push_str(path);
+        body.push('"');
+    }
+    body
+}
+
+pub fn user_text(text: &serde_json::Value, media: &mut Vec<String>) -> String {
+    split_user_text(text.as_str().unwrap_or_default(), media).to_owned()
+}
+
+pub fn split_user_text<'a>(mut body: &'a str, media: &mut Vec<String>) -> &'a str {
+    let first = media.len();
+    // Only consume the exact trailing lines emitted by with_files. Normal
+    // inline mentions and examples embedded in prose stay editable text.
+    while !body.is_empty() && media.len() < MAX_ATTACHMENTS {
+        let (head, tail) = body.rsplit_once('\n').unwrap_or(("", body));
+        let Some(path) = tail
+            .trim_end()
+            .strip_prefix("@\"")
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            break;
+        };
+        if !local_path(path) || !file(path) {
+            break;
+        }
+        media.push(path.to_owned());
+        body = head;
+    }
+    media[first..].reverse();
+    body
+}
 fn temp(name: &str, kind: &str) -> Result<PathBuf> {
     Ok(crate::runtime::home()?
         .join("media")
@@ -148,6 +209,13 @@ fn temp(name: &str, kind: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn video_sheet(path: &str, full: bool) -> Result<(DynamicImage, String)> {
+    video_sheet_while_open(path, full, &|| false)
+}
+fn video_sheet_while_open(
+    path: &str,
+    full: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(DynamicImage, String)> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -173,6 +241,7 @@ pub(crate) fn video_sheet(path: &str, full: bool) -> Result<(DynamicImage, Strin
     composition.Clips()?.Append(&clip)?;
     let mut sheet = image::RgbImage::new((w + 2) * cols - 2, (h + 2) * (6 / cols) - 2);
     for i in 0..6u32 {
+        ensure!(!cancelled());
         let time = TimeSpan {
             Duration: (duration / 12) * i64::from(i * 2 + 1),
         };
@@ -198,6 +267,7 @@ pub(crate) fn video_sheet(path: &str, full: bool) -> Result<(DynamicImage, Strin
         // An in-chat file link only needs the preview, not a new attachment.
         return Ok((image, path.to_owned()));
     }
+    ensure!(!cancelled());
     let dest = temp("frames", "jpg")?;
     std::fs::create_dir_all(dest.parent().unwrap())?;
     image.save(&dest)?;
@@ -230,7 +300,14 @@ pub struct Decoded {
     source: String,
     dimensions: (u32, u32),
 }
-fn decode(path: &str, clip: Option<arboard::ImageData<'static>>, large: bool) -> Result<Decoded> {
+fn decode(
+    path: &str,
+    clip: Option<arboard::ImageData<'static>>,
+    large: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Decoded> {
+    // A clipboard payload is the only copy until save() succeeds.
+    ensure!(clip.is_some() || !cancelled());
     let (img, source) = if let Some(clip) = clip {
         let img = image::RgbaImage::from_raw(
             clip.width.try_into()?,
@@ -242,13 +319,14 @@ fn decode(path: &str, clip: Option<arboard::ImageData<'static>>, large: bool) ->
         img.save(path)?;
         (DynamicImage::ImageRgba8(img), path.to_owned())
     } else if video(path) {
-        video_sheet(path, large)?
+        video_sheet_while_open(path, large, cancelled)?
     } else {
         if Path::new(path)
             .file_name()
             .is_some_and(|v| v.to_string_lossy().starts_with("output-"))
         {
             for _ in 0..50 {
+                ensure!(!cancelled());
                 if Path::new(path).exists() {
                     break;
                 }
@@ -261,6 +339,7 @@ fn decode(path: &str, clip: Option<arboard::ImageData<'static>>, large: bool) ->
         );
         (read(path)?, path.to_owned())
     };
+    ensure!(!cancelled());
     let dimensions = (img.width(), img.height());
     let limit = if large { 2048 } else { 480 };
     let rgba = if dimensions.0.max(dimensions.1) > limit {
@@ -278,8 +357,19 @@ fn decode(path: &str, clip: Option<arboard::ImageData<'static>>, large: bool) ->
         dimensions,
     })
 }
+pub struct Loading {
+    rx: mpsc::Receiver<Result<Decoded>>,
+    clipboard: bool,
+}
+
+impl Loading {
+    fn pending(&self) -> bool {
+        self.rx.is_empty() && !self.rx.is_closed()
+    }
+}
+
 pub enum Preview {
-    Loading(mpsc::Receiver<Result<Decoded>>),
+    Loading(Loading),
     Ready {
         texture: TextureHandle,
         source: String,
@@ -291,6 +381,10 @@ pub enum Preview {
 pub struct Media {
     items: HashMap<String, (u64, Preview)>,
     serial: u64,
+    frame: Option<u64>,
+    visible_after: u64,
+    protected: Vec<String>,
+    full: Option<Preview>,
     pub expanded: Option<String>,
     large: Option<(String, Preview)>,
 }
@@ -300,29 +394,45 @@ fn launch(
     clip: Option<arboard::ImageData<'static>>,
     large: bool,
 ) -> Preview {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel(1);
+    let clipboard = clip.is_some();
     let ctx = ctx.clone();
     tokio::spawn(async move {
-        let Ok(_permit) = DECODE.acquire().await else {
-            return;
+        // Do not let evicted work queue behind the two active decoders.
+        let permit = tokio::select! {
+            biased;
+            _ = tx.closed(), if !clipboard => return,
+            permit = DECODE.acquire() => permit,
         };
-        let result = tokio::task::spawn_blocking(move || decode(&path, clip, large)).await;
-        let _ = tx.send(result.unwrap_or_else(|e| Err(e.into())));
-        ctx.request_repaint();
+        let Ok(permit) = permit else { return };
+        let watch = tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode(&path, clip, large, &|| watch.is_closed())
+        })
+        .await;
+        if tx
+            .try_send(result.unwrap_or_else(|e| Err(e.into())))
+            .is_ok()
+        {
+            ctx.request_repaint();
+        }
     });
-    Preview::Loading(rx)
+    Preview::Loading(Loading { rx, clipboard })
 }
 fn poll(ctx: &egui::Context, value: &mut Preview) {
-    if let Preview::Loading(rx) = value {
-        *value = match rx.try_recv() {
+    if let Preview::Loading(job) = value {
+        *value = match job.rx.try_recv() {
             Ok(Ok(d)) => Preview::Ready {
                 texture: ctx.load_texture("attachment", d.pixels, egui::TextureOptions::LINEAR),
                 source: d.source,
                 dimensions: d.dimensions,
             },
             Ok(Err(e)) => Preview::Failed(e.to_string()),
-            Err(mpsc::TryRecvError::Disconnected) => Preview::Failed("Decoder closed".into()),
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                Preview::Failed("Decoder closed".into())
+            }
+            Err(mpsc::error::TryRecvError::Empty) => return,
         };
     }
 }
@@ -331,7 +441,7 @@ impl Media {
     pub fn pending(&self) -> bool {
         self.items
             .values()
-            .any(|(_, v)| matches!(v, Preview::Loading(_)))
+            .any(|(_, v)| matches!(v, Preview::Loading(job) if job.pending()))
     }
     // The engine echoes the sheet path for a video. Recover the original
     // label and cached cover without decoding or exporting the clip again.
@@ -346,18 +456,56 @@ impl Media {
         }
         path
     }
-    pub fn preview(&mut self, ctx: &egui::Context, path: &str) -> &Preview {
+    /// Called before drawing or pasting. Omit the copy on steady-state frames.
+    pub fn protect(&mut self, files: &[String]) {
+        if self.protected != files {
+            files.clone_into(&mut self.protected);
+        }
+    }
+
+    fn access(&mut self, frame: u64) {
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.visible_after = self.serial;
+        }
         self.serial += 1;
+    }
+
+    // Loading entries count toward the same hard cap as textures. Evicting
+    // one closes its receiver, so queued and in-flight decoders can stop.
+    fn reserve(&mut self, input: bool) -> bool {
+        if self.items.len() < MAX_TEXTURES {
+            return true;
+        }
+        let oldest = self
+            .items
+            .iter()
+            .filter(|(key, (tick, item))| {
+                (input || *tick <= self.visible_after)
+                    && !self.protected.contains(key)
+                    && self.expanded.as_deref() != Some(key.as_str())
+                    && !matches!(item, Preview::Ready { source, .. } if self.expanded.as_ref() == Some(source))
+                    && !matches!(item, Preview::Loading(job) if job.clipboard && job.pending())
+            })
+            .min_by_key(|(_, (tick, _))| *tick)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest {
+            self.items.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn preview(&mut self, ctx: &egui::Context, path: &str) -> &Preview {
+        self.access(ctx.cumulative_frame_nr());
         if !self.items.contains_key(path) {
-            if self.items.len() >= MAX_TEXTURES
-                && let Some(old) = self
-                    .items
-                    .iter()
-                    .filter(|(_, (_, p))| !matches!(p, Preview::Loading(_)))
-                    .min_by_key(|(_, v)| v.0)
-                    .map(|(key, _)| key.clone())
-            {
-                self.items.remove(&old);
+            if !self.reserve(self.protected.iter().any(|s| s == path)) {
+                // Avoid repeatedly decoding the same visible set if a dense
+                // gallery has more than MAX_TEXTURES entries in one frame.
+                return self
+                    .full
+                    .get_or_insert_with(|| Preview::Failed("Preview cache full".into()));
             }
             self.items.insert(
                 path.into(),
@@ -384,10 +532,16 @@ impl Media {
     pub fn prepare(&self, files: &[String]) -> Option<Vec<String>> {
         files
             .iter()
-            .map(|p| match self.items.get(p).map(|v| &v.1) {
-                Some(Preview::Ready { source, .. }) => Some(source.clone()),
-                None if !video(p) => Some(p.clone()),
-                _ => None,
+            .map(|p| {
+                if file(p) || audio(p) {
+                    return (!p.is_empty() && !p.contains(['"', '\r', '\n', '\0']))
+                        .then(|| p.clone());
+                }
+                match self.items.get(p).map(|v| &v.1) {
+                    Some(Preview::Ready { source, .. }) => Some(source.clone()),
+                    None if !video(p) => Some(p.clone()),
+                    _ => None,
+                }
             })
             .collect()
     }
@@ -402,6 +556,11 @@ impl Media {
         ensure!(data.bytes.len() <= 160 * 1024 * 1024);
         let dest = temp("paste", "png")?;
         let path = dest.display().to_string();
+        self.access(ctx.cumulative_frame_nr());
+        ensure!(
+            self.reserve(true),
+            "Too many images are being saved. Try again shortly."
+        );
         self.items.insert(
             path.clone(),
             (self.serial, launch(ctx, path, Some(data), false)),
@@ -421,15 +580,14 @@ pub fn paste_target(ctx: &egui::Context, enabled: bool) -> bool {
         .unwrap_or(false)
         && enabled
 }
-pub fn message(raw: *const std::ffi::c_void) -> bool {
+pub fn message(m: &windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> bool {
     use windows_sys::Win32::{
         System::DataExchange::IsClipboardFormatAvailable,
         UI::{
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_INSERT, VK_SHIFT},
-            WindowsAndMessaging::{MSG, WM_KEYDOWN},
+            WindowsAndMessaging::WM_KEYDOWN,
         },
     };
-    let m = unsafe { &*raw.cast::<MSG>() };
     if m.message != WM_KEYDOWN || !(m.wParam == b'V' as usize || m.wParam == VK_INSERT as usize) {
         return false;
     }
@@ -458,6 +616,123 @@ pub fn message(raw: *const std::ffi::c_void) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pending_item(
+        media: &mut Media,
+        frame: u64,
+        n: usize,
+        clipboard: bool,
+    ) -> mpsc::Sender<Result<Decoded>> {
+        let (tx, rx) = mpsc::channel(1);
+        media.access(frame);
+        assert!(media.reserve(clipboard));
+        media.items.insert(
+            n.to_string(),
+            (media.serial, Preview::Loading(Loading { rx, clipboard })),
+        );
+        tx
+    }
+
+    #[test]
+    fn loading_entries_are_bounded_and_evicted_offscreen_in_lru_order() {
+        let mut media = Media::default();
+        let mut tx: Vec<_> = (0..MAX_TEXTURES)
+            .map(|i| pending_item(&mut media, 10, i, i == 2))
+            .collect();
+        assert!(!media.reserve(false), "all entries in view");
+        media.protect(&["0".into()]);
+        media.expanded = Some("1".into());
+        // Refresh the oldest evictable entry in the next frame.
+        let ctx = egui::Context::default();
+        assert!(matches!(media.preview(&ctx, "3"), Preview::Loading(_)));
+        tx.push(pending_item(
+            &mut media,
+            ctx.cumulative_frame_nr(),
+            MAX_TEXTURES,
+            false,
+        ));
+        assert!(tx[4].is_closed());
+        assert!(tx[..4].iter().all(|t| !t.is_closed()));
+        for i in MAX_TEXTURES + 1..MAX_TEXTURES * 3 {
+            tx.push(pending_item(&mut media, i as u64, i, false));
+            assert_eq!(media.items.len(), MAX_TEXTURES);
+        }
+        assert!(tx[..3].iter().all(|t| !t.is_closed()));
+        assert!(tx[3].is_closed());
+        assert_eq!(tx.iter().filter(|t| !t.is_closed()).count(), MAX_TEXTURES);
+    }
+
+    #[test]
+    fn paste_keeps_unsaved_sources_and_reclaims_completed_offscreen_jobs() {
+        let mut media = Media::default();
+        let tx: Vec<_> = (0..MAX_TEXTURES)
+            .map(|i| pending_item(&mut media, 0, i, true))
+            .collect();
+        media.access(1);
+        assert!(!media.reserve(true));
+        assert!(tx.iter().all(|t| !t.is_closed()));
+        let decoded = Decoded {
+            pixels: ColorImage::filled([1, 1], egui::Color32::GREEN),
+            dimensions: (1, 1),
+            source: "saved.png".into(),
+        };
+        assert!(tx[7].try_send(Ok(decoded)).is_ok());
+        let _latest = pending_item(&mut media, 1, MAX_TEXTURES, true);
+        assert!(tx[7].is_closed());
+        assert_eq!(media.items.len(), MAX_TEXTURES);
+    }
+
+    #[test]
+    fn cancelling_paste_thumbnail_still_saves_the_original_pixels() {
+        let path = std::env::temp_dir().join(format!("codex-preview-{}.png", uuid::Uuid::new_v4()));
+        let pixels = vec![21, 34, 57, 255];
+        let image = arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: std::borrow::Cow::Owned(pixels.clone()),
+        };
+        assert!(decode(path.to_str().unwrap(), Some(image), false, &|| true).is_err());
+        let saved = image::open(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved.unwrap().to_rgba8().into_raw(), pixels);
+    }
+
+    #[test]
+    fn only_trailing_local_user_references_become_document_cards() {
+        let paths = [r"C:\含空格 路径\报告.pdf", r"D:\计划\预算.xlsx"].map(String::from);
+        let mut media = Media::default();
+        for path in paths.iter().map(String::as_str).chain([r"C:\voice.wav"]) {
+            media
+                .items
+                .insert(path.to_owned(), (0, Preview::Failed("not an image".into())));
+        }
+        assert_eq!(media.prepare(&paths).unwrap(), paths);
+        assert_eq!(
+            media.prepare(&[r"C:\voice.wav".into()]).unwrap(),
+            [r"C:\voice.wav"]
+        );
+        assert!(media.prepare(&[r"C:\clip.mp4".into()]).is_none());
+        assert!(media.prepare(&["C:\\bad\n.txt".into()]).is_none());
+        for text in ["", "hello\n", "段落\n第二行"] {
+            let mut loaded = Vec::new();
+            let body = with_files(text, &paths);
+            assert_eq!(user_text(&serde_json::json!(body), &mut loaded), text);
+            assert_eq!(loaded, paths);
+        }
+        for text in [
+            r#"@"relative.pdf""#,
+            r#"@"\\server\share\file.txt""#,
+            r#"@"\\?\C:\x.pdf""#,
+            r#"@"https://example.invalid/manual""#,
+            r#"@"C:\example.jpg""#,
+            r#"@"C:\evil.txt:stream""#,
+            r#"inline @"C:\file.pdf""#,
+            "@\"C:\\file.pdf\"\nmore text",
+        ] {
+            let mut loaded = Vec::new();
+            assert_eq!(user_text(&serde_json::json!(text), &mut loaded), text);
+            assert!(loaded.is_empty());
+        }
+    }
     #[test]
     fn mcp_image_preview_is_local_reused_and_text_is_preserved() {
         use base64::Engine as _;

@@ -592,9 +592,11 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
+ "base64 0.22.1",
  "egui",
+ "getrandom 0.2.17",
  "pulldown-cmark",
  "reqwest",
  "semver",
@@ -605,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "codex-rs"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "arboard",

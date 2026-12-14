@@ -401,7 +401,9 @@ impl Settings {
                 "{}",
                 crate::i18n::text("请启用此供应商并检查固定路由")
             );
-            preferred.map(str::to_owned)
+            // Save & use binds the exact provider. The Auto route menu is
+            // the only choice that should use a shared bare alias.
+            preferred.map(|alias| format!("cpx-{id}/{alias}"))
         } else if edit.pool {
             let keep = self.pool
                 && (next.scoped_model(&self.model).is_some()
@@ -1159,10 +1161,10 @@ mod tests {
         let id = &direct.providers[0].id;
         let active = direct.provider_changes(&draft, Some(id)).unwrap();
         assert!(active.pool);
-        assert_eq!(active.model, "coding");
+        assert_eq!(active.model, format!("cpx-{id}/coding"));
         draft.providers[0].models[12].enabled = false;
         let fallback = active.provider_changes(&draft, Some(id)).unwrap();
-        assert_eq!(fallback.model, "model-1");
+        assert_eq!(fallback.model, format!("cpx-{id}/model-1"));
         assert_eq!(fallback.models().len(), 27);
     }
 

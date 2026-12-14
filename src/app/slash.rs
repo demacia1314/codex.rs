@@ -879,44 +879,7 @@ impl App {
                     }
                 }
             }
-            "agents" | "subagents" => {
-                let children = name == "subagents";
-                if !self.chat.preview_agent.is_empty() {
-                    ui.horizontal(|ui| {
-                        if ui.pixel_button(tr("返回列表", "Back to list")).clicked() {
-                            self.chat.clear_agent_preview();
-                        } else if ui.pixel_button(tr("刷新", "Refresh")).clicked() {
-                            let id = self.chat.preview_agent.clone();
-                            self.chat.read_agent(&id);
-                        }
-                    });
-                    if self.chat.waiting("thread/read") {
-                        ui.spinner();
-                    } else if self.chat.agent_messages.is_empty() {
-                        ui.weak(tr("暂无消息", "No messages yet"));
-                    }
-                    for entry in &self.chat.agent_messages {
-                        ui.separator();
-                        ui.push_id((&entry.turn_id, &entry.id), |ui| {
-                            if !entry.label.is_empty() {
-                                ui.collapsing(short(&entry.label, 45), |ui| {
-                                    blocks::tool_label(ui, entry);
-                                    blocks::tool_output(ui, entry);
-                                });
-                            } else if entry.user {
-                                ui.strong(tr("任务", "Task"));
-                                ui.label(&entry.body);
-                            } else {
-                                ui.strong(tr("回复", "Response"));
-                                blocks::markdown(ui, &mut self.cache, &entry.body);
-                            }
-                        });
-                    }
-                    return false;
-                }
-                if children {
-                    return self.agent_cards(ui);
-                }
+            "agents" => {
                 if self.chat.waiting("thread/list") {
                     ui.spinner();
                 } else if self.chat.agents.is_empty() {
@@ -1053,7 +1016,6 @@ impl App {
             ui.set_width(564.0_f32.min(ctx.content_rect().width() * 0.82));
             ui.horizontal(|ui| {
                 let (art, title) = match name.as_str() {
-                    "subagents" => (Art::Network, tr("子代理", "Subagents")),
                     "agents" => (Art::Bot, tr("会话", "Chats")),
                     "model" => (Art::Chip, tr("模型", "Model")),
                     "reasoning" => (Art::Chip, tr("推理强度", "Reasoning")),
@@ -1091,9 +1053,6 @@ impl App {
                 });
         });
         if close || modal.should_close() || !self.chat.approvals.is_empty() {
-            if name == "subagents" {
-                self.chat.clear_agent_preview();
-            }
             self.slash.dialog.clear();
             self.focus_draft = !self.console.open;
         }
@@ -1212,20 +1171,31 @@ impl App {
                 {
                     return;
                 }
-                if input.consume_key(Modifiers::NONE, Key::Escape) {
+                if super::conversation::take_draft_key(input, Key::Escape) {
                     state.hidden = true;
                 }
-                if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                if super::conversation::take_draft_key(input, Key::ArrowDown) {
                     state.index = (state.index + 1) % items.len();
                     scroll = true;
                 }
-                if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                if super::conversation::take_draft_key(input, Key::ArrowUp) {
                     state.index = (state.index + items.len() - 1) % items.len();
                     scroll = true;
                 }
-                tab = input.consume_key(Modifiers::NONE, Key::Tab);
-                choose = tab || input.consume_key(Modifiers::NONE, Key::Enter);
+                // Suggestions were computed from the previous draft. Let
+                // TextEdit process coalesced typing before applying commands.
+                if !input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                {
+                    tab = super::conversation::take_draft_key(input, Key::Tab);
+                    choose = tab || super::conversation::take_draft_key(input, Key::Enter);
+                }
             });
+            if tab {
+                ui.memory_mut(|m| m.move_focus(FocusDirection::None));
+            }
         }
         if state.hidden {
             return false;
@@ -1292,6 +1262,11 @@ impl App {
     }
 
     pub(super) fn show_command(&mut self, name: &str) {
+        if name == "subagents" {
+            self.slash.dialog.clear();
+            self.show_agents();
+            return;
+        }
         self.chat.error.clear();
         self.slash.dialog = name.to_owned();
         self.slash.stop_process = None;
@@ -1412,7 +1387,7 @@ impl App {
                         ))
             {
                 self.notice = tr(
-                    "请先移除附件，或将图片和普通消息一起发送。",
+                    "请先移除附件，或将附件和普通消息一起发送。",
                     "Remove attachments before running this command.",
                 )
                 .into();

@@ -604,6 +604,7 @@ impl Link {
         if tap {
             self.copy_requested = true;
         }
+        self.version(ui, en);
         ui.add_space(18.);
         section(ui, l("其他已登录设备", "Other signed-in devices"));
         let mut count = 0;
@@ -649,8 +650,6 @@ impl Link {
             13.5,
             SUB,
         );
-        ui.add_space(12.);
-        self.version(ui, en);
         ui.add_space(16.);
         let r = space(ui, 50.);
         if action(

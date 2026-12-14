@@ -110,8 +110,8 @@ impl App {
         let window=crate::app::overlay(ctx,Id::new("drafts")).show(ctx,|ui|{
             ui.set_width(550.0_f32.min(ctx.content_rect().width()-72.0));
             crate::app::dialog_title(ui, Art::Write, tr("草稿","Drafts"));
-            ui.weak(tr("切换聊天时暂存未发送的消息。Ctrl+S 可加密保存到本机。图片只保留路径。","Unsent messages stay in memory when switching chats. Ctrl+S saves an encrypted copy with image paths only."));
-            ui.add(crate::widgets::TextEdit::singleline(&mut shelf.query).hint_text(tr("搜索文字或项目","Filter by text or project")).desired_width(ui.available_width()-20.0));
+            ui.weak(tr("切换聊天时暂存未发送的消息。Ctrl+S 可加密保存到本机。附件只保留路径。","Unsent messages stay in memory when switching chats. Ctrl+S saves an encrypted copy with attachment paths only."));
+            ui.add(crate::widgets::TextEdit::singleline(&mut shelf.query).hint_text(tr("搜索文字、附件或项目","Filter by text, attachment or project")).desired_width(ui.available_width()-20.0));
             if !shelf.status.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&shelf.status);}
             if shelf.pending(){ui.spinner();}
             let filter=shelf.query.trim().to_lowercase();
@@ -122,14 +122,15 @@ impl App {
                     ui.strong(if saved {tr("已保存到本机","Saved locally")} else {tr("本次运行","This session")});
                     let mut count=0;
                     for draft in items {
-                        if !filter.is_empty() && !draft.text.to_lowercase().contains(&filter) && !draft.cwd.to_lowercase().contains(&filter){continue;}
+                        if !filter.is_empty() && !draft.text.to_lowercase().contains(&filter) && !draft.cwd.to_lowercase().contains(&filter)
+                            && !draft.images.iter().any(|p| file_name(p).to_lowercase().contains(&filter)) {continue;}
                         count+=1;
                         ui.push_id(&draft.key,|ui|{
                             ui.horizontal_wrapped(|ui|{
                                 ui.label(short(file_name(&draft.cwd),25)).on_hover_text(&draft.cwd);
                                 ui.weak(age(draft.updated));
                                 if !draft.images.is_empty(){
-                                    ui.weak(format!("{} × {}",tr("图片","Images"),draft.images.len())).on_hover_text(draft.images.join("\n"));
+                                    ui.weak(format!("{} × {}",tr("附件","Attachments"),draft.images.len())).on_hover_text(draft.images.join("\n"));
                                 }
                                 if ui.pixel_small_button(tr("追加到输入框","Append to draft")).clicked(){
                                     restore=Some(draft.clone());
@@ -141,7 +142,12 @@ impl App {
                                     shelf.confirm=Some(draft.key.clone());
                                 }
                             });
-                            ui.label(short(&draft.text.replace(['\n','\r']," "),120)).on_hover_text(short(&draft.text,1600));
+                            if draft.text.trim().is_empty() {
+                                let names=draft.images.iter().map(|p|file_name(p)).collect::<Vec<_>>().join(" · ");
+                                ui.label(short(&names,120)).on_hover_text(draft.images.join("\n"));
+                            } else {
+                                ui.label(short(&draft.text.replace(['\n','\r']," "),120)).on_hover_text(short(&draft.text,1600));
+                            }
                         });
                     }
                     if count==0 {ui.weak(tr("暂无草稿","No drafts"));}

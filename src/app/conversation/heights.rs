@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(in crate::app) struct Heights {
     pub(super) writing: Option<u64>,
+    pub(super) read_only: bool,
     width: f32,
     spacing: f32,
     key: Option<Id>,

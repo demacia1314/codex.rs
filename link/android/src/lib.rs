@@ -12,7 +12,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-// Android's back dispatcher and keyboard dialog run on the platform thread.
+// Back navigation, system insets and EditText updates run on the platform thread.
 // Notify the native event loop even when an idle egui window is asleep.
 static EVENTS: AtomicU8 = AtomicU8::new(0);
 static REPAINT: Mutex<Option<Context>> = Mutex::new(None);
@@ -21,6 +21,8 @@ const RESUME: u8 = 2;
 const EDIT_CLOSED: u8 = 4;
 const INSETS: u8 = 8;
 const INSTALL_RESULT: u8 = 16;
+const INLINE_CHANGED: u8 = 32;
+const CAPTURE: u8 = 64;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_signal(
@@ -47,7 +49,9 @@ struct Pocket {
     app: AndroidApp,
     link: Link,
     editing: bool,
-    safe_area: Option<[i32; 4]>,
+    inline_id: u64,
+    inline_rect: Option<[i32; 4]>,
+    safe_area: Option<[i32; 5]>,
     en: bool,
 }
 fn call(app: &AndroidApp, op: &str, value: &str) -> Option<String> {
@@ -71,11 +75,62 @@ fn call(app: &AndroidApp, op: &str, value: &str) -> Option<String> {
     })
     .ok()
 }
+impl Pocket {
+    fn sync_inline(&mut self, ctx: &Context) {
+        let rect = self.link.take_inline_bounds(ctx);
+        if rect == self.inline_rect {
+            return;
+        }
+        let response = match (rect, self.inline_rect) {
+            (Some(rect), None) => {
+                let Some(edit) = &self.link.edit else { return };
+                self.inline_id = self.inline_id.wrapping_add(1);
+                call(
+                    &self.app,
+                    "inlineStart",
+                    &json!([self.inline_id, rect, edit.value, edit.name]).to_string(),
+                )
+            }
+            (Some(rect), Some(_)) => call(
+                &self.app,
+                "inlineMove",
+                &json!([self.inline_id, rect]).to_string(),
+            ),
+            (None, _) => call(&self.app, "inlineClose", &self.inline_id.to_string()),
+        };
+        self.inline_rect = rect;
+        if response.as_deref() != Some("ok") && rect.is_some() {
+            self.link.commit_edit(None);
+            self.link.error(if self.en {
+                "Keyboard unavailable"
+            } else {
+                "无法打开键盘"
+            });
+            ctx.request_repaint();
+        }
+    }
+}
 impl eframe::App for Pocket {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let events = EVENTS.swap(0, Ordering::Acquire);
+        // Consume the most recent composed text before a roster / turn event
+        // can move the active draft to another conversation.
+        if events & INLINE_CHANGED != 0
+            && let Some(update) = call(&self.app, "inlinePoll", "")
+            && let Ok((id, text, height, closed)) =
+                serde_json::from_str::<(u64, String, i32, bool)>(&update)
+            && self.inline_rect.is_some()
+            && id == self.inline_id
+        {
+            self.link.inline_changed(ctx, text, height, closed);
+        }
         self.link.tick(ctx);
         self.link.updater.poll(ctx);
+        if events & CAPTURE != 0 {
+            while let Some(event) = call(&self.app, "capturePoll", "").filter(|e| !e.is_empty()) {
+                self.link.capture_event(ctx, &event, self.en);
+            }
+        }
         if events & INSTALL_RESULT != 0 {
             let status = call(&self.app, "installResult", "").unwrap_or_default();
             self.link.updater.install_result(ctx, &status);
@@ -89,8 +144,12 @@ impl eframe::App for Pocket {
         if events & RESUME != 0 {
             self.link.refresh(ctx);
         }
-        if events & BACK != 0 && !self.editing && !self.link.back(ctx) {
-            call(&self.app, "background", "");
+        if events & BACK != 0 && !self.editing {
+            if self.inline_rect.is_some() {
+                self.link.commit_edit(None);
+            } else if !self.link.back(ctx) {
+                call(&self.app, "background", "");
+            }
         }
         if self.link.needs_save()
             && call(&self.app, "save", &self.link.session.to_string()).as_deref() != Some("ok")
@@ -102,24 +161,30 @@ impl eframe::App for Pocket {
                 call(&self.app, "insets", "").and_then(|data| serde_json::from_str(&data).ok());
         }
         let scale = ctx.pixels_per_point();
-        let [left, top, right, bottom] = self
+        let [left, top, right, bottom, ime] = self
             .safe_area
-            .map(|s| s.map(|px| (px as f32 / scale).ceil().clamp(0., 100.) as i8))
-            .unwrap_or([0, 32, 0, 40]);
+            .map(|s| s.map(|px| (px as f32 / scale).ceil().max(0.)))
+            .unwrap_or([0., 32., 0., 40., 0.]);
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgb(9, 12, 16))
-                    .inner_margin(Margin {
-                        left,
-                        right,
-                        top,
-                        bottom,
-                    }),
-            )
+            .frame(Frame::new().fill(Color32::from_rgb(9, 12, 16)))
             .show(ctx, |ui| {
-                self.link.show(ui, self.en);
+                // Margin stores i8 points, much smaller than a landscape IME.
+                let mut r = ui.available_rect_before_wrap();
+                r.min += vec2(left, top);
+                r.max -= vec2(right, bottom.max(ime));
+                r.max.y = r.max.y.max(r.min.y + 64.);
+                let mut page = ui.new_child(UiBuilder::new().max_rect(r));
+                page.set_clip_rect(r);
+                self.link.show(&mut page, self.en);
             });
+        self.sync_inline(ctx);
+        while let Some(request) = self.link.take_capture_command() {
+            if call(&self.app, "capture", &request).as_deref() != Some("ok") {
+                self.link.capture_failed(self.en);
+                ctx.request_repaint();
+                break;
+            }
+        }
         if let Some(version) = self.link.updater.take_install() {
             let status = call(&self.app, "installUpdate", &version).unwrap_or_default();
             self.link.updater.install_result(ctx, &status);
@@ -144,7 +209,7 @@ impl eframe::App for Pocket {
             });
         }
         if !self.editing
-            && let Some(edit) = self.link.edit.as_ref()
+            && let Some(edit) = self.link.edit.as_ref().filter(|edit| !edit.multiline())
         {
             self.editing = call(
                 &self.app,
@@ -240,6 +305,8 @@ fn android_main(app: AndroidApp) {
                 app,
                 link,
                 editing: false,
+                inline_rect: None,
+                inline_id: 0,
                 safe_area: None,
                 en,
             }))

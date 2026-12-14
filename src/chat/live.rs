@@ -1,5 +1,6 @@
 //! One transport, one account and one RPC counter. Only swap the document state.
 use super::*;
+mod linked;
 
 macro_rules! session_fields {
     ($($name:ident : $ty:ty),+ $(,)?) => {
@@ -39,10 +40,11 @@ macro_rules! session_fields {
     }
 }
 session_fields! {
+    link_origin:String, link_hold:bool, link_loading:bool,
     echo:Option<(String,usize)>, progress:progress::Progress,rewind_turn:Option<String>,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
     approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
     child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,
-    agent_read:Option<u64>, preview_agent:String, agent_messages:Vec<Entry>,
+    listing_children:bool,agent_error:String,agent_read:Option<u64>, preview_agent:String, agent_messages:Vec<Entry>,
     route_change:Option<(bool,String)>, tier:Option<String>, report:Value, queued:Vec<Value>, temporary:bool, loaded:bool, instructions:Option<Vec<String>>,
     goal:Value, goal_pending:bool, submitted:String, submitted_command:bool,
     prepared:Vec<String>,submitted_images:Vec<String>, model:String, pool:bool, access:engine::Access,
@@ -71,6 +73,9 @@ impl Chat {
         }
         self.cancel_navigation();
         if thread.id == self.active.id {
+            if self.link_loading && !self.busy {
+                self.reload_current();
+            }
             return;
         }
         if let Some(pos) = self
@@ -199,7 +204,8 @@ impl Chat {
                 || self.background.iter().any(|s| s.active.id == id && s.busy))
     }
     fn must_keep(&self) -> bool {
-        self.busy
+        self.link_hold
+            || self.busy
             || !self.approvals.is_empty()
             || !self.queued.is_empty()
             || self
@@ -220,7 +226,12 @@ impl Chat {
         }
         self.cancel_navigation();
         let mut next = self.background.remove(index);
-        let was_cached = next.cached;
+        // An unsuccessful remote history read is only a placeholder. Keep
+        // the current document on screen while retrying a local selection.
+        if next.link_loading && !next.busy {
+            self.navigate(next.active);
+            return;
+        }
         next.cached = false;
         self.cache_idle();
         if self.must_keep() {
@@ -230,16 +241,7 @@ impl Chat {
             self.stash_input();
             next.exchange(self);
         }
-        if was_cached
-            && let Some(idx) = self
-                .recent_drafts
-                .iter()
-                .position(|d| d.thread == self.active.id && d.cwd == self.active.cwd)
-        {
-            let d = self.recent_drafts.remove(idx);
-            self.draft = d.text;
-            self.images = d.images;
-        }
+        self.restore_input();
         self.search_dirty_from = 0;
     }
     pub(crate) fn dispatch_packet(&mut self, ctx: &Context, message: Value) {
@@ -329,6 +331,7 @@ impl Chat {
         self.background.retain(|s| {
             let discard = count > 0
                 && !s.cached
+                && !s.link_hold
                 && !s.busy
                 && s.approvals.is_empty()
                 && s.draft.is_empty()
@@ -390,4 +393,84 @@ async fn burst_navigation_reads_only_first_and_last_and_never_reopens_on_cancel(
     chat.navigate(thread(0));
     assert_eq!(chat.active.id, "t0");
     assert_eq!(chat.draft, "untouched");
+}
+
+#[tokio::test]
+async fn link_pin_preserves_cached_desktop_input_and_retries_failed_reads() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.ready = true;
+    let ctx = Context::default();
+    let t = |id: &str| Thread {
+        id: id.into(),
+        cwd: "C:/test".into(),
+        ..Default::default()
+    };
+    c.active = t("a");
+    c.draft = "do not replace".into();
+    c.images.push("test.pdf".into());
+    c.navigate(t("b"));
+    let read = wire.try_recv().unwrap();
+    c.dispatch_packet(
+        &ctx,
+        json!({"id":read["id"],"result":{"thread":{"id":"b","cwd":"C:/test","turns":[]}}}),
+    );
+    c.draft = "other chat".into();
+    c.pin_link_documents(&[json!({"id":"viewer","pin":"a"})]);
+    c.with_link_document("viewer", "a", true, |doc| {
+        assert_eq!(doc.draft, "do not replace");
+        assert_eq!(doc.images, ["test.pdf"]);
+    })
+    .unwrap();
+    assert_eq!(c.draft, "other chat");
+    c.navigate(t("a"));
+    assert_eq!(c.draft, "do not replace");
+    c.history.push(t("failed"));
+    c.with_link_document("viewer", "failed", true, |doc| assert!(doc.link_loading))
+        .unwrap();
+    let request = std::iter::from_fn(|| wire.try_recv().ok())
+        .find(|msg| msg["params"]["threadId"] == "failed")
+        .unwrap();
+    c.dispatch_packet(
+        &ctx,
+        json!({"id":request["id"],"error":{"message":"unavailable"}}),
+    );
+    c.navigate(t("failed"));
+    assert_eq!(c.active.id, "a");
+    assert_eq!(c.loading.as_ref().unwrap().1.id, "failed");
+}
+
+#[tokio::test]
+async fn switching_agent_preview_ignores_late_replies_without_touching_parent() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    let ctx = Context::default();
+    c.ready = true;
+    c.active.id = "parent".into();
+    c.draft = "unfinished".into();
+    c.child_threads.extend(["one".to_owned(), "two".to_owned()]);
+    let reply = |id: Value, thread: &str| json!({"id":id,"result":{"thread":{"id":thread,"turns":[{"id":"t","items":[{"id":"m","type":"agentMessage","text":thread}]}]}}});
+    c.read_agent("one");
+    let first = wire.try_recv().unwrap();
+    c.read_agent("two");
+    let second = wire.try_recv().unwrap();
+    c.dispatch_packet(&ctx, reply(second["id"].clone(), "two"));
+    c.dispatch_packet(&ctx, reply(first["id"].clone(), "one"));
+    assert_eq!(c.preview_agent, "two");
+    assert_eq!(c.agent_messages[0].body, "two");
+    assert_eq!(c.draft, "unfinished");
+    assert_eq!(c.active.id, "parent");
+    assert!(c.entries.is_empty());
+}
+
+#[test]
+fn relay_diagnostics_keep_status_and_real_upstream_urls() {
+    let error = |url: &str| {
+        error_message(&json!({"message":format!("Chat Completions · HTTP 429, url: {url}")}))
+    };
+    assert_eq!(
+        error("http://127.0.0.1:8785/v1/responses"),
+        "Chat Completions · HTTP 429"
+    );
+    assert!(error("https://example.org/v1/responses").ends_with("example.org/v1/responses"));
 }

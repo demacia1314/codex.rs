@@ -453,6 +453,17 @@ impl Chat {
         !self.images.is_empty() || !self.draft.trim().is_empty()
     }
     pub(super) fn prepare_attachments(&mut self) -> bool {
+        // A failed submission can merge its attachments into a newer draft.
+        // Preserve both inputs and let the user choose what to remove.
+        if self.images.len() > crate::media::MAX_ATTACHMENTS {
+            self.error = if crate::i18n::english() {
+                "Keep up to 16 attachments per message. Remove extras to send."
+            } else {
+                "每条消息最多添加 16 个附件，请移除多余附件后发送。"
+            }
+            .into();
+            return false;
+        }
         if let Some(files) = self.media.prepare(&self.images) {
             self.prepared = files;
             true

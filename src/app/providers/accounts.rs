@@ -95,9 +95,13 @@ impl App {
             tr("本机 ChatGPT 账号", "Local ChatGPT accounts"),
             |ui| {
                 ui.small(tr(
-                "仅导入自己的账号。凭据由 Windows DPAPI 加密。登录后，内置引擎会使用 AT，授权失效时仅向 OpenAI 刷新。退出登录保留本机记录。",
-                "Import your own accounts only. Windows DPAPI protects stored credentials. After sign-in, the engine uses your AT and refreshes only with OpenAI. Signing out keeps local records."
-            ));
+                    "仅导入本人的账号。Windows 加密保存凭据，退出后保留本机记录。",
+                    "Only import your own accounts. Windows encrypts credentials and keeps them after sign-out.",
+                ))
+                .on_hover_text(tr(
+                    "使用 Windows DPAPI 加密。登录后引擎使用 AT，仅向 OpenAI 刷新授权。",
+                    "Protected with Windows DPAPI. The engine uses your AT and refreshes only with OpenAI.",
+                ));
                 let allow_switch = self.chat.ready
                     && !self.chat.any_busy()
                     && self.side.is_none()
@@ -210,7 +214,7 @@ impl App {
                         editor.manual = Some(Manual::default());
                         editor.notice.clear();
                     }
-                    ui.weak("sub2api · JSON · AT / RT / Account ID");
+                    ui.weak(RichText::new("sub2api · AT / RT · Account ID").size(12.));
                 });
                 editor.fields(ui, session);
                 if let Some(key) = login {

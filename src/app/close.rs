@@ -50,6 +50,13 @@ impl<'a> Desktop<'a> {
     pub fn message(raw: *const std::ffi::c_void) -> bool {
         // SAFETY: this callback only runs for winit's borrowed Windows MSG.
         let msg = unsafe { &*raw.cast::<MSG>() };
+        ime::observe(msg);
+        if msg.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            // Other native viewports share the same winit message hook.
+            return !msg.hwnd.is_null()
+                && TARGET.get().hwnd == msg.hwnd as isize
+                && crate::media::message(msg);
+        }
         if !matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KILLFOCUS) {
             return false;
         }

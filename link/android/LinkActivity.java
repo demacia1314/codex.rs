@@ -58,11 +58,16 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 public final class LinkActivity extends NativeActivity {
     static { System.loadLibrary("codex_pocket"); }
     static native void signal(int event);
-    private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8;
+    private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8, INLINE_CHANGED = 32;
     private static final int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
         MINT = 0xff32e7a1, FOCUS = 0xff28a87d, TEXT = 0xffedf5f4, MUTED = 0xff9eafaf;
     private volatile String safeArea = "";
     private EditorDialog editor;
+    private final Rect systemArea = new Rect();
+    private int keyboardInset;
+    private InlineEdit inline;
+    private final CaptureBridge capture = new CaptureBridge(this);
+    private final AtomicReference<String> inlineResult = new AtomicReference<>("");
 
     private static void styleBars(Window window, boolean isDialog) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -108,19 +113,16 @@ public final class LinkActivity extends NativeActivity {
 
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
-        // The native surface receives stable safe bounds once. Only the editor
-        // follows the IME, so opening it doesn't reflow the screen underneath.
+        // Rust keeps the conversation above the IME. Letting Android also pan
+        // or resize the native surface would apply the same insets twice.
         Window window = getWindow();
         styleBars(window, false);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         View decor = window.getDecorView();
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
-            Rect area = safeBounds(insets);
-            String next = "[" + area.left + "," + area.top + "," + area.right + "," + area.bottom + "]";
-            if (!next.equals(safeArea)) {
-                safeArea = next;
-                signal(INSETS);
-            }
+            systemArea.set(safeBounds(insets));
+            if (inline != null) inline.readKeyboard();
+            reportInsets();
             return v.onApplyWindowInsets(insets);
         });
         decor.requestApplyInsets();
@@ -131,6 +133,7 @@ public final class LinkActivity extends NativeActivity {
     }
     private void goBack() {
         if (editor != null) editor.cancel();
+        else if (inline != null) closeInline(true);
         else signal(BACK);
     }
     @Override public void onBackPressed() { goBack(); }
@@ -158,22 +161,32 @@ public final class LinkActivity extends NativeActivity {
     }
     @Override protected void onActivityResult(int code, int resultCode, android.content.Intent data) {
         super.onActivityResult(code, resultCode, data);
+        if (capture.result(code, resultCode, data)) return;
         if (code != INSTALL_ACCESS || requestedVersion == null) return;
         String version = requestedVersion;
         requestedVersion = null;
         if (getPackageManager().canRequestPackageInstalls()) UpdateInstaller.start(this, version);
         else UpdateInstaller.denied(this);
     }
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        capture.permission(code, results);
+    }
     @Override protected void onResume() {
         super.onResume();
+        capture.resume();
         signal(RESUME);
     }
     @Override protected void onPause() {
         if (editor != null) editor.hideSecret();
+        closeInline(true);
+        capture.pause();
         super.onPause();
     }
     @Override protected void onDestroy() {
         if (editor != null) editor.dismiss();
+        closeInline(false);
+        capture.destroy();
         super.onDestroy();
     }
     private static final String ALIAS = "codex.link.1";
@@ -265,6 +278,186 @@ public final class LinkActivity extends NativeActivity {
         @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
         @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); }
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+
+    private void reportInsets() {
+        String next = "[" + systemArea.left + "," + systemArea.top + "," + systemArea.right
+            + "," + systemArea.bottom + "," + keyboardInset + "]";
+        if (!next.equals(safeArea)) {
+            safeArea = next;
+            signal(INSETS);
+        }
+    }
+
+    // NativeActivity consumes MotionEvents in its input queue before a normal
+    // child View could receive cursor drags. An attached, non-modal text view
+    // has its own input channel covering just the Rust composer rectangle.
+    // The send button, history and navigation remain on the native surface.
+    private final class InlineEdit extends EditText {
+        final long generation;
+        final WindowManager.LayoutParams frame;
+        private boolean requested;
+        private int reportedHeight = -1;
+        private final Runnable onHidden = () -> {
+            if (this == inline && keyboardInset == 0) closeInline(true);
+        };
+        private final android.view.ViewTreeObserver.OnGlobalLayoutListener layout = this::readKeyboard;
+
+        InlineEdit(long id, JSONArray bounds, String text, String hint) {
+            super(LinkActivity.this);
+            generation = id;
+            frame = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH,
+                PixelFormat.TRANSLUCENT);
+            frame.token = getWindow().getDecorView().getWindowToken();
+            frame.gravity = Gravity.TOP | Gravity.LEFT;
+            frame.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+            frame.setTitle("Link message");
+            if (Build.VERSION.SDK_INT >= 30) {
+                frame.setFitInsetsTypes(0);
+                frame.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            }
+            move(bounds);
+            setBackground(new Surface(PANEL, FOCUS));
+            setPadding(dp(12), dp(9), dp(12), dp(9));
+            setTextSize(16);
+            setTextColor(TEXT);
+            setHighlightColor(0x604ceca7);
+            setHintTextColor(MUTED);
+            setHint(hint);
+            setSingleLine(false);
+            setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+            setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_ENTER_ACTION | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            setHorizontallyScrolling(false);
+            setVerticalScrollBarEnabled(true);
+            setSaveEnabled(false);
+            setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            setText(text);
+            setSelection(length());
+            addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable text) { publish(false); }
+            });
+            setOnApplyWindowInsetsListener((v, insets) -> {
+                readKeyboard();
+                return v.onApplyWindowInsets(insets);
+            });
+        }
+        void move(JSONArray bounds) {
+            frame.x = bounds.optInt(0);
+            frame.y = bounds.optInt(1);
+            frame.width = bounds.optInt(2);
+            frame.height = bounds.optInt(3);
+            if (isAttachedToWindow()) getWindowManager().updateViewLayout(this, frame);
+        }
+        @Override public void onWindowFocusChanged(boolean focus) {
+            super.onWindowFocusChanged(focus);
+            if (focus && !requested) {
+                requested = true;
+                requestFocus();
+                post(() -> {
+                    if (inline == this && hasFocus()) {
+                        getSystemService(InputMethodManager.class).showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                });
+            }
+        }
+        @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                    post(() -> { if (inline == this) closeInline(true); });
+                }
+                return true;
+            }
+            return super.dispatchKeyEventPreIme(event);
+        }
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            getViewTreeObserver().addOnGlobalLayoutListener(layout);
+            if (Build.VERSION.SDK_INT >= 33 && findOnBackInvokedDispatcher() != null) {
+                findOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, LinkActivity.this::goBack);
+            }
+        }
+        @Override protected void onDetachedFromWindow() {
+            removeCallbacks(onHidden);
+            getViewTreeObserver().removeOnGlobalLayoutListener(layout);
+            super.onDetachedFromWindow();
+        }
+        void readKeyboard() {
+            if (inline != this || !isAttachedToWindow()) return;
+            int height;
+            if (Build.VERSION.SDK_INT >= 30) {
+                // Child WindowInsets are relative to the edit rectangle; use
+                // the activity's window metrics to obtain the entire IME height.
+                height = getWindowManager().getCurrentWindowMetrics().getWindowInsets()
+                    .getInsets(WindowInsets.Type.ime()).bottom;
+            } else {
+                Rect frame = new Rect();
+                getWindowVisibleDisplayFrame(frame);
+                int bottom = getWindow().getDecorView().getHeight() - frame.bottom;
+                height = bottom > systemArea.bottom + dp(56) ? bottom : 0;
+            }
+            if (height == keyboardInset) return;
+            removeCallbacks(onHidden);
+            if (height == 0) postDelayed(onHidden, 130);
+            keyboardInset = height;
+            reportInsets();
+        }
+        private int contentHeight() {
+            int lines = getLayout() == null ? getLineHeight() : getLayout().getHeight();
+            return Math.min(dp(150), lines + getCompoundPaddingTop() + getCompoundPaddingBottom());
+        }
+        @Override protected void onLayout(boolean changed, int x, int y, int w, int h) {
+            super.onLayout(changed,x,y,w,h);
+            if (reportedHeight != contentHeight()) publish(false);
+        }
+        void publish(boolean closed) {
+            if (inline != this) return;
+            reportedHeight = contentHeight();
+            inlineResult.set(new JSONArray().put(generation).put(getText().toString())
+                .put(reportedHeight).put(closed).toString());
+            signal(INLINE_CHANGED);
+        }
+    }
+
+    private void closeInline(boolean save) {
+        InlineEdit field = inline;
+        if (field == null) return;
+        if (save) field.publish(true);
+        inline = null;
+        if (field.isAttachedToWindow()) {
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(field.getWindowToken(), 0);
+            getWindowManager().removeViewImmediate(field);
+        }
+        keyboardInset = 0;
+        reportInsets();
+    }
+    private void bindInline(JSONArray args, boolean opening) {
+        long id = args.optLong(0);
+        if (!opening) {
+            if (inline != null && inline.generation == id) inline.move(args.optJSONArray(1));
+            return;
+        }
+        closeInline(false);
+        if (!isFinishing() && !isDestroyed()) {
+            try {
+                inline = new InlineEdit(id, args.optJSONArray(1), args.optString(2), args.optString(3));
+                getWindowManager().addView(inline, inline.frame);
+                inline.requestFocus();
+                return;
+            } catch (WindowManager.BadTokenException | IllegalStateException e) {
+                inline = null;
+            }
+        }
+        inlineResult.set(new JSONArray().put(id).put(args.optString(2)).put(0).put(true).toString());
+        signal(INLINE_CHANGED);
     }
 
     private final class EditorDialog extends Dialog {
@@ -563,6 +756,12 @@ public final class LinkActivity extends NativeActivity {
     public String bridge(String op,String data){
         try {
             if (op.equals("updateCache")) return getCacheDir().getAbsolutePath();
+            if (op.equals("capturePoll")) return capture.poll();
+            if (op.equals("capture")) {
+                JSONArray request = new JSONArray(data);
+                runOnUiThread(() -> capture.command(request));
+                return "ok";
+            }
             if (op.equals("checkNow")) return UpdateInstaller.checkNow(this) ? "yes" : "no";
             if (op.equals("installUpdate")) return UpdateInstaller.start(this, data);
             if (op.equals("installResult")) return UpdateInstaller.status.getAndSet("");
@@ -590,6 +789,19 @@ public final class LinkActivity extends NativeActivity {
             }
             if(op.equals("insets")) return safeArea;
             if(op.equals("poll")) return result.getAndSet("");
+            if(op.equals("inlinePoll")) return inlineResult.getAndSet("");
+            if(op.equals("inlineStart") || op.equals("inlineMove")){
+                JSONArray args = new JSONArray(data);
+                runOnUiThread(() -> bindInline(args, op.equals("inlineStart")));
+                return "ok";
+            }
+            if(op.equals("inlineClose")){
+                long id = Long.parseLong(data);
+                runOnUiThread(() -> {
+                    if (inline != null && inline.generation == id) closeInline(false);
+                });
+                return "ok";
+            }
             if(op.equals("background")){
                 runOnUiThread(()->moveTaskToBack(true));
                 return "ok";

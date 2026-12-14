@@ -1,0 +1,1247 @@
+//! Link's desktop directory has its own palette. Only this viewport's Ui is
+//! styled, so changing tabs never changes the main conversation or Android.
+use super::*;
+use egui::collapsing_header::CollapsingState;
+use skin::hover;
+
+pub(super) fn theme(ui: &mut Ui) {
+    let dark = ui.visuals().dark_mode;
+    let (base, raised, field, line, text, muted, gold, red) = if dark {
+        (
+            0x101622, 0x192234, 0x0c111d, 0x2b3950, 0xecf2ff, 0xa3b3cb, 0xffca71, 0xff8898,
+        )
+    } else {
+        (
+            0xf3f6fc, 0xffffff, 0xffffff, 0xcdd8e9, 0x162742, 0x4b607d, 0x8a5100, 0xb92544,
+        )
+    };
+    let color = |n: u32| Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8);
+    let v = ui.visuals_mut();
+    v.panel_fill = color(base);
+    v.faint_bg_color = color(raised);
+    v.extreme_bg_color = color(field);
+    v.override_text_color = Some(color(text));
+    v.weak_text_color = Some(color(muted));
+    v.warn_fg_color = color(gold);
+    v.error_fg_color = color(red);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, color(line));
+    ui.spacing_mut().item_spacing = vec2(6., 6.);
+    ui.spacing_mut().interact_size.y = 28.;
+    ui.spacing_mut().button_padding = vec2(8., 5.);
+    ui.style_mut()
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(14.5));
+}
+
+pub(super) fn accent(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(145, 184, 255)
+    } else {
+        Color32::from_rgb(34, 81, 180)
+    }
+}
+fn edge(ui: &Ui) -> Color32 {
+    ui.visuals().widgets.noninteractive.bg_stroke.color
+}
+
+pub(super) fn button(ui: &mut Ui, text: &str, primary: bool, danger: bool) -> bool {
+    let label = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::proportional(14.),
+        ui.visuals().text_color(),
+    );
+    let width = (label.size().x + 24.).max(54.);
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    let (over, down) = hover(ui, &r);
+    let color = if danger {
+        ui.visuals().error_fg_color
+    } else {
+        accent(ui)
+    };
+    let bg = ui.visuals().faint_bg_color;
+    let fg = ui.visuals().text_color();
+    let rect = rect.shrink2(vec2(down, 1. + down));
+    let (fill, stroke, ink) = if primary {
+        (
+            color.lerp_to_gamma(fg, over * 0.11),
+            color,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(10, 23, 42)
+            } else {
+                Color32::WHITE
+            },
+        )
+    } else {
+        (
+            bg.lerp_to_gamma(color, if danger { 0.07 } else { 0.01 } + 0.08 * over),
+            edge(ui).lerp_to_gamma(color, over * 0.82),
+            if danger {
+                color
+            } else {
+                fg.lerp_to_gamma(color, over)
+            },
+        )
+    };
+    panel(ui.painter(), rect, fill, Stroke::new(1_f32, stroke));
+    ui.painter().galley_with_override_text_color(
+        rect.center() - label.size() * 0.5 + vec2(0., down),
+        label,
+        ink,
+    );
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+    r.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+fn line(ui: &Ui, start: Pos2, width: f32, text: &str, size: f32, color: Color32) {
+    let galley = WidgetText::from(RichText::new(text).size(size).color(color)).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        width.max(1.),
+        TextStyle::Body,
+    );
+    ui.painter()
+        .galley(start - vec2(0., galley.size().y * 0.5), galley, color);
+}
+
+fn section(ui: &mut Ui, title: &str, count: usize) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    let p = ui.painter();
+    let label = p.text(
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(14.),
+        ui.visuals().text_color(),
+    );
+    let n = p.text(
+        label.right_center() + vec2(8., 0.),
+        Align2::LEFT_CENTER,
+        count,
+        FontId::monospace(13.),
+        accent(ui),
+    );
+    if n.right() + 10. < rect.right() {
+        p.hline(
+            n.right() + 10. ..=rect.right(),
+            rect.center().y,
+            Stroke::new(1_f32, edge(ui)),
+        );
+    }
+}
+
+fn helper(ui: &mut Ui, text: &str) {
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .size(13.)
+                .color(ui.visuals().weak_text_color()),
+        )
+        .wrap(),
+    );
+}
+
+// Two interlocking links, painted on a fixed pixel grid.
+fn mark(ui: &Ui, center: Pos2) {
+    let p = ui.painter();
+    let mut mesh = Mesh::default();
+    for (offset, color) in [(vec2(0., 5.), accent(ui)), (vec2(5., 0.), tint(ui))] {
+        for (x, y, w, h) in [
+            (0., 2., 2., 6.),
+            (2., 0., 6., 2.),
+            (2., 8., 6., 2.),
+            (8., 2., 2., 6.),
+        ] {
+            mesh.add_colored_rect(
+                Rect::from_min_size(
+                    center - Vec2::splat(15.) + (offset + vec2(x, y)) * 2.,
+                    vec2(w, h) * 2.,
+                ),
+                color,
+            );
+        }
+    }
+    p.add(mesh);
+}
+
+fn masthead(ui: &mut Ui, link: &mut Link, en: bool) {
+    let l = |a, b| tr(en, a, b);
+    let (rect, id) = ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::hover());
+    let p = ui.painter();
+    let pin = Rect::from_center_size(rect.right_center() - vec2(16., 0.), Vec2::splat(32.));
+    let r = ui.interact(pin, id.id.with("pin"), Sense::click());
+    if r.clicked() {
+        link.pinned = !link.pinned
+    }
+    let (over, down) = hover(ui, &r);
+    let active = ui.ctx().animate_bool(r.id.with("on"), link.pinned);
+    let lit = active.max(over);
+    let ink = ui
+        .visuals()
+        .weak_text_color()
+        .lerp_to_gamma(accent(ui), lit);
+    panel(
+        p,
+        pin.shrink(down),
+        ui.visuals()
+            .faint_bg_color
+            .lerp_to_gamma(accent(ui), lit * 0.1),
+        Stroke::new(1_f32, edge(ui).lerp_to_gamma(ink, lit)),
+    );
+    let center = pin.center() + vec2(0., down + active - 1.);
+    for (x, y, w, h) in [
+        (-5., -7., 10., 2.),
+        (-3., -5., 6., 5.),
+        (-5., 0., 10., 2.),
+        (-1., 2., 2., 6.),
+    ] {
+        p.rect_filled(Rect::from_min_size(center + vec2(x, y), vec2(w, h)), 0, ink);
+    }
+    let hint = if link.pinned {
+        l("取消置顶", "Unpin window")
+    } else {
+        l("窗口置顶", "Always on top")
+    };
+    r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, link.pinned, hint));
+    r.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint);
+    let pos = rect.left_center() + vec2(44., 0.);
+    mark(ui, rect.left_center() + vec2(17., 0.));
+    p.text(
+        pos - vec2(0., 9.),
+        Align2::LEFT_CENTER,
+        "LINK",
+        FontId::monospace(21.),
+        ui.visuals().text_color(),
+    );
+    let mut right = pin.left() - 12.;
+    let caption = if link.logged_in() {
+        let (state, color) = if link.online {
+            (l("在线", "Online"), tint(ui))
+        } else if link.data.is_null() && link.error.is_empty() {
+            (l("连接中", "Connecting"), ui.visuals().warn_fg_color)
+        } else {
+            (l("重连中", "Reconnecting"), ui.visuals().warn_fg_color)
+        };
+        let bounds = p.text(
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            state,
+            FontId::proportional(13.),
+            color,
+        );
+        for i in 0..3 {
+            let h = (i + 1) as f32 * 4.;
+            p.rect_filled(
+                Rect::from_min_size(
+                    bounds.left_center() + vec2(-20. + i as f32 * 5., 6. - h),
+                    vec2(3., h),
+                ),
+                0,
+                if link.online || i == 0 {
+                    color
+                } else {
+                    edge(ui)
+                },
+            );
+        }
+        right = bounds.left() - 30.;
+        format!("@{}", txt(&link.session["user"]))
+    } else {
+        l("设备与好友", "Devices & friends").into()
+    };
+    line(
+        ui,
+        pos + vec2(0., 12.),
+        right - pos.x,
+        &caption,
+        13.,
+        ui.visuals().weak_text_color(),
+    );
+}
+
+fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
+    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let step = (bar.width() - 6.) / 3.;
+    let selected = link.tab;
+    let p = ui.painter();
+    panel(
+        p,
+        bar,
+        ui.visuals().extreme_bg_color,
+        Stroke::new(1_f32, edge(ui)),
+    );
+    let pos = ui.ctx().animate_value_with_time(
+        response.id.with("tab"),
+        selected as f32,
+        ui.style().animation_time,
+    );
+    panel(
+        p,
+        Rect::from_min_size(
+            bar.min + vec2(3. + step * pos, 3.),
+            vec2(step, bar.height() - 6.),
+        ),
+        ui.visuals().faint_bg_color.lerp_to_gamma(accent(ui), 0.12),
+        Stroke::new(1_f32, edge(ui).lerp_to_gamma(accent(ui), 0.3)),
+    );
+    let devices = array(&link.data["devices"]);
+    let peers = devices.iter().filter(|d| d["online"] == true).count();
+    let friends = link.presence().map(|v| v.0);
+    let pending = array(&link.data["friends"])
+        .iter()
+        .any(|f| f["incoming"] == true && f["accepted"] != true);
+    for (i, (art, title, count, dot)) in [
+        (
+            Art::Monitor,
+            tr(en, "设备", "Devices"),
+            link.online.then_some(peers),
+            link.pending() > 0,
+        ),
+        (Art::Chat, tr(en, "好友", "Friends"), friends, pending),
+        (Art::Avatar, tr(en, "我的", "Account"), None, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rect = Rect::from_min_size(
+            bar.min + vec2(3. + step * i as f32, 3.),
+            vec2(step, bar.height() - 6.),
+        );
+        let r = ui.interact(rect, response.id.with(i), Sense::click());
+        if r.clicked() {
+            link.tab = i
+        }
+        let (over, down) = hover(ui, &r);
+        let active = ui.ctx().animate_bool(r.id.with("active"), i == link.tab);
+        let color = ui
+            .visuals()
+            .weak_text_color()
+            .lerp_to_gamma(accent(ui), active.max(over * 0.75));
+        let label = p.layout_no_wrap(title.into(), FontId::proportional(14.), color);
+        let number = count.map(|n| p.layout_no_wrap(n.to_string(), FontId::monospace(12.5), color));
+        let room = step - label.size().x - if dot { 18. } else { 10. };
+        let extra = number
+            .as_ref()
+            .map(|g| g.size().x + 6.)
+            .filter(|w| *w <= room)
+            .unwrap_or_default();
+        let icon = if room - extra >= 24. { 24. } else { 0. };
+        let center = rect.center() + vec2((icon - extra) * 0.5, down);
+        if icon > 0. {
+            paint(
+                ui,
+                art,
+                center - vec2(label.size().x * 0.5 + 14., 0.),
+                18.,
+                over,
+            );
+        }
+        if extra > 0.
+            && let Some(n) = number
+        {
+            p.galley_with_override_text_color(
+                center + vec2(label.size().x * 0.5 + 6., -n.size().y * 0.5),
+                n,
+                color,
+            );
+        }
+        p.galley(center - label.size() * 0.5, label, color);
+        if dot {
+            p.rect_filled(
+                Rect::from_min_size(rect.right_top() + vec2(-9., 4.), Vec2::splat(5.)),
+                0,
+                ui.visuals().warn_fg_color,
+            );
+        }
+        r.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, true, i == link.tab, title)
+        });
+        r.on_hover_cursor(CursorIcon::PointingHand);
+    }
+}
+
+struct Row<'a> {
+    art: Art,
+    title: &'a str,
+    detail: &'a str,
+    status: &'a str,
+    color: Color32,
+    action: Option<&'a str>,
+    expanded: bool,
+}
+
+impl Row<'_> {
+    fn show(self, ui: &mut Ui) -> bool {
+        let (rect, r) = ui.allocate_exact_size(
+            vec2(ui.available_width(), 56.),
+            if self.action.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
+        let (over, down) = if self.action.is_some() {
+            hover(ui, &r)
+        } else {
+            (0., 0.)
+        };
+        let p = ui.painter();
+        let color = accent(ui);
+        let light = over.max(if self.expanded { 0.8 } else { 0. });
+        let fill = ui
+            .visuals()
+            .faint_bg_color
+            .lerp_to_gamma(color, light * 0.09);
+        panel(
+            p,
+            rect.shrink2(vec2(0., down)),
+            fill,
+            Stroke::new(1_f32, edge(ui).lerp_to_gamma(color, light * 0.55)),
+        );
+        let origin = rect.left_center() + vec2(26., down);
+        paint(ui, self.art, origin, 32., over);
+        let right = rect.right_center() - vec2(if self.action.is_some() { 31. } else { 12. }, 0.);
+        let bounds = p.text(
+            right,
+            Align2::RIGHT_CENTER,
+            self.status,
+            FontId::proportional(13.),
+            self.color,
+        );
+        let end = if self.status.is_empty() {
+            bounds.left()
+        } else {
+            p.rect_filled(
+                Rect::from_center_size(bounds.left_center() - vec2(9., 0.), Vec2::splat(6.)),
+                0,
+                self.color,
+            );
+            bounds.left() - 14.
+        };
+        let w = end - origin.x - 30.;
+        let start = origin + vec2(23., 0.);
+        line(
+            ui,
+            start - vec2(0., 10.),
+            w,
+            self.title,
+            15.,
+            ui.visuals().text_color(),
+        );
+        line(
+            ui,
+            start + vec2(0., 11.),
+            w,
+            self.detail,
+            12.5,
+            ui.visuals().weak_text_color(),
+        );
+        if let Some(action) = self.action {
+            for k in -2..=2i32 {
+                let offset = vec2((1 - k.abs()) as f32 * 2., k as f32 * 2.);
+                let c = rect.right_center() + vec2(-15. + over * 1.5, down);
+                p.rect_filled(
+                    Rect::from_center_size(
+                        c + if self.expanded {
+                            vec2(offset.y, offset.x)
+                        } else {
+                            offset
+                        },
+                        Vec2::splat(2.),
+                    ),
+                    0,
+                    color,
+                );
+            }
+            r.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    true,
+                    format!("{} · {action}", self.title),
+                )
+            });
+            r.on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(format!("{}\n{}\n{action}", self.title, self.detail))
+                .clicked()
+        } else {
+            r.on_hover_text(format!("{}\n{}", self.title, self.detail));
+            false
+        }
+    }
+}
+
+fn presence(ui: &Ui, en: bool, online: bool, busy: bool) -> (&'static str, Color32) {
+    if !online {
+        (tr(en, "离线", "Offline"), ui.visuals().weak_text_color())
+    } else if busy {
+        (tr(en, "工作中", "Working"), ui.visuals().warn_fg_color)
+    } else {
+        (tr(en, "在线", "Online"), tint(ui))
+    }
+}
+
+impl Link {
+    pub(super) fn show_desktop(&mut self, ui: &mut Ui, en: bool) {
+        theme(ui);
+        ui.painter()
+            .rect_filled(ui.clip_rect(), 0, ui.visuals().panel_fill);
+        masthead(ui, self, en);
+        let signed = self.logged_in();
+        if signed {
+            let old = self.tab;
+            tabs(ui, self, en);
+            if old != self.tab {
+                self.confirm = None;
+                if self.online {
+                    self.error.clear();
+                }
+            }
+            if !self.error.is_empty() && (self.online || self.error != transport::OFFLINE) {
+                skin::notice(ui, en, &self.error);
+            }
+        }
+        let page = Id::new(("link", signed, self.register, self.tab, &self.target));
+        ScrollArea::vertical()
+            .id_salt(page)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(3.);
+                let elapsed = skin::enter(ui, page);
+                if signed {
+                    self.requests(ui, en);
+                    match self.tab {
+                        1 => self.friends(ui, en),
+                        2 => self.account_tab(ui, en),
+                        _ if self.target.is_empty() => self.devices(ui, en),
+                        _ => self.desktop_remote(ui, en),
+                    }
+                } else {
+                    let gap = ((ui.available_width() - 464.) * 0.5).max(0.);
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(gap.min(127.) as i8, 0))
+                        .show(ui, |ui| self.login(ui, en, elapsed));
+                }
+                ui.add_space(12.);
+            });
+        if let Some((title, b)) = self.confirm.clone() {
+            self.confirm_action(ui, en, title, b);
+        }
+    }
+
+    fn login(&mut self, ui: &mut Ui, en: bool, elapsed: f32) {
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        let height = ctx.content_rect().height();
+        if height > if self.register { 600. } else { 540. } {
+            skyline(ui, elapsed, self.busy);
+        }
+        ui.add_space(3.);
+        ui.label(
+            RichText::new(if self.register {
+                l("创建 Link 账号", "Create a Link account")
+            } else {
+                l("连接你的设备", "Connect your devices")
+            })
+            .strong()
+            .size(22.),
+        );
+        helper(
+            ui,
+            l(
+                "同账号设备可操作当前会话。好友每次连接都需你同意。",
+                "Your own devices can view and control this chat. Friends need approval for each connection.",
+            ),
+        );
+        ui.add_space(4.);
+        let submit = ui
+            .add_enabled_ui(!self.busy, |ui| {
+                let user = if self.register {
+                    l("注册账号", "Choose a username")
+                } else {
+                    l("登录账号", "Username")
+                };
+                let mut submit = false;
+                for (id, label, hint) in [
+                    (
+                        0,
+                        user,
+                        if self.register {
+                            l("3–32 位字母、数字、_ 或 -", "3–32 letters, digits, _ or -")
+                        } else {
+                            l("输入 Link 账号", "Link username")
+                        },
+                    ),
+                    (
+                        1,
+                        l("密码", "Password"),
+                        l("至少 6 个字符", "At least 6 characters"),
+                    ),
+                    (
+                        2,
+                        l("邀请码", "Invitation"),
+                        l("管理员提供的 4 位邀请码", "4 characters from your admin"),
+                    ),
+                    (
+                        3,
+                        l("设备名", "Device name"),
+                        l("在其他设备上显示的名称", "Name shown to other devices"),
+                    ),
+                ] {
+                    if id == 2 && !self.register {
+                        continue;
+                    }
+                    ui.label(RichText::new(label).size(13.5));
+                    submit |= self.field(ui, id, hint);
+                }
+                submit
+            })
+            .inner;
+        if !self.error.is_empty() {
+            skin::notice(ui, en, &self.error);
+        }
+        ui.add_space(3.);
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.busy {
+                l("连接中…", "Connecting…")
+            } else if self.register {
+                l("创建账号", "Register")
+            } else {
+                l("登录", "Sign in")
+            };
+            if ui
+                .add_enabled_ui(!self.busy, |ui| button(ui, label, true, false))
+                .inner
+                || submit
+            {
+                self.authenticate(&ctx, en);
+            }
+            if !self.busy
+                && button(
+                    ui,
+                    if self.register {
+                        l("返回登录", "Back to sign in")
+                    } else {
+                        l("注册账号", "Register")
+                    },
+                    false,
+                    false,
+                )
+            {
+                self.switch_auth();
+            }
+        });
+        ui.add_space(2.);
+        helper(
+            ui,
+            l(
+                "请使用独立的 Link 密码。不要输入 OpenAI 密码或密钥。中继服务可读取同步内容。",
+                "Use a separate Link password. Never enter an OpenAI password or API key. The relay can read shared data.",
+            ),
+        );
+    }
+
+    fn requests(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        if !self.note.is_empty() {
+            card(ui, |ui| {
+                ui.add(Label::new(&self.note).wrap().selectable(true));
+                if button(ui, l("知道了", "Dismiss"), false, false) {
+                    self.note.clear();
+                }
+            });
+        }
+        let roster = self.data.clone();
+        for link in array(&roster["links"]) {
+            let active = link["allowed"] == true;
+            let who = format!("@{} · {}", txt(&link["user"]), txt(&link["label"]));
+            let share = access::scope(en, false, &link["level"]);
+            let status = if active {
+                l("正在共享", "Sharing")
+            } else {
+                l("连接申请", "Access request")
+            };
+            ui.push_id(("link",txt(&link["id"])),|ui| {
+                card(ui,|ui| {
+                    ui.colored_label(if active{tint(ui)}else{ui.visuals().warn_fg_color},format!("{status}  ·  {share}"));
+                    ui.add(Label::new(&who).wrap());
+                    ui.add_enabled_ui(self.online,|ui|ui.horizontal_wrapped(|ui|{
+                        if !active && button(ui,l("允许 30 分钟","Allow 30 min"),true,false) {
+                            self.confirm=Some((format!("{who} · {share} · {}",l("30 分钟","30 min")),json!({"op":"permit","device":link["id"],"request":link["request"],"level":link["level"]})));
+                        }
+                        if button(ui,if active{l("断开","Disconnect")}else{l("拒绝","Decline")},false,true){
+                            self.send(&ctx,json!({"op":"disconnect","device":link["id"]}));
+                        }
+                    }));
+                });
+            });
+        }
+    }
+
+    fn devices(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        let roster = self.data.clone();
+        let peers = array(&roster["devices"]);
+        if peers.is_empty() {
+            empty(
+                ui,
+                Art::Network,
+                l("设备列表为空", "No devices"),
+                if self.online {
+                    l("正在同步设备…", "Syncing devices…")
+                } else {
+                    l("连接恢复后会自动同步。", "Devices will sync on reconnect.")
+                },
+            );
+            return;
+        }
+        let owner = txt(&self.session["user"]).to_owned();
+        for own in [true, false] {
+            let group = peers.iter().filter(|d| (d["user"] == owner) == own);
+            let count = group.clone().count();
+            if count == 0 {
+                continue;
+            }
+            section(
+                ui,
+                if own {
+                    l("我的设备", "My devices")
+                } else {
+                    l("好友共享", "Shared by friends")
+                },
+                count,
+            );
+            for d in group {
+                let me = d["id"] == self.session["id"];
+                let online = self.online && d["online"] == true;
+                let connected = d["connected"] == true;
+                let waiting = d["waiting"] == true;
+                let id = txt(&d["id"]);
+                let label = txt(&d["label"]);
+                let (state, ink) = presence(ui, en, online, d["busy"] == true);
+                let (status, color, action) = if me || !online {
+                    (state, ink, None)
+                } else if !connected && waiting {
+                    (
+                        l("撤回申请", "Cancel"),
+                        ui.visuals().warn_fg_color,
+                        Some(l("撤回连接申请", "Cancel request")),
+                    )
+                } else if !connected {
+                    (
+                        l("申请连接", "Request"),
+                        accent(ui),
+                        Some(l("申请连接", "Request access")),
+                    )
+                } else {
+                    let name = match (d["mobile"] == true, d["level"] == 2) {
+                        (true, true) => l("给手机留言", "Send a note"),
+                        (true, false) => l("查看手机状态", "View phone status"),
+                        (false, true) => l("打开远程对话", "Open remote chat"),
+                        (false, false) => l("查看对话", "View chat"),
+                    };
+                    (state, ink, Some(name))
+                };
+                let detail = if me {
+                    l("当前电脑", "This computer").to_owned()
+                } else if own && !online {
+                    format!("@{}", txt(&d["user"]))
+                } else if waiting && !connected {
+                    format!(
+                        "@{} · {}",
+                        txt(&d["user"]),
+                        l("待对方同意", "Pending approval")
+                    )
+                } else {
+                    format!("@{} · {}", txt(&d["user"]), access::peer_scope(en, d))
+                };
+                ui.push_id(("device", id), |ui| {
+                    let row = Row {
+                        art: if me {
+                            Art::Monitor
+                        } else {
+                            access::device_art(d)
+                        },
+                        title: label,
+                        detail: &detail,
+                        status,
+                        color,
+                        action,
+                        expanded: false,
+                    };
+                    if row.show(ui) {
+                        if connected {
+                            self.watch(&ctx, id);
+                        } else {
+                            self.send(
+                                &ctx,
+                                json!({"op":if waiting{"leave"}else{"connect"},"device":id}),
+                            );
+                        }
+                    }
+                });
+            }
+            if !own {
+                helper(
+                    ui,
+                    l(
+                        "每次连接都需要对方同意，最长 30 分钟。",
+                        "Each connection needs approval and lasts up to 30 minutes.",
+                    ),
+                );
+            }
+        }
+    }
+
+    fn friends(&mut self, ui: &mut Ui, en: bool) {
+        let ctx = ui.ctx().clone();
+        let l = |a, b| tr(en, a, b);
+        let sending = self.friend_pending.is_some();
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - if en { 102. } else { 87. }).max(88.);
+            let enter = ui
+                .allocate_ui(vec2(width, 36.), |ui| {
+                    self.field(ui, 4, l("好友的 Link 账号", "Friend’s username"))
+                })
+                .inner;
+            let label = if sending {
+                l("发送中…", "Sending…")
+            } else {
+                l("加好友", "Add friend")
+            };
+            if ui
+                .add_enabled_ui(
+                    self.online && !sending && !self.inputs[4].trim().is_empty(),
+                    |ui| button(ui, label, true, false),
+                )
+                .inner
+                || (self.online && enter)
+            {
+                self.request_friend(&ctx, en);
+            }
+        });
+        let roster = self.data.clone();
+        let friends = array(&roster["friends"]);
+        let total = friends.iter().filter(|f| f["accepted"] == true).count();
+        let pending = friends.len() - total;
+        if pending > 0 {
+            section(ui, l("好友申请", "Requests"), pending);
+            for f in friends.iter().filter(|f| f["accepted"] != true) {
+                let user = txt(&f["user"]);
+                let incoming = f["incoming"] == true;
+                ui.push_id(("request", user), |ui| {
+                    card(ui, |ui| {
+                        ui.label(RichText::new(format!("@{user}")).strong());
+                        ui.add_enabled_ui(self.online, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if incoming {
+                                    if button(ui, l("接受", "Accept"), true, false) {
+                                        self.send(&ctx, json!({"op":"accept","user":user}));
+                                    }
+                                } else {
+                                    helper(ui, l("等待对方接受", "Request sent"));
+                                }
+                                if button(
+                                    ui,
+                                    if incoming {
+                                        l("拒绝", "Decline")
+                                    } else {
+                                        l("撤回申请", "Withdraw")
+                                    },
+                                    false,
+                                    true,
+                                ) {
+                                    self.confirm = Some((
+                                        format!("@{user}"),
+                                        json!({"op":"remove","user":user}),
+                                    ));
+                                }
+                            })
+                        });
+                    });
+                });
+            }
+        }
+        if total == 0 {
+            empty(
+                ui,
+                Art::Chat,
+                l("暂无好友", "No friends yet"),
+                l(
+                    "成为好友可查看在线状态。设备默认不共享。",
+                    "Friends can see your presence. Devices stay private until shared.",
+                ),
+            );
+            return;
+        }
+        let (online, working) = self.presence().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            let label = if self.online_only {
+                l("显示全部", "Show all")
+            } else {
+                l("只看在线", "Online only")
+            };
+            if button(ui, label, false, false) {
+                self.online_only = !self.online_only;
+            }
+            ui.colored_label(
+                tint(ui),
+                format!("{online}/{total} {}", l("在线", "online")),
+            );
+            if working > 0 {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{working} {}", l("人工作中", "working")),
+                );
+            }
+        });
+        if self.online_only && online == 0 {
+            empty(
+                ui,
+                Art::Clock,
+                l("暂无在线好友", "No friends online"),
+                l(
+                    "选择“显示全部”可查看离线好友。",
+                    "Choose Show all to see offline friends.",
+                ),
+            );
+        }
+        for f in friends.iter().filter(|f| f["accepted"] == true) {
+            let online = self.online && f["online"] == true;
+            if self.online_only && !online {
+                continue;
+            }
+            let user = txt(&f["user"]);
+            let (status, color) = presence(ui, en, online, f["working"] == true);
+            let id = ui.make_persistent_id(("friend", txt(&self.session["id"]), user));
+            ui.push_id(id, |ui| {
+                let mut state = CollapsingState::load_with_default_open(
+                    &ctx,
+                    ui.id().with("permissions"),
+                    false,
+                );
+                let row = Row {
+                    art: Art::agent(user),
+                    title: &format!("@{user}"),
+                    detail: &format!(
+                        "{} · {}",
+                        l("本机", "This PC"),
+                        access::scope(en, false, &f["level"])
+                    ),
+                    status,
+                    color,
+                    action: Some(l("管理本机权限", "Manage access")),
+                    expanded: state.is_open(),
+                };
+                if row.show(ui) {
+                    state.toggle(ui);
+                }
+                state.show_body_unindented(ui, |ui| {
+                    card(ui, |ui| {
+                        ui.strong(l("对方能在本机做什么", "Access to this computer"));
+                        ui.add_enabled_ui(self.online, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (level, name) in access::choices(en, false).iter().enumerate() {
+                                    if button(ui, name, f["level"] == level, false)
+                                        && f["level"] != level
+                                    {
+                                        let b = json!({"op":"grant","user":user,"level":level});
+                                        if level == 0 {
+                                            self.send(&ctx, b);
+                                        } else {
+                                            self.confirm = Some((format!("@{user} · {name}"), b));
+                                        }
+                                    }
+                                }
+                            })
+                        });
+                        helper(ui, access::explain(en, false, &f["level"]));
+                        helper(ui, access::grant_note(en));
+                        if ui
+                            .add_enabled_ui(self.online, |ui| {
+                                button(ui, l("移除好友", "Remove friend"), false, true)
+                            })
+                            .inner
+                        {
+                            self.confirm =
+                                Some((format!("@{user}"), json!({"op":"remove","user":user})));
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn account_tab(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let user = txt(&self.session["user"]);
+        let label = txt(&self.session["label"]);
+        let id = ui.make_persistent_id(("copied", user));
+        let now = Instant::now();
+        let copied = ui
+            .data(|d| d.get_temp::<Instant>(id))
+            .and_then(|t| t.checked_duration_since(now));
+        let title = if let Some(delay) = copied {
+            ui.ctx().request_repaint_after(delay);
+            l("已复制", "Copied")
+        } else {
+            l("复制账号", "Copy ID")
+        };
+        let row = Row {
+            art: Art::Avatar,
+            title: &format!("@{user}"),
+            detail: label,
+            status: title,
+            color: accent(ui),
+            action: Some(l("复制账号", "Copy username")),
+            expanded: false,
+        };
+        if row.show(ui) {
+            ui.ctx().copy_text(user.into());
+            ui.data_mut(|d| d.insert_temp(id, now + Duration::from_secs(2)));
+        }
+        let others = array(&self.data["devices"])
+            .iter()
+            .filter(|d| d["user"] == self.session["user"] && d["id"] != self.session["id"]);
+        let count = others.clone().count();
+        if count > 0 {
+            section(ui, l("其他已登录设备", "Other signed-in devices"), count);
+        }
+        for d in others {
+            let id = txt(&d["id"]);
+            let suffix = id.get(id.len().saturating_sub(6)..).unwrap_or_default();
+            let label = txt(&d["label"]);
+            let (state, _) = presence(
+                ui,
+                en,
+                self.online && d["online"] == true,
+                d["busy"] == true,
+            );
+            let action = l("退出此设备", "Sign out");
+            let row = Row {
+                art: access::device_art(d),
+                title: label,
+                detail: &format!("{state} · #{suffix}"),
+                status: if self.online { action } else { "" },
+                color: ui.visuals().error_fg_color,
+                action: self.online.then_some(action),
+                expanded: false,
+            };
+            if ui.push_id(("device", id), |ui| row.show(ui)).inner {
+                self.confirm = Some((
+                    format!("{label} · #{suffix}"),
+                    json!({"op":"revoke","device":id}),
+                ));
+            }
+        }
+        ui.add_space(5.);
+        helper(
+            ui,
+            l(
+                "退出登录会结束同步，并撤销该设备的全部共享权限。",
+                "Signing out ends sync and revokes that device’s access grants.",
+            ),
+        );
+        if button(ui, l("退出本机", "Sign out here"), false, true) {
+            self.confirm = Some((l("退出登录", "Sign out").into(), json!({"op":"logout"})));
+        }
+    }
+}
+
+fn empty(ui: &mut Ui, art: Art, title: &str, description: &str) {
+    ui.add_space(18.);
+    ui.vertical_centered(|ui| {
+        let (slot, _) = ui.allocate_exact_size(Vec2::splat(46.), Sense::hover());
+        paint(ui, art, slot.center(), 40., 0.);
+        ui.label(RichText::new(title).size(16.).strong());
+        helper(ui, description);
+    });
+}
+
+// Compact, procedural pixel skyline. Idle pages do not run an animation loop.
+fn skyline(ui: &mut Ui, elapsed: f32, busy: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let mut mesh = Mesh::default();
+    let mut block = |x: f32, y: f32, w: f32, h: f32, c: Color32| {
+        mesh.add_colored_rect(Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h)), c)
+    };
+    let w = rect.width();
+    let rgb = Color32::from_rgb;
+    for i in 0..10 {
+        block(
+            0.,
+            9. * i as f32,
+            w,
+            9.,
+            rgb(20, 32, 65).lerp_to_gamma(rgb(76, 110, 174), i as f32 / 9.),
+        );
+    }
+    for i in 0..(w / 17.) as i32 {
+        block(
+            (i * 43 % w as i32) as f32,
+            (i * i * 27 % 36 + 5) as f32,
+            2.,
+            2.,
+            rgb(166, 203, 255),
+        );
+    }
+    for (i, width) in [10., 16., 20., 22., 22., 22., 20., 16., 10.]
+        .into_iter()
+        .enumerate()
+    {
+        block(
+            (w * 0.76).round() - width / 2.,
+            11. + i as f32 * 2.,
+            width,
+            2.,
+            rgb(255, 227, 169),
+        );
+    }
+    for i in 0..(w / 22.) as i32 + 1 {
+        let h = (i * 37 % 19 + 25) as f32;
+        let x = i as f32 * 22.;
+        block(x, 82. - h, 22., h, rgb(41, 62, 108));
+        let h = (i * 13 % 23 + 9) as f32;
+        block(x, 82. - h, 22., h, rgb(21, 33, 58));
+        for row in 0..(h / 6.) as i32 {
+            for col in 0..3 {
+                if (row * 7 + col * 13 + i * 23) % 5 > 2 {
+                    block(
+                        x + 4. + 5. * col as f32,
+                        85. - h + row as f32 * 6.,
+                        3.,
+                        2.,
+                        if i % 3 == 0 {
+                            rgb(254, 202, 133)
+                        } else {
+                            rgb(113, 151, 202)
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let x = (w * 0.32).round();
+    block(x - 2., 18., 4., 50., rgb(13, 28, 58));
+    block(x - 5., 30., 10., 4., rgb(13, 28, 58));
+    for i in 0..9 {
+        for sign in [-1., 1.] {
+            block(
+                x - 2. + i as f32 * 2. * sign,
+                31. + i as f32 * 5.,
+                4.,
+                7.,
+                rgb(13, 28, 58),
+            );
+        }
+    }
+    let animate = ui.style().animation_time > 0.;
+    let phase = if animate && busy {
+        ui.input(|i| i.time as f32).fract()
+    } else {
+        elapsed.min(1.)
+    };
+    for i in 0..3 {
+        let d = i as f32 * 6.;
+        let glow = (phase * 4. - i as f32).clamp(0., 1.);
+        for sign in [-1., 1.] {
+            for step in -2..=2i32 {
+                block(
+                    x - 1. + sign * (10. + d - step.abs() as f32 * 2.),
+                    17. + step as f32 * 3.,
+                    2.,
+                    3.,
+                    rgb(77, 106, 153).lerp_to_gamma(rgb(111, 245, 210), glow),
+                );
+            }
+        }
+    }
+    block(x - 3., 15., 6., 6., rgb(118, 255, 212));
+    p.add(mesh);
+    if animate && (busy || elapsed < 1.) {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_contacts_are_operable_at_minimum_width_without_implicit_grants() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut link = Link::new(V::Null, false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (_, events) = std::sync::mpsc::sync_channel(1);
+        link.net = Some(Transport { tx, events });
+        link.account(json!({"user":"a","id":"local","token":"test"}));
+        link.update_roster(
+            json!({"friends":[{"user":"nova","accepted":true,"online":true,"level":0}]}),
+        );
+        let draw = |link: &mut Link, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(350., 650.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(Frame::NONE.inner_margin(16))
+                        .show(ctx, |ui| link.show(ui, true));
+                },
+            )
+        };
+        for title in [
+            "Friends", "@nova", "Control", "Cancel", "Account", "Copy ID",
+        ] {
+            draw(&mut link, vec![]);
+            let pos = draw(&mut link, vec![])
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(g) if g.galley.text() == title => {
+                        Some(g.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {title}"));
+            for pressed in [true, false] {
+                let out = draw(
+                    &mut link,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+                if title == "Copy ID" && !pressed {
+                    assert!(
+                        out.platform_output
+                            .commands
+                            .iter()
+                            .any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t=="a"))
+                    );
+                }
+            }
+            if title == "Control" {
+                assert_eq!(link.confirm.as_ref().unwrap().1["level"], 2);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(link.confirm.is_none());
+    }
+}

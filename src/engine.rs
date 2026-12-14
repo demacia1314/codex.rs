@@ -456,12 +456,17 @@ pub fn turn_params(
 ) -> Value {
     let mut input: Vec<Value> = images
         .iter()
+        .filter(|path| !crate::media::file(path))
         .map(|path| json!({"type":if crate::media::audio(path){"localAudio"}else{"localImage"},"path":path}))
         .collect();
+    let text = crate::media::with_files(text, images);
     if !text.trim().is_empty() {
-        input.push(json!({"type":"text","text":text,"text_elements":[]}));
+        let mut part = json!({"type":"text","text_elements":[]});
+        part["text"] = Value::String(text);
+        input.push(part);
     }
-    let mut params = json!({"threadId":thread,"input":input});
+    let mut params = json!({"threadId":thread});
+    params["input"] = Value::Array(input);
     if !model.is_empty() {
         params["model"] = json!(model);
     }
@@ -503,6 +508,52 @@ async fn writer_keeps_handshake_and_large_requests_in_order_under_backpressure()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_attachments_are_quoted_references_and_audio_stays_native() {
+        let files = [
+            r"C:\project\测试 项目.PDF",
+            r"C:\project\notes",
+            r"C:\project\photo.jpg",
+            r"C:\recording.WAV",
+            r"C:\music.mp3",
+        ]
+        .map(String::from);
+        let file_only = turn_params("thread", "", "", "", &files[..2]);
+        assert_eq!(
+            file_only["input"],
+            json!([{"type":"text","text":"@\"C:\\project\\测试 项目.PDF\"\n@\"C:\\project\\notes\"","text_elements":[]}])
+        );
+        let msg = turn_params("thread", "", "", "Summarize", &files);
+        let input = &msg["input"];
+        assert_eq!(input.as_array().unwrap().len(), 4);
+        assert_eq!(input[0], json!({"type":"localImage","path":files[2]}));
+        assert_eq!(input[1], json!({"type":"localAudio","path":files[3]}));
+        assert_eq!(input[2], json!({"type":"localAudio","path":files[4]}));
+        assert_eq!(
+            input[3]["text"],
+            format!(
+                "Summarize\n{}",
+                file_only["input"][0]["text"].as_str().unwrap()
+            )
+        );
+
+        let item =
+            crate::chat::Entry::parse(&json!({"type":"userMessage","content":input}), "turn")
+                .unwrap();
+        assert_eq!(item.body, "Summarize");
+        assert_eq!(
+            item.media,
+            [&files[2], &files[3], &files[4], &files[0], &files[1]].map(Clone::clone)
+        );
+        let item = crate::chat::Entry::parse(
+            &json!({"type":"userMessage","content":file_only["input"]}),
+            "turn",
+        )
+        .unwrap();
+        assert!(item.body.is_empty());
+        assert_eq!(item.media, files[..2]);
+    }
 
     #[test]
     fn permission_modes_use_real_engine_policies() {

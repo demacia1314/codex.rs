@@ -77,7 +77,11 @@ mod tests {
             "thread",
             "project",
             "local-only text",
-            &["image.png".into()],
+            &[
+                "image.png".into(),
+                r"C:\资料\项目 简介.pdf".into(),
+                r"D:\voice.wav".into(),
+            ],
         );
         for _ in 0..2 {
             assert_eq!(operate(&path, Operation::Save(draft.clone()))?.len(), 1);

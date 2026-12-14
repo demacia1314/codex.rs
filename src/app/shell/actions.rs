@@ -294,6 +294,7 @@ impl App {
             self.entered = Instant::now();
         }
         self.details = false;
+        self.agent_pane = Default::default();
         self.find = Default::default();
         self.heights = Default::default();
         self.ctx

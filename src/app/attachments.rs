@@ -1,5 +1,6 @@
 use super::*;
-use crate::media::{Media, Preview, audio, video};
+use crate::media::{Media, Preview, audio, file, video};
+use eframe::egui::emath::GuiRounding;
 fn image(ui: &mut Ui, texture: &TextureHandle, bounds: Vec2) -> Response {
     let size = texture.size_vec2();
     let scale = (bounds.x / size.x).min(bounds.y / size.y).min(2.);
@@ -13,7 +14,18 @@ fn image(ui: &mut Ui, texture: &TextureHandle, bounds: Vec2) -> Response {
 }
 pub(super) fn inline(ui: &mut Ui, media: &mut Media, path: &str) {
     let bounds = vec2(ui.available_width().min(430.), 300.);
-    ui.horizontal(|ui| match media.preview(ui.ctx(), path) {
+    // Keep the measured row height while scrolling past a tall image.
+    // An offscreen measurement pass must not start new decoders or evict a
+    // visible texture just to discover that the row is clipped.
+    let id = Id::new(("inline-image-height", path, bounds.x.to_bits()));
+    if !ui.is_rect_visible(Rect::from_min_size(ui.next_widget_position(), bounds)) {
+        let height = ui
+            .data(|data| data.get_temp::<f32>(id))
+            .unwrap_or(ui.spacing().interact_size.y);
+        ui.allocate_exact_size(vec2(bounds.x, height), Sense::hover());
+        return;
+    }
+    let row = ui.horizontal(|ui| match media.preview(ui.ctx(), path) {
         Preview::Loading(_) => {
             ui.spinner();
         }
@@ -32,9 +44,13 @@ pub(super) fn inline(ui: &mut Ui, media: &mut Media, path: &str) {
                 .on_hover_text(format!("{}\n{error}", file_name(path)));
         }
     });
+    ui.data_mut(|data| data.insert_temp(id, row.response.rect.height()));
 }
 
 pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: bool) -> bool {
+    if file(path) || audio(path) {
+        return file_card(ui, path, removable);
+    }
     let size = if removable {
         vec2(80., 64.)
     } else {
@@ -141,6 +157,7 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
             Tooltip::for_widget(&response).gap(6.).show(|ui| {
                 ui.set_max_width(330.);
                 ui.label(name);
+                ui.weak(key);
                 if let Some(message) = error {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                 } else if movie {
@@ -155,55 +172,257 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
     false
 }
 
+#[derive(Clone, Copy)]
+enum Mark {
+    Page,
+    Grid,
+    Zip,
+    Wave,
+    Code,
+}
+
+// Draw the fold and the format-specific mark on the physical pixel grid.
+// Cards never open the file or attempt to infer its type from its contents.
+fn file_icon(p: &Painter, center: Pos2, tint: Color32, paper: Color32, mark: Mark) {
+    let ppp = p.pixels_per_point();
+    let step = (2. * ppp).round().max(1.) / ppp;
+    let origin = (center - vec2(7., 8.) * step).round_to_pixels(ppp);
+    let mut mesh = Mesh::default();
+    let mut rect = |x: i32, y: i32, w: i32, h: i32, c| {
+        mesh.add_colored_rect(
+            Rect::from_min_size(
+                origin + vec2(x as f32, y as f32) * step,
+                vec2(w as f32, h as f32) * step,
+            ),
+            c,
+        );
+    };
+    let mid = paper.lerp_to_gamma(tint, 0.32);
+    rect(2, 0, 7, 1, tint);
+    rect(1, 1, 8, 14, tint);
+    rect(2, 15, 10, 1, tint);
+    rect(9, 4, 4, 11, tint);
+    rect(2, 1, 6, 13, paper);
+    rect(8, 5, 4, 9, paper);
+    rect(2, 14, 10, 1, mid);
+    for y in 1..=3 {
+        rect(9, y, y, 1, tint);
+    }
+    match mark {
+        Mark::Page => {
+            rect(4, 3, 3, 1, tint);
+            rect(4, 7, 6, 1, tint);
+            rect(4, 9, 6, 1, tint);
+            rect(4, 11, 4, 1, tint);
+        }
+        Mark::Grid => {
+            rect(3, 6, 8, 2, tint);
+            for y in [9, 12] {
+                rect(3, y, 3, 2, tint);
+                rect(7, y, 4, 2, mid);
+            }
+        }
+        Mark::Zip => {
+            for y in 1..10 {
+                rect(5 + y % 2, y, 2, 1, tint);
+            }
+            rect(5, 10, 4, 3, tint);
+            rect(6, 11, 2, 1, paper);
+        }
+        Mark::Wave => {
+            for (i, h) in [1, 3, 4, 2, 1].into_iter().enumerate() {
+                rect(3 + i as i32 * 2, 9 - h, 1, 1 + h * 2, tint);
+            }
+        }
+        Mark::Code => {
+            for dy in -2_i32..=2 {
+                rect(3 + dy.abs(), 9 + dy, 1, 1, tint);
+                rect(10 - dy.abs(), 9 + dy, 1, 1, tint);
+            }
+        }
+    }
+    p.add(Shape::mesh(mesh));
+}
+
+fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
+    let width = if removable {
+        214.
+    } else {
+        ui.max_rect().width().clamp(94., 228.)
+    };
+    let (r, response) = ui.allocate_exact_size(
+        vec2(width, if removable { 64. } else { 58. }),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
+    let ext = crate::media::ext(path);
+    let (mark, kind, color) = match ext.as_str() {
+        "pdf" => (
+            Mark::Page,
+            tr("文档", "Document"),
+            Color32::from_rgb(255, 122, 139),
+        ),
+        "doc" | "docx" | "odt" | "rtf" | "txt" | "md" => (
+            Mark::Page,
+            tr("文档", "Document"),
+            Color32::from_rgb(112, 177, 255),
+        ),
+        "xlsx" | "xls" | "csv" | "tsv" | "ods" => (
+            Mark::Grid,
+            tr("表格", "Table"),
+            Color32::from_rgb(72, 213, 155),
+        ),
+        "zip" | "7z" | "rar" | "gz" | "tar" | "bz2" | "xz" => (
+            Mark::Zip,
+            tr("压缩包", "Archive"),
+            Color32::from_rgb(255, 198, 94),
+        ),
+        "mp3" | "wav" => (
+            Mark::Wave,
+            tr("音频", "Audio"),
+            Color32::from_rgb(186, 152, 255),
+        ),
+        "rs" | "py" | "js" | "ts" | "c" | "cpp" | "go" | "java" | "json" | "html" | "css"
+        | "toml" => (
+            Mark::Code,
+            tr("代码", "Code"),
+            Color32::from_rgb(84, 207, 239),
+        ),
+        _ => (Mark::Page, tr("文件", "File"), accent(ui)),
+    };
+    let tint = if ui.visuals().dark_mode {
+        color
+    } else {
+        color.lerp_to_gamma(ink(ui), 0.43)
+    };
+    let p = ui.painter();
+    let hot = ease(
+        ui.ctx()
+            .animate_bool(response.id.with("card"), ui.rect_contains_pointer(r)),
+    );
+    let fill = ui
+        .visuals()
+        .panel_fill
+        .lerp_to_gamma(tint, 0.055 + 0.045 * hot);
+    let edge = fill.lerp_to_gamma(tint, 0.25 + 0.37 * hot);
+    crate::widgets::panel(p, r, fill, Stroke::new(1_f32, edge));
+    file_icon(p, r.left_center() + vec2(24., 0.), tint, fill, mark);
+    let name = file_name(path);
+    let label = if ext.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{} · {kind}", short(&ext, 10).to_ascii_uppercase())
+    };
+    let x = r.left() + 46.;
+    let right = r.right() - if removable { 35. } else { 10. };
+    let line = |s: &str, dy: f32, size: f32, color| {
+        let mut job =
+            text::LayoutJob::simple_singleline(s.to_owned(), FontId::proportional(size), color);
+        job.wrap = text::TextWrapping::truncate_at_width((right - x).max(1.));
+        let galley = p.layout_job(job);
+        p.galley(
+            pos2(x, r.center().y + dy - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    };
+    let voice = matches!(mark, Mark::Wave)
+        && name.starts_with("voice-")
+        && ext == "wav"
+        && uuid::Uuid::parse_str(&name[6..name.len() - 4]).is_ok();
+    line(
+        if voice {
+            tr("语音消息", "Voice message")
+        } else {
+            name
+        },
+        -10.,
+        14.5,
+        ink(ui),
+    );
+    line(&label, 11., 12.5, tint);
+    if removable {
+        let rect = Rect::from_center_size(r.right_center() - vec2(19., 0.), Vec2::splat(28.));
+        let remove = ui.interact(rect, response.id.with("remove"), Sense::click());
+        let hint = tr("移除附件", "Remove attachment");
+        remove.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, true, format!("{hint} {name}"))
+        });
+        let active = remove.hovered() || remove.has_focus();
+        let heat = ease(ui.ctx().animate_bool(remove.id.with("hover"), active));
+        let tint = muted(ui).lerp_to_gamma(ui.visuals().error_fg_color, heat);
+        if heat > 0. {
+            crate::widgets::panel(
+                p,
+                rect.shrink(2.),
+                tint.gamma_multiply(0.1 * heat),
+                Stroke::NONE,
+            );
+        }
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            char::from(Icon::X),
+            FontId::new(15., FontFamily::Name("icons".into())),
+            tint,
+        );
+        if remove
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            return true;
+        }
+        if active {
+            return false;
+        }
+    }
+    response.on_hover_ui(|ui| {
+        ui.set_max_width((ui.ctx().content_rect().width() - 40.).clamp(1., 400.));
+        ui.strong(name);
+        ui.add(Label::new(path).wrap());
+        if matches!(mark, Mark::Wave) {
+            ui.weak(tr(
+                "音频输入需模型支持",
+                "Requires a model that supports audio input",
+            ));
+        }
+    });
+    false
+}
+
+fn strip(ui: &mut Ui, media: &mut Media, paths: &[String]) -> Option<usize> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut remove = None;
+    ScrollArea::horizontal()
+        .id_salt("attachments")
+        .auto_shrink([false, true])
+        .stick_to_right(true)
+        .max_height(72.)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.;
+                for (index, path) in paths.iter().enumerate() {
+                    if thumbnail(ui, media, path, true) {
+                        remove = Some(index);
+                    }
+                }
+            });
+        });
+    ui.add_space(4.);
+    remove
+}
+
 impl App {
     pub(super) fn attachment_strip(&mut self, ui: &mut Ui) {
-        if self.chat.images.is_empty() {
-            return;
-        }
-        let mut remove = None;
-        ScrollArea::horizontal()
-            .id_salt("attachments")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.;
-                    for (index, path) in self.chat.images.iter().enumerate() {
-                        if !audio(path) {
-                            if thumbnail(ui, &mut self.chat.media, path, true) {
-                                remove = Some(index);
-                            }
-                            continue;
-                        }
-                        Frame::NONE
-                            .fill(ink(ui).gamma_multiply(0.065))
-                            .corner_radius(8)
-                            .inner_margin(6)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(112.);
-                                        ui.add(
-                                            Label::new(RichText::new(file_name(path)).size(13.5))
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(path);
-                                        ui.small(tr("音频 · 需模型支持", "Audio input"));
-                                    });
-                                    if tool(ui, Icon::X, tr("移除附件", "Remove attachment"))
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                });
-                            });
-                    }
-                });
-            });
-        if let Some(i) = remove {
+        if let Some(i) = strip(ui, &mut self.chat.media, &self.chat.images) {
             self.chat.images.remove(i);
             self.focus_draft = true;
         }
-        ui.add_space(4.);
     }
     pub(super) fn media_dialog(&mut self, ctx: &Context) {
         if let Some(job) = &self.media_export {
@@ -288,6 +507,76 @@ impl App {
         if close || modal.should_close() {
             self.chat.media.close();
         }
+    }
+}
+
+#[test]
+fn document_cards_remain_one_row_and_remove_only_the_requested_file() {
+    // This synchronous test has no runtime. Accidentally scheduling a
+    // document or audio preview would fail here.
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut media = Media::default();
+    let paths = (0..16)
+        .map(|i| {
+            format!(
+                r"C:\example\{}-{i}.{}",
+                "完整名称".repeat(10),
+                ["PDF", "xlsx", "zip", "wav", "rs", "mp3", "other"][i % 7]
+            )
+        })
+        .collect::<Vec<_>>();
+    for (dark, width) in [(true, 310_f32), (false, 740.)] {
+        ctx.set_visuals(if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        });
+        let mut render = |paths: &[String], events| {
+            let mut start = Pos2::ZERO;
+            let mut removed = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 240.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        start = ui.next_widget_position();
+                        removed = strip(ui, &mut media, paths);
+                        let delta = ui.next_widget_position().y - start.y;
+                        if paths.is_empty() {
+                            assert_eq!(delta, 0.)
+                        } else {
+                            assert!((64.0..=90.).contains(&delta), "strip height {delta}");
+                        }
+                        assert!(ui.min_rect().width() <= width + 1.);
+                    });
+                },
+            );
+            (start, removed)
+        };
+        render(&[], vec![]);
+        for _ in 0..3 {
+            render(&paths, vec![]);
+        }
+        let (origin, _) = render(&paths[..1], vec![]);
+        render(&paths[..1], vec![]);
+        let pos = origin + vec2(195., 32.);
+        let click = |pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        render(&paths[..1], click(true));
+        assert_eq!(render(&paths[..1], click(false)).1, Some(0));
     }
 }
 

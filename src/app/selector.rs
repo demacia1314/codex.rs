@@ -4,6 +4,7 @@ use super::*;
 use crate::engine::Access;
 use crate::i18n::text;
 
+mod models;
 mod reasoning;
 
 #[derive(Default)]
@@ -19,7 +20,7 @@ pub(super) struct Picker {
 #[derive(Clone, Copy)]
 enum Mark {
     Art(Art),
-    Power(usize),
+    Power(usize, u8),
     Bolt(bool),
     Model,
 }
@@ -38,33 +39,11 @@ fn color(ui: &Ui, level: usize) -> Color32 {
         tint
     }
 }
-fn rank(level: &str) -> usize {
-    match level {
-        "minimal" | "low" => 1,
-        "medium" => 2,
-        "high" => 3,
-        "xhigh" => 4,
-        "persistent" | "ultra" | "max" => 5,
-        _ => 0,
-    }
-}
 fn glyph(ui: &Ui, at: Pos2, mark: Mark, tint: Color32, energy: f32) {
     let p = ui.painter();
     match mark {
         Mark::Art(art) => pixel::paint(ui, art, at, 19., energy),
-        Mark::Power(level) => {
-            for i in 0..5 {
-                let h = 4. + i as f32 * 2.5;
-                let pos = at + vec2(i as f32 * 3.5 - 8., 7. - h - (energy * 2.).round());
-                let active = if level == 0 { i % 2 == 0 } else { i < level };
-                let col = if active {
-                    tint
-                } else {
-                    tint.gamma_multiply(0.22)
-                };
-                p.rect_filled(Rect::from_min_size(pos, vec2(2.5, h)), 0, col);
-            }
-        }
+        Mark::Power(level, boost) => reasoning::badge(ui, at, level, boost, tint, energy),
         Mark::Bolt(ultra) => {
             for k in 0..=usize::from(ultra) {
                 let origin = at
@@ -194,18 +173,6 @@ fn launch(
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
 fn row(ui: &mut Ui, name: &str, mark: Mark, tint: Color32, selected: bool, tag: &str) -> Response {
-    option_row(ui, name, mark, tint, selected, tag, false)
-}
-
-fn option_row(
-    ui: &mut Ui,
-    name: &str,
-    mark: Mark,
-    tint: Color32,
-    selected: bool,
-    tag: &str,
-    flip: bool,
-) -> Response {
     let (rect, r) = ui.allocate_exact_size(
         vec2(ui.available_width(), ui.spacing().interact_size.y.max(32.)),
         Sense::click(),
@@ -230,14 +197,21 @@ fn option_row(
     }
     let pos = rect.left_center() + vec2(18. + h * 2., 0.);
     glyph(ui, pos, mark, tint, h);
-    let right = if tag.is_empty() { 32. } else { 49. };
+    let count = !tag.is_empty() && rect.width() >= 148.;
+    let right = if count {
+        54.
+    } else if tag.is_empty() {
+        31.
+    } else {
+        22.
+    };
     let galley = label(ui, name, rect.width() - 37. - right);
     p.galley(
         pos + vec2(17., -galley.size().y / 2.),
         galley,
         if selected { tint } else { ink(ui) },
     );
-    if !tag.is_empty() {
+    if count {
         p.text(
             rect.right_center() - vec2(22., 0.),
             Align2::RIGHT_CENTER,
@@ -245,16 +219,10 @@ fn option_row(
             FontId::monospace(12.),
             muted(ui),
         );
+    }
+    if !tag.is_empty() {
         for i in -2_i32..=2 {
-            let at = rect.right_center()
-                + vec2(
-                    if flip {
-                        -14. + i.abs() as f32 * 2.
-                    } else {
-                        -10. - i.abs() as f32 * 2.
-                    },
-                    i as f32 * 2.,
-                );
+            let at = rect.right_center() + vec2(-10. - i.abs() as f32 * 2., i as f32 * 2.);
             p.rect_filled(
                 Rect::from_center_size(at, Vec2::splat(2.)),
                 0,
@@ -269,17 +237,6 @@ fn option_row(
     }
     r.on_hover_cursor(CursorIcon::PointingHand)
 }
-// Keep the provider rail over the button, expanding toward the free edge.
-fn provider_anchor(screen: Rect, center: f32, width: f32) -> (f32, bool) {
-    let half = width * 0.365 * 0.5;
-    let left = center - half - 11.;
-    let right = center + half - width - 11.;
-    let min = screen.left() + 8.;
-    let max = (screen.right() - width - 30.).max(min);
-    let flip = (left.clamp(min, max) - left).abs() > (right.clamp(min, max) - right).abs();
-    ((if flip { right } else { left }).clamp(min, max), flip)
-}
-
 fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
     #[cfg(feature = "ui-smoke")]
     if ui.ctx().cumulative_frame_nr() == 34
@@ -327,7 +284,7 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
     };
     let mut anchor = r.rect.translate(vec2(0., rise));
     let align = if scene == "model-picker" {
-        let (x, _) = provider_anchor(ui.ctx().content_rect(), r.rect.center().x, w - 20.);
+        let x = models::Columns::new(ui.ctx().content_rect()).anchor(r.rect.center().x);
         anchor.set_left(x);
         anchor.set_right(x + w);
         eframe::emath::RectAlign::TOP_START
@@ -507,8 +464,8 @@ impl App {
             self.picker.provider = source.into();
             self.picker.entered = Some(Instant::now());
         }
-        let width = (ui.ctx().content_rect().width() - 56.).min(534.);
-        let (_, flip) = provider_anchor(ui.ctx().content_rect(), trigger.rect.center().x, width);
+        let columns = models::Columns::new(ui.ctx().content_rect());
+        let width = columns.width;
         // Size against the longest *available* list. Moving between providers,
         // searching, or scrolling cannot move the panel under the pointer.
         let mut rails = 1 + usize::from(!self.cache_models.is_empty());
@@ -521,49 +478,48 @@ impl App {
             }
         }
         let natural = (rails.max(longest).min(8) as f32 * 36. + 3.).clamp(80., 262.);
+        let header = columns.header_height(ui);
         let height =
-            (trigger.rect.top() - ui.ctx().content_rect().top() - 134.).clamp(80., natural);
+            (trigger.rect.top() - ui.ctx().content_rect().top() - header - 98.).clamp(36., natural);
         let mut selection = None;
         let mut manage = false;
-        menu(ui, &trigger, width + 20., "model-picker").show(|ui| {
+        menu(ui, &trigger, width + 22., "model-picker").show(|ui| {
             ui.set_width(width);
             let tint = accent(ui);
-            let left = width * 0.365;
-            let pad = 11.;
-            let right = width - left - pad * 2.;
-            let mid = ui.cursor().min.x + if flip { right } else { left } + pad;
-            let top = ui.cursor().min.y;
-            let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height + 40.));
+            let rect = Rect::from_min_size(ui.cursor().min, vec2(width, height + header));
             ui.allocate_rect(rect, Sense::hover());
-            ui.painter().vline(mid, top..=rect.bottom(), line(ui));
-            let rail_x = if flip { mid + pad } else { rect.left() };
-            let rail = Rect::from_min_size(pos2(rail_x, top), vec2(left, rect.height()));
+            let (rail, pane, filter_rect) = columns.draw_headers(ui, rect);
             // A short model list must never move the parent cursor (and footer)
             // into the provider rail. Both children own independent clips.
             let mut hovering = false;
+            let mut focus_search = trigger.clicked();
             {
                 let ui =
                     &mut ui.new_child(UiBuilder::new().id_salt("provider-rail").max_rect(rail));
                 ui.shrink_clip_rect(rail);
-                ui.set_width(left);
-                heading(ui, tr("供应商", "Providers"), tint);
-                ui.add_space(5.);
+                ui.set_width(rail.width());
                 ScrollArea::vertical()
                     .id_salt("providers")
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(0.)
                     .max_height(height)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
                         let mut option = |id: &str, name: &str, count: usize, art: Art| {
                             let selected = self.picker.provider == id;
-                            let response = option_row(
+                            let response = row(
                                 ui,
                                 name,
                                 Mark::Art(art),
                                 if selected { tint } else { color(ui, 1) },
                                 selected,
                                 &count.to_string(),
-                                flip,
                             );
+                            #[cfg(test)]
+                            ui.data_mut(|d| {
+                                d.insert_temp(Id::new(("provider-row", id)), response.rect)
+                            });
+                            focus_search |= response.clicked();
                             if id == source {
                                 let rect = response.rect;
                                 ui.painter().rect_filled(
@@ -578,7 +534,11 @@ impl App {
                             let dwell = if response.hovered() && !selected {
                                 hovering = true;
                                 let pending = &mut self.picker.hovering;
-                                if pending.as_ref().map(|v| v.0) != Some(response.id) {
+                                // Don't switch providers while travelling diagonally
+                                // from the current provider into the model column.
+                                if pending.as_ref().map(|v| v.0) != Some(response.id)
+                                    || ui.input(|i| i.pointer.delta().x > 1.)
+                                {
                                     *pending = Some((response.id, Instant::now()));
                                 }
                                 let elapsed = pending.as_ref().unwrap().1.elapsed();
@@ -640,6 +600,9 @@ impl App {
             {
                 self.picker.provider = self.settings.providers[1].id.clone();
             }
+            let filter = models::filter(ui, filter_rect, &mut self.picker.search);
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(Id::new("model-panes"), (rail, pane, filter.rect)));
             let id = &self.picker.provider;
             let elapsed = self
                 .picker
@@ -653,24 +616,11 @@ impl App {
             if phase < 1. {
                 ui.ctx().request_repaint();
             }
-            let motion = (1. - phase) * 7.;
-            let model_x = if flip { rect.left() } else { mid + pad };
-            let pane = Rect::from_min_size(pos2(model_x, top), vec2(right, rect.height()));
             {
                 let ui = &mut ui.new_child(UiBuilder::new().id_salt("model-list").max_rect(pane));
                 ui.shrink_clip_rect(pane);
-                ui.set_width(right);
-                let filter = ui
-                    .horizontal(|ui| {
-                        heading(ui, tr("模型", "Models"), color(ui, 1));
-                        let edit = crate::widgets::TextEdit::singleline(&mut self.picker.search)
-                            .hint_text(tr("搜索模型", "Filter models"))
-                            .desired_width((ui.available_width() - 4.).max(1.))
-                            .submit_on_enter(ui.ctx());
-                        ui.add(edit)
-                    })
-                    .inner;
-                if trigger.clicked() {
+                ui.set_width(pane.width());
+                if focus_search {
                     filter.request_focus();
                 }
                 let entered = filter.lost_focus()
@@ -678,7 +628,6 @@ impl App {
                         i.key_pressed(Key::Enter)
                             && !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
                     });
-                ui.add_space(5.);
                 let provider = self.settings.providers.iter().find(|p| p.id == *id);
                 let query = self.picker.search.trim().to_lowercase();
                 let pool = id != DIRECT;
@@ -739,9 +688,11 @@ impl App {
                 ui.set_opacity(0.78 + 0.22 * phase);
                 ScrollArea::vertical()
                     .id_salt(("models", id, &query))
+                    .auto_shrink([false, false])
+                    .min_scrolled_height(0.)
                     .max_height(height)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.;
+                        ui.spacing_mut().item_spacing.y = 4.;
                         let mut any = false;
                         for (index, (alias, preferred)) in models.into_iter().enumerate() {
                             let name = if alias.is_empty() {
@@ -758,24 +709,14 @@ impl App {
                             } else {
                                 Mark::Model
                             };
-                            let response = ui
-                                .horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 0.;
-                                    if !flip {
-                                        ui.add_space(motion);
-                                    } else {
-                                        ui.set_width((right - motion).max(1.));
-                                    }
-                                    row(
-                                        ui,
-                                        name,
-                                        mark,
-                                        if checked { tint } else { color(ui, 1) },
-                                        checked,
-                                        "",
-                                    )
-                                })
-                                .inner;
+                            let response = row(
+                                ui,
+                                name,
+                                mark,
+                                if checked { tint } else { color(ui, 1) },
+                                checked,
+                                "",
+                            );
                             let cursor = Some(index) == self.picker.cursor;
                             if cursor && filter.has_focus() {
                                 ui.painter().rect_stroke(
@@ -811,25 +752,36 @@ impl App {
                     });
             }
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.pixel_button(text("管理供应商")).clicked() {
+            ui.horizontal(|ui| {
+                let button = ui.pixel_button(text("管理供应商"));
+                #[cfg(test)]
+                ui.data_mut(|d| d.insert_temp(Id::new("model-footer"), button.rect));
+                if button.clicked() {
                     manage = true;
                     ui.close();
                 }
-                if changes {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        tr("仅显示已保存的供应商", "Showing saved providers"),
-                    );
+                let note = if changes {
+                    tr("仅显示已保存的供应商", "Showing saved providers")
                 } else if !self.chat.active.id.is_empty() && self.chat.pool != (id != DIRECT) {
-                    ui.small(tr("跨线路将创建分支", "Switching routes creates a branch"));
+                    tr("跨线路将创建分支", "Switching routes creates a branch")
                 } else if id == AUTO {
-                    ui.small(tr("遵循已保存的路由策略", "Uses saved routing policy"));
+                    tr("遵循已保存的路由策略", "Uses saved routing policy")
                 } else if id != DIRECT {
-                    ui.small(tr(
+                    tr(
                         "仅使用所选供应商",
                         "Only the selected provider will be used",
-                    ));
+                    )
+                } else {
+                    ""
+                };
+                if !note.is_empty() {
+                    let tone = if changes {
+                        ui.visuals().warn_fg_color
+                    } else {
+                        muted(ui)
+                    };
+                    ui.add(Label::new(RichText::new(note).small().color(tone)).truncate())
+                        .on_hover_text(note);
                 }
             });
         });
@@ -1032,28 +984,5 @@ mod placement {
         });
         click(&mut app, gap);
         assert!(ctx.memory(|m| m.has_focus(Id::new("draft"))));
-    }
-
-    #[test]
-    fn providers_align_with_trigger_and_keep_models_onscreen() {
-        for (w, x, expected) in [
-            (1240., 900., true),
-            (1240., 430., false),
-            (790., 590., true),
-        ] {
-            let width = 534.;
-            let (start, flip) =
-                provider_anchor(Rect::from_min_size(Pos2::ZERO, vec2(w, 600.)), x, width);
-            assert_eq!(flip, expected);
-            let rail_center = start
-                + 11.
-                + if flip {
-                    width * (1. - 0.365 / 2.)
-                } else {
-                    width * 0.365 / 2.
-                };
-            assert!((x - rail_center).abs() < 1.);
-            assert!(start >= 8. && start + width + 22. <= w - 8.);
-        }
     }
 }

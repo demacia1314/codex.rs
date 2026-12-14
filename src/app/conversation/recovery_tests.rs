@@ -144,3 +144,117 @@ async fn transcript_recovery_fits_and_is_visible_only_after_an_unfinished_turn()
         }
     }
 }
+
+#[tokio::test]
+async fn draft_shortcuts_preserve_newlines_and_queue_the_entire_input_frame() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(
+        &ctx,
+        settings.clone(),
+        Gateway::new(settings.clone()).unwrap(),
+    );
+    let (engine, mut wire) = Engine::test_channel();
+    app.chat = Chat::with_engine(engine, &settings);
+    app.chat.ready = true;
+    app.chat.active.cwd = "C:/test".into();
+    app.chat.active.id = "chat".into();
+    let key = |key, modifiers| Event::Key {
+        key,
+        modifiers,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+    };
+    let render = |app: &mut App, events: Vec<Event>| {
+        let mut raw = input(vec2(920., 740.), None);
+        for event in events {
+            if let Event::Key { key, modifiers, .. } = event {
+                raw.events.push(event);
+                raw.events.push(Event::Key {
+                    key,
+                    modifiers,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                });
+            } else {
+                raw.events.push(event);
+            }
+        }
+        let _ = ctx.run(raw, |ctx| app.conversation(ctx));
+    };
+    for text in ["你好", "", "/goal"] {
+        app.chat.draft = text.into();
+        app.focus_draft = true;
+        render(&mut app, vec![]);
+        render(&mut app, vec![key(Key::Enter, Modifiers::SHIFT)]);
+        assert_eq!(app.chat.draft, format!("{text}\n"));
+        assert!(app.slash.dialog.is_empty());
+    }
+    app.chat.busy = true;
+    app.chat.turn = "running".into();
+    app.chat.draft = "A".into();
+    app.focus_draft = true;
+    render(&mut app, vec![]);
+    render(&mut app, vec![key(Key::Tab, Modifiers::SHIFT)]);
+    assert!(app.chat.submitted.is_empty());
+    app.focus_draft = true;
+    render(&mut app, vec![]);
+    render(
+        &mut app,
+        vec![Event::Text("B".into()), key(Key::Tab, Modifiers::NONE)],
+    );
+    let queued = std::iter::from_fn(|| wire.try_recv().ok())
+        .filter(|event| event["method"] == "thread/queue/add")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        queued.len(),
+        1,
+        "draft={:?}, submitted={:?}, focus={:?}",
+        app.chat.draft,
+        app.chat.submitted,
+        ctx.memory(|m| m.focused())
+    );
+    assert_eq!(queued[0]["params"]["input"][0]["text"], "AB");
+    assert_eq!(app.chat.submitted, "AB");
+}
+
+#[tokio::test]
+async fn final_agent_snapshot_waits_for_the_running_read_to_finish() {
+    let ctx = Context::default();
+    let settings = Settings::default();
+    let mut app = App::new(
+        &ctx,
+        settings.clone(),
+        Gateway::new(settings.clone()).unwrap(),
+    );
+    let (engine, mut wire) = Engine::test_channel();
+    app.chat = Chat::with_engine(engine, &settings);
+    app.chat.ready = true;
+    app.chat.active.id = "parent".into();
+    app.chat
+        .observe_agent("child", "agent", "", "started", true);
+    app.show_agents();
+    app.chat.read_agent("child");
+    let render = |app: &mut App| {
+        let _ = ctx.run(input(vec2(540., 740.), None), |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.agent_sidebar(ui));
+        });
+    };
+    let reply = |id: serde_json::Value, text: &str| json!({"id":id,"result":{"thread":{"id":"child","turns":[{"id":"t","items":[{"id":"m","type":"agentMessage","text":text}]}]}}});
+    render(&mut app);
+    let first = wire.try_recv().unwrap();
+    app.chat.observe_agent("child", "", "", "completed", false);
+    render(&mut app);
+    assert!(wire.try_recv().is_err());
+    app.chat
+        .dispatch_packet(&ctx, reply(first["id"].clone(), "earlier"));
+    render(&mut app);
+    let second = wire.try_recv().unwrap();
+    app.chat
+        .dispatch_packet(&ctx, reply(second["id"].clone(), "last"));
+    render(&mut app);
+    assert_eq!(app.chat.agent_messages[0].body, "last");
+    assert!(wire.try_recv().is_err());
+}

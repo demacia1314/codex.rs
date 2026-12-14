@@ -1,5 +1,98 @@
 use super::*;
-use crate::gateway::stats::Counts;
+use crate::gateway::stats::{Counts, Snapshot};
+use std::sync::Arc;
+
+mod charts;
+mod requests;
+
+struct Dashboard {
+    updated: Instant,
+    snapshot: Snapshot,
+    events: Vec<String>,
+}
+
+fn cache_id() -> Id {
+    Id::new("route-dashboard")
+}
+
+pub(super) fn invalidate(ctx: &Context) {
+    ctx.data_mut(|d| d.remove::<Arc<Dashboard>>(cache_id()));
+    ctx.request_repaint();
+}
+
+// The worker publishes at most one sample per second. Avoid fetching, cloning
+// and decoding the entire book on every frame of a hover or scroll animation.
+fn dashboard(ctx: &Context, gateway: &Gateway) -> Option<Arc<Dashboard>> {
+    let previous = ctx.data(|d| d.get_temp::<Arc<Dashboard>>(cache_id()));
+    let interval = Duration::from_secs(1);
+    if let Some(remaining) = previous
+        .as_ref()
+        .and_then(|old| interval.checked_sub(old.updated.elapsed()))
+    {
+        ctx.request_repaint_after(remaining);
+        return previous;
+    }
+    let Some(snapshot) = gateway.route_stats() else {
+        // While the router is busy, retain the last frame and scroll position.
+        ctx.request_repaint_after(Duration::from_millis(60));
+        return previous;
+    };
+    let fresh = Dashboard {
+        updated: Instant::now(),
+        snapshot,
+        events: gateway.events(),
+    };
+    #[cfg(feature = "ui-smoke")]
+    let fresh = if std::env::var("VIEW").as_deref() == Ok("stats")
+        && fresh
+            .snapshot
+            .rows
+            .iter()
+            .any(|r| r.provider == "Development")
+    {
+        example_requests(fresh)
+    } else {
+        fresh
+    };
+    let current = Arc::new(fresh);
+    ctx.data_mut(|d| d.insert_temp(cache_id(), Arc::clone(&current)));
+    ctx.request_repaint_after(interval);
+    Some(current)
+}
+
+#[cfg(any(test, feature = "ui-smoke"))]
+fn example_requests(mut book: Dashboard) -> Dashboard {
+    use crate::gateway::stats::Health;
+    book.snapshot.health = vec![
+        Health {
+            name: "Development".into(),
+            keys: 3,
+            cooling: 1,
+            down_secs: 0,
+            next_key_secs: 24,
+        },
+        Health {
+            name: "Local".into(),
+            keys: 1,
+            cooling: 0,
+            down_secs: 0,
+            next_key_secs: 0,
+        },
+    ];
+    // Mirror the two totals in Gateway::example_stats, newest request first.
+    book.events = (0..51)
+        .map(|i| {
+            let (provider, model, ms) = if i % 4 == 0 || i == 50 {
+                ("Local", "review", 91 + (i * 7) % 79)
+            } else {
+                ("Development", "coding", 219 + (i * 79) % 345)
+            };
+            let status = if i == 5 { 429 } else { 200 };
+            format!("{provider}  ·  {model}  ·  Key 1  ·  {status}  ·  {ms} ms")
+        })
+        .collect();
+    book
+}
 
 fn metric(ui: &mut Ui, title: &str, number: impl std::fmt::Display, color: Color32) {
     let font = TextStyle::Body.resolve(ui.style());
@@ -125,15 +218,17 @@ fn counts(ui: &mut Ui, stats: Counts) {
 }
 
 pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
-    let Some(snapshot) = gateway.route_stats() else {
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    let Some(book) = dashboard(ui.ctx(), gateway) else {
         ui.weak(tr("正在更新路由统计…", "Updating route statistics…"));
         return;
     };
-    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    let snapshot = &book.snapshot;
     crate::widgets::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong(tr("本次运行", "This session"));
+            if ui.pixel_small_button(tr("统计明细", "Details")).clicked() {
+                charts::toggle(ui, Id::new("total-route-detail"));
+            }
             if !snapshot.rows.is_empty()
                 && ui
                     .pixel_small_button(tr("清空统计", "Reset stats"))
@@ -145,14 +240,17 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
             {
                 gateway.clear_route_stats();
                 chat.worker_request("clearStats");
-                ui.ctx().request_repaint();
+                invalidate(ui.ctx());
             }
         });
-        counts(ui, snapshot.total);
-        ui.weak(tr(
-        "按上游请求计数，切换供应商或密钥会另计一次。仅保留最近 128 组供应商和模型。",
-        "Each upstream attempt counts separately. The most recent 128 provider and model pairs are retained.",
-    ));
+        charts::overview(ui, snapshot.total);
+        if charts::expanded(ui, Id::new("total-route-detail")) {
+            counts(ui, snapshot.total);
+            ui.weak(tr(
+                "切换供应商或密钥后重试会再计一次。仅统计最近 128 组供应商和模型。",
+                "Each retry counts separately. Totals cover the 128 most recently used provider and model pairs.",
+            ));
+        }
     });
     if !snapshot.health.is_empty() {
         ui.add_space(6.0);
@@ -163,49 +261,7 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
             snapshot.health.len(),
             6,
         );
-        for health in &snapshot.health[range] {
-            ui.horizontal_wrapped(|ui| {
-                let blocked = health.down_secs > 0 || health.cooling >= health.keys;
-                let color = if blocked {
-                    ui.visuals().error_fg_color
-                } else if health.cooling > 0 {
-                    ui.visuals().warn_fg_color
-                } else {
-                    accent(ui)
-                };
-                ui.label(icon(Icon::CircleDot, 12.0).color(color));
-                ui.label(&health.name);
-                if health.down_secs > 0 {
-                    ui.colored_label(
-                        color,
-                        format!(
-                            "{} {} s",
-                            tr("供应商冷却", "Provider cooldown"),
-                            health.down_secs
-                        ),
-                    );
-                } else {
-                    ui.colored_label(
-                        color,
-                        format!(
-                            "{} {}/{}",
-                            tr("可用密钥", "Keys available"),
-                            health.keys.saturating_sub(health.cooling),
-                            health.keys
-                        ),
-                    );
-                }
-                if health.cooling > 0 {
-                    ui.weak(format!(
-                        "{} {}  ·  {} {} s",
-                        tr("冷却中", "Cooling"),
-                        health.cooling,
-                        tr("最早恢复", "Next retry"),
-                        health.next_key_secs
-                    ));
-                }
-            });
-        }
+        charts::health(ui, &snapshot.health[range]);
     }
     if !snapshot.rows.is_empty() {
         ui.add_space(6.0);
@@ -216,23 +272,63 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
             snapshot.rows.len(),
             4,
         );
-        for row in &snapshot.rows[range] {
-            ui.add_space(4.0);
-            crate::widgets::card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
-                    pixel::paint(ui, Art::Chip, slot.center(), 21., 0.);
-                    ui.label(
-                        RichText::new(format!("{}  /  {}", row.provider, row.model))
-                            .color(accent(ui))
-                            .strong(),
-                    );
-                });
-                counts(ui, row.counts);
-            });
-        }
+        charts::routes(ui, &snapshot.rows[range], snapshot.total.requests);
     }
     ui.add_space(8.0);
     ui.separator();
-    ui.strong(tr("最近请求", "Recent requests"));
+    requests::show(ui, &book.events);
+}
+
+#[test]
+fn dashboard_cards_and_request_filters_fit_narrow_and_wide_panels() {
+    let ctx = Context::default();
+    fonts(&ctx);
+    let mut total = Counts::default();
+    total.requests = 51;
+    total.ok = 50;
+    total.failed = 1;
+    total.reported = 50;
+    total.input = 189332;
+    total.output = 38047;
+    total.tokens = total.input + total.output;
+    let row = serde_json::from_value(serde_json::json!({
+        "key":1, "serial":1, "provider":"翻译项目 / A shared route with an unusually long name",
+        "model":"long-model-name-2026", "counts": total
+    }))
+    .unwrap();
+    let book = example_requests(Dashboard {
+        updated: Instant::now(),
+        snapshot: Snapshot {
+            rows: vec![row],
+            total,
+            health: vec![],
+        },
+        events: vec![],
+    });
+    for (dark, width) in [(true, 335_f32), (false, 760.)] {
+        ctx.set_visuals(if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        });
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 3000.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    crate::widgets::card(ui, |ui| charts::overview(ui, total));
+                    charts::health(ui, &book.snapshot.health);
+                    charts::routes(ui, &book.snapshot.rows, total.requests);
+                    requests::show(ui, &book.events);
+                    assert!(
+                        ui.min_rect().width() <= width + 1.,
+                        "{width}: {:?}",
+                        ui.min_rect()
+                    );
+                });
+            },
+        );
+    }
 }

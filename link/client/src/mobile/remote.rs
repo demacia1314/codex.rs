@@ -1,11 +1,12 @@
 use super::*;
+mod compose;
 
 fn picker_id() -> Id {
     Id::new("link-mobile-picker")
 }
 
 pub(crate) fn dismiss(ctx: &Context) -> bool {
-    ctx.data_mut(|d| d.remove_temp::<String>(picker_id()).is_some())
+    capture::dismiss(ctx) || ctx.data_mut(|d| d.remove_temp::<String>(picker_id()).is_some())
 }
 
 fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
@@ -101,6 +102,9 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
 fn message(ui: &mut Ui, en: bool, item: &V) {
     let user = item["user"] == true;
     let text = txt(&item["text"]);
+    if user {
+        transcript::files(ui, item);
+    }
     if text.is_empty() {
         return;
     }
@@ -167,101 +171,147 @@ impl Link {
         };
         let loaded = self.view.is_object();
         let phone = self.view["mobile"] == true;
-        let control = self.online && loaded && peer["level"] == 2;
+        let can_control = self.online && loaded && peer["level"] == 2;
+        let loading = self.view["loading"] == true;
+        let unavailable = self.view["unavailable"] == true;
+        let control = can_control && !loading && !unavailable;
         let busy = self.online && self.view["busy"] == true;
-        let switch = control && !phone;
-        let head = r.with_max_y(r.top() + if short { 56. } else { 70. });
-        let back = head.with_max_x(head.left() + 44.);
-        let shared = peer["user"] != self.session["user"];
-        let back_label = if shared {
-            l("断开", "Leave")
-        } else {
-            l("返回", "Back")
-        };
-        if hit(ui, back, "back", back_label, true).0 {
-            dismiss(&ctx);
-            self.leave(&ctx);
-            ctx.request_repaint();
-            return;
+        let independent = self.view["independent"] == true;
+        let uploading = self.upload_percent();
+        let waiting = self.delivery_id().is_some();
+        let awaiting = l("等待电脑接收", "Waiting for PC");
+        let switch = can_control && !phone && independent && uploading.is_none();
+        let uploads = control && !phone && self.view["uploads"] == true;
+        // A permission change must never leave the microphone running behind
+        // a read-only, loading or disconnected screen.
+        if !uploads && self.capture.active() && (self.online || !self.capture.ready()) {
+            self.capture.clear();
         }
-        arrow(ui, back.center() - vec2(3., 9.), -Vec2::X, MINT);
-        center(ui, back.translate(vec2(-3., 11.)), back_label, 11.5, MINT);
-        let title = match txt(&self.view["title"]) {
-            _ if !loaded || phone => txt(&peer["label"]),
-            "" => l("新对话", "New chat"),
-            title => title,
+        let card_h = if uploads && self.capture.active() && r.height() >= 142. {
+            64.
+        } else {
+            0.
         };
-        let label = if !loaded {
-            if peer["mobile"] == true {
-                "Android".to_owned()
+        let attach_w = if uploads { 52. } else { 0. };
+        let compact = (self.composing() || card_h > 0.) && r.height() < 155. + card_h;
+        let head = r.with_max_y(
+            r.top()
+                + if compact {
+                    0.
+                } else if short {
+                    56.
+                } else {
+                    70.
+                },
+        );
+        if !compact {
+            let back = head.with_max_x(head.left() + 44.);
+            let shared = peer["user"] != self.session["user"];
+            let back_label = if uploading.is_some() {
+                l("取消", "Cancel")
+            } else if shared {
+                l("断开", "Leave")
             } else {
-                l("电脑", "Desktop").to_owned()
+                l("返回", "Back")
+            };
+            if hit(ui, back, ("back", uploading.is_some()), back_label, true).0 {
+                dismiss(&ctx);
+                self.leave(&ctx);
+                ctx.request_repaint();
+                return;
             }
-        } else if shared {
-            format!(
-                "@{}  ·  {}",
-                txt(&peer["user"]),
-                access::scope(en, phone, &peer["level"])
-            )
-        } else if phone {
-            access::scope(en, true, &peer["level"]).to_owned()
-        } else {
-            format!(
-                "{}  ·  {}",
-                txt(&peer["label"]),
-                match txt(&self.view["model"]) {
-                    "" => "Codex",
-                    model => model,
+            arrow(ui, back.center() - vec2(3., 9.), -Vec2::X, MINT);
+            center(ui, back.translate(vec2(-3., 11.)), back_label, 11.5, MINT);
+            let title = match txt(&self.view["title"]) {
+                _ if !loaded || phone => txt(&peer["label"]),
+                "" => l("新对话", "New chat"),
+                title => title,
+            };
+            let label = if waiting {
+                awaiting.to_owned()
+            } else if uploading.is_some() {
+                l("上传中 · 取消后可切换会话", "Cancel upload to switch chats").to_owned()
+            } else if !loaded {
+                if peer["mobile"] == true {
+                    "Android".to_owned()
+                } else {
+                    l("电脑", "Desktop").to_owned()
                 }
-            )
-        };
-        let title_rect = head
-            .with_min_x(back.right())
-            .with_max_x(head.right() - if switch { 49. } else { 0. });
-        line(
-            ui,
-            title_rect.left_center() - vec2(0., 10.),
-            title_rect.width() - if switch { 20. } else { 1. },
-            title,
-            17.,
-            TEXT,
-        );
-        line(
-            ui,
-            title_rect.left_center() + vec2(0., 12.),
-            title_rect.width() - 4.,
-            &label,
-            12.5,
-            SUB,
-        );
-        if switch {
-            arrow(ui, title_rect.right_center() - vec2(13., 9.), Vec2::Y, MINT);
-            if hit(
+            } else if !phone && !independent && can_control {
+                l(
+                    "升级电脑端以独立切换会话",
+                    "Update desktop for independent chats",
+                )
+                .to_owned()
+            } else if shared {
+                format!(
+                    "@{}  ·  {}",
+                    txt(&peer["user"]),
+                    access::scope(en, phone, &peer["level"])
+                )
+            } else if phone {
+                access::scope(en, true, &peer["level"]).to_owned()
+            } else {
+                format!(
+                    "{}  ·  {}",
+                    txt(&peer["label"]),
+                    match txt(&self.view["model"]) {
+                        "" => "Codex",
+                        model => model,
+                    }
+                )
+            };
+            let title_rect = head
+                .with_min_x(back.right())
+                .with_max_x(head.right() - if switch { 49. } else { 0. });
+            line(
                 ui,
-                title_rect,
-                "threads",
-                l("切换对话", "Switch conversation"),
-                true,
-            )
-            .0
-            {
-                ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
-            }
-            let new = head.with_min_x(head.right() - 48.);
-            let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), true);
-            paint(ui, Art::Write, new.center() - vec2(0., 8.), 21., press);
-            center(
-                ui,
-                new.translate(vec2(0., 14.)),
-                l("新建", "New"),
-                11.5,
-                MINT,
+                title_rect.left_center() - vec2(0., 10.),
+                title_rect.width() - if switch { 20. } else { 1. },
+                title,
+                17.,
+                TEXT,
             );
-            if tap {
-                self.action(&ctx, "new", "");
+            line(
+                ui,
+                title_rect.left_center() + vec2(0., 12.),
+                title_rect.width() - 4.,
+                &label,
+                12.5,
+                SUB,
+            );
+            if switch {
+                arrow(ui, title_rect.right_center() - vec2(13., 9.), Vec2::Y, MINT);
+                if hit(
+                    ui,
+                    title_rect,
+                    "threads",
+                    l("切换对话", "Switch conversation"),
+                    true,
+                )
+                .0
+                {
+                    ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
+                }
+                let new = head.with_min_x(head.right() - 48.);
+                let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), true);
+                paint(ui, Art::Write, new.center() - vec2(0., 8.), 21., press);
+                center(
+                    ui,
+                    new.translate(vec2(0., 14.)),
+                    l("新建", "New"),
+                    11.5,
+                    MINT,
+                );
+                if tap {
+                    if self.composing() {
+                        self.commit_edit(None);
+                    }
+                    self.action(&ctx, "new", "");
+                }
             }
+            rule(ui, head.left_bottom(), head.width());
         }
-        rule(ui, head.left_bottom(), head.width());
         let progress_id = ui.id().with(("queued", txt(&self.view["thread"])));
         let mut receipt = SUB;
         if self.queued {
@@ -280,21 +330,43 @@ impl Link {
         } else {
             ctx.data_mut(|d| d.remove::<Instant>(progress_id));
         }
-        let extra = self.send_pending.is_some() || self.queued;
+        let available = r.height() - head.height() - card_h;
+        let approval = control && !phone && self.view["approval"].is_string();
+        let progress =
+            (approval || busy) && !loading && !unavailable && !phone && available >= 134.;
+        let tools = control
+            && switch
+            && !waiting
+            && self.view["prefs"].is_object()
+            && available >= if progress { 166. } else { 134. };
+        let stats = self.view["stats"].is_object()
+            && !phone
+            && !loading
+            && !unavailable
+            && available >= if progress { 203. } else { 164. };
+        let settings_h = if tools { 44. } else { 0. };
+        let stats_h = if stats { 23. } else { 0. };
+        let extra = (self.pending_here() || self.queued) && available >= 246.;
+        let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
+        let padding = if extra { 36. } else { 13. };
         let draft = if control {
-            draft_height(ui, &self.inputs[5], split(r, 62.)[0].width())
+            self.composer_height(
+                ui,
+                split(r, 62.)[0].width() - attach_w,
+                available - reserved - padding - 20.,
+            )
         } else {
             0.
         };
-        let foot = if control {
-            draft + if extra { 36. } else { 13. }
-        } else {
-            33.
-        };
+        let foot = if control { draft + padding } else { 33. };
         let bottom = r.with_min_y(r.bottom() - foot);
+        let card = r.with_min_y(bottom.top() - card_h).with_max_y(bottom.top());
+        let toolbar = r
+            .with_min_y(card.top() - settings_h - stats_h)
+            .with_max_y(card.top() - stats_h);
         let mut middle = r
             .with_min_y(head.bottom() + 1.)
-            .with_max_y(bottom.top() - 1.);
+            .with_max_y(toolbar.top() - 1.);
         if !loaded {
             dismiss(&ctx);
             dots(
@@ -319,15 +391,14 @@ impl Link {
             return;
         }
         if let Some(error) = self.mobile_notice()
-            && middle.height() > 95.
+            && middle.height() > if progress { 145. } else { 95. }
         {
             let banner = middle.with_max_y(middle.top() + 50.);
             middle.min.y = banner.bottom();
             let mut child = area(ui, banner, "errors");
             ScrollArea::vertical().show(&mut child, |ui| notice(ui, en, error));
         }
-        let approval = switch && self.view["approval"].is_string();
-        if (busy || approval) && !phone {
+        if progress {
             let info = middle.with_min_y(middle.bottom() - 49.);
             middle.max.y = info.top();
             if approval {
@@ -389,6 +460,38 @@ impl Link {
             .show(&mut list, |ui| {
                 ui.add_space(14.);
                 self.inbox(ui, en);
+                if loading || unavailable {
+                    if loading {
+                        dots(ui, ui.cursor().center_top() + vec2(0., 12.), MINT);
+                        ui.add_space(26.);
+                        body(
+                            ui,
+                            l("正在同步独立会话…", "Syncing independent chat…"),
+                            15.,
+                            TEXT,
+                        );
+                    } else {
+                        body(ui, l("此会话不可用", "Conversation unavailable"), 16., TEXT);
+                        ui.add_space(8.);
+                        body(
+                            ui,
+                            if switch {
+                                l(
+                                    "点顶部标题选择其他会话，或新建对话。",
+                                    "Tap the title to switch chats or start a new one.",
+                                )
+                            } else {
+                                l(
+                                    "返回设备列表，重新连接。",
+                                    "Go back and reconnect to the device.",
+                                )
+                            },
+                            14.,
+                            SUB,
+                        );
+                    }
+                    return;
+                }
                 if phone {
                     empty(
                         ui,
@@ -432,42 +535,114 @@ impl Link {
                     ui.add_space(10.);
                 }
             });
-        rule(ui, bottom.min, bottom.width());
+        rule(ui, toolbar.min, toolbar.width());
+        if tools {
+            self.remote_preferences(&mut area(ui, toolbar, "preferences"), en);
+        }
+        if stats {
+            let stats = r.with_min_y(toolbar.bottom()).with_max_y(card.top());
+            self.remote_stats(&mut area(ui, stats, "stats"), en);
+        }
         if control {
-            let [edit, send] = split(
+            if card_h > 0. {
+                self.attachment_card(ui, card, en);
+            }
+            let [mut edit, send] = split(
                 bottom
                     .with_min_y(bottom.bottom() - draft - 6.)
                     .with_max_y(bottom.bottom() - 6.),
                 62.,
             );
-            self.field(
-                &mut area(ui, edit, "compose"),
-                5,
-                if phone {
-                    l("给手机留言", "Send a note")
+            if uploads {
+                let attach = edit
+                    .with_max_x(edit.left() + 44.)
+                    .with_min_y(edit.bottom() - 50.);
+                if waiting {
+                    dots(ui, attach.center(), GOLD);
+                } else if let Some(percent) = uploading {
+                    center(ui, attach, &format!("{percent}%"), 13., MINT);
                 } else {
-                    l("给 Codex 发消息", "Message Codex")
-                },
-            );
+                    self.attachment_button(ui, attach, en);
+                }
+                edit.min.x += attach_w;
+            }
+            let hint = if phone {
+                l("给手机留言", "Send a note")
+            } else {
+                l("给 Codex 发消息", "Message Codex")
+            };
+            if self.capture.active() && !self.capture.ready() {
+                // Keep Done and Cancel above the keyboard even on a very short
+                // landscape display. Editing resumes as soon as the file is ready.
+                let mut field = area(ui, edit, "preparing");
+                field.disable();
+                self.field(&mut field, 5, hint);
+            } else {
+                self.composer(ui, edit, hint);
+            }
             let can_send = (phone || !busy)
-                && !self.inputs[5].trim().is_empty()
-                && self.send_pending.is_none();
-            if action(
+                && self.send_pending.is_none()
+                && if self.capture.active() {
+                    uploads && card_h > 0. && self.capture.ready()
+                } else {
+                    !self.inputs[5].trim().is_empty()
+                };
+            let send = send.with_min_y(send.bottom() - 50.);
+            if uploading.is_some() {
+                if action(
+                    ui,
+                    send,
+                    ("cancel-upload", self.capture.generation()),
+                    l("取消", "Cancel"),
+                    Tone::Danger,
+                    true,
+                ) {
+                    self.cancel_upload();
+                    ctx.request_repaint();
+                }
+            } else if action(
                 ui,
-                send.with_min_y(send.bottom() - 50.),
-                ("send", &self.target, txt(&self.view["thread"])),
-                l("发送", "Send"),
+                send,
+                (
+                    "send",
+                    &self.target,
+                    txt(&self.view["thread"]),
+                    self.capture.generation(),
+                ),
+                if waiting || self.send_pending.is_some() && !self.pending_here() {
+                    l("请稍候", "Wait")
+                } else {
+                    l("发送", "Send")
+                },
                 Tone::Solid,
                 can_send,
             ) {
-                self.send_message(&ctx, en, phone);
+                if self.capture.ready() {
+                    self.send_file(&ctx, en);
+                } else {
+                    self.send_message(&ctx, en, phone);
+                }
+                if self.send_pending.is_some() && self.composing() {
+                    self.commit_edit(None);
+                    ctx.request_repaint();
+                }
             }
             if extra {
                 line(
                     ui,
                     bottom.left_top() + vec2(1., 16.),
                     bottom.width(),
-                    if self.send_pending.is_some() {
+                    if waiting {
+                        l(
+                            "已上传 · 等待电脑确认接收",
+                            "Uploaded · Waiting for PC receipt",
+                        )
+                    } else if uploading.is_some() {
+                        l(
+                            "上传中 · 取消会保留附件",
+                            "Uploading · Cancel to keep a draft",
+                        )
+                    } else if self.pending_here() {
                         l("发送中…", "Sending…")
                     } else {
                         l("已提交至设备队列", "Added to device queue")
@@ -476,7 +651,7 @@ impl Link {
                     receipt,
                 );
             }
-        } else {
+        } else if !loading && !unavailable {
             center(
                 ui,
                 bottom,
@@ -497,6 +672,7 @@ impl Link {
                 if self.online { SUB } else { GOLD },
             );
         }
+        self.attachment_picker(ui, en, uploads && self.send_pending.is_none());
         let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
         if let Some(id) = picking {
             if switch && self.target == id {

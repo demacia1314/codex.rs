@@ -202,6 +202,48 @@ fn reveal_is_unicode_safe_and_bounds_backlog() {
 }
 
 #[tokio::test]
+async fn document_only_send_can_retry_without_losing_new_typing_or_attachments() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.ready = true;
+    c.loaded = true;
+    c.active.cwd = r"C:\workspace".into();
+    c.active.id = "thread".into();
+    c.images = vec![r"C:\docs\one.pdf".into(), r"C:\docs\two.csv".into()];
+    let original = c.images.clone();
+    c.send();
+    let packet = wire.try_recv().unwrap();
+    assert!(c.entries.last().unwrap().body.is_empty());
+    assert_eq!(c.entries.last().unwrap().media, original);
+    assert_eq!(packet["params"]["input"].as_array().unwrap().len(), 1);
+    assert_eq!(packet["params"]["input"][0]["type"], "text");
+    c.draft = "New text".into();
+    c.images.push(r"C:\new.txt".into());
+    c.receive_packet(
+        &Context::default(),
+        json!({"id":packet["id"],"error":{"message":"rejected"}}),
+    );
+    assert_eq!(c.draft, "New text");
+    assert_eq!(
+        c.images,
+        [r"C:\docs\one.pdf", r"C:\docs\two.csv", r"C:\new.txt"]
+    );
+    c.images
+        .extend((0..14).map(|i| format!(r"C:\extra-{i}.txt")));
+    c.send();
+    assert_eq!(c.images.len(), 17);
+    assert!(!c.error.is_empty());
+    assert!(wire.try_recv().is_err());
+    c.images.truncate(3);
+    c.send();
+    let retry = wire.try_recv().unwrap();
+    assert_eq!(
+        retry["params"]["input"][0]["text"],
+        "New text\n@\"C:\\docs\\one.pdf\"\n@\"C:\\docs\\two.csv\"\n@\"C:\\new.txt\""
+    );
+}
+
+#[tokio::test]
 async fn optimistic_send_reconciles_and_preserves_the_next_draft() {
     let (engine, mut wire) = Engine::test_channel();
     let mut c = Chat::with_engine(engine, &Settings::default());

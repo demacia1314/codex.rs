@@ -1,25 +1,28 @@
-//! Link receives bounded, untrusted snapshots. Interpret only code spans and
-//! blocks from the assistant. All other text stays inert, including image URLs.
+//! Native rendering for bounded, untrusted Link snapshots. Links and images
+//! stay local. Tool results, shell commands and truncated text remain literal.
 use super::*;
 use crate::snippet::{self, Kind};
-use pulldown_cmark::{CodeBlockKind, CowStr, Event as Md, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event as Md, Options, Parser, Tag, TagEnd};
+mod math;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum Part<'a> {
-    Text(&'a str),
+    Text(CowStr<'a>),
     Inline(CowStr<'a>),
     Block(Option<CowStr<'a>>, String),
+    Mark(Md<'a>),
 }
-
 fn split(source: &str) -> Vec<Part<'_>> {
-    if !source.contains(['`', '~', '\t']) && !source.contains("    ") {
-        return vec![Part::Text(source)];
-    }
+    let flags = Options::ENABLE_MATH
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS;
+    let mut events = Parser::new_ext(source, flags).into_offset_iter();
     let mut parts = Vec::new();
-    let mut events = Parser::new(source).into_offset_iter();
-    let mut last = 0;
-    while let Some((event, span)) = events.next() {
+    while let Some((event, _)) = events.next() {
         let part = match event {
+            Md::Start(Tag::Paragraph) => continue,
+            Md::Text(t) | Md::Html(t) | Md::InlineHtml(t) => Part::Text(t),
             Md::Code(text) => Part::Inline(text),
             Md::Start(Tag::CodeBlock(kind)) => {
                 let language = match kind {
@@ -43,28 +46,75 @@ fn split(source: &str) -> Vec<Part<'_>> {
                 }
                 Part::Block(language, code)
             }
-            _ => continue,
+            other => Part::Mark(other),
         };
-        let mut prefix = &source[last..span.start];
-        if matches!(part, Part::Block(..)) {
-            // Don't leave a standalone quote marker above a nested fence.
-            let line = prefix.rfind('\n').map_or(0, |i| i + 1);
-            if prefix[line..].trim_matches([' ', '\t', '>']).is_empty() {
-                prefix = &prefix[..line];
-            }
-        }
-        if !prefix.is_empty() {
-            parts.push(Part::Text(prefix));
-        }
         parts.push(part);
-        last = span.end;
-    }
-    if last < source.len() {
-        parts.push(Part::Text(&source[last..]));
     }
     parts
 }
 
+// File summaries in a shared transcript are inert, even if a name looks
+// like a URL. Keep the extension legible when the name is clipped.
+pub(super) fn files(ui: &mut Ui, item: &V) {
+    for name in array(&item["files"]).iter().take(16).filter_map(V::as_str) {
+        let name: String = name.chars().take(96).filter(|c| !c.is_control()).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext)
+            .filter(|s| {
+                !s.is_empty() && s.len() <= 6 && s.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_default();
+        let w = ui.available_width().min(336.);
+        if w < 60. {
+            continue;
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
+        let r = r.with_min_x(r.right() - w);
+        let p = ui.painter();
+        let accent = if ui.visuals().dark_mode {
+            Color32::from_rgb(99, 223, 188)
+        } else {
+            Color32::from_rgb(12, 102, 83)
+        };
+        panel(
+            p,
+            r,
+            ui.visuals().faint_bg_color,
+            Stroke::new(1_f32, accent.gamma_multiply(0.33)),
+        );
+        paint(ui, Art::Files, r.left_center() + vec2(18., 0.), 21., 0.);
+        let mut text = r.shrink2(vec2(10., 0.)).with_min_x(r.left() + 35.);
+        if !ext.is_empty() && w > 170. {
+            let badge = p.text(
+                text.right_center(),
+                Align2::RIGHT_CENTER,
+                ext,
+                FontId::monospace(12.),
+                accent,
+            );
+            text.max.x = badge.left() - 10.;
+        }
+        let galley = p.layout_no_wrap(
+            name.clone(),
+            FontId::proportional(14.),
+            ui.visuals().text_color(),
+        );
+        p.with_clip_rect(text).galley(
+            text.left_center() - vec2(0., galley.size().y / 2.),
+            galley,
+            ui.visuals().text_color(),
+        );
+        resp.on_hover_text(name);
+    }
+}
 pub(super) fn partial(ui: &mut Ui, en: bool) {
     let warning = tr(
         en,
@@ -87,7 +137,6 @@ pub(super) fn partial(ui: &mut Ui, en: bool) {
 // closing fence in the remaining tail as a new block or offer a full-copy key.
 pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
     let text = txt(&row["text"]);
-    let color = ui.visuals().text_color();
     if row["truncated"] == true {
         partial(ui, en);
         ui.add(
@@ -102,48 +151,280 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
         "output" => return snippet::show(ui, text, Kind::Output, en, touch),
         _ => {}
     }
-    let parts = split(text);
-    let mut prose = text::LayoutJob::default();
-    let flush = |ui: &mut Ui, job: &mut text::LayoutJob| {
-        if !job.text.trim().is_empty() {
-            ui.add(Label::new(std::mem::take(job)).wrap().selectable(!touch));
-        } else {
-            *job = Default::default();
-        }
+    let normalized = math::delimiters(text);
+    let parts = split(&normalized);
+    let mut job = text::LayoutJob::default();
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let (mut strong, mut italic, mut strike, mut quote) = (0_usize, 0_usize, 0_usize, 0_usize);
+    let mut link = None;
+    let mut targets = Vec::new();
+    let mut size = 16.;
+    let mut cells = Vec::new();
+    let mut columns = 0;
+    let mut header = false;
+    let flush = |ui: &mut Ui, job: &mut text::LayoutJob, targets: &mut Vec<Target>| {
+        paragraph(ui, std::mem::take(job), std::mem::take(targets), en, touch);
     };
-    for (i, part) in parts.iter().enumerate() {
+    for (i, part) in parts.into_iter().enumerate() {
+        let ink = ui.visuals().text_color();
+        let mut fmt = TextFormat::simple(FontId::proportional(size), ink);
+        if quote > 0 {
+            fmt.color = ui.visuals().weak_text_color();
+        }
+        if strong > 0 || header {
+            fmt.color = tint(ui);
+            fmt.font_id.size += 0.5;
+        }
+        if italic > 0 {
+            fmt.italics = true;
+        }
+        if strike > 0 {
+            fmt.strikethrough = Stroke::new(1_f32, ink);
+        }
+        if link.is_some() {
+            fmt.color = ui.visuals().hyperlink_color;
+            fmt.underline = Stroke::new(1_f32, fmt.color);
+        }
         match part {
-            Part::Text(text) => {
-                let mut t = *text;
-                if i > 0 && matches!(parts[i - 1], Part::Block(..)) {
-                    t = t.trim_start_matches(['\r', '\n']);
-                }
-                if matches!(parts.get(i + 1), Some(Part::Block(..))) {
-                    t = t.trim_end_matches(['\r', '\n']);
-                }
-                prose.append(t, 0., TextFormat::simple(FontId::proportional(16.), color));
-            }
-            Part::Inline(value) => {
-                let mut fmt = TextFormat::simple(FontId::monospace(15.), tint(ui));
+            Part::Text(text) => job.append(&text, 0., fmt),
+            Part::Inline(text) => {
+                fmt.font_id = FontId::monospace(15.);
+                fmt.color = tint(ui);
                 fmt.background = tint(ui).gamma_multiply(0.09);
-                prose.append(value, 0., fmt);
+                job.append(&text, 0., fmt);
             }
             Part::Block(info, code) => {
-                flush(ui, &mut prose);
-                if i != 0 {
-                    ui.add_space(6.);
-                }
+                flush(ui, &mut job, &mut targets);
                 let language = info.as_deref().and_then(|s| s.split_whitespace().next());
                 ui.push_id(("block", i), |ui| {
-                    snippet::show(ui, code, Kind::Code(language), en, touch)
+                    snippet::show(ui, &code, Kind::Code(language), en, touch)
                 });
-                if i + 1 < parts.len() {
+            }
+            Part::Mark(event) => match event {
+                Md::Start(Tag::Heading { level, .. }) => {
+                    size = match level as u8 {
+                        1 => 22.,
+                        2 => 20.,
+                        _ => 18.,
+                    }
+                }
+                Md::End(TagEnd::Heading(_)) => {
+                    flush(ui, &mut job, &mut targets);
+                    size = 16.;
+                }
+                Md::Start(Tag::Strong) => strong += 1,
+                Md::End(TagEnd::Strong) => strong = strong.saturating_sub(1),
+                Md::Start(Tag::Emphasis) => italic += 1,
+                Md::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
+                Md::Start(Tag::Strikethrough) => strike += 1,
+                Md::End(TagEnd::Strikethrough) => strike = strike.saturating_sub(1),
+                Md::Start(Tag::BlockQuote(_)) => {
+                    quote += 1;
+                    job.append(
+                        "│ ",
+                        0.,
+                        TextFormat::simple(FontId::proportional(16.), tint(ui)),
+                    );
+                }
+                Md::End(TagEnd::BlockQuote(_)) => {
+                    quote = quote.saturating_sub(1);
+                    flush(ui, &mut job, &mut targets);
+                }
+                Md::Start(Tag::List(start)) => {
+                    flush(ui, &mut job, &mut targets);
+                    lists.push(start);
+                }
+                Md::End(TagEnd::List(_)) => {
+                    lists.pop();
+                }
+                Md::Start(Tag::Item) => {
+                    let marker = if let Some(Some(n)) = lists.last_mut() {
+                        let marker = format!("{n}. ");
+                        *n = n.saturating_add(1);
+                        marker
+                    } else {
+                        "• ".to_owned()
+                    };
+                    fmt.color = tint(ui);
+                    job.append(
+                        &marker,
+                        (lists.len().saturating_sub(1).min(4) * 14) as f32,
+                        fmt,
+                    );
+                }
+                Md::TaskListMarker(done) => job.append(if done { "[x] " } else { "[ ] " }, 0., fmt),
+                Md::End(TagEnd::Item | TagEnd::Paragraph) => flush(ui, &mut job, &mut targets),
+                Md::Rule => {
+                    flush(ui, &mut job, &mut targets);
+                    ui.separator();
+                }
+                Md::SoftBreak | Md::HardBreak => job.append("\n", 0., fmt),
+                Md::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    link = Some((dest_url, job.text.len()))
+                }
+                Md::End(TagEnd::Link | TagEnd::Image) => {
+                    if let Some((url, start)) = link.take()
+                        && !url.is_empty()
+                    {
+                        if !job.text.ends_with(url.as_ref()) {
+                            fmt.font_id = FontId::proportional(13.);
+                            job.append(&format!(" ({url})"), 0., fmt);
+                        }
+                        if columns == 0 && start < job.text.len() {
+                            targets.push(Target {
+                                range: start..job.text.len(),
+                                value: url.into_string(),
+                                formula: false,
+                            });
+                        }
+                    }
+                }
+                Md::Start(Tag::Table(cols)) => {
+                    flush(ui, &mut job, &mut targets);
+                    columns = cols.len();
+                }
+                Md::Start(Tag::TableHead) => header = true,
+                Md::End(TagEnd::TableHead) => header = false,
+                Md::End(TagEnd::TableCell) => cells.push(std::mem::take(&mut job)),
+                Md::End(TagEnd::Table) => {
+                    ui.push_id(("table", i), |ui| {
+                        table(ui, std::mem::take(&mut cells), columns, touch)
+                    });
+                    columns = 0;
+                    ui.add_space(9.);
+                }
+                Md::DisplayMath(body) if columns == 0 => {
+                    flush(ui, &mut job, &mut targets);
+                    if i > 0 {
+                        ui.add_space(6.);
+                    }
+                    ui.push_id(("formula", i), |ui| math::display(ui, &body, en, touch));
                     ui.add_space(6.);
                 }
-            }
+                Md::InlineMath(body) | Md::DisplayMath(body) => {
+                    fmt.color = if ui.visuals().dark_mode {
+                        Color32::from_rgb(178, 208, 255)
+                    } else {
+                        Color32::from_rgb(36, 67, 153)
+                    };
+                    let start = job.text.len();
+                    job.append(&math::inline(&body), 0., fmt);
+                    if columns == 0 && link.is_none() && start < job.text.len() {
+                        targets.push(Target {
+                            range: start..job.text.len(),
+                            value: body.into_string(),
+                            formula: true,
+                        });
+                    }
+                }
+                _ => {}
+            },
         }
     }
-    flush(ui, &mut prose);
+    flush(ui, &mut job, &mut targets);
+}
+
+struct Target {
+    range: std::ops::Range<usize>,
+    value: String,
+    formula: bool,
+}
+
+// Link content never opens URLs automatically. Clicking a wrapped destination
+// or inline formula copies its original value without affecting adjacent text.
+fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bool, touch: bool) {
+    if job.text.trim().is_empty() {
+        return;
+    }
+    if targets.is_empty() {
+        ui.add(Label::new(job).wrap().selectable(!touch));
+        return;
+    }
+    job.wrap.max_width = ui.available_width().max(1.);
+    let body = ui.fonts_mut(|f| f.layout_job(job));
+    let r = ui.add(Label::new(body.clone()).selectable(!touch));
+    if !ui.is_rect_visible(r.rect) {
+        return;
+    }
+    let mut targets = targets;
+    let (mut byte, mut chars) = (0, 0);
+    for target in &mut targets {
+        let start = target.range.start;
+        let stop = target.range.end;
+        let Some(prefix) = body.text().get(byte..start) else {
+            return;
+        };
+        let Some(value) = body.text().get(start..stop) else {
+            return;
+        };
+        chars += prefix.chars().count();
+        let count = value.chars().count();
+        target.range = chars..chars + count;
+        chars += count;
+        byte = stop;
+    }
+    let mut first = 0;
+    let mut index = 0;
+    for (line, row) in body.rows.iter().enumerate() {
+        let end = first + row.char_count_excluding_newline();
+        while let Some(target) = targets.get(index) {
+            if target.range.start >= end {
+                break;
+            }
+            let start = target.range.start.max(first);
+            let stop = target.range.end.min(end);
+            if start < stop {
+                let x0 = row.x_offset(start - first);
+                let x1 = row.x_offset(stop - first);
+                let hit = Rect::from_min_size(
+                    r.rect.min + row.pos.to_vec2() + vec2(x0, 0.),
+                    vec2(x1 - x0, row.height()),
+                );
+                let response = ui
+                    .interact(hit, r.id.with((line, index)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if response.clicked() {
+                    ui.ctx().copy_text(target.value.clone());
+                }
+                if !touch {
+                    response.on_hover_text(if target.formula {
+                        tr(en, "复制公式", "Copy LaTeX")
+                    } else {
+                        tr(en, "复制链接", "Copy link")
+                    });
+                }
+            }
+            if target.range.end > end {
+                break;
+            }
+            index += 1;
+        }
+        first += row.char_count_including_newline();
+    }
+}
+fn table(ui: &mut Ui, cells: Vec<text::LayoutJob>, columns: usize, touch: bool) {
+    if columns == 0 {
+        return;
+    }
+    let col = ((ui.available_width() - 8.) / columns as f32 - 12.).clamp(94., 260.);
+    ScrollArea::horizontal()
+        .id_salt("table-scroll")
+        .show(ui, |ui| {
+            Grid::new("cells")
+                .num_columns(columns)
+                .striped(true)
+                .min_col_width(col)
+                .max_col_width(col)
+                .spacing(vec2(12., 8.))
+                .show(ui, |ui| {
+                    for (i, cell) in cells.into_iter().enumerate() {
+                        ui.add(Label::new(cell).wrap().selectable(!touch));
+                        if (i + 1) % columns == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
 }
 
 pub(super) fn approval(ui: &mut Ui, en: bool, touch: bool, request: &str) {
@@ -165,7 +446,11 @@ mod tests {
             matches!(&parts[3],Part::Block(Some(lang),code) if lang.as_ref()=="rust title=demo" && code=="fn main() {}\r\n~~~\r\n"),
             "{parts:?}"
         );
-        assert!(matches!(parts.last(), Some(Part::Text(s)) if s.trim()=="尾部"));
+        assert!(
+            parts
+                .iter()
+                .any(|p| matches!(p,Part::Text(s) if s.trim()=="尾部"))
+        );
     }
 
     #[test]
@@ -199,7 +484,7 @@ mod tests {
         let rendered: Vec<_> = parts
             .iter()
             .filter_map(|p| match p {
-                Part::Text(_) => None,
+                Part::Text(_) | Part::Mark(_) => None,
                 Part::Inline(s) => Some(("inline", s.as_ref())),
                 Part::Block(lang, code) => {
                     Some((lang.as_deref().unwrap_or("indent"), code.as_str()))
@@ -267,6 +552,97 @@ mod tests {
                 commands.extend(frame.platform_output.commands);
             }
             assert!(matches!(&commands[..], [OutputCommand::CopyText(s)] if s == source));
+        }
+    }
+}
+
+#[cfg(test)]
+mod math_checks {
+    use super::*;
+    #[test]
+    fn escaped_math_delimiters_do_not_modify_code_links_or_currency() {
+        let src = r"成本 \$5，另有 $10 和 $12，\(x_1^2\) 与 \[\frac{1}{2}\]";
+        let normalized = math::delimiters(src);
+        let parts = split(&normalized);
+        let formulas = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Mark(Md::InlineMath(t) | Md::DisplayMath(t)) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(formulas, ["x_1^2", r"\frac{1}{2}"]);
+        let code = "~~~tex\r\n\\[x\\]\r\n~~~\n";
+        assert_eq!(math::delimiters(code), code);
+        let literal = r"[\(literal\)](file:///a) and \\(x\\)";
+        assert_eq!(math::delimiters(literal), literal);
+        assert_eq!(math::inline(r"\alpha^2+\sqrt{x}"), "α²+√(x)");
+        let invalid = r"\frac{a}";
+        assert_eq!(math::inline(invalid), invalid);
+        let deep = format!("{}x{}", "{".repeat(128), "}".repeat(128));
+        assert_eq!(math::inline(&deep), deep);
+    }
+
+    #[test]
+    fn narrow_math_and_link_copy_the_source_without_opening_the_destination() {
+        for touch in [true, false] {
+            let ctx = Context::default();
+            let input = json!({"text":"[site](https://example.org)\n\n$x^2$\n\n$$\\frac{3}{4}$$\n\n| title | value |\n|--|--|\n| a | b |\n\n- one\n- two"});
+            let draw = |events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(284., 640.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| reply(ui, &input, true, touch));
+                    },
+                )
+            };
+            draw(vec![]);
+            for (label, source) in [
+                ("site", "https://example.org"),
+                ("x²", "x^2"),
+                ("3", r"\frac{3}{4}"),
+            ] {
+                let out = draw(vec![]);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text().starts_with(label) => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        Shape::Vec(v)
+                            if label == "3"
+                                && v.iter().any(
+                                    |s| matches!(s,Shape::Text(t) if t.galley.text()=="3"),
+                                ) =>
+                        {
+                            Some(pos2(254., v[0].visual_bounding_rect().center().y))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                let mut outputs = Vec::new();
+                for pressed in [true, false] {
+                    let out = draw(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                    outputs.extend(out.platform_output.commands);
+                }
+                assert!(
+                    matches!(outputs.as_slice(),[OutputCommand::CopyText(v)] if v==source),
+                    "{source} {outputs:?}"
+                );
+            }
         }
     }
 }

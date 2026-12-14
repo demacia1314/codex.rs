@@ -21,6 +21,7 @@ mod conversation;
 mod drafts;
 mod extensions;
 mod files;
+mod ime;
 mod instructions;
 mod interactions;
 mod link;
@@ -39,6 +40,7 @@ mod slash;
 mod split;
 mod tools;
 mod updates;
+mod voice;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -74,10 +76,12 @@ pub struct App {
     chat: Chat,
     control: crate::control::Panel,
     devices: codex_link::Link,
+    file_receipts: link::FileReceipts,
     link_open: bool,
     page: Page,
     sidebar: bool,
     details: bool,
+    agent_pane: conversation::AgentPane,
     search: String,
     find: conversation::Find,
     heights: conversation::Heights,
@@ -93,6 +97,7 @@ pub struct App {
     cache: CommonMarkCache,
     notice: String,
     media_export: Option<mpsc::Receiver<Result<(), String>>>,
+    voice: Option<voice::Session>,
     discovery: Option<providers::Discovery>,
     provider_ui: providers::Editor,
     cache_models: Vec<String>,
@@ -114,6 +119,7 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &Context, settings: Settings, gateway: Gateway) -> Self {
+        ctx.add_plugin(ime::Composition::default());
         fonts(ctx);
         let transition = Transition::new(ctx, &settings);
         let mut chat = Chat::desktop(ctx, gateway.clone(), &settings);
@@ -147,11 +153,13 @@ impl App {
             gateway,
             chat,
             devices: link::init(),
+            file_receipts: Default::default(),
             link_open: false,
             control: Default::default(),
             page: Page::Chat,
             sidebar: true,
             details: false,
+            agent_pane: Default::default(),
             search: String::new(),
             find: Default::default(),
             heights: Default::default(),
@@ -167,6 +175,7 @@ impl App {
             cache: CommonMarkCache::default(),
             notice: String::new(),
             media_export: None,
+            voice: None,
             discovery: None,
             provider_ui: Default::default(),
             cache_models,
@@ -241,11 +250,13 @@ impl App {
     fn reconnect(&mut self, ctx: &Context) {
         let draft = std::mem::take(&mut self.chat.draft);
         let images = std::mem::take(&mut self.chat.images);
+        let media = std::mem::take(&mut self.chat.media);
         let cwd = self.chat.active.cwd.clone();
         let recent = std::mem::take(&mut self.chat.recent_drafts);
         self.chat = Chat::desktop(ctx, self.gateway.clone(), &self.settings);
         self.chat.active.cwd = cwd;
         self.chat.recent_drafts = recent;
+        self.chat.media = media;
         self.chat.restore_permissions(&self.settings);
         self.chat.load_model_choices(&self.settings);
         self.chat.draft = draft;
@@ -279,6 +290,7 @@ impl App {
                 return;
             }
             crate::update::State::Installing => {
+                self.voice = None;
                 CentralPanel::default().show(ctx, |ui| {
                     self.installing(ui);
                 });
@@ -349,7 +361,8 @@ impl App {
             }));
         }
         self.poll_discovery();
-        let can_open_settings = self.chat.media.expanded.is_none()
+        let can_open_settings = self.voice.is_none()
+            && self.chat.media.expanded.is_none()
             && !self.files.open
             && !self.changes.visible()
             && !self.shelf.open
@@ -360,6 +373,8 @@ impl App {
             && self.nav.manage.is_none()
             && self.nav.rename.is_none()
             && !self.nav.archive
+            && self.rewind.is_none()
+            && self.picker.confirm.is_none()
             && !self.chat.confirm_full_access;
         let can_type = can_open_settings && self.slash.dialog.is_empty() && self.queue.is_none();
         if can_type && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Backtick)) {
@@ -395,9 +410,12 @@ impl App {
             self.open_link(ctx);
         }
         let composer = can_type
+            && self.chat.loading.is_none()
+            && ctx.input(|i| i.focused)
             && !terminal_focus
             && self.page == Page::Chat
             && ctx.memory(|m| m.focused().is_none_or(|id| id == Id::new("draft")));
+        self.chat.media.protect(&self.chat.images);
         if crate::media::paste_target(ctx, composer) {
             match self.chat.media.clipboard(ctx) {
                 Ok(files) => self.add_files(files),
@@ -513,6 +531,7 @@ impl App {
         self.drafts_dialog(ctx);
         self.files_dialog(ctx);
         self.media_dialog(ctx);
+        self.voice_dialog(ctx);
         if self.chat.approvals.is_empty()
             && self.changes.show(ctx, &self.chat.active.cwd)
             && self.nav.git
@@ -802,8 +821,16 @@ impl App {
                 Ok(view @ ("download" | "update-ready" | "update" | "install")) => {
                     self.updater.example(view)
                 }
-                Ok(view @ ("quota" | "account-card")) => {
-                    if view == "quota" {
+                Ok(view @ ("quota" | "quota-small" | "quota-light" | "account-card")) => {
+                    self.chat.ready = true;
+                    if view == "quota-small" {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 770.)));
+                    }
+                    if view == "quota-light" {
+                        self.settings.dark = false;
+                        self.edit.dark = false;
+                    }
+                    if view != "account-card" {
                         self.page = Page::Account;
                     }
                     self.chat.account = "demo@example.test".into();
@@ -814,8 +841,25 @@ impl App {
                     q.workspace = "Personal".into();
                     q.until = Some(now + 16 * 86400);
                     q.fetched = Some(now);
-                    q.usage = serde_json::json!({"summary":{"lifetimeTokens":1206200,"currentStreakDays":12,"longestStreakDays":38,"peakDailyTokens":36520}});
-                    q.limits = serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":24,"resetsAt":now+9000},"secondary":{"windowDurationMins":10080,"usedPercent":62,"resetsAt":now+300000}},"rateLimitResetCredits":{"availableCount":3,"credits":[{"status":"available","expiresAt":now+864000},{"status":"available","expiresAt":now+864000},{"status":"available","expiresAt":now+1296000}]}});
+                    let today = chrono::Local::now().date_naive();
+                    let buckets: Vec<_> = [
+                        Some(7034),
+                        Some(150445),
+                        Some(630538),
+                        None,
+                        Some(0),
+                        Some(20248),
+                        Some(294538),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(day, count)| {
+                        let date = today - chrono::Days::new(day as u64);
+                        Some(serde_json::json!({"startDate":date.to_string(),"tokens":count?}))
+                    })
+                    .collect();
+                    q.usage = serde_json::json!({"summary":{"lifetimeTokens":174283912,"currentStreakDays":12,"longestStreakDays":22,"peakDailyTokens":27100940,"longestRunningTurnSec":8585},"dailyUsageBuckets":buckets});
+                    q.limits = serde_json::json!({"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":14.5,"resetsAt":now+9000},"secondary":{"windowDurationMins":10080,"usedPercent":73,"resetsAt":now+300000},"credits":{"balance":"128.50"}},"rateLimitResetCredits":{"availableCount":2,"credits":[{"status":"available","expiresAt":now+864000},{"status":"available","expiresAt":now+1296000}]}});
                 }
                 Ok("stats") => {
                     self.page = Page::Log;
@@ -921,8 +965,26 @@ impl App {
                         self.notice.clear();
                     }
                 }
-                Ok(view @ ("settings" | "theme" | "settings-narrow" | "fonts" | "shortcuts")) => {
-                    if std::env::var("VIEW").as_deref() == Ok("settings-narrow") {
+                Ok(
+                    view @ ("settings" | "theme" | "settings-narrow" | "fonts" | "fonts-small"
+                    | "fonts-light" | "fonts-max" | "shortcuts"),
+                ) => {
+                    if view == "fonts-light" {
+                        self.settings.dark = false;
+                        self.edit.dark = false;
+                    }
+                    if view == "fonts-max" {
+                        let ty = &mut self.edit.typography;
+                        ty.interface = 19;
+                        ty.chat = 24;
+                        ty.code = 22;
+                        ty.terminal = 22;
+                        ty.draft_rows = 10;
+                    }
+                    if view == "fonts-small" {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 800.)));
+                    }
+                    if view == "settings-narrow" {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
                     self.page = match view {
@@ -944,10 +1006,10 @@ impl App {
                     | "commands-closed" | "commands-open" | "commands-find" | "mcp-log"
                     | "instructions" | "activity" | "effort-picker" | "welcome" | "access-picker"
                     | "selector-small" | "effort-small" | "link-preview" | "approval"
-                    | "approval-small" | "agent-strip" | "agent-cards" | "current" | "skill-create"
-                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
-                    | "effort-light" | "snippets" | "snippets-light" | "snippets-small"
-                    | "snippets-long",
+                    | "approval-small" | "agent-strip" | "agent-cards" | "baseline" | "current"
+                    | "skill-create" | "mcp-create" | "rewind" | "split" | "rename-title"
+                    | "interrupted" | "effort-light" | "snippets" | "snippets-light"
+                    | "snippets-small" | "snippets-long",
                 ) => {
                     if matches!(
                         std::env::var("VIEW").as_deref(),
@@ -1197,12 +1259,21 @@ impl App {
                                 self.chat.images = vec![
                                     sample.clone(),
                                     base.join("test.mp4").display().to_string(),
+                                    base.join("Release notes · 0.8.pdf").display().to_string(),
+                                    base.join("Voice memo.wav").display().to_string(),
                                 ];
                                 self.chat.entries.push(crate::chat::Entry {
                                     id: "generated".into(),
                                     label: tr("生成图片", "Generated image").into(),
                                     media: vec![sample],
                                     ..Default::default()
+                                });
+                            }
+                            "baseline" => {
+                                self.chat.entries.clear();
+                                self.chat.entries.push(crate::chat::Entry{
+                                    id:"line".into(),
+                                    body:"- [主域名官网](https://example.org)明确显示「示例科技有限公司」。\n- 参照[产品文档](https://example.org)和**版本记录**。\n\n1. [Link](https://example.org) in a normal paragraph.\n2. [发布记录](https://example.org)包含详细信息。".into(),..Default::default()
                                 });
                             }
                             "agent-strip" | "agent-cards" => {
@@ -1322,7 +1393,7 @@ impl App {
                                     },
                                 );
                                 if view == "agents" {
-                                    self.chat.agents = vec![Thread {
+                                    self.chat.children = vec![Thread {
                                         id: "agent-1".into(),
                                         agent: "worker · Demo".into(),
                                         status: "idle".into(),
@@ -1330,6 +1401,13 @@ impl App {
                                         ..Default::default()
                                     }];
                                     self.show_command("subagents");
+                                    self.chat.preview_agent = "agent-1".into();
+                                    self.chat.agent_messages=vec![
+                                        crate::chat::Entry{user:true,id:"ask".into(),body:tr("检查一下图像缓存。","Check the texture cache.").into(),..Default::default()},
+                                        crate::chat::Entry{id:"reply".into(),body:tr("先查一下缓存目录和清理策略。","I'll check the cache location and eviction policy.").into(),..Default::default()},
+                                        crate::chat::Entry{id:"output".into(),label:"cargo test --release cache".into(),body:"test result: ok. 4 passed".into(),..Default::default()},
+                                        crate::chat::Entry{id:"result".into(),body:tr("已验证。缓存上限是 **24 MiB**，达到上限后先移除最早使用的条目。","Verified. The **24 MiB** cache evicts the oldest entries first.").into(),..Default::default()},
+                                    ];
                                 }
                             }
                             _ => {}

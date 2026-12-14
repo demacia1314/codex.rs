@@ -5,7 +5,22 @@ pub(super) struct Editor {
     thread: String,
     item: Value,
     text: String,
+    files: Vec<String>,
     submitting: bool,
+}
+
+impl Editor {
+    fn new(thread: &str, item: &Value) -> Option<Self> {
+        let mut files = Vec::new();
+        let text = crate::media::split_user_text(editable(item)?, &mut files);
+        Some(Self {
+            thread: thread.to_owned(),
+            text: text.to_owned(),
+            item: item.clone(),
+            files,
+            submitting: false,
+        })
+    }
 }
 
 fn editable(item: &Value) -> Option<&str> {
@@ -25,8 +40,9 @@ fn editable(item: &Value) -> Option<&str> {
 }
 
 fn replace_text(item: &Value, draft: &str) -> Option<Value> {
-    editable(item)?;
-    if draft.trim().is_empty() {
+    let mut files = Vec::new();
+    crate::media::split_user_text(editable(item)?, &mut files);
+    if draft.trim().is_empty() && files.is_empty() {
         return None;
     }
     let mut input = item["input"].clone();
@@ -34,7 +50,7 @@ fn replace_text(item: &Value, draft: &str) -> Option<Value> {
         .as_array_mut()?
         .iter_mut()
         .find(|part| part["type"] == "text")?;
-    part["text"] = json!(draft);
+    part["text"] = Value::String(crate::media::with_files(draft, &files));
     Some(input)
 }
 
@@ -53,13 +69,7 @@ fn reordered(items: &[Value], index: usize, next: usize) -> Option<Vec<&str>> {
 impl App {
     #[cfg(feature = "ui-smoke")]
     pub(super) fn preview_queue(&mut self) {
-        let item = self.chat.queued[0].clone();
-        self.queue = Some(Editor {
-            thread: self.chat.active.id.clone(),
-            text: editable(&item).unwrap().into(),
-            item,
-            submitting: false,
-        });
+        self.queue = Editor::new(&self.chat.active.id, &self.chat.queued[0]);
     }
     pub(super) fn queue_strip(&mut self, ui: &mut Ui) {
         if self.chat.queued.is_empty() {
@@ -95,13 +105,21 @@ impl App {
                                     .flatten()
                                     .find_map(|v| v["text"].as_str())
                                     .unwrap_or_default();
+                                let mut files = Vec::new();
+                                let prompt = crate::media::split_user_text(excerpt, &mut files);
+                                let title = prompt
+                                    .lines()
+                                    .next()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| files.first().map(|f| file_name(f)))
+                                    .unwrap_or_else(|| tr("附件", "Attachment"));
                                 ui.horizontal(|ui| {
                                     ui.strong(format!("{:02}", index + 1));
-                                    ui.add(
-                                        Label::new(excerpt.lines().next().unwrap_or_default())
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(short(excerpt, 1200));
+                                    if !files.is_empty() {
+                                        ui.weak(format!("{} {}", tr("文件", "Files"), files.len()));
+                                    }
+                                    ui.add(Label::new(title).truncate())
+                                        .on_hover_text(short(excerpt, 1200));
                                 });
                                 ui.horizontal_wrapped(|ui| {
                                     let mut button =
@@ -154,14 +172,7 @@ impl App {
                     );
                 }
             }
-            "edit" => {
-                self.queue = Some(Editor {
-                    thread: self.chat.active.id.clone(),
-                    item: item.clone(),
-                    text: editable(item).unwrap_or_default().into(),
-                    submitting: false,
-                })
-            }
+            "edit" => self.queue = Editor::new(&self.chat.active.id, item),
             "run" if !self.chat.busy => {
                 self.chat.busy = true;
                 self.chat.since = Instant::now();
@@ -194,14 +205,31 @@ impl App {
             ui.set_width(480.0_f32.min(ctx.content_rect().width() - 64.0));
             crate::app::dialog_title(ui, Art::Write, tr("编辑排队消息", "Edit queued message"));
             ui.weak(tr(
-                "队列仍在运行。图片、技能和工具引用会保留。",
-                "The queue keeps running. Images, skills and tool references are preserved.",
+                "队列仍在运行。附件、技能和工具引用会保留。",
+                "The queue keeps running. Attachments, skills and tool references are preserved.",
             ));
             ui.add_space(6.0);
             ScrollArea::vertical()
                 .id_salt("queue-body")
                 .max_height(ctx.content_rect().height() * 0.38)
                 .show(ui, |ui| {
+                    if !editor.files.is_empty() {
+                        ScrollArea::horizontal()
+                            .id_salt("queue-files")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for path in &editor.files {
+                                        super::attachments::thumbnail(
+                                            ui,
+                                            &mut self.chat.media,
+                                            path,
+                                            false,
+                                        );
+                                    }
+                                });
+                            });
+                        ui.add_space(4.);
+                    }
                     ui.add_enabled(
                         !editor.submitting,
                         crate::widgets::TextEdit::multiline(&mut editor.text)
@@ -231,7 +259,7 @@ impl App {
                 }
                 if present
                     && !editor.submitting
-                    && !editor.text.trim().is_empty()
+                    && (!editor.text.trim().is_empty() || !editor.files.is_empty())
                     && primary(ui, tr("更新队列", "Update queue")).clicked()
                 {
                     submit = true;
@@ -251,6 +279,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_document_references_survive_edits_and_empty_prompts() {
+        let files = [r"C:\my doc.pdf", r"D:\資料\表.csv"].map(String::from);
+        for before in ["", "hello"] {
+            let item = json!({"input":[{"type":"text","text":crate::media::with_files(before, &files)},{"type":"localAudio","path":"voice.wav"}]});
+            let editor = Editor::new("a", &item).unwrap();
+            assert_eq!(editor.files, files);
+            assert_eq!(editor.text, before);
+            for after in ["", "下一版"] {
+                let updated = replace_text(&item, after).unwrap();
+                assert_eq!(updated[0]["text"], crate::media::with_files(after, &files));
+                assert_eq!(updated[1], item["input"][1]);
+            }
+        }
+    }
     #[test]
     fn editing_replaces_only_plain_text() {
         let item = json!({"id":"a","input":[{"type":"localImage","path":"a.png"},{"type":"text","text":"before","text_elements":[]},{"type":"skill","name":"review"}]});
