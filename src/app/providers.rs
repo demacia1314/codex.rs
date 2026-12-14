@@ -541,10 +541,7 @@ impl App {
                         .size(16.)
                         .strong(),
                 );
-                ui.add_space(
-                    (ui.available_width() - if crate::i18n::english() { 440. } else { 385. })
-                        .max(0.),
-                );
+                ui.add_space(12.);
                 controls::segments(
                     ui,
                     "route",

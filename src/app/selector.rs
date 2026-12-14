@@ -11,6 +11,7 @@ pub(super) struct Picker {
     pub confirm: Option<(String, bool, String)>,
     provider: String,
     search: String,
+    cursor: Option<usize>,
     entered: Option<Instant>,
     hovering: Option<(Id, Instant)>,
 }
@@ -53,15 +54,15 @@ fn glyph(ui: &Ui, at: Pos2, mark: Mark, tint: Color32, energy: f32) {
         Mark::Art(art) => pixel::paint(ui, art, at, 19., energy),
         Mark::Power(level) => {
             for i in 0..5 {
-                let h = 4. + i as f32 * 3.;
-                let pos = at + vec2(i as f32 * 4. - 9., 8. - h - (energy * 2.).round());
+                let h = 4. + i as f32 * 2.5;
+                let pos = at + vec2(i as f32 * 3.5 - 8., 7. - h - (energy * 2.).round());
                 let active = if level == 0 { i % 2 == 0 } else { i < level };
                 let col = if active {
                     tint
                 } else {
                     tint.gamma_multiply(0.22)
                 };
-                p.rect_filled(Rect::from_min_size(pos, vec2(3., h)), 0, col);
+                p.rect_filled(Rect::from_min_size(pos, vec2(2.5, h)), 0, col);
             }
         }
         Mark::Bolt(ultra) => {
@@ -124,9 +125,25 @@ fn launch(
     limit: f32,
 ) -> Response {
     let room = ui.available_width().min(limit);
-    let text = (!title.is_empty() && room > 74.).then(|| label(ui, title, room - 53.));
-    let width = text.as_ref().map_or(32., |galley| galley.size().x + 53.);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
+    // Keep text clear of the chevron even when the chip depresses.
+    let sides = 51.;
+    let size = (TextStyle::Body.resolve(ui.style()).size - 1.).clamp(13., 16.);
+    let text = (!title.is_empty() && room > 65.).then(|| {
+        WidgetText::from(RichText::new(title).size(size)).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            room - sides,
+            TextStyle::Body,
+        )
+    });
+    let width = text.as_ref().map_or(28., |galley| galley.size().x + sides);
+    let (hit, r) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+    let press = ui.ctx().animate_bool_with_time(
+        r.id.with("press"),
+        r.is_pointer_button_down_on(),
+        ui.style().animation_time * 0.35,
+    );
+    let rect = hit.shrink2(vec2(0., 1.)).shrink(press);
     #[cfg(test)]
     {
         let key = match mark {
@@ -151,12 +168,22 @@ fn launch(
         bg.lerp_to_gamma(tint, level + 0.08 * hover),
         Stroke::new(1.0_f32, bg.lerp_to_gamma(tint, stroke + 0.35 * hover)),
     );
-    glyph(ui, rect.left_center() + vec2(16., 0.), mark, tint, hover);
+    let at = rect.left_center() + vec2(14., 0.);
+    if let Mark::Art(art) = mark {
+        pixel::paint(ui, art, at, 16., hover);
+    } else {
+        glyph(ui, at, mark, tint, hover * 0.55);
+    }
     if let Some(text) = text {
-        let pos = rect.left_center() + vec2(31., -text.size().y / 2.);
+        let pos = rect.left_center() + vec2(26., -text.size().y / 2.);
         ui.painter()
             .galley(pos, text, if active { tint } else { ink(ui) });
-        let sign = if opened { -1. } else { 1. };
+        let sign = 1.
+            - 2. * ease(ui.ctx().animate_bool_with_time(
+                r.id.with("opening"),
+                opened,
+                ui.style().animation_time * 0.6,
+            ));
         for n in -2i32..=2 {
             let c =
                 rect.right_center() + vec2(-12. + 2. * n as f32, sign * (1. - n.abs() as f32) * 2.);
@@ -270,6 +297,13 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
     // Never query it inside data_mut, which holds the same non-reentrant lock.
     let clicked = r.clicked();
     let opening = clicked || Popup::is_id_open(ui.ctx(), Popup::default_response_id(r));
+    if opening
+        && ui.input(|i| {
+            i.key_pressed(Key::Escape) && !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+        })
+    {
+        ui.memory_mut(|m| m.request_focus(Id::new("draft")));
+    }
     let rise = if opening && ui.style().animation_time > 0. {
         let now = ui.input(|i| i.time);
         let id = r.id.with("popup-rise");
@@ -283,7 +317,7 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
         if t < 1. {
             ui.ctx().request_repaint();
         }
-        (1. - t).powi(3) * 24.
+        (1. - t).powi(3) * if scene == "effort-picker" { 7. } else { 14. }
     } else {
         0.
     };
@@ -309,7 +343,10 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
             Frame::popup(ui.style())
                 .fill(bg)
                 .corner_radius(7)
-                .inner_margin(10)
+                .inner_margin(Margin::symmetric(
+                    10,
+                    if scene == "effort-picker" { 7 } else { 10 },
+                ))
                 .stroke(Stroke::new(1.0_f32, bg.lerp_to_gamma(accent(ui), 0.46))),
         )
 }
@@ -358,6 +395,9 @@ impl App {
                 .clicked()
                 {
                     self.choose_access(value);
+                    if !self.chat.confirm_full_access {
+                        ui.memory_mut(|m| m.request_focus(Id::new("draft")));
+                    }
                     ui.close();
                 }
             }
@@ -455,6 +495,7 @@ impl App {
                 return;
             }
             self.picker.hovering = None;
+            self.picker.cursor = None;
             self.picker.provider.clear();
             self.picker.search.clear();
         }
@@ -464,7 +505,20 @@ impl App {
         }
         let width = (ui.ctx().content_rect().width() - 56.).min(534.);
         let (_, flip) = provider_anchor(ui.ctx().content_rect(), trigger.rect.center().x, width);
-        let height = (trigger.rect.top() - ui.ctx().content_rect().top() - 134.).clamp(88., 262.);
+        // Size against the longest *available* list. Moving between providers,
+        // searching, or scrolling cannot move the panel under the pointer.
+        let mut rails = 1 + usize::from(!self.cache_models.is_empty());
+        let mut longest = self.cache_models.len().max(self.chat.models.len() + 1);
+        for p in self.settings.providers.iter().filter(|p| p.enabled) {
+            let n = p.mappings().take(8).count();
+            if n > 0 {
+                rails += 1;
+                longest = longest.max(n);
+            }
+        }
+        let natural = (rails.max(longest).min(8) as f32 * 36. + 3.).clamp(80., 262.);
+        let height =
+            (trigger.rect.top() - ui.ctx().content_rect().top() - 134.).clamp(80., natural);
         let mut selection = None;
         let mut manage = false;
         menu(ui, &trigger, width + 20., "model-picker").show(|ui| {
@@ -537,6 +591,7 @@ impl App {
                                 self.picker.provider = id.into();
                                 self.picker.entered = Some(Instant::now());
                                 self.picker.search.clear();
+                                self.picker.cursor = None;
                                 ui.ctx().request_repaint();
                             }
                             response.on_hover_text(name);
@@ -601,19 +656,29 @@ impl App {
                 let ui = &mut ui.new_child(UiBuilder::new().id_salt("model-list").max_rect(pane));
                 ui.shrink_clip_rect(pane);
                 ui.set_width(right);
-                ui.horizontal(|ui| {
-                    heading(ui, tr("模型", "Models"), color(ui, 1));
-                    ui.add(
-                        crate::widgets::TextEdit::singleline(&mut self.picker.search)
+                let filter = ui
+                    .horizontal(|ui| {
+                        heading(ui, tr("模型", "Models"), color(ui, 1));
+                        let edit = crate::widgets::TextEdit::singleline(&mut self.picker.search)
                             .hint_text(tr("搜索模型", "Filter models"))
-                            .desired_width(ui.available_width() - 4.),
-                    );
-                });
+                            .desired_width((ui.available_width() - 4.).max(1.))
+                            .submit_on_enter(ui.ctx());
+                        ui.add(edit)
+                    })
+                    .inner;
+                if trigger.clicked() {
+                    filter.request_focus();
+                }
+                let entered = filter.lost_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(Key::Enter)
+                            && !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+                    });
                 ui.add_space(5.);
                 let provider = self.settings.providers.iter().find(|p| p.id == *id);
                 let query = self.picker.search.trim().to_lowercase();
                 let pool = id != DIRECT;
-                let models: Vec<(&str, bool)> = if let Some(provider) = provider {
+                let mut models: Vec<(&str, bool)> = if let Some(provider) = provider {
                     provider
                         .models
                         .iter()
@@ -630,6 +695,43 @@ impl App {
                         .chain(self.chat.models.iter().map(|m| (m.as_str(), false)))
                         .collect()
                 };
+                if !query.is_empty() {
+                    models.retain(|(alias, _)| {
+                        let name = if alias.is_empty() {
+                            text("默认模型")
+                        } else {
+                            alias
+                        };
+                        name.to_lowercase().contains(&query)
+                    });
+                }
+                if filter.changed() {
+                    self.picker.cursor = (!query.is_empty()).then_some(0);
+                }
+                let mut stepped = false;
+                if filter.has_focus() {
+                    ui.input_mut(|input| {
+                        if !input.events.iter().any(|e| matches!(e, Event::Ime(_))) {
+                            if input.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                                self.picker.cursor = Some(self.picker.cursor.map_or(0, |i| i + 1));
+                                stepped = true;
+                            }
+                            if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                                self.picker.cursor = Some(
+                                    self.picker.cursor.unwrap_or(models.len()).saturating_sub(1),
+                                );
+                                stepped = true;
+                            }
+                        }
+                    });
+                }
+                self.picker.cursor = models
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|last| self.picker.cursor.map(|i| i.min(last)));
+                if entered && self.picker.cursor.is_none() {
+                    filter.request_focus();
+                }
                 ui.set_opacity(0.78 + 0.22 * phase);
                 ScrollArea::vertical()
                     .id_salt(("models", id, &query))
@@ -637,15 +739,12 @@ impl App {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 3.;
                         let mut any = false;
-                        for (alias, preferred) in models {
+                        for (index, (alias, preferred)) in models.into_iter().enumerate() {
                             let name = if alias.is_empty() {
                                 text("默认模型")
                             } else {
                                 alias
                             };
-                            if !query.is_empty() && !name.to_lowercase().contains(&query) {
-                                continue;
-                            }
                             any = true;
                             let checked = id == source
                                 && (title == alias
@@ -673,7 +772,26 @@ impl App {
                                     )
                                 })
                                 .inner;
-                            if response.on_hover_text(name).clicked() {
+                            let cursor = Some(index) == self.picker.cursor;
+                            if cursor && filter.has_focus() {
+                                ui.painter().rect_stroke(
+                                    response.rect.shrink(0.5),
+                                    3,
+                                    Stroke::new(1_f32, color(ui, 1)),
+                                    StrokeKind::Inside,
+                                );
+                                if stepped {
+                                    response.scroll_to_me(None);
+                                }
+                            }
+                            #[cfg(test)]
+                            ui.data_mut(|d| {
+                                d.insert_temp(
+                                    Id::new(("test-model-row", alias)),
+                                    response.rect.center(),
+                                )
+                            });
+                            if response.on_hover_text(name).clicked() || (entered && cursor) {
                                 let model = if provider.is_some() {
                                     format!("cpx-{id}/{alias}")
                                 } else {
@@ -716,6 +834,9 @@ impl App {
         }
         if let Some((pool, model)) = selection {
             self.select_model(pool, model);
+            if self.picker.confirm.is_none() {
+                ui.memory_mut(|m| m.request_focus(Id::new("draft")));
+            }
         }
     }
 }
@@ -804,6 +925,109 @@ mod placement {
             }
         }
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyboard_filter_selects_and_returns_to_the_unchanged_draft() {
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let mut app = App::new(&ctx, settings.clone(), Gateway::new(settings).unwrap());
+        app.chat.active.id = "demo".into();
+        app.chat.draft = "work in progress".into();
+        app.chat.models = vec!["a".into(), "blue".into(), "bluebird".into()];
+        let frame = |app: &mut App, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(790., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.conversation(ctx),
+            );
+        };
+        let click = |app: &mut App, pos: Pos2| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let press = |app: &mut App, key: Key| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        let open = |app: &mut App| {
+            for _ in 0..3 {
+                frame(app, vec![]);
+            }
+            let (pos, id) =
+                ctx.data(|d| d.get_temp::<(Pos2, Id)>(Id::new("model-picker")).unwrap());
+            click(app, pos);
+            frame(app, vec![]);
+            assert!(Popup::is_id_open(&ctx, id));
+            id
+        };
+        let check = |app: &App, id: Id, model: &str| {
+            assert_eq!(app.chat.model, model);
+            assert!(!Popup::is_id_open(&ctx, id));
+            assert!(ctx.memory(|m| m.has_focus(Id::new("draft"))));
+            assert_eq!(app.chat.draft, "work in progress");
+        };
+        let id = open(&mut app);
+        frame(&mut app, vec![Event::Text("blue".into())]);
+        assert_eq!(app.picker.search, "blue");
+        press(&mut app, Key::ArrowDown);
+        press(&mut app, Key::Enter);
+        check(&app, id, "bluebird");
+
+        // Escape and submitting a query with no results must not silently
+        // revert a previous selection to the default model.
+        let id = open(&mut app);
+        frame(&mut app, vec![Event::Text("absent".into())]);
+        press(&mut app, Key::Enter);
+        assert!(Popup::is_id_open(&ctx, id));
+        press(&mut app, Key::Escape);
+        check(&app, id, "bluebird");
+
+        let id = open(&mut app);
+        for _ in 0..16 {
+            frame(&mut app, vec![]);
+        }
+        let row = ctx.data(|d| {
+            d.get_temp::<Pos2>(Id::new(("test-model-row", "a")))
+                .unwrap()
+        });
+        click(&mut app, row);
+        check(&app, id, "a");
+        frame(&mut app, vec![Event::Text("!".into())]);
+        assert!(app.chat.draft.contains('!'));
+
+        ctx.memory_mut(|m| m.surrender_focus(Id::new("draft")));
+        let gap = ctx.data(|d| {
+            let x = |key| d.get_temp::<(Pos2, Id)>(Id::new(key)).unwrap().0;
+            x("access-picker").lerp(x("model-picker"), 0.5)
+        });
+        click(&mut app, gap);
+        assert!(ctx.memory(|m| m.has_focus(Id::new("draft"))));
     }
 
     #[test]

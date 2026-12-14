@@ -100,7 +100,7 @@ fn scheme(ui: &mut Ui, colors: Palette, dark: bool, selected: bool) -> Response 
 
 impl App {
     pub(super) fn switch_mode(&mut self) {
-        self.settings.dark = if self.page == Page::Appearance {
+        self.settings.dark = if self.page == Page::Settings {
             !self.edit.dark
         } else {
             !self.settings.dark
@@ -257,7 +257,7 @@ impl App {
                 ui.colored_label(ui.visuals().error_fg_color, error.to_string());
             }
         }
-        ui.pixel_checkbox(
+        ui.pixel_switch(
             &mut self.edit.reduced_motion,
             crate::i18n::text("减少动态效果"),
         );

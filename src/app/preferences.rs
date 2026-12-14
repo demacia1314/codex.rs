@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn shortcuts(ui: &mut Ui) {
     for (name, key) in [
         (tr("新建对话", "New chat"), "Ctrl + N"),
+        (tr("设备与好友", "Devices & friends"), "Ctrl + Shift + L"),
         (tr("搜索对话", "Search chats"), "Ctrl + K"),
         (tr("聊天内查找", "Find in chat"), "Ctrl + F"),
         (
@@ -25,10 +26,66 @@ pub(super) fn shortcuts(ui: &mut Ui) {
         (tr("输入换行", "Insert newline"), "Shift + Enter"),
         (tr("补全或排队", "Complete or queue"), "Tab"),
     ] {
-        ui.horizontal(|ui| {
+        let width = ui.available_width();
+        let parts: Vec<_> = key
+            .split(" / ")
+            .enumerate()
+            .flat_map(|(i, keys)| {
+                (i > 0)
+                    .then_some(None)
+                    .into_iter()
+                    .chain(keys.split(" + ").map(Some))
+            })
+            .map(|part| {
+                let label = ui.painter().layout_no_wrap(
+                    part.unwrap_or("/").to_owned(),
+                    FontId::monospace(13.),
+                    ink(ui),
+                );
+                let w = if part.is_some() {
+                    (label.size().x + 16.).max(27.)
+                } else {
+                    14.
+                };
+                (label, w, part.is_some())
+            })
+            .collect();
+        let keys_width = parts.iter().map(|(_, w, _)| w + 4.).sum::<f32>() - 4.;
+        let name_width = ui
+            .painter()
+            .layout_no_wrap(
+                name.to_string(),
+                TextStyle::Body.resolve(ui.style()),
+                ink(ui),
+            )
+            .size()
+            .x;
+        let caps = |ui: &mut Ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (label, w, is_key) in parts {
+                let (r, _) = ui.allocate_exact_size(vec2(w, 25.), Sense::hover());
+                if is_key {
+                    crate::widgets::panel(
+                        ui.painter(),
+                        r,
+                        surface(ui),
+                        Stroke::new(1_f32, line(ui).color),
+                    );
+                }
+                ui.painter()
+                    .galley(r.center() - label.size() * 0.5, label, ink(ui));
+            }
+        };
+        if name_width + keys_width + 24. > width {
             ui.label(name);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.monospace(key));
-        });
+            ui.horizontal_wrapped(caps);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.add_space((ui.available_width() - keys_width).max(0.));
+                caps(ui);
+            });
+        }
     }
 }
 
@@ -37,13 +94,18 @@ impl App {
         self.settings_footer(ctx);
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let progress = reveal(ctx, self.entered);
-            ui.multiply_opacity(0.92 + progress * 0.08);
-            ui.add_space((1.0 - progress) * 3.0);
+            ui.multiply_opacity(0.72 + progress * 0.28);
             ScrollArea::vertical()
                 .id_salt(self.page as u8)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let max = (ui.available_width() - 56.0).min(820.0);
+                    let max = (ui.available_width()
+                        - if ui.available_width() < 550. {
+                            24.
+                        } else {
+                            52.
+                        })
+                    .clamp(1., 840.);
                     ui.horizontal_top(|ui| {
                         ui.add_space((ui.available_width() - max) / 2.0 - 6.0);
                         ui.vertical(|ui| {
@@ -56,14 +118,12 @@ impl App {
                             match self.page {
                                 Page::Providers => self.providers(ui),
                                 Page::Settings => self.settings_page(ui),
-                                Page::Appearance => {
-                                    Self::title(ui, Icon::Palette, crate::i18n::text("外观"));
-                                    self.typography(ui);
-                                    self.appearance(ui);
+                                Page::Shortcuts => {
+                                    Self::title(ui, Art::Keyboard, tr("快捷键", "Shortcuts"));
+                                    settings_card(ui, shortcuts);
                                 }
                                 Page::Account => self.account_page(ui),
                                 Page::Control => self.control.show(ui, &mut self.chat),
-                                Page::Devices => self.devices.show(ui, crate::i18n::english()),
                                 Page::Projects => self.projects_page(ui),
                                 Page::Updates => self.update_settings(ui),
                                 Page::Log => self.log_page(ui),
@@ -76,19 +136,17 @@ impl App {
         });
     }
 
-    pub(super) fn title(ui: &mut Ui, icon_name: Icon, title: &str) {
+    pub(super) fn title(ui: &mut Ui, art: Art, title: &str) {
         ui.horizontal(|ui| {
-            ui.label(icon(icon_name, 21.0).color(accent(ui)));
+            let (slot, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+            pixel::paint(ui, art, slot.center(), 28., 0.);
             ui.heading(title);
         });
         ui.add_space(14.0);
     }
 
     fn settings_footer(&mut self, ctx: &Context) {
-        if !matches!(
-            self.page,
-            Page::Settings | Page::Projects | Page::Appearance | Page::Providers
-        ) {
+        if !matches!(self.page, Page::Settings | Page::Projects | Page::Providers) {
             return;
         }
         TopBottomPanel::bottom("settings-actions")
@@ -101,14 +159,15 @@ impl App {
                     }
                     let changed = match self.page {
                         Page::Projects => self.edit.projects != self.settings.projects,
-                        Page::Appearance => {
-                            self.edit.dark != self.settings.dark
+                        Page::Settings => {
+                            self.edit.language != self.settings.language
+                                || self.edit.dark != self.settings.dark
                                 || self.edit.custom_theme != self.settings.custom_theme
                                 || self.edit.theme != self.settings.theme
                                 || self.edit.reduced_motion != self.settings.reduced_motion
                                 || self.edit.typography != self.settings.typography
                         }
-                        _ => self.edit.language != self.settings.language,
+                        _ => false,
                     };
                     if changed {
                         ui.colored_label(accent(ui), tr("未保存", "Unsaved"));
@@ -146,14 +205,15 @@ impl App {
     fn copy_category(&self, source: &Settings, target: &mut Settings) {
         match self.page {
             Page::Projects => target.projects.clone_from(&source.projects),
-            Page::Appearance => {
+            Page::Settings => {
+                target.language = source.language;
                 target.dark = source.dark;
                 target.theme.clone_from(&source.theme);
                 target.custom_theme = source.custom_theme;
                 target.reduced_motion = source.reduced_motion;
                 target.typography = source.typography;
             }
-            _ => target.language = source.language,
+            _ => {}
         }
     }
 
@@ -320,7 +380,7 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
-        Self::title(ui, Icon::Settings, tr("通用", "General"));
+        Self::title(ui, Art::Monitor, tr("通用", "General"));
         section(ui, crate::i18n::text("界面语言"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (language, name) in [
@@ -341,6 +401,8 @@ impl App {
                 }
             });
         });
+        settings_card(ui, |ui| self.appearance(ui));
+        ui.add_space(8.);
         section(
             ui,
             tr(
@@ -351,16 +413,16 @@ impl App {
                 let mut branch = !self.settings.hide_branch;
                 let mut usage = !self.settings.hide_usage;
                 let title = ui
-                    .pixel_checkbox(
+                    .pixel_switch(
                         &mut self.settings.show_chat_title,
                         tr("在窗口标题显示对话名称", "Show chat name in window title"),
                     )
                     .changed();
                 let git = ui
-                    .pixel_checkbox(&mut branch, tr("显示 Git 分支", "Show Git branch"))
+                    .pixel_switch(&mut branch, tr("显示 Git 分支", "Show Git branch"))
                     .changed();
                 let context = ui
-                    .pixel_checkbox(&mut usage, tr("显示上下文用量", "Show context usage"))
+                    .pixel_switch(&mut usage, tr("显示上下文用量", "Show context usage"))
                     .changed();
                 if title || git || context {
                     self.settings.hide_branch = !branch;
@@ -369,12 +431,11 @@ impl App {
                 }
             },
         );
-        section(ui, tr("快捷键", "Shortcuts"), |ui| {
-            shortcuts(ui);
-        });
+        self.typography(ui);
     }
 
     fn projects_page(&mut self, ui: &mut Ui) {
+        Self::title(ui, Art::Folder, tr("项目", "Projects"));
         if !self.settings.workspace_access.is_empty() {
             section(
                 ui,
@@ -424,24 +485,37 @@ impl App {
                 },
             );
         }
-        section(ui, crate::i18n::text("项目列表"), |ui| {
+        section(ui, tr("侧边栏项目", "Sidebar projects"), |ui| {
+            if self.edit.projects.is_empty() {
+                ui.weak(tr(
+                    "添加文件夹并保存后，就能从侧边栏直接发起对话。",
+                    "Add a folder and save to start chats from the sidebar.",
+                ));
+            }
             for cwd in self.edit.projects.clone() {
                 ui.horizontal(|ui| {
-                    ui.label(icon(Icon::Folder, 15.0));
-                    ui.label(&cwd);
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                    pixel::paint(ui, Art::Folder, slot.center(), 22., 0.);
+                    let width = (ui.available_width() - 36.).max(40.);
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 28.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            ui.add(Label::new(RichText::new(file_name(&cwd)).strong()).truncate())
+                                .on_hover_text(&cwd);
+                            ui.add(
+                                Label::new(RichText::new(&cwd).small().color(muted(ui))).truncate(),
+                            )
+                            .on_hover_text(&cwd);
+                        },
+                    );
                     if tool(ui, Icon::X, crate::i18n::text("移除项目")).clicked() {
                         self.edit.projects.retain(|item| item != &cwd);
                     }
                 });
             }
-            if ui
-                .pixel_button(if crate::i18n::english() {
-                    format!("{} Add project", char::from(Icon::FolderPlus))
-                } else {
-                    format!("{} 添加项目", char::from(Icon::FolderPlus))
-                })
-                .clicked()
-            {
+            if primary(ui, tr("+ 添加项目", "+ Add project")).clicked() {
                 self.file_dialog(
                     FileAction::Folder,
                     |d| d,
@@ -457,6 +531,7 @@ impl App {
     }
 
     fn account_page(&mut self, ui: &mut Ui) {
+        Self::title(ui, Art::Avatar, tr("账号与引擎", "Account & engine"));
         self.engine_settings(ui);
         if self.chat.quota.active {
             ui.add_space(9.);
@@ -480,7 +555,7 @@ impl App {
     }
 
     fn log_page(&mut self, ui: &mut Ui) {
-        Self::title(ui, Icon::ScrollText, crate::i18n::text("路由日志"));
+        Self::title(ui, Art::Files, crate::i18n::text("路由日志"));
         ui.horizontal(|ui| {
             if ui.pixel_button(crate::i18n::text("返回供应商")).clicked() {
                 self.page = Page::Providers;
@@ -503,8 +578,12 @@ impl App {
         route_stats::show(ui, &self.gateway, &self.chat);
         let events = self.gateway.events();
         if events.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(crate::i18n::text("尚无请求记录")).color(muted(ui)))
+            settings_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(28.), Sense::hover());
+                    pixel::paint(ui, Art::Files, slot.center(), 25., 0.);
+                    ui.weak(tr("当前日志为空", "The request log is empty"));
+                });
             });
         } else {
             for event in events {
@@ -524,20 +603,11 @@ pub(super) fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
             ui.painter().rect_filled(r, 1, accent(ui));
             ui.label(RichText::new(title).strong().size(16.));
         });
-        ui.add_space(8.);
+        ui.add_space(5.);
         content(ui);
     });
-    ui.add_space(10.0);
+    ui.add_space(7.0);
 }
 pub(super) fn settings_card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::NONE
-        .fill(ink(ui).gamma_multiply(if ui.visuals().dark_mode { 0.058 } else { 0.035 }))
-        .corner_radius(2)
-        .stroke(Stroke::new(1_f32, ink(ui).gamma_multiply(0.16)))
-        .inner_margin(Margin::symmetric(16, 13))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui)
-        })
-        .inner
+    crate::widgets::card(ui, content)
 }

@@ -61,12 +61,13 @@ impl App {
     }
 
     pub(super) fn update_settings(&mut self, ui: &mut Ui) {
+        Self::title(ui, Art::Globe, tr("更新与关于", "Updates & about"));
         preferences::section(ui, text("应用更新"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("codex.rs  v{VERSION}"));
                 let mut automatic = !self.settings.disable_update_checks;
                 if ui
-                    .pixel_checkbox(&mut automatic, text("自动检查更新"))
+                    .pixel_switch(&mut automatic, text("自动检查更新"))
                     .changed()
                 {
                     let mut next = self.settings.clone();

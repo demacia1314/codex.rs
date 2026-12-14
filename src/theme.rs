@@ -2,31 +2,6 @@ use eframe::egui::*;
 use lucide_icons::Icon;
 use std::{fs, path::PathBuf};
 
-pub fn logo() -> IconData {
-    let mut rgba = Vec::new();
-    for row in 0i32..64 {
-        for column in 0i32..64 {
-            let outside = ((column - 32).abs() - 16).max(0).pow(2)
-                + ((row - 32).abs() - 16).max(0).pow(2)
-                > 245;
-            let arrow = ((column - 29) + (row - 32).abs()).abs() <= 4 && (row - 32).abs() <= 13;
-            let dash = (35..=51).contains(&column) && (41..=46).contains(&row);
-            rgba.extend_from_slice(&if outside {
-                [0, 0, 0, 0]
-            } else if arrow || dash {
-                [246, 250, 255, 255]
-            } else {
-                [26, 33, 38, 255]
-            });
-        }
-    }
-    IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
-}
-
 pub fn fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let root =
@@ -332,7 +307,7 @@ pub fn reveal(ctx: &Context, start: std::time::Instant) -> f32 {
 pub fn primary(ui: &mut Ui, label: &str) -> Response {
     ui.add(
         crate::widgets::Button::new(RichText::new(label).color(ui.visuals().panel_fill))
-            .fill(ink(ui))
+            .fill(accent(ui))
             .min_size(vec2(80.0, 32.0)),
     )
 }

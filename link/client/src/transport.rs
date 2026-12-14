@@ -8,6 +8,7 @@ pub enum Event {
     State(V),
     Done,
     MessageResult(bool),
+    FriendResult(bool),
     Error(String),
     Expired,
 }
@@ -72,6 +73,8 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
                             Ok(_) => {
                                 if message {
                                     emit(Event::MessageResult(true));
+                                } else if op == "request" {
+                                    emit(Event::FriendResult(true));
                                 } else if op != "publish" {
                                     emit(Event::Done);
                                 }
@@ -85,6 +88,8 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
                             Err(e) => {
                                 if message {
                                     emit(Event::MessageResult(false));
+                                } else if op == "request" {
+                                    emit(Event::FriendResult(false));
                                 }
                                 // A lost response may invalidate the view in the UI. Force a
                                 // complete snapshot even when the peer did not change.

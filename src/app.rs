@@ -43,9 +43,8 @@ enum Page {
     Providers,
     Settings,
     Account,
-    Devices,
     Control,
-    Appearance,
+    Shortcuts,
     Projects,
     Updates,
     Log,
@@ -72,6 +71,7 @@ pub struct App {
     chat: Chat,
     control: crate::control::Panel,
     devices: codex_link::Link,
+    link_open: bool,
     page: Page,
     sidebar: bool,
     details: bool,
@@ -140,6 +140,7 @@ impl App {
             gateway,
             chat,
             devices: link::init(),
+            link_open: false,
             control: Default::default(),
             page: Page::Chat,
             sidebar: true,
@@ -351,6 +352,12 @@ impl App {
             self.page = Page::Chat;
             self.focus_search = true;
         }
+        if can_type
+            && !terminal_focus
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::L))
+        {
+            self.open_link(ctx);
+        }
         let composer = can_type
             && !terminal_focus
             && self.page == Page::Chat
@@ -402,6 +409,12 @@ impl App {
         }
         if self.chat.busy {
             ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if self.page == Page::Chat
+            && self.chat.loading.is_none()
+            && ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+        {
+            self.chat.acknowledge_finished();
         }
         self.sidebar(ctx);
         self.header(ctx);
@@ -478,6 +491,7 @@ impl App {
         self.rewind_dialog(ctx);
         self.permission_dialog(ctx);
         self.route_dialog(ctx);
+        self.link_window(ctx);
         #[cfg(feature = "ui-smoke")]
         self.capture(ctx);
     }
@@ -582,9 +596,21 @@ impl App {
                     self.chat.draft = "/".into();
                     self.focus_draft = true;
                 }
-                Ok("devices") => self.page = Page::Devices,
+                Ok("devices") => self.link_open = true,
                 Ok("control") => self.page = Page::Control,
                 Ok("account") => self.page = Page::Account,
+                Ok("projects") => self.page = Page::Projects,
+                Ok("about") => self.page = Page::Updates,
+                Ok("automations") => self.page = Page::Routines,
+                Ok(view @ ("installed" | "apps" | "hooks")) => {
+                    self.page = Page::Plugins;
+                    self.extensions_ui.tab = match view {
+                        "apps" => "apps",
+                        "hooks" => "hooks",
+                        _ => "plugins",
+                    };
+                    self.extensions();
+                }
                 Ok(view @ ("download" | "update-ready" | "update" | "install")) => {
                     self.updater.example(view)
                 }
@@ -712,14 +738,13 @@ impl App {
                         self.notice.clear();
                     }
                 }
-                Ok(view @ ("settings" | "theme" | "settings-narrow" | "fonts")) => {
+                Ok(view @ ("settings" | "theme" | "settings-narrow" | "fonts" | "shortcuts")) => {
                     if std::env::var("VIEW").as_deref() == Ok("settings-narrow") {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
                     }
-                    self.page = if view == "settings" {
-                        Page::Settings
-                    } else {
-                        Page::Appearance
+                    self.page = match view {
+                        "shortcuts" => Page::Shortcuts,
+                        _ => Page::Settings,
                     };
                     if std::env::var("VIEW").as_deref() == Ok("theme") {
                         self.edit.theme = codex_theme::ThemePack::from_json(include_bytes!(

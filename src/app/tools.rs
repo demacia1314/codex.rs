@@ -90,8 +90,10 @@ impl App {
                     .id_salt(self.page as u8)
                     .show(ui, |ui| {
                         if self.page == Page::Plugins {
-                            ui.horizontal(|ui| {
-                                pixel::button(ui, Art::Plugin, crate::i18n::text("插件"));
+                            ui.horizontal_wrapped(|ui| {
+                                let (slot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                                pixel::paint(ui, Art::Plugin, slot.center(), 28., 0.);
                                 ui.heading(crate::i18n::text("插件与技能"));
                                 if tool(ui, Icon::RefreshCw, crate::i18n::text("重新读取"))
                                     .clicked()
@@ -121,123 +123,152 @@ impl App {
     }
 
     fn routines(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            pixel::button(ui, Art::Bot, crate::i18n::text("自动化"));
+        ui.horizontal_wrapped(|ui| {
+            let (slot, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+            pixel::paint(ui, Art::Bot, slot.center(), 28., 0.);
             ui.heading(crate::i18n::text("自动化"));
             ui.small(crate::i18n::text("应用运行期间 · 只读"));
         });
-        ui.add_space(12.0);
-        if ui
-            .pixel_button(if self.chat.active.cwd.is_empty() {
-                crate::i18n::text("选择项目")
-            } else {
-                &self.chat.active.cwd
-            })
-            .clicked()
-        {
-            self.project();
-            self.page = Page::Routines;
-        }
-        ui.add(
-            crate::widgets::TextEdit::multiline(&mut self.tools.prompt)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(crate::i18n::text("任务内容"))
-                .background_color(surface(ui)),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if self.tools.minutes == 0 {
-                self.tools.minutes = 60;
-            }
-            ui.label(crate::i18n::text("每隔"));
-            ui.add(
-                DragValue::new(&mut self.tools.minutes)
-                    .range(5..=43200)
-                    .suffix(crate::i18n::text(" 分钟")),
-            );
-            ui.small(if self.chat.model.is_empty() {
-                crate::i18n::text("默认模型")
-            } else {
-                &self.chat.model
-            });
-            let enabled = !self.tools.prompt.trim().is_empty()
-                && !self.chat.active.cwd.is_empty()
-                && self.chat.ready;
+        ui.add_space(12.);
+        preferences::section(ui, tr("新建计划", "New schedule"), |ui| {
             if ui
-                .add_enabled_ui(enabled, |ui| primary(ui, crate::i18n::text("创建定时任务")))
-                .inner
+                .pixel_button(if self.chat.active.cwd.is_empty() {
+                    crate::i18n::text("选择项目")
+                } else {
+                    &self.chat.active.cwd
+                })
                 .clicked()
             {
-                self.settings.routines.push(Routine {
-                    prompt: std::mem::take(&mut self.tools.prompt),
-                    cwd: self.chat.active.cwd.clone(),
-                    minutes: self.tools.minutes,
-                    next: now() + self.tools.minutes * 60,
-                    enabled: true,
-                    pool: self.chat.pool,
-                    model: self.chat.model.clone(),
-                });
-                self.persist();
-                ui.ctx().request_repaint();
+                self.project();
+                self.page = Page::Routines;
             }
+            ui.add(
+                crate::widgets::TextEdit::multiline(&mut self.tools.prompt)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(crate::i18n::text("任务内容"))
+                    .background_color(surface(ui)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if self.tools.minutes == 0 {
+                    self.tools.minutes = 60;
+                }
+                ui.label(crate::i18n::text("每隔"));
+                ui.add(
+                    DragValue::new(&mut self.tools.minutes)
+                        .range(5..=43200)
+                        .suffix(crate::i18n::text(" 分钟")),
+                );
+                for (minutes, name) in [
+                    (15, tr("15 分钟", "15m")),
+                    (60, tr("每小时", "Hourly")),
+                    (1440, tr("每天", "Daily")),
+                ] {
+                    ui.pixel_selectable_value(&mut self.tools.minutes, minutes, name);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.small(if self.chat.model.is_empty() {
+                    crate::i18n::text("默认模型")
+                } else {
+                    &self.chat.model
+                });
+                let enabled = !self.tools.prompt.trim().is_empty()
+                    && !self.chat.active.cwd.is_empty()
+                    && self.chat.ready;
+                if ui
+                    .add_enabled_ui(enabled, |ui| primary(ui, crate::i18n::text("创建定时任务")))
+                    .inner
+                    .clicked()
+                {
+                    self.settings.routines.push(Routine {
+                        prompt: std::mem::take(&mut self.tools.prompt),
+                        cwd: self.chat.active.cwd.clone(),
+                        minutes: self.tools.minutes,
+                        next: now() + self.tools.minutes * 60,
+                        enabled: true,
+                        pool: self.chat.pool,
+                        model: self.chat.model.clone(),
+                    });
+                    self.persist();
+                    ui.ctx().request_repaint();
+                }
+            });
         });
-        ui.add_space(18.0);
-        ui.separator();
+        ui.add_space(8.);
+        ui.strong(format!(
+            "{}  ·  {}",
+            tr("计划列表", "Schedules"),
+            self.settings.routines.len()
+        ));
+        if self.settings.routines.is_empty() {
+            crate::widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(34.), Sense::hover());
+                    pixel::paint(ui, Art::Clock, slot.center(), 28., 0.);
+                    ui.weak(tr(
+                        "暂无计划，创建后会在这里显示下次执行时间。",
+                        "No schedules yet. Next runs will appear here.",
+                    ));
+                });
+            });
+        }
         let mut remove = None;
         let mut run = None;
         let mut changed = false;
         for (index, task) in self.settings.routines.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.pixel_checkbox(&mut task.enabled, "").changed() {
-                    task.next = now() + task.minutes * 60;
-                    changed = true;
-                }
-                ui.label(short(&task.prompt, 26))
-                    .on_hover_text(&task.prompt);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tool(ui, Icon::Trash2, crate::i18n::text("删除计划")).clicked() {
-                        remove = Some(index);
+            crate::widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.pixel_switch(&mut task.enabled, "").changed() {
+                        task.next = now() + task.minutes * 60;
+                        changed = true;
                     }
-                    if ui
-                        .add_enabled_ui(self.tools.running.is_none(), |ui| {
-                            tool(ui, Icon::Play, crate::i18n::text("立即运行"))
+                    ui.label(short(&task.prompt, 26))
+                        .on_hover_text(&task.prompt);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tool(ui, Icon::Trash2, crate::i18n::text("删除计划")).clicked() {
+                            remove = Some(index);
+                        }
+                        if ui
+                            .add_enabled_ui(self.tools.running.is_none(), |ui| {
+                                tool(ui, Icon::Play, crate::i18n::text("立即运行"))
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            run = Some(index);
+                        }
+                    });
+                });
+                let next = if task.enabled {
+                    chrono::DateTime::from_timestamp(task.next as i64, 0)
+                        .map(|date| {
+                            date.with_timezone(&chrono::Local)
+                                .format("%m-%d %H:%M")
+                                .to_string()
                         })
-                        .inner
-                        .clicked()
-                    {
-                        run = Some(index);
+                        .unwrap_or_default()
+                } else {
+                    crate::i18n::text("已暂停").into()
+                };
+                ui.small({
+                    if crate::i18n::english() {
+                        format!(
+                            "{}  ·  {} min  ·  {}",
+                            file_name(&task.cwd),
+                            task.minutes,
+                            next
+                        )
+                    } else {
+                        format!(
+                            "{}  ·  {} 分钟  ·  {}",
+                            file_name(&task.cwd),
+                            task.minutes,
+                            next
+                        )
                     }
                 });
             });
-            let next = if task.enabled {
-                chrono::DateTime::from_timestamp(task.next as i64, 0)
-                    .map(|date| {
-                        date.with_timezone(&chrono::Local)
-                            .format("%m-%d %H:%M")
-                            .to_string()
-                    })
-                    .unwrap_or_default()
-            } else {
-                crate::i18n::text("已暂停").into()
-            };
-            ui.small({
-                if crate::i18n::english() {
-                    format!(
-                        "{}  ·  {} min  ·  {}",
-                        file_name(&task.cwd),
-                        task.minutes,
-                        next
-                    )
-                } else {
-                    format!(
-                        "{}  ·  {} 分钟  ·  {}",
-                        file_name(&task.cwd),
-                        task.minutes,
-                        next
-                    )
-                }
-            });
-            ui.separator();
         }
         if let Some(index) = remove {
             self.settings.routines.remove(index);

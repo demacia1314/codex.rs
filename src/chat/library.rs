@@ -95,6 +95,18 @@ impl Chat {
             self.library.change = Some((self.serial, id.to_owned(), method, name.to_owned()));
         }
     }
+    fn refresh_after_edit(&mut self) {
+        // A list requested while forking may arrive after the archive succeeds.
+        // Ignore that snapshot and force a fresh first page. Keep the concurrent
+        // subagent lookup, which happens to use the same RPC method.
+        if self.library.request.is_some() {
+            self.invalidate_search();
+        }
+        self.pending
+            .retain(|id, method| *method != "thread/list" || Some(*id) == self.agent_request);
+        self.list(false);
+    }
+
     pub(super) fn library_response(&mut self, id: u64, message: &Value) -> bool {
         if self.library.change.as_ref().is_some_and(|c| c.0 == id) {
             let (_, target, method, name) = self.library.change.take().unwrap();
@@ -127,7 +139,7 @@ impl Chat {
                 }
                 self.library.removed = Some(target);
             }
-            self.list(false);
+            self.refresh_after_edit();
             return true;
         }
         let result = &message["result"];
@@ -138,7 +150,7 @@ impl Chat {
             } else {
                 self.library.restored = true;
                 self.invalidate_search();
-                self.list(false);
+                self.refresh_after_edit();
             }
             return true;
         }
@@ -163,5 +175,44 @@ impl Chat {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn late_thread_list_cannot_restore_archived_conversation() {
+        let (engine, _wire) = Engine::test_channel();
+        let mut chat = Chat::with_engine(engine, &Settings::default());
+        let ctx = Context::default();
+        chat.ready = true;
+        chat.history.push(Thread {
+            id: "original".into(),
+            ..Default::default()
+        });
+        chat.list(false);
+        let stale = chat.serial;
+        chat.list_agents(true);
+        let agents = chat.serial;
+        chat.search_history("", false, false);
+        let search = chat.serial;
+        chat.change_history("original", "thread/archive", "");
+        let archive = chat.serial;
+        chat.dispatch_packet(&ctx, json!({"id":archive,"result":{}}));
+        let fresh = chat.serial;
+        assert!(fresh > archive);
+        assert!(chat.pending.contains_key(&agents));
+        for id in [stale, search] {
+            chat.dispatch_packet(&ctx, json!({"id":id,"result":{"data":[{"id":"original"}]}}));
+        }
+        assert!(chat.history.is_empty() && chat.library.hits.is_empty());
+        chat.dispatch_packet(
+            &ctx,
+            json!({"id":fresh,"result":{"data":[{"id":"branch"}]}}),
+        );
+        assert_eq!(chat.history.len(), 1);
+        assert_eq!(chat.history[0].id, "branch");
     }
 }

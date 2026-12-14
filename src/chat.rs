@@ -729,6 +729,17 @@ impl Chat {
         }
     }
 
+    pub fn configure_control(&mut self, exe: &std::path::Path) {
+        self.catalog.control_error.clear();
+        self.rpc(
+            "config/value/write",
+            crate::control::settings(exe, self.catalog.config_version.as_deref()),
+        );
+        if self.pending.contains_key(&self.serial) {
+            self.catalog.control_write = Some(self.serial);
+        }
+    }
+
     pub fn list(&mut self, more: bool) {
         if self.pending.iter().any(|(id, method)| {
             *method == "thread/list"
@@ -861,6 +872,7 @@ impl Chat {
         if !self.prepare_attachments() {
             return;
         }
+        self.outcomes.remove(&self.active.id);
         self.tracked = true;
         self.submitted_command = command;
         if command {
@@ -935,6 +947,19 @@ impl Chat {
         }
     }
 
+    /// A finished badge represents a result the user has not viewed yet.
+    /// Reading a history snapshot, or polling a hidden tab, must not acknowledge it.
+    pub fn acknowledge_finished(&mut self) {
+        if !self.busy
+            && self.approvals.is_empty()
+            && self.queued.is_empty()
+            && self.outcomes.get(&self.active.id) == Some(&Outcome::Finished)
+        {
+            self.outcomes.remove(&self.active.id);
+            self.tracked = false;
+        }
+    }
+
     fn completed_status(&mut self, status: &Value) {
         let kind = match status.as_str() {
             Some("completed") => Outcome::Finished,
@@ -942,7 +967,8 @@ impl Chat {
             Some("interrupted") => Outcome::Stopped,
             _ => return,
         };
-        if !self.active.id.is_empty() {
+        if !self.active.id.is_empty() && (self.tracked || !self.turn.is_empty()) {
+            self.tracked = true;
             self.outcomes.insert(self.active.id.clone(), kind);
         }
     }
@@ -1156,6 +1182,19 @@ impl Chat {
                     }
                 }
             } else if let Some(method) = self.pending.remove(&id) {
+                if self.catalog.control_write == Some(id) {
+                    self.catalog.control_write = None;
+                    if !message["error"].is_null() {
+                        self.catalog.control_error = error_message(&message["error"]);
+                    } else {
+                        self.read_layers();
+                        self.rpc("config/mcpServer/reload", json!({}));
+                    }
+                    return;
+                }
+                if method == "config/read" && !message["error"].is_null() {
+                    self.catalog.control_error = error_message(&message["error"]);
+                }
                 if method == "thread/live-settings" {
                     self.complete_tuning(id, &message);
                     return;
@@ -1618,9 +1657,7 @@ impl Chat {
                         entries
                     })
                     .collect();
-                if let Some(last) = thread["turns"].as_array().and_then(|v| v.last()) {
-                    self.completed_status(&last["status"]);
-                }
+                // Snapshots contain historical turns, not new completion notifications.
                 let rejoining = std::mem::take(&mut self.restoring);
                 if rejoining && !self.turn.is_empty() {
                     self.busy = true;
@@ -1971,6 +2008,7 @@ impl Chat {
             "thread/goal/updated" => self.goal = params["goal"].clone(),
             "thread/goal/cleared" => self.goal = Value::Null,
             "turn/started" => {
+                self.outcomes.remove(&self.active.id);
                 self.tracked = true;
                 if !self.busy {
                     self.since = Instant::now();

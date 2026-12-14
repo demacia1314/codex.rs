@@ -1,65 +1,31 @@
+pub use crate::pixel::panel;
 use crate::theme::{UiColor, accent, current, ink, line, surface};
 use eframe::egui::*;
-use eframe::emath::GuiRounding;
 
-pub fn panel(painter: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
-    let rect = rect.round_to_pixels(painter.pixels_per_point());
-    if !painter.is_visible() || !painter.clip_rect().intersects(rect) || !rect.is_positive() {
-        return;
-    }
-    // A single mesh with non-overlapping strips keeps translucent corners crisp.
-    let ppp = painter.pixels_per_point();
-    let unit = (2. * ppp).round() / ppp;
-    let edge = (stroke.width * ppp).round() / ppp;
-    if rect.width() < 8. * unit || rect.height() < 6. * unit || edge > unit {
-        painter.rect(rect, 1, fill, stroke, StrokeKind::Inside);
-        return;
-    }
-    let mut mesh = Mesh::default();
-    let mut strip = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
-        if w > 0. && h > 0. && color != Color32::TRANSPARENT {
-            mesh.add_colored_rect(
-                Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h)),
-                color,
-            );
-        }
-    };
-    let (w, h) = (rect.width(), rect.height());
-    for bottom in [false, true] {
-        let line = |y: f32, dy: f32| if bottom { h - y - dy } else { y };
-        strip(unit * 2., line(0., edge), w - 4. * unit, edge, stroke.color);
-        strip(
-            unit * 2. + edge,
-            line(edge, unit - edge),
-            w - 4. * unit - 2. * edge,
-            unit - edge,
-            fill,
+// Paint beneath the contents after measuring them, so growth and localization
+// never clip the border or force a second layout pass.
+pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let layer = ui.painter().add(Shape::Noop);
+    let margin = if ui.available_width() < 430. { 10 } else { 15 };
+    let out = Frame::NONE
+        .inner_margin(Margin::symmetric(margin, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui)
+        });
+    let rect = out.response.rect;
+    if ui.is_rect_visible(rect) {
+        let fill = ui
+            .visuals()
+            .panel_fill
+            .lerp_to_gamma(ink(ui), if ui.visuals().dark_mode { 0.066 } else { 0.025 });
+        let stroke = Stroke::new(1_f32, fill.lerp_to_gamma(ink(ui), 0.15));
+        ui.painter().set(
+            layer,
+            crate::pixel::panel_shape(ui.painter(), rect, fill, stroke),
         );
-        strip(
-            unit + edge,
-            line(unit, unit),
-            w - 2. * (unit + edge),
-            unit,
-            fill,
-        );
-        for right in [false, true] {
-            let x = if right { w - unit - edge } else { unit };
-            strip(x, line(unit, unit), edge, unit, stroke.color);
-            let x = if right {
-                w - 2. * unit - edge
-            } else {
-                2. * unit
-            };
-            strip(x, line(edge, unit - edge), edge, unit - edge, stroke.color);
-        }
     }
-    for x in [0., w - edge] {
-        strip(x, 2. * unit, edge, h - 4. * unit, stroke.color);
-    }
-    strip(edge, 2. * unit, w - 2. * edge, h - 4. * unit, fill);
-    if !mesh.indices.is_empty() {
-        painter.add(mesh);
-    }
+    out.inner
 }
 
 pub struct Button {
@@ -125,9 +91,11 @@ impl Widget for Button {
             )
         });
         if ui.is_rect_visible(rect) {
-            let hover = ui
-                .ctx()
-                .animate_bool(response.id.with("hover"), response.hovered());
+            let hover = ui.ctx().animate_bool_with_time(
+                response.id.with("hover"),
+                response.hovered() || response.has_focus(),
+                ui.style().animation_time * 0.68,
+            );
             let press = ui.ctx().animate_bool_with_time(
                 response.id.with("press"),
                 response.is_pointer_button_down_on(),
@@ -146,13 +114,15 @@ impl Widget for Button {
             );
             let face = rect
                 .shrink2(vec2(0.0, 1.0))
-                .translate(vec2(0.0, press.round()));
+                .shrink(press)
+                .translate(vec2(0.0, press));
+            let focus = response.has_focus();
             if self.selected {
                 panel(
                     ui.painter(),
                     face,
-                    tone.gamma_multiply(0.14 + hover * 0.06),
-                    Stroke::NONE,
+                    tone.gamma_multiply(0.14 + hover * 0.07),
+                    Stroke::new(1_f32, tone.gamma_multiply(0.48 + hover * 0.32)),
                 );
             } else if in_menu || !self.framed {
                 if hover > 0. || response.has_focus() {
@@ -168,12 +138,16 @@ impl Widget for Button {
                     ui.painter(),
                     face,
                     fill,
-                    Stroke::new(1_f32, ink(ui).gamma_multiply(0.12 + hover * 0.14)),
+                    Stroke::new(1_f32, line(ui).color.lerp_to_gamma(tone, 0.62 * hover)),
                 );
             }
-            if response.has_focus() {
-                ui.painter()
-                    .rect_stroke(face, 6, Stroke::new(1_f32, tone), StrokeKind::Inside);
+            if focus {
+                panel(
+                    ui.painter(),
+                    face,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1_f32, tone),
+                );
             }
             let position = if in_menu {
                 face.left_center() + vec2(padding.x + 5., -galley.size().y / 2.)
@@ -197,6 +171,7 @@ pub trait PixelUi {
         value: Value,
         text: impl Into<WidgetText>,
     ) -> Response;
+    fn pixel_switch(&mut self, checked: &mut bool, text: impl Into<WidgetText>) -> Response;
     fn pixel_checkbox(&mut self, checked: &mut bool, text: impl Into<WidgetText>) -> Response;
     fn pixel_menu_button<R>(
         &mut self,
@@ -231,6 +206,59 @@ impl PixelUi for Ui {
             response.mark_changed();
         }
         response
+    }
+    fn pixel_switch(&mut self, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
+        let g = text.into().into_galley(
+            self,
+            Some(TextWrapMode::Wrap),
+            (self.available_width() - 49.).max(65.),
+            TextStyle::Button,
+        );
+        let (rect, mut r) = self.allocate_exact_size(
+            vec2(g.size().x + 49., (g.size().y + 4.).max(30.)),
+            Sense::click(),
+        );
+        if r.clicked() {
+            *checked = !*checked;
+            r.mark_changed();
+        }
+        r.widget_info(|| {
+            WidgetInfo::selected(WidgetType::Checkbox, self.is_enabled(), *checked, g.text())
+        });
+        let tone = accent(self);
+        let hover = self
+            .ctx()
+            .animate_bool(r.id.with("hover"), r.hovered() || r.has_focus());
+        let progress = crate::theme::ease(self.ctx().animate_bool_with_time(
+            r.id.with("on"),
+            *checked,
+            self.style().animation_time * 0.75,
+        ));
+        let center = rect.left_center() + vec2(18., 0.);
+        let track = Rect::from_center_size(center, vec2(34., 18.));
+        let fill = surface(self).lerp_to_gamma(tone, progress * 0.28);
+        panel(
+            self.painter(),
+            track,
+            fill,
+            Stroke::new(
+                1_f32,
+                line(self)
+                    .color
+                    .lerp_to_gamma(tone, progress.max(hover * 0.8)),
+            ),
+        );
+        let thumb = center + vec2(14. * progress - 7., 0.);
+        self.painter()
+            .rect_filled(Rect::from_center_size(thumb, vec2(12., 8.)), 0, ink(self));
+        self.painter()
+            .rect_filled(Rect::from_center_size(thumb, vec2(8., 12.)), 0, ink(self));
+        self.painter().galley(
+            rect.left_center() + vec2(46., -g.size().y * 0.5),
+            g,
+            ink(self),
+        );
+        r.on_hover_cursor(CursorIcon::PointingHand)
     }
     fn pixel_checkbox(&mut self, checked: &mut bool, text: impl Into<WidgetText>) -> Response {
         let galley = text.into().into_galley(
@@ -370,19 +398,27 @@ impl<'text> TextEdit<'text> {
         let padding = vec2(10.0, 6.0);
         let output = self.inner.frame(false).margin(padding).show(ui);
         let fill = current(ui.ctx()).sidebar.color();
-        let border = if output.response.has_focus() {
-            Stroke::new(1.0_f32, accent(ui))
-        } else if output.response.hovered() {
-            Stroke::new(1.0_f32, crate::theme::muted(ui))
-        } else {
-            line(ui)
-        };
-        let painter = ui.painter();
-        painter.set(
-            background,
-            Shape::rect_filled(output.response.rect.shrink(1.0), 5, fill),
+        let focus = ui.ctx().animate_bool_with_time(
+            output.response.id.with("lit"),
+            output.response.has_focus(),
+            ui.style().animation_time * 0.6,
         );
-        panel(painter, output.response.rect, Color32::TRANSPARENT, border);
+        let hovered = ui
+            .ctx()
+            .animate_bool(output.response.id.with("hover"), output.response.hovered());
+        let stroke = line(ui)
+            .color
+            .lerp_to_gamma(accent(ui), focus.max(hovered * 0.45));
+        let p = ui.painter();
+        p.set(
+            background,
+            crate::pixel::panel_shape(
+                p,
+                output.response.rect,
+                fill.lerp_to_gamma(accent(ui), focus * 0.025),
+                Stroke::new(1_f32, stroke),
+            ),
+        );
         output
     }
 }

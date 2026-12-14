@@ -6,7 +6,24 @@ fn metric(ui: &mut Ui, title: &str, number: impl std::fmt::Display, color: Color
     let mut job = eframe::egui::text::LayoutJob::default();
     job.append(title, 0.0, TextFormat::simple(font.clone(), muted(ui)));
     job.append(&number.to_string(), 5.0, TextFormat::simple(font, color));
-    ui.label(job);
+    let galley = WidgetText::from(job).into_galley(
+        ui,
+        Some(TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Body,
+    );
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(galley.size().x + 16., galley.size().y + 9.),
+        Sense::hover(),
+    );
+    crate::widgets::panel(
+        ui.painter(),
+        rect,
+        color.gamma_multiply(0.055),
+        Stroke::new(1_f32, color.gamma_multiply(0.12)),
+    );
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, ink(ui));
 }
 
 fn page(ui: &mut Ui, key: &str, title: &str, len: usize, size: usize) -> std::ops::Range<usize> {
@@ -57,7 +74,12 @@ fn counts(ui: &mut Ui, stats: Counts) {
             if stats.failed > 0 { bad } else { normal },
         );
         if stats.running() > 0 {
-            metric(ui, tr("进行中", "In flight"), stats.running(), accent(ui));
+            metric(
+                ui,
+                tr("进行中", "In flight"),
+                stats.running(),
+                ui.visuals().warn_fg_color,
+            );
         }
         if stats.cancelled > 0 {
             metric(ui, tr("取消", "Cancelled"), stats.cancelled, normal);
@@ -109,27 +131,29 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
         return;
     };
     ui.ctx().request_repaint_after(Duration::from_secs(1));
-    ui.horizontal_wrapped(|ui| {
-        ui.strong(tr("本次运行", "This session"));
-        if !snapshot.rows.is_empty()
-            && ui
-                .pixel_small_button(tr("清空统计", "Reset stats"))
-                .on_hover_text(tr(
-                    "保留冷却时间和请求日志。",
-                    "Keep cooldowns and the request log.",
-                ))
-                .clicked()
-        {
-            gateway.clear_route_stats();
-            chat.worker_request("clearStats");
-            ui.ctx().request_repaint();
-        }
-    });
-    counts(ui, snapshot.total);
-    ui.weak(tr(
+    crate::widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(tr("本次运行", "This session"));
+            if !snapshot.rows.is_empty()
+                && ui
+                    .pixel_small_button(tr("清空统计", "Reset stats"))
+                    .on_hover_text(tr(
+                        "保留冷却时间和请求日志。",
+                        "Keep cooldowns and the request log.",
+                    ))
+                    .clicked()
+            {
+                gateway.clear_route_stats();
+                chat.worker_request("clearStats");
+                ui.ctx().request_repaint();
+            }
+        });
+        counts(ui, snapshot.total);
+        ui.weak(tr(
         "按上游请求计数，切换供应商或密钥会另计一次。仅保留最近 128 组供应商和模型。",
         "Each upstream attempt counts separately. The most recent 128 provider and model pairs are retained.",
     ));
+    });
     if !snapshot.health.is_empty() {
         ui.add_space(6.0);
         let range = page(
@@ -194,10 +218,18 @@ pub(super) fn show(ui: &mut Ui, gateway: &Gateway, chat: &Chat) {
         );
         for row in &snapshot.rows[range] {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("{}  /  {}", row.provider, row.model)).color(accent(ui)),
-            );
-            counts(ui, row.counts);
+            crate::widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                    pixel::paint(ui, Art::Chip, slot.center(), 21., 0.);
+                    ui.label(
+                        RichText::new(format!("{}  /  {}", row.provider, row.model))
+                            .color(accent(ui))
+                            .strong(),
+                    );
+                });
+                counts(ui, row.counts);
+            });
         }
     }
     ui.add_space(8.0);

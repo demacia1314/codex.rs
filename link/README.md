@@ -1,12 +1,13 @@
 # codex.rs Link
 
-Sign in under **Settings → Devices & friends** on Windows and in the native Android app. Use one Link account for your own devices. Register with a single-use invitation from the administrator. No QR code or email is required. Keep the Windows app running.
+Open **Friends** at the bottom right of the Windows app or press **Ctrl+Shift+L**. Sign in there and in the native Android app. Use one Link account for your own devices. Choose **Register**, enter a username, device name and password, then use a four-character, case-insensitive single-use invitation from the administrator. User passwords must contain at least 6 characters and fit within 256 UTF-8 bytes. No QR code or email is required. Keep the Windows app running.
 
 Use the keyboard’s **Done** action for sign-in fields. Messages accept line breaks. Confirm the edit, then tap **Send**. A queued message still needs to be processed by the receiving device. Up to 16 inactive drafts are kept in memory by device and chat until you sign out or the app process exits.
 
 ## Access
 
 - Devices on your account can see and control your online clients. Revoke lost devices under **Account**. Sessions expire after 30 days.
+- The Windows friends window supports pinning. Use the online filter to find an online friend or copy your username to share it. Presence counts accepted friends once per account. Device names and session data are subject to separate permissions.
 - To share a device, accept a friend request, then select **View** or **Control** on that device. Sharing starts private. A friend can see the shared device name and online status before connecting.
 - Each friend connection requires the receiving device to approve a specific request within 90 seconds. Access lasts up to 30 minutes. The owner can decline, disconnect, change the grant or remove the friend. Changes to grants invalidate active connections between the accounts.
 - **Control** can send messages, switch or create chats, stop a running turn and respond to supported tool approvals on Windows. This can change files and run commands with the permissions of that session. Only grant it to people you trust. Android can control the Windows client and receive notes. It does not expose the phone OS.
@@ -27,9 +28,9 @@ cargo test --locked --release --manifest-path link/Cargo.toml -p codex-link-serv
 cargo build --locked --release --manifest-path link/Cargo.toml -p codex-link-server
 ```
 
-Run the binary as a dedicated unprivileged user in a private, persistent directory with a restrictive umask. Run `codex-link-server init-admin` once, supplying a strong random password of at least 20 characters on standard input. Launch `codex-link-server` from the same directory. It stores `link.sqlite3` there and binds to `127.0.0.1:29186`.
+Run the binary as a dedicated unprivileged user in a private, persistent directory with a restrictive umask. Run `codex-link-server init-admin` once, supplying a strong random password of at least 20 characters on standard input. Launch `codex-link-server` from the same directory. It stores `link.sqlite3` there and binds to `127.0.0.1:29186`. The first launch creates `invite.key`, a 32-byte HMAC-SHA256 key (mode 0600 on Linux). Keep the key private. Back it up separately from the database and restore both when migrating. Losing the key invalidates outstanding short invitations.
 
-Proxy `/codex-link/` over HTTPS to the loopback service, stripping the prefix. Overwrite `X-Real-IP` at your trusted edge, allow 30 seconds for long polls, disable caching and keep authorization headers and request bodies out of logs. Use a private encrypted tunnel if the proxy and server run on separate machines. The dashboard at `/codex-link/admin` uses the separate `admin` login. Admin sessions last one hour. Invitations expire in 24 hours. To self-host, change `ENDPOINT` in [transport.rs](client/src/transport.rs) before building both clients.
+Proxy `/codex-link/` over HTTPS to the loopback service, stripping the prefix. Overwrite `X-Real-IP` at your trusted edge, allow 30 seconds for long polls, disable caching and keep authorization headers and request bodies out of logs. Use a private encrypted tunnel if the proxy and server run on separate machines. The dashboard at `/codex-link/admin` uses the separate `admin` login. Admin sessions last one hour. Administrators can pause registration, disable or enable accounts, reset passwords, end sessions, revoke a device, disconnect a link, and filter and export up to 2,000 recent audit events as CSV. Resetting a password signs out all devices on that account. Invitations default to 24 hours. Set a duration in minutes, hours or days, or select no expiration. Active invitations can be retimed or revoked. Even with no expiry, each code can be used only once. Existing 24-character invitations remain valid until expiry. To self-host, change `ENDPOINT` in [transport.rs](client/src/transport.rs) before building both clients.
 
 For the Android release use PowerShell 7, JDK 21, Android SDK platform 35, SDK build tools and NDK r28c on Windows. Supply a private PKCS#12 keystore, set `JAVA_HOME` and load `CODEX_RS_SIGNING_PASSWORD` from a secret store. Keep signing keys and passwords out of the repository.
 

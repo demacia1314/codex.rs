@@ -67,9 +67,113 @@ fn snapshot(c: &Chat) -> V {
         .collect();
     let (approval, request) = approval(c).unzip();
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
- "thread":c.active.id,"turn":c.turn,"busy":c.busy,"threads":threads,"approval":approval,"request":request,"model":c.model})
+ "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.model})
+}
+fn link_id() -> ViewportId {
+    ViewportId::from_hash_of("codex-rs-link")
 }
 impl App {
+    pub(super) fn open_link(&mut self, ctx: &Context) {
+        if self.link_open {
+            ctx.send_viewport_cmd_to(link_id(), ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(link_id(), ViewportCommand::Focus);
+        }
+        self.link_open = true;
+    }
+    pub(super) fn link_window(&mut self, ctx: &Context) {
+        if !self.link_open {
+            return;
+        }
+        let level = if self.devices.pinned {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        };
+        let builder = ViewportBuilder::default()
+            .with_title("codex.rs · Link")
+            .with_inner_size([426., 684.])
+            .with_min_inner_size([350., 420.])
+            .with_window_level(level);
+        let en = crate::i18n::english();
+        ctx.show_viewport_immediate(link_id(), builder, |ctx, class| {
+            if class == ViewportClass::Embedded {
+                Window::new("codex.rs · Link")
+                    .default_size([415., 600.])
+                    .open(&mut self.link_open)
+                    .show(ctx, |ui| self.devices.show(ui, en));
+                return;
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.link_open = false;
+                ctx.request_repaint_of(ViewportId::ROOT);
+                return;
+            }
+            CentralPanel::default()
+                .frame(
+                    Frame::NONE
+                        .fill(ctx.style().visuals.panel_fill)
+                        .inner_margin(16),
+                )
+                .show(ctx, |ui| self.devices.show(ui, en));
+        });
+    }
+    pub(super) fn friend_button(&mut self, ui: &mut Ui, width: f32) {
+        let pending = self.devices.pending();
+        let state = self.devices.presence();
+        let (label, color) = match state {
+            _ if pending > 0 => (
+                format!("{pending} {}", tr("待确认", "requests")),
+                ui.visuals().warn_fg_color,
+            ),
+            None if !self.devices.logged_in() => (tr("设备与好友", "Friends").into(), muted(ui)),
+            None => (tr("已离线", "Offline").into(), muted(ui)),
+            Some((_, n)) if n > 0 => (
+                format!("{n} {}", tr("人工作中", "working")),
+                ui.visuals().warn_fg_color,
+            ),
+            Some((n, _)) => (format!("{n} {}", tr("人在线", "online")), accent(ui)),
+        };
+        let (r, res) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+        let t = ui.ctx().animate_bool(
+            res.id.with("hover"),
+            res.hovered() || res.has_focus() || self.link_open,
+        );
+        let p = ui.painter();
+        pixel::panel(
+            p,
+            r,
+            color.gamma_multiply(0.05 + 0.07 * t),
+            Stroke::new(1_f32, color.gamma_multiply(0.15 + 0.5 * t)),
+        );
+        pixel::paint(ui, Art::Agent(2), r.left_center() + vec2(17., 0.), 22., t);
+        p.rect_filled(
+            Rect::from_center_size(r.left_center() + vec2(26., 7.), Vec2::splat(6.)),
+            0,
+            color,
+        );
+        if width > 60. {
+            let text = WidgetText::from(RichText::new(&label).size(13.)).into_galley(
+                ui,
+                Some(TextWrapMode::Truncate),
+                width - 39.,
+                TextStyle::Body,
+            );
+            p.galley(
+                r.left_center() + vec2(34., -text.size().y * 0.5),
+                text,
+                if state.is_none() { ink(ui) } else { color },
+            );
+        }
+        let tip = tr("设备与好友", "Devices & friends");
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip));
+        if res
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("{tip} · Ctrl+Shift+L\n{label}"))
+            .clicked()
+        {
+            self.open_link(ui.ctx());
+        }
+    }
     fn remote(&mut self, a: &V) -> bool {
         let c = &mut self.chat;
         if a["scope"] != scope(c)
@@ -124,8 +228,8 @@ impl App {
         }
         if self.devices.pending() > before {
             self.notice = tr(
-                "收到连接请求，请在设置 → 设备与好友中确认",
-                "Connection request · Settings → Devices & friends",
+                "收到连接请求，请在右下角的设备与好友中确认",
+                "Connection request · Open Devices & friends at the bottom right",
             )
             .into();
         }

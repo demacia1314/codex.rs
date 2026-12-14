@@ -467,7 +467,10 @@ mod tests {
         let start = Instant::now();
         loop {
             session.update();
-            let contents = session.output.0.parser.lock().unwrap().screen().contents();
+            // Wait for the same rendered snapshot the caller asserts on.
+            // The PTY can receive another frame between update and a parser read.
+            let last = session.screen.wrapped.len().saturating_sub(1) as u16;
+            let contents = session.copy((0, 0), (last, session.screen.cols.saturating_sub(1)));
             if contents.contains(text) {
                 return;
             }
@@ -481,7 +484,6 @@ mod tests {
     }
 
     #[test]
-
     fn powershell_persistent_session() {
         let project = tempfile::tempdir().unwrap();
         let mut session = Session::start(

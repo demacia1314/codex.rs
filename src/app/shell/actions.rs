@@ -322,11 +322,13 @@ impl App {
         let mut chosen = None;
         for (_, index, thread, submitted, busy) in rows {
             let current = index.is_none();
-            let state = self.chat.outcome(&thread.id).unwrap_or(if busy {
-                crate::chat::Outcome::Running
-            } else {
-                crate::chat::Outcome::Finished
-            });
+            let Some(state) = self
+                .chat
+                .outcome(&thread.id)
+                .or_else(|| busy.then_some(crate::chat::Outcome::Running))
+            else {
+                continue;
+            };
             let (status, color) = status_badge(ui, state);
             let label = status;
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
@@ -533,17 +535,30 @@ impl App {
             let mut enter = false;
             if rename {
                 let edit = ui.add(
-                    crate::widgets::TextEdit::singleline(&mut m.name).desired_width(f32::INFINITY),
+                    crate::widgets::TextEdit::singleline(&mut m.name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(tr("输入会话名称", "Conversation name"))
+                        .submit_on_enter(ctx),
                 );
                 if std::mem::take(&mut m.focus) {
                     edit.request_focus();
                 }
                 enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if enter && (m.name.trim().is_empty() || !self.chat.ready || self.chat.history_pending()) {
+                    edit.request_focus();
+                }
             } else {
                 ui.strong(&m.thread.title);
             }
-            ui.weak(format!("{} · {}", m.thread.cwd, age(m.thread.updated)));
-            ui.small(&m.thread.id);
+            ui.horizontal(|ui| {
+                let (slot, _) = ui.allocate_exact_size(Vec2::splat(19.), Sense::hover());
+                pixel::paint(ui, Art::Folder, slot.center(), 18., 0.);
+                ui.add(Label::new(RichText::new(format!("{} · {}", file_name(&m.thread.cwd), age(m.thread.updated))).weak()).truncate())
+                    .on_hover_text(&m.thread.cwd);
+            });
+            if !rename && !m.thread.id.is_empty() {
+                ui.small(format!("ID  {}", m.thread.id));
+            }
             if delete {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
@@ -559,26 +574,27 @@ impl App {
                     done = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let enabled = self.chat.ready
-                        && (rename || !self.chat.running(&m.thread.id))
-                        && (!rename || !m.name.trim().is_empty())
-                        && !self.chat.history_pending();
+                    let unavailable = if !self.chat.ready {
+                        Some(tr("正在连接引擎", "Waiting for engine"))
+                    } else if !rename && self.chat.running(&m.thread.id) {
+                        Some(tr("请先结束当前任务", "Finish the active task first"))
+                    } else if rename && m.name.trim().is_empty() {
+                        Some(tr("请输入会话名称", "Enter a conversation name"))
+                    } else if self.chat.history_pending() {
+                        Some(tr("正在更新会话", "Updating conversations"))
+                    } else {None};
                     let color = if delete {
                         Color32::from_rgb(189, 45, 61)
                     } else {
                         Color32::from_rgb(27, 115, 88)
                     };
-                    if enabled
-                        && (ui
-                            .add(
-                                crate::widgets::Button::new(
-                                    RichText::new(verb).color(Color32::WHITE),
-                                )
-                                .fill(color),
-                            )
-                            .clicked()
-                            || enter)
-                    {
+                    let button = ui.add_enabled(unavailable.is_none(),crate::widgets::Button::new(
+                        RichText::new(verb).color(Color32::WHITE),
+                    ).fill(color));
+                    if let Some(reason)=unavailable {
+                        button.on_disabled_hover_text(reason);
+                        ui.add(Label::new(RichText::new(reason).small().weak()).truncate());
+                    } else if button.clicked() || enter {
                         let method = if rename {
                             "thread/name/set"
                         } else if delete {
@@ -589,9 +605,6 @@ impl App {
                         self.chat
                             .change_history(&m.thread.id, method, m.name.trim());
                         done = true;
-                    }
-                    if !enabled {
-                        ui.weak(tr("暂不可用", "Unavailable"));
                     }
                 });
             });

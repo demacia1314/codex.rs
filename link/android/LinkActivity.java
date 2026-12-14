@@ -107,8 +107,12 @@ public final class LinkActivity extends NativeActivity {
         input.setHint(args.optString(0));
         float density = getResources().getDisplayMetrics().density;
         int pad = Math.round(16 * density);
+        android.graphics.drawable.GradientDrawable box = new android.graphics.drawable.GradientDrawable();
+        box.setColor(0xff090b0c);
+        box.setStroke(Math.max(1, Math.round(density)), 0xff36795f);
+        input.setBackground(box);
         input.setPadding(pad, pad, pad, pad);
-        input.setBackgroundColor(0xff0b101a);
+        input.setHighlightColor(0x604ceca7);
         input.setTextSize(18);
         boolean secret = args.optBoolean(2), multi = args.optBoolean(3);
         input.setSingleLine(!multi);
@@ -121,8 +125,18 @@ public final class LinkActivity extends NativeActivity {
             (secret ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
         input.setText(args.optString(1));
         input.setSelection(input.length());
+        android.widget.TextView title = new android.widget.TextView(this);
+        title.setText(">_  " + args.optString(0));
+        title.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+        title.setTextSize(16);
+        title.setTextColor(0xff55ecb7);
+        title.setPadding(pad, pad, pad, pad);
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.setPadding(pad, 0, pad, 0);
+        frame.addView(input, new android.widget.FrameLayout.LayoutParams(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
         AlertDialog d = new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(args.optString(0)).setView(input)
+            .setCustomTitle(title).setView(frame)
             .setPositiveButton(android.R.string.ok,(dialog,which)->result.set("+"+input.getText()))
             .setNegativeButton(android.R.string.cancel,null)
             .create();
@@ -157,13 +171,24 @@ public final class LinkActivity extends NativeActivity {
             signal(EDIT_CLOSED);
             return;
         }
-        d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff141d2b));
+        d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff141616));
         d.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xff55ecb7);
-        d.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xffacc0d8);
+        d.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xffb6bdbb);
     }
     public String bridge(String op,String data){
         try {
+            if(op.equals("motion")) return android.animation.ValueAnimator.areAnimatorsEnabled()?"on":"off";
             if(op.equals("locale")) return java.util.Locale.getDefault().getLanguage();
+            if(op.equals("copyUser")){
+                android.content.ClipboardManager clipboard=getSystemService(android.content.ClipboardManager.class);
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Link",data));
+                if(android.os.Build.VERSION.SDK_INT<33){
+                    runOnUiThread(()->android.widget.Toast.makeText(this,
+                        java.util.Locale.getDefault().getLanguage().equals("zh")?"账号已复制":"Username copied",
+                        android.widget.Toast.LENGTH_SHORT).show());
+                }
+                return "ok";
+            }
             if(op.equals("insets")) return safeArea;
             if(op.equals("poll")) return result.getAndSet("");
             if(op.equals("background")){

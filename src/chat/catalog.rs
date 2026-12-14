@@ -4,6 +4,9 @@ use super::*;
 pub struct Catalog {
     pub plugins: Vec<Plugin>,
     pub mcp_names: Vec<String>,
+    pub control_configured: Option<bool>,
+    pub control_error: String,
+    pub(super) control_write: Option<u64>,
     pub config_version: Option<String>,
     pub layers: Vec<(String, String, bool)>,
     pub sources: Vec<(String, String)>,
@@ -134,6 +137,8 @@ impl Chat {
 
     pub fn read_layers(&mut self) {
         self.pending.retain(|_, method| *method != "config/read");
+        self.catalog.control_configured = Some(false);
+        self.catalog.control_error.clear();
         self.catalog.layers.clear();
         self.catalog.config_version = None;
         self.catalog.mcp_names.clear();
@@ -189,6 +194,7 @@ impl Chat {
         let catalog = &mut self.catalog;
         match method {
             "config/read" => {
+                catalog.control_configured = Some(crate::control::configured(result));
                 for layer in result["layers"].as_array().into_iter().flatten() {
                     let source = &layer["name"];
                     if let Some(servers) = layer["config"]["mcp_servers"].as_object() {

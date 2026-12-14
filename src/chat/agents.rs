@@ -115,6 +115,40 @@ mod tests {
         chat.notify(json!({"method":"turn/completed","params":{"threadId":"one","turn":{"id":"turn","status":"completed"}}}));
         assert!(chat.tracked);
         assert_eq!(chat.outcome("one"), Some(Outcome::Finished));
+        chat.acknowledge_finished();
+        assert_eq!(chat.outcome("one"), None);
+        assert!(!chat.tracked);
+        chat.notify(json!({"method":"turn/completed","params":{"threadId":"one","turn":{"id":"turn","status":"completed"}}}));
+        assert_eq!(chat.outcome("one"), None);
+    }
+
+    #[tokio::test]
+    async fn history_never_creates_badges_and_only_viewed_results_clear() {
+        let (engine, _wire) = Engine::test_channel();
+        let mut chat = Chat::with_engine(engine, &Settings::default());
+        let ctx = Context::default();
+        chat.active.id = "work".into();
+        chat.notify(
+            json!({"method":"turn/started","params":{"threadId":"work","turn":{"id":"t"}}}),
+        );
+        chat.acknowledge_finished();
+        assert!(chat.tracked);
+        chat.reset(String::new());
+        chat.dispatch_packet(&ctx,json!({"method":"turn/completed","params":{"threadId":"work","turn":{"id":"t","status":"completed"}}}));
+        for i in 0..8 {
+            let id = format!("past{i}");
+            chat.response(
+                "thread/read",
+                &json!({"thread":{"id":id,"turns":[{"id":"prev","status":"completed"}]}}),
+            );
+            chat.acknowledge_finished();
+            assert_eq!(chat.outcome(&id), None);
+            assert_eq!(chat.outcome("work"), Some(Outcome::Finished));
+        }
+        chat.activate(0);
+        chat.acknowledge_finished();
+        assert_eq!(chat.outcome("work"), None);
+        assert!(!chat.tracked);
     }
 
     #[tokio::test]

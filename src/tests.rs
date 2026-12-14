@@ -531,6 +531,21 @@ async fn settle(chat: &mut crate::chat::Chat, condition: impl Fn(&crate::chat::C
 }
 
 #[tokio::test]
+async fn isolated_computer_use_config_round_trip() {
+    let (_, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut engine = Engine::launch(Default::default(), gateway, Some(home.path().to_owned()));
+    wait(&mut engine, |msg| msg["id"] == 0).await;
+    let value = crate::control::settings(&std::env::current_exe().unwrap(), None);
+    engine.send(json!({"id":11,"method":"config/value/write","params":value}));
+    let reply = wait(&mut engine, |msg| msg["id"] == 11).await;
+    assert!(reply["error"].is_null(), "{reply}");
+    engine.send(json!({"id":12,"method":"config/read","params":{"includeLayers":true}}));
+    let snapshot = wait(&mut engine, |msg| msg["id"] == 12).await;
+    assert!(crate::control::configured(&snapshot["result"]));
+}
+
+#[tokio::test]
 async fn isolated_mcp_and_skills() {
     mcp_round_trip(false).await;
 }

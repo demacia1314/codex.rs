@@ -42,11 +42,11 @@ fn compact_elapsed_time_rolls_over() {
 
 fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
     let (label, art) = match phase {
-        Phase::Preparing => (tr("准备会话", "Preparing chat"), Art::Crab),
-        Phase::Sending => (tr("正在发送", "Sending"), Art::Crab),
-        Phase::Waiting => (tr("等待响应", "Waiting for response"), Art::Crab),
-        Phase::Thinking => (tr("思考中", "Thinking"), Art::Crab),
-        Phase::Writing => (tr("正在回复", "Writing"), Art::Crab),
+        Phase::Preparing => (tr("准备会话", "Preparing chat"), Art::Prompt),
+        Phase::Sending => (tr("正在发送", "Sending"), Art::Prompt),
+        Phase::Waiting => (tr("等待响应", "Waiting for response"), Art::Prompt),
+        Phase::Thinking => (tr("思考中", "Thinking"), Art::Prompt),
+        Phase::Writing => (tr("正在回复", "Writing"), Art::Prompt),
         Phase::Tool => (tr("正在使用工具", "Using tools"), Art::Terminal),
         Phase::Approval => (tr("等待确认", "Needs input"), Art::Shield),
         Phase::Retry => (tr("正在重试", "Retrying"), Art::Network),
@@ -221,10 +221,49 @@ impl App {
         }
     }
 
+    fn status_strip(&mut self, ctx: &Context) {
+        let usage = !self.settings.hide_usage;
+        let show_quota = usage && !self.chat.pool && self.chat.quota.active;
+        if show_quota {
+            self.chat.sync_quota(false, false);
+        }
+        let avg = if usage { self.chat.average() } else { None };
+        TopBottomPanel::bottom("link-strip").show_separator_line(false)
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(12,5)))
+            .show(ctx,|ui|{
+                let available=ui.available_width();
+                let width=if available<510. && (avg.is_some()||show_quota) {38.}else{146.};
+                let stats=(available-width-ui.spacing().item_spacing.x).max(1.);
+                ui.horizontal_top(|ui|{
+                    ui.allocate_ui_with_layout(vec2(stats,28.), Layout::left_to_right(Align::Center).with_main_wrap(true),|ui|{
+                        ui.set_max_width(stats);
+                        if let Some(avg)=avg{
+                            let compact=stats<365.;
+                            let title=if compact {tr("首字","TTFT")}else{tr("平均首字","Avg first token")};
+                            let tip=tr("本次打开期间当前会话的已完成轮次。首字从提交到正文，速度按引擎报告的输出 token 总数除以对应轮次总用时，包含等待与工具时间。","Completed turns in this session. First token measures time to visible text. Average throughput includes waits and tools.");
+                            ui.label(icon(Icon::Clock,14.).color(muted(ui))).on_hover_text(tip);
+                            ui.label(RichText::new(format!("{title} {:.2} s",avg.first())).color(muted(ui)).size(13.)).on_hover_text(tip);
+                            if let Some(speed)=avg.speed(){
+                                ui.label(RichText::new(format!("{} {speed:.1} t/s", if compact {""}else{tr("平均","Avg")})).color(accent(ui)).size(13.)).on_hover_text(tip);
+                            }
+                            if !compact{
+                                let unit=if avg.count==1{tr("轮","turn")}else{tr("轮","turns")};
+                                ui.weak(format!("·  {} {unit}",avg.count));
+                            }
+                        }
+                        if show_quota && quota::summary(ui,&self.chat.quota){self.page=Page::Account;}
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|self.friend_button(ui,width));
+                });
+            });
+    }
     pub fn conversation(&mut self, ctx: &Context) {
         self.details(ctx);
         self.find_bar(ctx);
         self.agent_strip(ctx);
+        // Keep the welcome block centered when the footer appears or wraps.
+        let main_height = ctx.available_rect().height();
+        self.status_strip(ctx);
         let available = ctx.available_rect().height();
         let empty =
             self.chat.active.id.is_empty() && self.chat.entries.is_empty() && !self.chat.busy;
@@ -240,7 +279,9 @@ impl App {
                 // optional suggestion row so typing the first letter won't move it.
                 let size_id = Id::new("new-conversation-height");
                 let measured = ctx.data(|data| data.get_temp::<f32>(size_id));
-                let offset = ((available - measured.unwrap_or(326.)) * 0.5)
+                let height = measured.unwrap_or(326.);
+                let offset = ((main_height - height) * 0.5)
+                    .min(available - height - 6.)
                     .max(6.)
                     .round();
                 ScrollArea::vertical().id_salt("start").show(ui, |ui| {
@@ -940,7 +981,7 @@ fn message(
                     phase_badge(ui, Phase::Writing, age);
                 } else {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
-                    pixel::paint(ui, Art::Crab, rect.center(), 26., 1. - amount);
+                    pixel::paint(ui, Art::Prompt, rect.center(), 26., 1. - amount);
                     ui.label(
                         RichText::new("codex.rs")
                             .monospace()
@@ -1286,7 +1327,7 @@ impl App {
         let background = ui.painter().add(Shape::Noop);
         let mut divider = 0.;
         let frame = Frame::NONE
-            .inner_margin(Margin::symmetric(13, if short_window { 7 } else { 10 }))
+            .inner_margin(Margin::symmetric(12, if short_window { 6 } else { 8 }))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.attachment_strip(ui);
@@ -1425,11 +1466,11 @@ impl App {
                         }
                     });
                 ui.visuals_mut().clip_rect_margin = previous_margin;
-                divider = ui.next_widget_position().y + if short_window { 1. } else { 3. };
-                ui.add_space(if short_window { 7.0 } else { 11.0 });
+                divider = ui.next_widget_position().y + if short_window { 1. } else { 2. };
+                ui.add_space(if short_window { 5.0 } else { 7.0 });
                 let compact = ui.available_width() < 600.0
                     || self.settings.typography.interface >= 18 && ui.available_width() < 710.0;
-                ui.horizontal(|ui| {
+                let toolbar = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if tool(
                         ui,
@@ -1479,7 +1520,7 @@ impl App {
                             self.chat.ready && self.chat.has_input()
                         };
                         let (rect, reply) =
-                            ui.allocate_exact_size(Vec2::splat(33.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
                         let amount =
                             ease(ui.ctx().animate_bool(reply.id, reply.hovered() && enabled));
                         let pressed = ui.ctx().animate_bool_with_time(
@@ -1505,7 +1546,7 @@ impl App {
                             center,
                             Align2::CENTER_CENTER,
                             char::from(if live { Icon::Square } else { Icon::ArrowUp }),
-                            FontId::new(19.0, FontFamily::Name("icons".into())),
+                            FontId::new(17.0, FontFamily::Name("icons".into())),
                             ui.visuals().panel_fill,
                         );
                         if reply
@@ -1529,6 +1570,11 @@ impl App {
                         });
                     });
                 });
+                // Only the blank space behind the controls restores the
+                // draft. The actual buttons keep their own pointer events.
+                if toolbar.response.interact(Sense::click()).clicked() {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
             });
         let rect = frame.response.rect;
         let tint = if self.chat.busy {
@@ -1717,29 +1763,6 @@ impl App {
                 }
             });
         });
-        if !self.settings.hide_usage {
-            let show_quota = !self.chat.pool && self.chat.quota.active;
-            if show_quota {
-                self.chat.sync_quota(false, false);
-            }
-            if show_quota || self.chat.average().is_some() {
-                ui.horizontal_wrapped(|ui|{
-            if let Some(avg)=self.chat.average(){
-            ui.horizontal(|ui|{
-                ui.add_space(6.);
-                ui.label(icon(Icon::Clock,14.).color(muted(ui)));
-                ui.label(RichText::new(format!("{} {:.2} s",tr("平均首字","Avg first token"),avg.first())).color(muted(ui)).size(13.));
-                if let Some(speed)=avg.speed(){
-                    ui.separator();
-                    ui.label(RichText::new(format!("{} {speed:.1} t/s",tr("平均","Avg"))).color(accent(ui)).size(13.));
-                }
-                ui.weak(format!("·  {} {}",avg.count,tr("轮","turns")));
-            }).response.on_hover_text(tr("本次打开期间当前会话的已完成轮次。首字从提交到正文，速度按引擎报告的输出 token 总数除以对应轮次总用时，包含等待与工具时间。","Completed turns observed in this session. First token measures time to visible text. Throughput divides reported output tokens by total elapsed time, including waits and tools."));
-            }
-            if show_quota && quota::summary(ui,&self.chat.quota) {self.page=Page::Account;}
-            });
-            }
-        }
         if send && self.chat.loading.is_none() && self.chat.has_input() {
             if self.chat.active.cwd.is_empty() {
                 self.focus_draft = true;

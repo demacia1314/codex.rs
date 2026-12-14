@@ -1,4 +1,6 @@
-use eframe::egui::*;
+//! Pixel art and cut-corner panels shared by desktop and mobile.
+use egui::emath::GuiRounding;
+use egui::*;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Art {
@@ -18,7 +20,9 @@ pub enum Art {
     Flask,
     Files,
     Avatar,
-    Crab,
+    Prompt,
+    Phone,
+    Keyboard,
     Chat,
     Globe,
     Car,
@@ -121,9 +125,17 @@ impl Art {
                 "......4444......\n.....433332.....\n.....433332.....\n.....433332.....\n......2222......\n.......33.......\n.......33.......\n...3333333333...\n...3........3...\n...3........3...\n.4444.....4444..\n433332...433332.\n433332...433332.\n433332...433332.\n.2222.....2222..",
                 purple,
             ),
-            Crab => (
-                ".....uuuuuu.....\n...uuaaaaaauu...\n..uu..4444..uu..\n.au.44333344.ua.\n.au4333333334ua.\nau333333333333ua\naau3ww3333ww3uaa\nawu3113333113uwa\nauu3pp3113pp3uua\n.a233333333332a.\n.34433322333443.\n4344433..3344434\n3233322..2233323\n21222......22212\n.2............2.",
-                [0x391c35, 0xd04d30, 0xff803d, 0xffca7f],
+            Keyboard => (
+                "..444444444444..\n.43333333333332.\n4311111111111132\n4314414414414412\n4311111111111132\n4311441441441132\n4311111111111132\n4314414444414412\n4311111111111132\n.22222222222222.",
+                [0x362652, 0x7148aa, 0xac86ee, 0xf2e3ff],
+            ),
+            Prompt => (
+                "..222222222222..\n.22111111111122.\n2211111111111122\n2211111111111122\n221ww11111111122\n2211ww1111111122\n22111ww111111122\n2211ww1111111122\n221ww11144444122\n2211111144444122\n2211111111111122\n.22111111111122.\n..222222222222..",
+                [0x111617, 0xff8855, 0xffc49b, 0x4ceca7],
+            ),
+            Phone => (
+                "....44444444....\n...4333333322...\n...4311111122...\n...4311111122...\n...4311111122...\n...4311111122...\n...431111v122...\n...431v1v1122...\n...4311v11122...\n...4311111122...\n...4311111122...\n...4311111122...\n...4311111122...\n...4333443322...\n...2333333322...\n....22222222....",
+                [0x152534, 0x97551e, 0xff9651, 0xffddb0],
             ),
             Avatar => (
                 ".....222222.....\n...2233333322...\n..234433344332..\n..244333333332..\n.23333233233322.\n.23332232o22332.\n.232oo22ooo2322.\n.22o11oooo11o22.\n.2oo1woooo1woo2.\n..2oppooooppo2..\n...2oooooooo2...\n.....22oo22.....\n....34w33w43....\n...34w2cc2w43...\n...3222332223...\n...1222222221...",
@@ -257,7 +269,9 @@ fn sprites_have_theme_ink_and_never_rescale_during_hover() {
         Flask,
         Files,
         Avatar,
-        Crab,
+        Prompt,
+        Phone,
+        Keyboard,
         Chat,
         Globe,
         Car,
@@ -288,4 +302,81 @@ pub fn icon_button(ui: &mut Ui, art: Art) -> Response {
     let energy = ui.ctx().animate_bool(response.id, response.hovered());
     paint(ui, art, rect.center(), 23.0, energy);
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub fn logo() -> IconData {
+    let image = raster(Art::Prompt, true);
+    let mut rgba = Vec::with_capacity(72 * 72 * 4);
+    for y in 0..72 {
+        for x in 0..72 {
+            rgba.extend_from_slice(&image[(x / 4, y / 4)].to_array());
+        }
+    }
+    IconData {
+        rgba,
+        width: 72,
+        height: 72,
+    }
+}
+pub fn panel(painter: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
+    let shape = panel_shape(painter, rect, fill, stroke);
+    if !matches!(shape, Shape::Noop) {
+        painter.add(shape);
+    }
+}
+pub fn panel_shape(painter: &Painter, rect: Rect, fill: Color32, stroke: Stroke) -> Shape {
+    let rect = rect.round_to_pixels(painter.pixels_per_point());
+    if !painter.is_visible() || !painter.clip_rect().intersects(rect) || !rect.is_positive() {
+        return Shape::Noop;
+    }
+    // A single mesh with non-overlapping strips keeps translucent corners crisp.
+    let ppp = painter.pixels_per_point();
+    let unit = (2. * ppp).round() / ppp;
+    let edge = (stroke.width * ppp).round() / ppp;
+    if rect.width() < 8. * unit || rect.height() < 6. * unit || edge > unit {
+        return epaint::RectShape::new(rect, 1, fill, stroke, StrokeKind::Inside).into();
+    }
+    let mut mesh = Mesh::default();
+    let mut strip = |x: f32, y: f32, w: f32, h: f32, color: Color32| {
+        if w > 0. && h > 0. && color != Color32::TRANSPARENT {
+            mesh.add_colored_rect(
+                Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h)),
+                color,
+            );
+        }
+    };
+    let (w, h) = (rect.width(), rect.height());
+    for bottom in [false, true] {
+        let line = |y: f32, dy: f32| if bottom { h - y - dy } else { y };
+        strip(unit * 2., line(0., edge), w - 4. * unit, edge, stroke.color);
+        strip(
+            unit * 2. + edge,
+            line(edge, unit - edge),
+            w - 4. * unit - 2. * edge,
+            unit - edge,
+            fill,
+        );
+        strip(
+            unit + edge,
+            line(unit, unit),
+            w - 2. * (unit + edge),
+            unit,
+            fill,
+        );
+        for right in [false, true] {
+            let x = if right { w - unit - edge } else { unit };
+            strip(x, line(unit, unit), edge, unit, stroke.color);
+            let x = if right {
+                w - 2. * unit - edge
+            } else {
+                2. * unit
+            };
+            strip(x, line(edge, unit - edge), edge, unit - edge, stroke.color);
+        }
+    }
+    for x in [0., w - edge] {
+        strip(x, 2. * unit, edge, h - 4. * unit, stroke.color);
+    }
+    strip(edge, 2. * unit, w - 2. * edge, h - 4. * unit, fill);
+    mesh.into()
 }

@@ -1,3 +1,8 @@
+mod admin;
+mod invite;
+#[path = "../../password.rs"]
+mod password;
+
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json, Router,
@@ -68,6 +73,8 @@ fn username(b: &V) -> Result<String> {
 }
 fn init(db: &Connection) -> Result<()> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;
+ CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY CHECK(id=1),registration INTEGER NOT NULL);
+ INSERT OR IGNORE INTO policy VALUES(1,1);
  CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, pass TEXT NOT NULL, admin INTEGER DEFAULT 0, disabled INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, expires INTEGER, used TEXT);
  CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, owner TEXT REFERENCES users(name), label TEXT, token TEXT UNIQUE, expires INTEGER);
@@ -96,6 +103,7 @@ struct Hub {
     live: HashMap<String, Live>,
     rate: HashMap<String, (Instant, u32)>,
     seq: u64,
+    invitations: invite::Codes,
 }
 #[derive(Clone)]
 struct App {
@@ -105,13 +113,14 @@ struct App {
     dummy: Arc<String>,
 }
 impl App {
-    fn new(db: Connection) -> Self {
+    fn new(db: Connection, invitations: invite::Codes) -> Self {
         Self {
             hub: Arc::new(Mutex::new(Hub {
                 db,
                 live: HashMap::new(),
                 rate: HashMap::new(),
                 seq: rand::random(),
+                invitations,
             })),
             signals: Default::default(),
             slots: Arc::new(Semaphore::new(3)),
@@ -186,13 +195,27 @@ impl Hub {
 fn login(app: &App, b: &V, ip: &str) -> Result<V> {
     let _slot = app.slots.try_acquire().map_err(|_| BUSY)?;
     let user = username(b)?;
-    let pass = field(b, "password", 256)?;
+    let pass = field(b, "password", password::MAX_BYTES)?;
     let label = field(b, "label", 72)?;
     let register = b["op"] == "register";
+    let mut invite = None;
     let known = {
         let mut hub = app.lock()?;
         hub.limit(format!("ip:{ip}"), 20)?;
         hub.limit(format!("auth:{user}"), 9)?;
+        if register {
+            admin::check_registration(&hub.db)?;
+            if !password::valid(pass) {
+                return Err((StatusCode::BAD_REQUEST, "Use at least 6 characters"));
+            }
+            let code = field(b, "invite", 80)?.trim();
+            if code.len() == 4 {
+                hub.limit(format!("invite:{ip}"), 5)?;
+                hub.limit("invite:global-limit".into(), 30)?;
+                hub.invitations.throttle(ip)?;
+            }
+            invite = Some(hub.invitations.digest(code));
+        }
         hub.db
             .query_row(
                 "SELECT pass FROM users WHERE name=? AND disabled=0",
@@ -203,9 +226,6 @@ fn login(app: &App, b: &V, ip: &str) -> Result<V> {
             .map_err(sql)?
     };
     let secret = if register {
-        if pass.chars().count() < 10 {
-            return Err((StatusCode::BAD_REQUEST, "Use at least 10 characters"));
-        }
         encode(pass)?
     } else {
         let digest = known.as_deref().unwrap_or(&app.dummy);
@@ -219,11 +239,11 @@ fn login(app: &App, b: &V, ip: &str) -> Result<V> {
     };
     let mut hub = app.lock()?;
     let db = hub.db.transaction().map_err(sql)?;
-    if register {
-        let code = hash(field(b, "invite", 80)?);
+    if let Some(code) = invite {
+        admin::check_registration(&db)?;
         if db
             .execute(
-                "UPDATE invites SET used=? WHERE code=? AND used IS NULL AND expires>unixepoch()",
+                "UPDATE invites SET used=? WHERE code=? AND used IS NULL AND (expires IS NULL OR expires>unixepoch())",
                 params![user, code],
             )
             .map_err(sql)?
@@ -294,96 +314,8 @@ fn list(
         .map_err(sql)
 }
 fn manage(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
-    let db = &mut h.db;
-    if !me.admin {
-        return Err(DENY);
-    }
-    match op {
-        "admin" => {
-            let users = list(
-                db,
-                "SELECT name,disabled,(SELECT count(*) FROM devices WHERE owner=name AND expires>unixepoch()) FROM users WHERE admin=0 ORDER BY name LIMIT 1000",
-                [],
-                |r| {
-                    Ok(json!([
-                        r.get::<_, String>(0)?,
-                        r.get::<_, bool>(1)?,
-                        r.get::<_, i64>(2)?
-                    ]))
-                },
-            )?;
-            let invites = list(
-                db,
-                "SELECT code,expires,used FROM invites ORDER BY rowid DESC LIMIT 100",
-                [],
-                |r| {
-                    Ok(json!([
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<String>>(2)?
-                    ]))
-                },
-            )?;
-            let logs = list(
-                db,
-                "SELECT ts,actor,event,target FROM audit ORDER BY id DESC LIMIT 100",
-                [],
-                |r| {
-                    Ok(json!([
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?
-                    ]))
-                },
-            )?;
-            return Ok(json!({"users":users,"invites":invites,"logs":logs}));
-        }
-        "invite" => {
-            let code = key()[..24].to_string();
-            db.execute(
-                "INSERT INTO invites VALUES(?,unixepoch()+86400,NULL)",
-                [hash(&code)],
-            )
-            .map_err(sql)?;
-            audit(db, &me.user, op, "24h")?;
-            return Ok(json!({"code":code}));
-        }
-        "cancel" => {
-            db.execute(
-                "DELETE FROM invites WHERE code=? AND used IS NULL",
-                [field(b, "code", 64)?],
-            )
-            .map_err(sql)?;
-            audit(db, &me.user, op, "invite")?;
-        }
-        "disable" | "enable" | "kick" => {
-            let u = username(b)?;
-            if u == me.user {
-                return Err(DENY);
-            }
-            let tx = db.transaction().map_err(sql)?;
-            if op != "kick" {
-                tx.execute(
-                    "UPDATE users SET disabled=? WHERE name=? AND admin=0",
-                    params![op == "disable", u],
-                )
-                .map_err(sql)?;
-            }
-            if op != "enable" {
-                tx.execute("DELETE FROM devices WHERE owner=?", [&u])
-                    .map_err(sql)?;
-                tx.execute("DELETE FROM grants WHERE friend=?", [&u])
-                    .map_err(sql)?;
-            }
-            audit(&tx, &me.user, op, &u)?;
-            tx.commit().map_err(sql)?;
-        }
-        _ => return Err(DENY),
-    }
-    Ok(json!({}))
+    admin::manage(h, me, b, op, None)
 }
-
 fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
     let user = &me.user;
     if op == "logout" || op == "revoke" {
@@ -463,7 +395,17 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         audit(&h.db, user, op, device)?;
     } else if matches!(
         op,
-        "admin" | "invite" | "cancel" | "disable" | "enable" | "kick"
+        "admin"
+            | "invite"
+            | "retime"
+            | "cancel"
+            | "disable"
+            | "enable"
+            | "kick"
+            | "adminRevoke"
+            | "adminDisconnect"
+            | "registration"
+            | "resetPassword"
     ) {
         return Err(DENY);
     } else if op == "publish" {
@@ -589,17 +531,39 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
             let ok = connection(&h.db, user, &me.id, &id).is_some();
             let waiting=h.db.query_row("SELECT 1 FROM connections WHERE src=? AND dst=? AND until>unixepoch() AND allowed=0",params![me.id,id],|_|Ok(())).is_ok();
             Ok(
-                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"busy":ok&&active.is_some_and(|p|p.view["busy"]==true)}),
+                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"mobile":ok&&active.is_some_and(|p|p.view["mobile"]==true),"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
             )
         },
     )?;
+    // Presence is per accepted friend, independent of device sharing. Never
+    // include private device names, counts, tasks or messages in this map.
+    let mut presence = HashMap::<String, bool>::new();
+    let mut online =
+        h.db.prepare_cached(
+            "SELECT d.owner,d.id FROM friends f
+        JOIN devices d ON d.owner=CASE WHEN f.a=?1 THEN f.b ELSE f.a END
+        JOIN users u ON u.name=d.owner
+        WHERE (f.a=?1 OR f.b=?1) AND f.accepted=1 AND u.disabled=0 AND d.expires>unixepoch()",
+        )
+        .map_err(sql)?;
+    let mut rows = online.query([user]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let id: String = row.get(1).map_err(sql)?;
+        if let Some(live) = h.live.get(&id).filter(|s| s.seen > t - 40) {
+            let owner: String = row.get(0).map_err(sql)?;
+            *presence.entry(owner).or_default() |=
+                live.view["busy"] == true || live.view["working"] == true;
+        }
+    }
     let friends = list(
         &h.db,
         "SELECT CASE WHEN a=?1 THEN b ELSE a END AS peer,accepted,sender,coalesce((SELECT level FROM grants WHERE device=?2 AND friend=CASE WHEN a=?1 THEN b ELSE a END),0) FROM friends WHERE a=?1 OR b=?1 ORDER BY peer",
         params![user, me.id],
         |r| {
+            let peer: String = r.get(0)?;
+            let state = presence.get(&peer);
             Ok(
-                json!({"user":r.get::<_,String>(0)?,"accepted":r.get::<_,bool>(1)?,"incoming":r.get::<_,String>(2)?!=*user,"level":r.get::<_,i64>(3)?}),
+                json!({"user":peer,"accepted":r.get::<_,bool>(1)?,"incoming":r.get::<_,String>(2)?!=*user,"level":r.get::<_,i64>(3)?,"online":state.is_some(),"working":state==Some(&true)}),
             )
         },
     )?;
@@ -635,6 +599,26 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     if matches!(op, "register" | "login") {
         return login(app, body, ip);
     }
+    // Keep password hashing outside the relay lock. Re-check the session
+    // after the hash, in case the administrator logged out during the work.
+    let reset = if op == "resetPassword" {
+        {
+            let mut h = app.lock()?;
+            let me = identity(&h.db, token)?;
+            if !me.admin {
+                return Err(DENY);
+            }
+            h.limit(format!("reset:{}", me.user), 10)?;
+        }
+        let pass = field(body, "password", password::MAX_BYTES)?;
+        if !password::valid(pass) {
+            return Err(BAD);
+        }
+        let _slot = app.slots.try_acquire().map_err(|_| BUSY)?;
+        Some(encode(pass)?)
+    } else {
+        None
+    };
     let mut h = app.lock()?;
     let me = identity(&h.db, token)?;
     // An offline device must obtain fresh consent before accessing another account.
@@ -657,7 +641,29 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     if op == "request" {
         h.limit(format!("friend:{}", me.user), 10)?
     }
-    let r = mutate(&mut h, &me, body, op)?;
+    let mut notify = Vec::new();
+    if me.admin {
+        for k in ["src", "dst", "device"] {
+            if let Some(id) = body[k].as_str()
+                && let Some(name) =
+                    h.db.query_row("SELECT owner FROM devices WHERE id=?", [id], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()
+                    .map_err(sql)?
+            {
+                notify.push(name);
+            }
+        }
+    }
+    let r = if reset.is_some() {
+        admin::manage(&mut h, &me, body, op, reset)?
+    } else {
+        mutate(&mut h, &me, body, op)?
+    };
+    for owner in notify {
+        app.wake(&h.db, &owner, None)?;
+    }
     if op != "admin" {
         app.wake(&h.db, &me.user, body["user"].as_str())?;
     }
@@ -716,7 +722,7 @@ async fn main() {
         .expect("admin already initialized");
         return;
     }
-    let app = App::new(db);
+    let app = App::new(db, invite::Codes::open().expect("Cannot load invite.key"));
     let gc = app.clone();
     tokio::spawn(async move {
         loop {
@@ -752,7 +758,7 @@ mod tests {
     fn boot() -> App {
         let db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
-        App::new(db)
+        App::new(db, invite::Codes::test())
     }
     #[test]
     fn scoped_revocable_grants() {
@@ -798,7 +804,29 @@ mod tests {
         assert!(mutate(&mut h, &alice, &b, "grant").is_err());
         mutate(&mut h, &alice, &b, "request").unwrap();
         assert!(mutate(&mut h, &alice, &b, "accept").is_err());
+        assert_eq!(
+            sync(&mut h, &bob, &a).unwrap()["friends"][0]["online"],
+            false
+        );
         mutate(&mut h, &bob, &a, "accept").unwrap();
+        mutate(
+            &mut h,
+            &tablet,
+            &json!({"view":{"working":true,"title":"private"}}),
+            "publish",
+        )
+        .unwrap();
+        let state = sync(&mut h, &bob, &a).unwrap();
+        assert_eq!(state["friends"].as_array().unwrap().len(), 1);
+        assert_eq!(state["friends"][0]["working"], true);
+        assert_eq!(state["friends"][0]["online"], true);
+        assert!(!state.to_string().contains("private"));
+        assert_eq!(state["devices"].as_array().unwrap().len(), 1);
+        h.live.get_mut("tab").unwrap().seen = now() - 60;
+        assert_eq!(
+            sync(&mut h, &bob, &a).unwrap()["friends"][0]["working"],
+            false
+        );
         assert!(sync(&mut h, &bob, &a).unwrap()["view"].is_null());
         assert_eq!(
             sync(&mut h, &tablet, &a).unwrap()["view"]["title"],
@@ -846,6 +874,247 @@ mod tests {
         assert!(mutate(&mut h, &bob, &a, "revoke").is_err());
         assert!(manage(&mut h, &alice, &b, "invite").is_err());
     }
+    #[test]
+    fn six_character_registration_and_login_preserve_the_invite_on_failure() {
+        let app = boot();
+        let admin = Identity {
+            user: "admin".into(),
+            admin: true,
+            id: "root".into(),
+        };
+        let invite =
+            manage(&mut app.lock().unwrap(), &admin, &json!({}), "invite").unwrap()["code"].clone();
+        let mut body = json!({"op":"register","user":"sixchar","password":"一二三四五","label":"phone","invite":invite});
+        assert_eq!(
+            call(&app, &body, "", "test").unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        body["password"] = json!("123456");
+        let registered = call(&app, &body, "", "test").unwrap();
+        assert!(registered["token"].is_string());
+        body["op"] = json!("login");
+        body["invite"] = V::Null;
+        body["label"] = json!("desktop");
+        let logged_in = call(&app, &body, "", "test").unwrap();
+        assert_eq!(registered["user"], logged_in["user"]);
+        body["password"] = json!("123455");
+        assert_eq!(
+            call(&app, &body, "", "test").unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    fn admin_request(app: &App, op: &str, data: V) -> Result<V> {
+        let me = Identity {
+            user: "admin".into(),
+            id: "root".into(),
+            admin: true,
+        };
+        let mut h = app.lock()?;
+        manage(&mut h, &me, &data, op)
+    }
+
+    #[test]
+    fn operator_settings_sessions_and_credentials_are_scoped() {
+        let app = boot();
+        let root = key();
+        {
+            let h = app.lock().unwrap();
+            h.db.execute(
+                "INSERT INTO users(name,pass,admin) VALUES('admin','dummy',1)",
+                [],
+            )
+            .unwrap();
+            h.db.execute(
+                "INSERT INTO devices VALUES('root','admin','root',?,unixepoch()+3600)",
+                [hash(&root)],
+            )
+            .unwrap();
+        }
+        let admin = |b| call(&app, &b, &root, "admin");
+        let invite = admin(json!({"op":"invite"})).unwrap();
+        let mut form = json!({"op":"register","user":"tester","label":"Tablet","password":"sixsix","invite":invite["code"]});
+        admin(json!({"op":"registration","enabled":false})).unwrap();
+        assert_eq!(
+            call(&app, &form, "", "test").unwrap_err().1,
+            "Registration paused"
+        );
+        assert_eq!(
+            admin(json!({"op":"admin"})).unwrap()["stats"]["registration"],
+            false
+        );
+        admin(json!({"op":"registration","enabled":true})).unwrap();
+        let me = call(&app, &form, "", "test").unwrap();
+        let token = me["token"].as_str().unwrap();
+        let user = |b| call(&app, &b, token, "test");
+        for op in [
+            "registration",
+            "adminRevoke",
+            "adminDisconnect",
+            "resetPassword",
+            "admin",
+        ] {
+            assert_eq!(
+                user(json!({"op":op,"user":"tester","enabled":false,"password":"changed"})),
+                Err(DENY)
+            );
+        }
+        user(json!({"op":"publish","view":{"working":true,"title":"private content"}})).unwrap();
+        form["op"] = json!("login");
+        let other = call(&app, &form, "", "test").unwrap();
+        let dashboard = admin(json!({"op":"admin"})).unwrap();
+        assert_eq!(dashboard["stats"]["devices"], 2);
+        assert_eq!(dashboard["stats"]["working"], 1);
+        let dump = dashboard.to_string();
+        for private in ["private content", "sixsix", token, &hash(token)] {
+            assert!(!dump.contains(private));
+        }
+        assert!(admin(json!({"op":"adminRevoke","device":"root"})).is_err());
+        app.lock()
+            .unwrap()
+            .db
+            .execute(
+                "INSERT INTO connections VALUES(?,?,1,unixepoch()+80,'test')",
+                params![me["id"].as_str(), other["id"].as_str()],
+            )
+            .unwrap();
+        let disconnect = json!({"op":"adminDisconnect","src":me["id"],"dst":other["id"]});
+        assert_eq!(
+            admin(json!({"op":"admin"})).unwrap()["stats"]["connections"],
+            1
+        );
+        admin(disconnect.clone()).unwrap();
+        assert!(admin(disconnect).is_err());
+        admin(json!({"op":"adminRevoke","device":other["id"]})).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                &json!({"op":"sync"}),
+                other["token"].as_str().unwrap(),
+                "test"
+            ),
+            Err(AUTH)
+        );
+        user(json!({"op":"sync"})).unwrap();
+        for (who, pass) in [("admin", "newpass"), ("tester", "short")] {
+            assert!(admin(json!({"op":"resetPassword","user":who,"password":pass})).is_err());
+        }
+        admin(json!({"op":"resetPassword","user":"tester","password":"newpass"})).unwrap();
+        assert_eq!(user(json!({"op":"sync"})), Err(AUTH));
+        assert!(call(&app, &form, "", "test").is_err());
+        form["password"] = json!("newpass");
+        call(&app, &form, "", "test").unwrap();
+        assert!(
+            !admin(json!({"op":"admin"}))
+                .unwrap()
+                .to_string()
+                .contains("newpass")
+        );
+    }
+
+    #[test]
+    fn short_invite_duration_revocation_and_legacy_codes() {
+        let app = boot();
+        let start = now();
+        let a = admin_request(&app, "invite", json!({})).unwrap();
+        assert!((start + 86400..=now() + 86400).contains(&a["expires"].as_i64().unwrap()));
+        for invalid in [
+            json!({"ttlSeconds":-1}),
+            json!({"ttlSeconds":0}),
+            json!({"ttlSeconds":null}),
+            json!({"ttlSeconds":60,"neverExpires":true}),
+            json!({"ttlSeconds":2.5}),
+            json!({"ttlSeconds":i64::MAX}),
+        ] {
+            assert_eq!(admin_request(&app, "invite", invalid).unwrap_err(), BAD);
+        }
+        let code = a["code"].as_str().unwrap();
+        assert_eq!(code.len(), 4);
+        assert!(
+            code.bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        );
+        assert_ne!(a["id"], hash(code));
+        let args = json!({"code":a["id"],"neverExpires":true});
+        assert_eq!(
+            admin_request(&app, "retime", args.clone()).unwrap()["expires"],
+            V::Null
+        );
+        assert_eq!(
+            admin_request(&app, "admin", json!({})).unwrap()["invites"][0][1],
+            V::Null
+        );
+        let changed =
+            admin_request(&app, "retime", json!({"code":a["id"],"ttlSeconds":300})).unwrap();
+        assert!((start + 300..=now() + 300).contains(&changed["expires"].as_i64().unwrap()));
+        admin_request(&app, "cancel", args.clone()).unwrap();
+        assert!(admin_request(&app, "retime", args).is_err());
+        let mut register =
+            json!({"op":"register","user":"winner","password":"123456","label":"A","invite":code});
+        assert_eq!(
+            call(&app, &register, "", "a").unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        let expired = admin_request(&app, "invite", json!({"ttlSeconds":60})).unwrap();
+        let legacy = "0123456789abcdef01234567";
+        {
+            let db = &app.lock().unwrap().db;
+            db.execute(
+                "UPDATE invites SET expires=unixepoch() WHERE code=?",
+                [expired["id"].as_str().unwrap()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO invites VALUES(?,unixepoch()+300,NULL)",
+                [hash(legacy)],
+            )
+            .unwrap();
+        }
+        register["invite"] = expired["code"].clone();
+        assert_eq!(
+            call(&app, &register, "", "a").unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        register["invite"] = json!(legacy);
+        assert!(call(&app, &register, "", "a").is_ok());
+    }
+
+    #[test]
+    fn forever_is_single_use_even_with_parallel_registrations() {
+        let app = boot();
+        let a = admin_request(&app, "invite", json!({"neverExpires":true})).unwrap();
+        assert_eq!(a["expires"], V::Null);
+        let code = a["code"].as_str().unwrap().to_ascii_lowercase();
+        let results=["one","two"].map(|user|{
+            let app=app.clone();
+            let b=json!({"op":"register","user":user,"password":"123456","label":"B","invite":code});
+            std::thread::spawn(move||call(&app,&b,"","sim"))
+        }).map(|t|t.join().unwrap());
+        assert_eq!(results.iter().filter(|v| v.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .any(|v| matches!(v, Err((StatusCode::FORBIDDEN, _))))
+        );
+        assert!(admin_request(&app, "retime", json!({"code":a["id"],"ttlSeconds":120})).is_err());
+    }
+
+    #[test]
+    fn short_codes_are_throttled_across_usernames() {
+        let app = boot();
+        for n in 0..6 {
+            let b = json!({"op":"register","user":format!("acct{n}"),"password":"123456","label":"C","invite":"ABCD"});
+            assert_eq!(
+                call(&app, &b, "", "same").unwrap_err().0,
+                if n < 5 {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            );
+        }
+    }
+
     #[test]
     fn single_use_and_expiry() {
         let app = boot();

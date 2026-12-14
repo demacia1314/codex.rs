@@ -9,7 +9,7 @@ mod engine;
 mod gateway;
 mod i18n;
 mod media;
-mod pixel;
+use codex_link::pixel;
 mod runtime;
 mod terminal;
 mod theme;
@@ -92,7 +92,7 @@ fn run() -> anyhow::Result<()> {
             .with_decorations(false)
             .with_inner_size([1190.0, 780.0])
             .with_min_inner_size([790.0, 550.0])
-            .with_icon(theme::logo()),
+            .with_icon(pixel::logo()),
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows;
             builder.with_msg_hook(|msg| app::Desktop::message(msg) || media::message(msg));

@@ -517,26 +517,13 @@ impl App {
             .show(ui, |ui| {
                 for (page, art, label) in [
                     (Page::Settings, Art::Monitor, tr("通用", "General")),
+                    (Page::Shortcuts, Art::Keyboard, tr("快捷键", "Shortcuts")),
                     (
                         Page::Account,
                         Art::Avatar,
                         tr("账号与引擎", "Account & engine"),
                     ),
-                    (
-                        Page::Devices,
-                        Art::Agent(2),
-                        if self.devices.pending() > 0 {
-                            tr("设备与好友 · 待确认", "Devices · Request")
-                        } else {
-                            tr("设备与好友", "Devices & friends")
-                        },
-                    ),
                     (Page::Control, Art::Bot, tr("后台操作", "Computer Use")),
-                    (
-                        Page::Appearance,
-                        Art::Star,
-                        tr("外观与字体", "Appearance & fonts"),
-                    ),
                     (
                         Page::Providers,
                         Art::Network,

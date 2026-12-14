@@ -1,6 +1,10 @@
 //! Native device center shared by the Windows and Android builds.
+#[path = "../../password.rs"]
+mod password;
+pub mod pixel;
 mod transport;
 use egui::*;
+use pixel::{Art, paint, panel};
 use serde_json::{Value as V, json};
 use std::time::{Duration, Instant};
 use transport::{Event, Transport};
@@ -13,6 +17,12 @@ fn array(v: &V) -> &[V] {
 fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
     if english { en } else { zh }
 }
+fn valid_username(user: &str) -> bool {
+    (3..=32).contains(&user.len())
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 fn tint(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(85, 236, 183)
@@ -20,40 +30,8 @@ fn tint(ui: &Ui) -> Color32 {
         Color32::from_rgb(0, 109, 79)
     }
 }
-fn button(ui: &mut Ui, text: &str, hot: bool) -> bool {
-    let c = tint(ui);
-    let b = Button::new(
-        RichText::new(text)
-            .color(if hot { c } else { ui.visuals().text_color() })
-            .size(15.),
-    )
-    .min_size(vec2(0., 38.))
-    .corner_radius(3);
-    let b = if hot {
-        b.fill(c.gamma_multiply(0.10))
-            .stroke(Stroke::new(1_f32, c.gamma_multiply(0.52)))
-    } else {
-        b
-    };
-    ui.add(b)
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .clicked()
-}
-fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    Frame::new()
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(
-            1_f32,
-            ui.visuals().widgets.noninteractive.bg_stroke.color,
-        ))
-        .inner_margin(12)
-        .corner_radius(4)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            content(ui);
-        });
-    ui.add_space(4.);
-}
+mod skin;
+use skin::{button, card};
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DraftKey {
     device: String,
@@ -83,6 +61,9 @@ pub struct Link {
     inputs: [String; 6],
     busy: bool,
     online: bool,
+    online_only: bool,
+    pub pinned: bool,
+    copy_requested: bool,
     error: String,
     queued: bool,
     save: bool,
@@ -94,6 +75,7 @@ pub struct Link {
     destination: Option<DraftKey>,
     drafts: std::collections::VecDeque<(DraftKey, String)>,
     send_pending: Option<(DraftKey, String)>,
+    friend_pending: Option<String>,
     pub mobile: bool,
 }
 impl Link {
@@ -115,6 +97,9 @@ impl Link {
             inputs,
             busy: false,
             online: false,
+            online_only: false,
+            pinned: false,
+            copy_requested: false,
             error: String::new(),
             queued: false,
             save: false,
@@ -126,11 +111,27 @@ impl Link {
             destination: None,
             drafts: Default::default(),
             send_pending: None,
+            friend_pending: None,
             mobile,
         }
     }
     pub fn logged_in(&self) -> bool {
         self.session["token"].is_string()
+    }
+    /// One row per accepted friendship, regardless of how many devices are online.
+    pub fn presence(&self) -> Option<(usize, usize)> {
+        if !self.online {
+            return None;
+        }
+        let mut online = 0;
+        let mut working = 0;
+        for f in array(&self.data["friends"]) {
+            if f["accepted"] == true && f["online"] == true {
+                online += 1;
+                working += usize::from(f["working"] == true);
+            }
+        }
+        Some((online, working))
     }
     pub fn pending(&self) -> usize {
         array(&self.data["links"])
@@ -154,6 +155,9 @@ impl Link {
             self.inputs[edit.id] = text;
             self.error.clear();
         }
+    }
+    pub fn take_account_copy(&mut self) -> Option<&str> {
+        std::mem::take(&mut self.copy_requested).then(|| txt(&self.session["user"]))
     }
     pub fn needs_save(&mut self) -> bool {
         std::mem::take(&mut self.save)
@@ -238,6 +242,12 @@ impl Link {
         self.watch(ctx, "");
     }
 
+    fn switch_auth(&mut self) {
+        self.register = !self.register;
+        self.inputs[1].clear();
+        self.inputs[2].clear();
+        self.error.clear();
+    }
     pub fn back(&mut self, ctx: &Context) -> bool {
         if self.confirm.take().is_some() {
             return true;
@@ -246,9 +256,9 @@ impl Link {
             if !self.register {
                 return false;
             }
-            self.register = false;
-            self.inputs[2].clear();
-            self.error.clear();
+            if !self.busy {
+                self.switch_auth();
+            }
         } else if self.tab != 0 {
             self.tab = 0;
         } else if !self.target.is_empty() {
@@ -265,6 +275,7 @@ impl Link {
         self.register = false;
         self.session = v;
         self.online = self.logged_in();
+        self.online_only = false;
         self.data = V::Null;
         self.save = true;
         self.busy = false;
@@ -277,6 +288,8 @@ impl Link {
         self.error.clear();
         self.queued = false;
         self.send_pending = None;
+        self.friend_pending = None;
+        self.copy_requested = false;
         for i in [1, 2, 4, 5] {
             self.inputs[i].clear();
         }
@@ -307,6 +320,16 @@ impl Link {
                     };
                 }
                 Event::Done => self.error.clear(),
+                Event::FriendResult(ok) => {
+                    if let Some(user) = self.friend_pending.take()
+                        && ok
+                    {
+                        self.error.clear();
+                        if self.inputs[4].trim() == user {
+                            self.inputs[4].clear();
+                        }
+                    }
+                }
                 Event::MessageResult(ok) => {
                     // Other actions also use the "send" endpoint, but only the
                     // matching message can consume the submitted draft.
@@ -387,32 +410,24 @@ impl Link {
     }
     fn field(&mut self, ui: &mut Ui, i: usize, hint: &str) {
         let secret = i == 1 || i == 2;
+        let art = match i {
+            0 => Art::Avatar,
+            1 => Art::Shield,
+            2 => Art::Star,
+            3 if !self.mobile => Art::Monitor,
+            3 => Art::Phone,
+            4 => Art::Agent(1),
+            _ => Art::Write,
+        };
         if self.mobile {
             let val = if self.inputs[i].is_empty() {
                 hint
             } else if secret {
                 "••••••••"
             } else {
-                self.inputs[i].as_str()
+                &self.inputs[i]
             };
-            let text = RichText::new(val)
-                .size(15.)
-                .color(if self.inputs[i].is_empty() {
-                    ui.visuals().weak_text_color()
-                } else {
-                    ui.visuals().text_color()
-                });
-            if ui
-                .add_sized(
-                    [ui.available_width(), 46.],
-                    Button::new(text)
-                        .truncate()
-                        .fill(ui.visuals().extreme_bg_color)
-                        .stroke(ui.visuals().widgets.inactive.bg_stroke)
-                        .corner_radius(4),
-                )
-                .clicked()
-            {
+            if skin::field(ui, art, val, hint, self.inputs[i].is_empty(), i == 5) {
                 self.edit = Some(Editor {
                     name: hint.into(),
                     value: self.inputs[i].clone(),
@@ -427,15 +442,42 @@ impl Link {
             } else {
                 TextEdit::singleline(&mut self.inputs[i])
             };
-            ui.add(
-                edit.hint_text(hint)
-                    .password(secret)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 9)),
-            );
+            skin::editor(ui, art, edit.hint_text(hint).password(secret), hint);
+        }
+    }
+    fn request_friend(&mut self, ctx: &Context, en: bool) {
+        let user = self.inputs[4].trim().to_owned();
+        if self.friend_pending.is_some() {
+            return;
+        }
+        if !valid_username(&user) {
+            self.error = tr(
+                en,
+                "请填写 3–32 位好友账号",
+                "Enter a username of 3–32 characters",
+            )
+            .into();
+        } else if user.eq_ignore_ascii_case(txt(&self.session["user"])) {
+            self.error = tr(en, "不能添加自己", "You can't add your own account").into();
+        } else if array(&self.data["friends"])
+            .iter()
+            .any(|f| user.eq_ignore_ascii_case(txt(&f["user"])))
+        {
+            self.error = tr(
+                en,
+                "好友或申请已存在",
+                "Already in your friends or requests",
+            )
+            .into();
+        } else if self.send(ctx, json!({"op":"request","user":user})) {
+            self.error.clear();
+            self.friend_pending = Some(user);
         }
     }
     fn action(&mut self, ctx: &Context, kind: &str, value: &str) {
+        if self.send_pending.is_some() && matches!(kind, "message" | "note") {
+            return;
+        }
         let act = json!({"kind":kind,"text":value,"thread":self.view["thread"],"turn":self.view["turn"],"approval":self.view["approval"],"scope":self.view["scope"]});
         let b = json!({"op":"send","device":self.target,"action":act});
         if matches!(kind, "allow" | "deny" | "stop" | "new") {
@@ -448,122 +490,101 @@ impl Link {
         }
     }
     pub fn show(&mut self, ui: &mut Ui, en: bool) {
-        let l = |a, b| tr(en, a, b);
         ui.spacing_mut().item_spacing = vec2(7., 8.);
         ui.spacing_mut().button_padding = vec2(10., 6.);
-        let mint = tint(ui);
-        let ctx = ui.ctx().clone();
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
-            for (y, bits) in [0x24u8, 0x18, 0x7e, 0xdb, 0xff, 0x7e, 0x24, 0x42]
-                .iter()
-                .enumerate()
-            {
-                for x in 0..8 {
-                    if bits & (1 << (7 - x)) != 0 {
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(
-                                rect.min + vec2(x as f32 * 4., y as f32 * 4.),
-                                vec2(4., 4.),
-                            ),
-                            0,
-                            Color32::from_rgb(243, 124, 75),
-                        );
-                    }
-                }
-            }
-            ui.label(RichText::new("codex.rs").size(22.).strong().monospace());
-            ui.label(RichText::new("LINK").monospace().strong().color(mint));
-            if self.logged_in() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(9.), Sense::hover());
-                    ui.painter().rect_filled(
-                        r,
-                        1,
-                        if self.online {
-                            mint
-                        } else {
-                            ui.visuals().warn_fg_color
-                        },
-                    );
-                });
-            }
-        });
-        ui.separator();
-        if !self.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &self.error);
-        }
-        if !self.logged_in() {
+        let signed = self.logged_in();
+        skin::header(
+            ui,
+            signed,
+            self.online,
+            en,
             if self.mobile {
-                ui.add_space((ui.available_height() * 0.07).clamp(10., 56.));
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
-                let dot = |x: f32, y: f32, w: f32, h: f32, c| {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(r.min + vec2(x, y), vec2(w, h)),
-                        0,
-                        c,
-                    )
-                };
-                let blue = Color32::from_rgb(125, 181, 255);
-                let shade = Color32::from_rgb(31, 48, 73);
-                let orange = Color32::from_rgb(255, 137, 85);
-                for i in 0..(r.width() / 12.) as usize {
-                    for j in 0..6 {
-                        dot(i as f32 * 12., j as f32 * 12., 2., 2., shade);
-                    }
-                }
-                let left = r.width() * 0.5 - 92.;
-                let right = left + 145.;
-                dot(left, 10., 54., 36., blue);
-                dot(left + 4., 14., 46., 28., shade);
-                dot(left + 23., 46., 8., 6., blue);
-                dot(left + 14., 52., 26., 4., blue);
-                dot(left + 12., 24., 4., 4., mint);
-                dot(left + 16., 28., 4., 4., mint);
-                dot(left + 12., 32., 4., 4., mint);
-                dot(left + 24., 32., 12., 4., mint);
-                dot(right, 6., 30., 52., orange);
-                dot(right + 4., 10., 22., 40., shade);
-                dot(right + 12., 52., 6., 3., shade);
-                for i in 0..8 {
-                    dot(
-                        left + 60. + 10. * i as f32,
-                        28.,
-                        6.,
-                        5.,
-                        mint.gamma_multiply(0.35 + i as f32 * 0.08),
-                    );
-                }
-                dot(right + 7., 27., 4., 4., mint);
-                dot(right + 11., 31., 4., 4., mint);
-                dot(right + 15., 27., 4., 4., mint);
-                dot(right + 19., 23., 4., 4., mint);
-                ui.add_space(14.);
+                None
             } else {
-                ui.add_space(14.);
+                Some(&mut self.pinned)
+            },
+        );
+        if signed {
+            let tab = self.tab;
+            skin::tabs(ui, en, &mut self.tab);
+            if self.tab != tab {
+                self.confirm = None;
+                if self.online {
+                    self.error.clear();
+                }
             }
-            ui.label(
-                RichText::new(l("连接你的设备", "Your devices, together"))
-                    .size(23.)
-                    .strong(),
-            );
+            if !self.error.is_empty() {
+                skin::notice(ui, en, &self.error);
+            }
+        } else {
+            ui.separator();
+        }
+        let page = Id::new(("link", signed, self.register, self.tab, &self.target));
+        ScrollArea::vertical()
+            .id_salt(page)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.content(ui, en, page);
+                ui.add_space(12.);
+            });
+        if let Some((title, b)) = self.confirm.clone() {
+            self.confirm_action(ui, en, title, b);
+        }
+    }
+    fn content(&mut self, ui: &mut Ui, en: bool, page: Id) {
+        let elapsed = skin::enter(ui, page);
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        if !self.logged_in() {
+            if self.mobile || ui.available_width() < 540. {
+                let tall = ui.ctx().content_rect().height() > 730.;
+                if tall {
+                    ui.add_space(14.);
+                }
+                if ui.ctx().content_rect().height() > 560. {
+                    skin::scene(ui, elapsed, self.busy);
+                    ui.add_space(6.);
+                }
+            }
+            let title = if self.register {
+                l("创建 Link 账号", "Create a Link account")
+            } else {
+                l("连接你的设备", "Connect your devices")
+            };
+            ui.label(RichText::new(title).size(24.).strong());
             ui.weak(l(
-                "同账号自动同步当前会话。登录后允许本账号其他设备操作此客户端。",
-                "Signing in shares this session and controls with your other devices.",
+                if self.mobile {
+                    "同账号设备自动同步。好友每次连接都需你同意。"
+                } else {
+                    "登录后，同账号设备将能查看和操作当前会话。"
+                },
+                if self.mobile {
+                    "Your devices sync automatically. Each friend connection needs your approval."
+                } else {
+                    "Signing in shares this session and controls with your other devices."
+                },
             ));
             card(ui, |ui| {
-                self.field(
-                    ui,
-                    0,
-                    l(
-                        "用户名 · 3–32 位英文或数字",
-                        "Username · 3–32 letters or digits",
-                    ),
-                );
-                self.field(ui, 1, l("密码 · 至少 10 位", "Password · 10+ characters"));
                 if self.register {
-                    self.field(ui, 2, l("管理员邀请码", "Invitation code"));
+                    ui.label(RichText::new(l("注册账号", "Choose a username")).strong());
+                    self.field(
+                        ui,
+                        0,
+                        l(
+                            "账号 · 3–32 位字母、数字、_ 或 -",
+                            "Username · 3–32 letters, digits, _ or -",
+                        ),
+                    );
+                } else {
+                    self.field(ui, 0, l("登录账号", "Username"));
+                }
+                self.field(ui, 1, l("密码 · 至少 6 位", "Password · 6+ characters"));
+                if self.register {
+                    self.field(
+                        ui,
+                        2,
+                        l("管理员邀请码 · 4 位", "Invite code · 4 characters"),
+                    );
                 }
                 self.field(ui, 3, l("设备名", "Device name"));
                 ui.horizontal_wrapped(|ui| {
@@ -586,23 +607,21 @@ impl Link {
                             "label": self.inputs[3].trim()
                         });
                         let user = self.inputs[0].trim();
-                        let invalid = if !(3..=32).contains(&user.len())
-                            || !user
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                        {
+                        let invalid = if !valid_username(user) {
                             Some(l(
                                 "用户名需为 3–32 位字母、数字、短横线或下划线",
                                 "Use 3–32 letters, digits, dashes or underscores",
                             ))
-                        } else if self.inputs[1].chars().count() < 10 || self.inputs[1].len() > 256
-                        {
+                        } else if !password::valid(&self.inputs[1]) {
                             Some(l(
-                                "密码至少 10 个字符，最多 256 字节",
-                                "Use at least 10 characters and at most 256 bytes",
+                                "密码至少 6 个字符，最多 256 字节",
+                                "Use at least 6 characters and at most 256 bytes",
                             ))
-                        } else if self.register && self.inputs[2].trim().is_empty() {
-                            Some(l("请输入邀请码", "Enter an invitation code"))
+                        } else if self.register && !matches!(self.inputs[2].trim().len(), 4 | 24) {
+                            Some(l(
+                                "请输入 4 位邀请码，旧版邀请码仍可使用",
+                                "Enter 4 characters or a legacy invitation",
+                            ))
                         } else if !(1..=72).contains(&self.inputs[3].trim().len()) {
                             Some(l(
                                 "设备名不能为空，最多 72 字节",
@@ -621,14 +640,15 @@ impl Link {
                     let switch = if self.register {
                         l("返回登录", "Back")
                     } else {
-                        l("使用邀请码", "Join with invite")
+                        l("注册账号", "Register")
                     };
                     if !self.busy && button(ui, switch, false) {
-                        self.register = !self.register;
-                        self.inputs[2].clear();
-                        self.error.clear();
+                        self.switch_auth();
                     }
                 });
+                if !self.error.is_empty() {
+                    skin::notice(ui, en, &self.error);
+                }
             });
             ui.add_space(4.);
             ui.weak(l(
@@ -637,21 +657,6 @@ impl Link {
             ));
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            for (i, title) in [
-                l("设备", "Devices"),
-                l("好友", "Friends"),
-                l("我的", "Account"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                if button(ui, title, self.tab == i) && self.tab != i {
-                    self.tab = i;
-                    self.confirm = None;
-                }
-            }
-        });
         if !self.note.is_empty() {
             card(ui, |ui| {
                 ui.label(&self.note);
@@ -659,41 +664,6 @@ impl Link {
                     self.note.clear();
                 }
             })
-        }
-        if let Some((title, b)) = self.confirm.clone() {
-            card(ui, |ui| {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("{} · {}", l("确认操作", "Confirm"), title),
-                );
-                if b["op"] == "permit"
-                    && !array(&self.data["links"]).iter().any(|v| {
-                        v["id"] == b["device"]
-                            && v["request"] == b["request"]
-                            && v["allowed"] == false
-                    })
-                {
-                    self.confirm = None;
-                    ui.weak(l("这次申请已失效", "This request has expired"));
-                    return;
-                }
-                if b["level"] == 2 {
-                    ui.label(l(
-                        "可操作权限允许发送指令、批准工具调用并影响本机文件。",
-                        "Control allows prompts, tool approvals and changes to local files.",
-                    ));
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, l("取消", "Cancel"), false) {
-                        self.confirm = None
-                    }
-                    if button(ui, l("确认", "Confirm"), true) {
-                        self.confirm = None;
-                        self.send(&ctx, b);
-                    }
-                });
-            });
-            return;
         }
         for link in array(&self.data["links"]).to_owned() {
             card(ui, |ui| {
@@ -736,23 +706,233 @@ impl Link {
         }
     }
 
+    fn confirm_action(&mut self, ui: &mut Ui, en: bool, title: String, b: V) {
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        let action = &b["action"];
+        let op = txt(&b["op"]);
+        if op == "send"
+            && (self.target != b["device"]
+                || action["scope"] != self.view["scope"]
+                || action["turn"] != self.view["turn"]
+                || action["approval"] != self.view["approval"])
+        {
+            self.confirm = None;
+            self.error = l(
+                "会话已变化，请重新确认",
+                "Session changed. Review the current action.",
+            )
+            .into();
+            ctx.request_repaint();
+            return;
+        }
+        if op == "permit"
+            && !array(&self.data["links"]).iter().any(|v| {
+                v["id"] == b["device"] && v["request"] == b["request"] && v["allowed"] == false
+            })
+        {
+            self.confirm = None;
+            self.error = l("这次申请已失效", "This request has expired").into();
+            ctx.request_repaint();
+            return;
+        }
+        let (icon, heading) = match op {
+            "remove" => (
+                Art::Chat,
+                l("移除好友或申请？", "Remove friend or request?"),
+            ),
+            "revoke" => (Art::Monitor, l("移除这台设备？", "Revoke device?")),
+            "grant" => (Art::Shield, l("修改好友权限？", "Change friend access?")),
+            "permit" => (Art::Clock, l("允许本次连接？", "Allow this connection?")),
+            "logout" => (Art::Avatar, l("退出此设备？", "Sign out on this device?")),
+            "send" => match txt(&action["kind"]) {
+                "allow" => (Art::Shield, l("允许执行一次？", "Allow this action once?")),
+                "deny" => (Art::Shield, l("拒绝这次操作？", "Deny this action?")),
+                "new" => (
+                    Art::Write,
+                    l("在电脑上新建对话？", "Start a new desktop chat?"),
+                ),
+                _ => (
+                    Art::Terminal,
+                    l("停止电脑上的当前任务？", "Stop the desktop task?"),
+                ),
+            },
+            _ => (Art::Shield, l("确认操作", "Confirm")),
+        };
+        let explanation = match op {
+            "send" if matches!(txt(&action["kind"]), "allow" | "deny") => {
+                txt(&self.view["request"])
+            }
+            "send" => txt(&self.view["title"]),
+            "logout" => l(
+                "本机将断开连接并撤销共享。",
+                "This disconnects your session and revokes this device’s shares.",
+            ),
+            _ => &title,
+        };
+        let width = ui.available_width().min(398.);
+        let height = (ctx.content_rect().height() - 260.).clamp(64., 240.);
+        let mut approved = false;
+        let access_note = if self.mobile {
+            if b["level"] == 2 {
+                l(
+                    "允许对方连接后向本机留言，不会授予手机系统控制权。",
+                    "Once connected, they can send notes to this phone. They cannot control Android.",
+                )
+            } else {
+                l(
+                    "仅显示本机在线状态，不显示私人内容。",
+                    "Only this phone’s status is visible. Personal content stays private.",
+                )
+            }
+        } else if b["level"] == 2 {
+            l(
+                "可操作权限允许发送指令、批准工具调用并影响本机文件。",
+                "Control allows prompts, tool approvals and changes to local files.",
+            )
+        } else {
+            l(
+                "只读权限可查看本机共享的会话内容。",
+                "Read access shows the conversation shared by this device.",
+            )
+        };
+        let modal = Modal::new(Id::new("link-confirm"))
+            .backdrop_color(Color32::from_black_alpha(164))
+            .frame(Frame::NONE)
+            .show(&ctx, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(8., 11.);
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(32.), Sense::hover());
+                        paint(ui, icon, rect.center(), 30., 0.);
+                        ui.add(Label::new(RichText::new(heading).size(18.).strong()).wrap());
+                    });
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt(("confirmation", op, &title))
+                        .max_height(height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(explanation);
+                            if matches!(op, "grant" | "permit") {
+                                ui.weak(access_note);
+                            }
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if button(ui, l("取消", "Cancel"), false) {
+                            self.confirm = None;
+                        }
+                        if button(ui, l("确认", "Confirm"), true) {
+                            self.confirm = None;
+                            approved = true;
+                        }
+                    });
+                });
+            });
+        if approved {
+            self.send(&ctx, b);
+        }
+        if modal.should_close() {
+            self.confirm = None;
+        }
+    }
+
     fn friends(&mut self, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
         let ctx = ui.ctx().clone();
+        skin::heading(ui, l("添加好友", "Add a friend"));
         self.field(ui, 4, l("好友用户名", "Friend's username"));
-        if button(ui, l("＋ 发送好友申请", "+ Send request"), true) {
-            self.send(&ctx, json!({"op":"request","user":self.inputs[4].trim()}));
-            self.inputs[4].clear();
+        let sending = self.friend_pending.is_some();
+        let title = if sending {
+            l("发送中…", "Sending…")
+        } else {
+            l("＋ 发送好友申请", "+ Send request")
+        };
+        if ui
+            .add_enabled_ui(!sending && !self.inputs[4].trim().is_empty(), |ui| {
+                button(ui, title, true)
+            })
+            .inner
+        {
+            self.request_friend(&ctx, en)
         }
         ui.weak(l(
             "仅分享本设备。每次连接都需要本机同意。",
             "Sharing is per device. Every connection requires approval here.",
         ));
-        for f in array(&self.data["friends"]).to_owned() {
+        let mut friends = array(&self.data["friends"]).to_owned();
+        let (online, working) = self.presence().unwrap_or_default();
+        friends.sort_by_key(|f| {
+            if f["accepted"] != true && f["incoming"] == true {
+                0
+            } else if f["working"] == true {
+                1
+            } else if f["online"] == true {
+                2
+            } else {
+                3
+            }
+        });
+        skin::heading(
+            ui,
+            &format!(
+                "{}  ·  {online} {}  /  {working} {}",
+                l("好友", "Friends"),
+                l("在线", "online"),
+                l("工作中", "working")
+            ),
+        );
+        if friends.is_empty() {
+            card(ui, |ui| {
+                skin::identity(
+                    ui,
+                    Art::Chat,
+                    l("暂无好友", "No friends yet"),
+                    l(
+                        "接受申请后即可设置设备权限",
+                        "Accept a request to share a device.",
+                    ),
+                )
+            });
+        }
+        if !friends.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (mode, name) in [
+                    (false, l("全部", "All")),
+                    (true, l("只看在线", "Online only")),
+                ] {
+                    if button(ui, name, self.online_only == mode) {
+                        self.online_only = mode;
+                    }
+                }
+            });
+            if self.online_only && online == 0 {
+                ui.weak(l("暂时没有在线好友", "No friends online"));
+            }
+        }
+        for f in friends {
+            if self.online_only && f["accepted"] == true && (!self.online || f["online"] != true) {
+                continue;
+            }
             let user = txt(&f["user"]);
             card(ui, |ui| {
-                ui.strong(format!("@{user}"));
+                let state = if f["accepted"] == true {
+                    l("本机权限", "Access to this device")
+                } else if f["incoming"] == true {
+                    l("收到好友申请", "Incoming request")
+                } else {
+                    l("已发送申请", "Request sent")
+                };
+                skin::identity(ui, Art::agent(user), &format!("@{user}"), state);
                 if f["accepted"] == true {
+                    skin::activity(
+                        ui,
+                        en,
+                        self.online && f["online"] == true,
+                        f["working"] == true,
+                        false,
+                    );
                     ui.horizontal_wrapped(|ui| {
                         for (level, name) in [
                             l("私密", "Private"),
@@ -795,23 +975,61 @@ impl Link {
     }
     fn account_tab(&mut self, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
-        ui.heading(format!("@{}", txt(&self.session["user"])));
-        ui.label(txt(&self.session["label"]));
+        skin::heading(ui, l("我的账号", "My account"));
+        card(ui, |ui| {
+            skin::identity(
+                ui,
+                Art::Avatar,
+                &format!("@{}", txt(&self.session["user"])),
+                txt(&self.session["label"]),
+            )
+        });
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, l("复制账号", "Copy username"), false) {
+                if self.mobile {
+                    self.copy_requested = true;
+                } else {
+                    ui.ctx().copy_text(txt(&self.session["user"]).into());
+                    self.note = l("账号已复制", "Username copied").into();
+                }
+            }
+            if button(ui, l("退出本机", "Sign out"), false) {
+                self.confirm = Some((l("退出登录", "Sign out").into(), json!({"op":"logout"})));
+            }
+        });
         ui.weak(l(
             "退出或移除设备会清除该设备的授权。",
             "Signing out revokes this device and its shares.",
         ));
-        if button(ui, l("退出本机", "Sign out"), false) {
-            self.confirm = Some((l("退出登录", "Sign out").into(), json!({"op":"logout"})));
+        let others = array(&self.data["devices"])
+            .iter()
+            .filter(|d| d["user"] == self.session["user"] && d["id"] != self.session["id"])
+            .count();
+        if others > 0 {
+            skin::heading(ui, l("其他已登录设备", "Other signed-in devices"));
         }
         for d in array(&self.data["devices"]) {
             if d["user"] == self.session["user"] && d["id"] != self.session["id"] {
                 card(ui, |ui| {
-                    ui.strong(txt(&d["label"]));
-                    ui.weak(txt(&d["id"]));
+                    let online = self.online && d["online"] == true;
+                    let state = if !online {
+                        l("离线", "Offline")
+                    } else if d["busy"] == true {
+                        l("工作中", "Working")
+                    } else {
+                        l("在线", "Online")
+                    };
+                    let art = if d["mobile"] == true {
+                        Art::Phone
+                    } else {
+                        Art::Monitor
+                    };
+                    let id = txt(&d["id"]);
+                    let suffix = id.get(id.len().saturating_sub(6)..).unwrap_or_default();
+                    skin::identity(ui, art, txt(&d["label"]), &format!("{state}  ·  #{suffix}"));
                     if button(ui, l("移除设备", "Revoke"), false) {
                         self.confirm = Some((
-                            txt(&d["label"]).into(),
+                            format!("{}  ·  #{suffix}", txt(&d["label"])),
                             json!({"op":"revoke","device":d["id"]}),
                         ));
                     }
@@ -825,45 +1043,50 @@ impl Link {
         let mint = tint(ui);
         let peers = array(&self.data["devices"]).to_owned();
         if self.target.is_empty() {
-            ui.label(RichText::new(l("在线设备", "Connected devices")).heading());
+            let online = peers
+                .iter()
+                .filter(|d| self.online && d["online"] == true)
+                .count();
+            skin::heading(
+                ui,
+                &format!(
+                    "{}  ·  {online}/{}",
+                    l("在线设备", "Devices online"),
+                    peers.len()
+                ),
+            );
+            if peers.is_empty() {
+                ui.weak(if self.online {
+                    l("正在同步设备…", "Syncing devices…")
+                } else {
+                    l("等待重新连接…", "Waiting for connection…")
+                });
+            }
             for d in peers {
                 let id = txt(&d["id"]);
                 let own = d["user"] == self.session["user"];
                 let me = d["id"] == self.session["id"];
-                let online = d["online"] == true;
+                let online = self.online && d["online"] == true;
                 card(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(txt(&d["label"])).strong().size(17.));
-                        ui.colored_label(
-                            if !online {
-                                ui.visuals().weak_text_color()
-                            } else if d["busy"] == true {
-                                ui.visuals().warn_fg_color
-                            } else {
-                                mint
-                            },
-                            if me {
-                                l("本机", "This device")
-                            } else if !online {
-                                l("离线", "Offline")
-                            } else if d["busy"] == true {
-                                l("运行中", "Running")
-                            } else {
-                                l("在线", "Online")
-                            },
-                        );
-                    });
-                    ui.weak(format!(
-                        "@{}  ·  {}",
-                        txt(&d["user"]),
-                        if own {
-                            l("我的设备", "Personal")
-                        } else if d["level"] == 2 {
-                            l("可操作", "Control")
-                        } else {
-                            l("只读", "View only")
-                        }
-                    ));
+                    let scope = if own {
+                        l("我的设备", "Personal")
+                    } else if d["level"] == 2 {
+                        l("可操作", "Control")
+                    } else {
+                        l("只读", "View only")
+                    };
+                    let art = if self.mobile && me || d["mobile"] == true {
+                        Art::Phone
+                    } else {
+                        Art::Monitor
+                    };
+                    skin::identity(
+                        ui,
+                        art,
+                        txt(&d["label"]),
+                        &format!("@{}  ·  {scope}", txt(&d["user"])),
+                    );
+                    skin::activity(ui, en, online, d["busy"] == true, me);
                     if !me && online {
                         if d["connected"] == true {
                             if button(ui, l("打开 →", "Open →"), true) {
@@ -901,17 +1124,45 @@ impl Link {
         }
         let control = d["level"] == 2;
         let phone = self.view["mobile"] == true;
-        if !phone {
-            ui.label(RichText::new(txt(&self.view["title"])).size(19.).strong());
-            ui.label(format!(
-                "{}  ·  {}",
-                txt(&self.view["model"]),
-                if self.view["busy"] == true {
-                    l("运行中", "Running")
+        if phone {
+            card(ui, |ui| {
+                skin::identity(
+                    ui,
+                    Art::Phone,
+                    l("已连接到手机", "Phone connected"),
+                    if control {
+                        l("发送留言至这台设备", "Share a note with this phone.")
+                    } else {
+                        l("只读 · 仅显示在线状态", "View only · status only")
+                    },
+                )
+            });
+        } else {
+            let title = match txt(&self.view["title"]) {
+                "" => l("新对话", "New chat"),
+                title => title,
+            };
+            skin::heading(ui, title);
+            let busy = self.view["busy"] == true;
+            ui.colored_label(
+                if busy {
+                    ui.visuals().warn_fg_color
                 } else {
-                    l("就绪", "Ready")
-                }
-            ));
+                    mint
+                },
+                format!(
+                    "{}  ·  {}",
+                    match txt(&self.view["model"]) {
+                        "" => "Codex",
+                        model => model,
+                    },
+                    if busy {
+                        l("运行中", "Running")
+                    } else {
+                        l("就绪", "Ready")
+                    }
+                ),
+            );
             if control {
                 ui.horizontal_wrapped(|ui| {
                     if button(ui, l("＋ 新对话", "+ New chat"), false) {
@@ -921,41 +1172,46 @@ impl Link {
                         self.action(&ctx, "stop", "")
                     }
                 });
-                ui.collapsing(l("切换主机会话", "Switch host conversation"), |ui| {
-                    for t in array(&self.view["threads"]).to_owned() {
-                        if ui
-                            .add(
-                                Button::new(txt(&t["title"]))
-                                    .truncate()
-                                    .min_size(vec2(0., 38.)),
-                            )
-                            .clicked()
-                        {
-                            self.action(&ctx, "open", txt(&t["id"]))
-                        }
-                    }
-                });
+                if let Some(id) = skin::thread_menu(ui, en, &self.target, &self.view) {
+                    self.action(&ctx, "open", &id);
+                }
             }
             let height = (ui.ctx().content_rect().height() * 0.4).clamp(156., 600.);
             ScrollArea::vertical()
-                .id_salt(("remote", &self.target))
+                .id_salt(("remote", &self.target, txt(&self.view["thread"])))
                 .max_height(height)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    for row in array(&self.view["rows"]) {
+                    let rows = array(&self.view["rows"]);
+                    if rows.is_empty() {
+                        ui.weak(if busy {
+                            l("正在等待回复…", "Waiting for a reply…")
+                        } else {
+                            l("此会话暂无消息", "No messages yet")
+                        });
+                    }
+                    for row in rows {
+                        let user = row["user"] == true;
                         card(ui, |ui| {
-                            ui.colored_label(
-                                if row["user"] == true {
-                                    mint
-                                } else {
-                                    ui.visuals().weak_text_color()
-                                },
-                                if row["user"] == true {
-                                    l("用户", "You")
-                                } else {
-                                    "Codex"
-                                },
-                            );
+                            ui.horizontal(|ui| {
+                                let (icon, _) =
+                                    ui.allocate_exact_size(Vec2::splat(21.), Sense::hover());
+                                paint(
+                                    ui,
+                                    if user { Art::Avatar } else { Art::Prompt },
+                                    icon.center(),
+                                    21.,
+                                    0.,
+                                );
+                                ui.colored_label(
+                                    if user {
+                                        mint
+                                    } else {
+                                        ui.visuals().text_color()
+                                    },
+                                    if user { l("你", "You") } else { "Codex" },
+                                );
+                            });
                             ui.label(txt(&row["text"]));
                         });
                     }
@@ -1040,6 +1296,90 @@ mod tests {
     }
 
     #[test]
+    fn compact_layouts_keep_labels_and_buttons_inside_the_screen() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| {
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(16.));
+            s.spacing.interact_size.y = 42.;
+            s.animation_time = 0.;
+        });
+        for mobile in [true, false] {
+            let width = if mobile { 284. } else { 318. };
+            for en in [true, false] {
+                let mut l = Link::new(V::Null, mobile);
+                let long = "W".repeat(72);
+                l.inputs[0] = "W".repeat(32);
+                l.inputs[3] = long.clone();
+                for page in 0..6 {
+                    match page {
+                        0 => {}
+                        1 => {
+                            l.register = true;
+                            l.error = "Invalid or expired invitation".into();
+                        }
+                        2 => {
+                            l.account(json!({"user":l.inputs[0],"token":"test","id":"phone","label":long}));
+                            l.data = json!({"devices":[{"user":l.inputs[0],"label":long,"id":"desktop","online":true,"connected":true,"busy":true,"level":2}],"friends":[{"user":l.inputs[0],"accepted":true,"online":true,"working":true}]});
+                        }
+                        3 => l.tab = 1,
+                        4 => l.tab = 2,
+                        _ => {
+                            l.tab = 0;
+                            l.target = "desktop".into();
+                            l.change_view(json!({"thread":"one","model":long,"title":long,"rows":[{"text":long}],"threads":[{"title":long,"id":"one"}]}));
+                        }
+                    }
+                    let output = ctx.run(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 740.))),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default()
+                                .frame(Frame::NONE)
+                                .show(ctx, |ui| l.show(ui, en));
+                        },
+                    );
+                    for item in output.shapes {
+                        if let Shape::Text(text) = item.shape {
+                            let r = text.visual_bounding_rect();
+                            assert!(
+                                r.right() < width + 2. || item.clip_rect.right() < width,
+                                "page {page}, mobile={mobile}, en={en}, {:?} spills beyond {width} for {:?}",
+                                r,
+                                text.galley.text()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presence_excludes_requests_and_stale_profiles() {
+        let mut link = Link::new(V::Null, true);
+        link.data = json!({"friends":[{"accepted":true,"online":true,"working":true},{"accepted":true,"online":true},{"accepted":true,"online":false,"working":true},{"accepted":false,"online":true,"working":true}]});
+        assert_eq!(link.presence(), None);
+        link.online = true;
+        assert_eq!(link.presence(), Some((2, 1)));
+        link.online = false;
+        assert_eq!(link.presence(), None);
+    }
+    #[test]
+    fn user_password_counts_characters_and_preserves_the_byte_cap() {
+        assert!(!password::valid("12345"));
+        assert!(!password::valid("一二三四五"));
+        assert!(password::valid("123456"));
+        assert!(password::valid("一二三四五六"));
+        assert!(password::valid("already-long-enough"));
+        assert!(!password::valid("abcde\nf"));
+        assert!(password::valid(&"é".repeat(128)));
+        assert!(!password::valid(&"é".repeat(129)));
+    }
+
+    #[test]
     fn late_editor_result_belongs_to_the_original_thread() {
         let (mut l, _, _, _rx) = fixture();
         l.edit = Some(Editor {
@@ -1064,7 +1404,9 @@ mod tests {
         let (mut l, ctx, emit, mut rx) = fixture();
         l.inputs[5] = "hello".into();
         l.action(&ctx, "message", "hello");
+        l.action(&ctx, "message", "hello");
         assert_eq!(rx.try_recv().unwrap()["device"], "pc");
+        assert!(rx.try_recv().is_err());
         emit.send(Event::Done).unwrap();
         l.tick(&ctx);
         assert!(l.send_pending.is_some());
@@ -1085,6 +1427,29 @@ mod tests {
         emit.send(Event::MessageResult(true)).unwrap();
         l.tick(&ctx);
         assert_eq!(l.inputs[5], "ab");
+    }
+
+    #[test]
+    fn friend_request_deduplicates_and_retry_preserves_the_current_input() {
+        let (mut l, ctx, emit, mut rx) = fixture();
+        l.inputs[4] = "friend".into();
+        l.request_friend(&ctx, true);
+        l.request_friend(&ctx, true);
+        assert_eq!(rx.try_recv().unwrap()["user"], "friend");
+        assert!(rx.try_recv().is_err());
+        emit.send(Event::FriendResult(false)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.inputs[4], "friend");
+        l.request_friend(&ctx, true);
+        assert_eq!(rx.try_recv().unwrap()["user"], "friend");
+        l.inputs[4] = "someone_else".into();
+        emit.send(Event::FriendResult(true)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.inputs[4], "someone_else");
+        assert!(l.friend_pending.is_none());
+        l.inputs[4] = "##".into();
+        l.request_friend(&ctx, true);
+        assert!(!l.error.is_empty() && rx.try_recv().is_err());
     }
 
     #[test]
@@ -1132,8 +1497,9 @@ mod tests {
         assert!(!l.back(&ctx));
         l.account(V::Null);
         l.register = true;
+        l.inputs[1] = "demo123".into();
         l.inputs[2] = "code".into();
-        assert!(l.back(&ctx) && !l.register && l.inputs[2].is_empty());
+        assert!(l.back(&ctx) && !l.register && l.inputs[2].is_empty() && l.inputs[1].is_empty());
         assert!(!l.back(&ctx));
     }
 }

@@ -2,7 +2,7 @@
 name = "codex-rs"
 description = "An unofficial Codex desktop client rewritten in native Rust."
 repository = "https://github.com/demacia1314/codex.rs"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 publish = false
 
@@ -32,7 +32,7 @@ quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pnm", "tga"] }
 arboard = "3.7"
 winit = { version = "0.30", default-features = false }
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Accessibility", "Data_Pdf", "Foundation_Collections", "Media_Editing", "Media_MediaProperties", "Graphics_Imaging", "Storage_Streams", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility", "Data_Pdf", "Foundation_Collections", "Media_Editing", "Media_MediaProperties", "Graphics_Imaging", "Storage_Streams", "Win32_System_WinRT"] }
 axum = "0.8"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
 egui_commonmark = { version = "0.22", default-features = false, features = ["pulldown_cmark"] }

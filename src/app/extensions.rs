@@ -840,7 +840,65 @@ impl App {
             }
         }
         if count == 0 && !loading && !searching && !browser.adding {
-            ui.weak(tr("没有匹配的项目", "No matching items"));
+            let (art, message) = if !query.is_empty() {
+                (Art::Search, tr("没有匹配的项目", "No matching items"))
+            } else {
+                match tab {
+                    "plugins" => (Art::Plugin, tr("还没有安装插件", "No plugins installed")),
+                    "market" => (
+                        Art::Globe,
+                        tr(
+                            "添加市场来源后可在这里发现插件",
+                            "Add a marketplace source to discover plugins",
+                        ),
+                    ),
+                    "apps" => (
+                        Art::MintFolder,
+                        tr(
+                            "此账号没有可用的连接器",
+                            "No apps available for this account",
+                        ),
+                    ),
+                    "hooks" => (Art::Terminal, tr("还没有配置 Hooks", "No hooks configured")),
+                    "skills" => (
+                        Art::Star,
+                        tr(
+                            "点上方「新建技能」开始",
+                            "Use New skill to create your first skill",
+                        ),
+                    ),
+                    "mcp" => (
+                        Art::Network,
+                        tr(
+                            "点上方「添加服务」连接第一个服务器",
+                            "Use Add server to connect your first MCP server",
+                        ),
+                    ),
+                    _ => (Art::Search, tr("没有匹配的项目", "No matching items")),
+                }
+            };
+            ui.add_space(9.);
+            crate::widgets::card(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(39.), Sense::hover());
+                    pixel::paint(ui, art, slot.center(), 34., 0.);
+                    ui.label(message);
+                    if !query.is_empty()
+                        && ui.pixel_button(tr("清除搜索", "Clear search")).clicked()
+                    {
+                        self.tools.filter.clear();
+                    } else if tab == "plugins"
+                        && query.is_empty()
+                        && ui
+                            .pixel_button(tr("浏览市场", "Browse marketplace"))
+                            .clicked()
+                    {
+                        browser.tab = "market";
+                        browser.confirm = None;
+                        browser.source_action = None;
+                    }
+                });
+            });
         }
         if pick_source {
             self.file_dialog(
