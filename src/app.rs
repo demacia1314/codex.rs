@@ -43,7 +43,6 @@ enum Page {
     Providers,
     Settings,
     Account,
-    Control,
     Shortcuts,
     Projects,
     Updates,
@@ -278,6 +277,11 @@ impl App {
             let starting = self.chat.waiting("initialize");
             let target = self.chat.loading.as_ref().map(|(_, t)| t.id.clone());
             self.chat.poll(ctx);
+            self.control.sync(
+                &mut self.chat,
+                self.settings.computer_use,
+                self.page == Page::Settings,
+            );
             if target.as_ref().is_some_and(|id| id == &self.chat.active.id) {
                 self.reset_view();
                 if self.nav.searching && !self.search.trim().is_empty() {
@@ -597,7 +601,7 @@ impl App {
                     self.focus_draft = true;
                 }
                 Ok("devices") => self.link_open = true,
-                Ok("control") => self.page = Page::Control,
+                Ok("control") => self.page = Page::Settings,
                 Ok("account") => self.page = Page::Account,
                 Ok("projects") => self.page = Page::Projects,
                 Ok("about") => self.page = Page::Updates,
@@ -763,9 +767,12 @@ impl App {
                     | "welcome" | "access-picker" | "selector-small" | "effort-small"
                     | "link-preview" | "approval" | "approval-small" | "agent-strip"
                     | "agent-cards" | "current" | "skill-create" | "mcp-create" | "rewind"
-                    | "split" | "rename-title",
+                    | "split" | "rename-title" | "interrupted" | "effort-light",
                 ) => {
-                    if std::env::var("VIEW").as_deref() == Ok("light") {
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("light" | "effort-light")
+                    ) {
                         self.settings.dark = false;
                     }
                     if matches!(
@@ -865,6 +872,34 @@ impl App {
                     }
                     if let Ok(view) = std::env::var("VIEW") {
                         match view.as_str() {
+                            "effort-light" | "effort-picker" | "effort-small" => {
+                                self.chat.ready = true;
+                                self.chat.efforts.insert(
+                                    self.chat.model.clone(),
+                                    [
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "xhigh",
+                                        "ultra",
+                                        "max",
+                                        "persistent",
+                                    ]
+                                    .map(String::from)
+                                    .to_vec(),
+                                );
+                            }
+                            "interrupted" => {
+                                self.chat.ready = true;
+                                self.chat.entries.pop();
+                                self.chat.entries.push(crate::chat::Entry {
+                                    id: "turn-end".into(),
+                                    turn_id: "two".into(),
+                                    end: Some(crate::chat::TurnEnd::Interrupted),
+                                    elapsed: Some(20),
+                                    ..Default::default()
+                                });
+                            }
                             "rewind" => {
                                 for entry in &mut self.chat.entries {
                                     entry.turn_id = "demo".into();

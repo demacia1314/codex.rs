@@ -2,7 +2,7 @@
 name = "codex-rs"
 description = "An unofficial Codex desktop client rewritten in native Rust."
 repository = "https://github.com/demacia1314/codex.rs"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 publish = false
 
@@ -50,7 +50,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "fs"] }
 uuid = { version = "1", features = ["v4"] }
 wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl", "std"] }
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Pipes"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Graphics_Dwm"] }
 
 [build-dependencies]
 flate2 = "1"

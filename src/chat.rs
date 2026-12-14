@@ -13,6 +13,8 @@ use std::{
 mod agents;
 mod catalog;
 mod commands;
+mod ending;
+pub(crate) use ending::{Reply, TurnEnd};
 mod form;
 mod library;
 mod live;
@@ -146,6 +148,8 @@ pub enum Activity {
 
 #[derive(Default)]
 pub struct Entry {
+    pub(crate) reply: Reply,
+    pub(crate) end: Option<TurnEnd>,
     pub activity: Option<Activity>,
     pub caption: Option<Box<str>>,
     pub agent_id: Option<Box<str>>,
@@ -254,7 +258,10 @@ impl Entry {
                     }
                 }
             }
-            "agentMessage" | "plan" => entry.body = text(&item["text"]),
+            "agentMessage" | "plan" => {
+                entry.reply = Reply::parse(item);
+                entry.body = text(&item["text"]);
+            }
             "reasoning" => {
                 // Only the provider's public summary belongs in the transcript.
                 entry.summary = true;
@@ -411,7 +418,10 @@ impl Entry {
                         .into();
                 }
             }
-            "enteredReviewMode" | "exitedReviewMode" => entry.body = text(&item["review"]),
+            "enteredReviewMode" | "exitedReviewMode" => {
+                entry.reply = Reply::Text;
+                entry.body = text(&item["review"]);
+            }
             _ => return None,
         }
         Some(entry)
@@ -501,6 +511,8 @@ pub struct Chat {
     prepared: Vec<String>,
     pub usage: u64,
     pub window: u64,
+    // Computer Use is tied to the engine, not to the document being viewed.
+    pub control: crate::control::Configuration,
     pub catalog: catalog::Catalog,
     pub skills: Vec<(String, String, String)>,
     pub diff: String,
@@ -610,6 +622,7 @@ impl Chat {
             prepared: Vec::new(),
             usage: 0,
             window: 0,
+            control: Default::default(),
             catalog: Default::default(),
             skills: Vec::new(),
             diff: String::new(),
@@ -729,14 +742,14 @@ impl Chat {
         }
     }
 
-    pub fn configure_control(&mut self, exe: &std::path::Path) {
-        self.catalog.control_error.clear();
+    pub fn configure_control(&mut self, exe: &std::path::Path, enabled: bool) {
+        self.control.error.clear();
         self.rpc(
             "config/value/write",
-            crate::control::settings(exe, self.catalog.config_version.as_deref()),
+            crate::control::settings(exe, self.catalog.config_version.as_deref(), enabled),
         );
         if self.pending.contains_key(&self.serial) {
-            self.catalog.control_write = Some(self.serial);
+            self.control.write = Some(self.serial);
         }
     }
 
@@ -960,8 +973,9 @@ impl Chat {
         }
     }
 
-    fn completed_status(&mut self, status: &Value) {
+    fn completed_status(&mut self, status: &Value, end: Option<TurnEnd>) {
         let kind = match status.as_str() {
+            Some("completed") if end == Some(TurnEnd::MissingReply) => Outcome::Stopped,
             Some("completed") => Outcome::Finished,
             Some("failed") => Outcome::Error,
             Some("interrupted") => Outcome::Stopped,
@@ -974,17 +988,42 @@ impl Chat {
     }
 
     pub fn stop(&mut self) {
-        if !self.turn.is_empty() {
+        self.request_stop(if crate::i18n::english() {
+            "A stop was requested from this window."
+        } else {
+            "此窗口发送了停止请求。"
+        });
+    }
+
+    pub(crate) fn stop_via_link(&mut self) {
+        self.request_stop(if crate::i18n::english() {
+            "A connected device requested a stop via Link."
+        } else {
+            "已连接的设备通过 Link 发送了停止请求。"
+        });
+    }
+
+    fn request_stop(&mut self, source: &'static str) {
+        if !self.turn.is_empty() && !self.stopping() {
+            if self.progress.awaiting_start {
+                self.progress.pending_stop = Some((self.turn.clone(), source));
+                return;
+            }
             // Only interrupt children spawned by this turn. Child agents
             // retain their original permissions after a parent interrupt.
             let children = std::mem::take(&mut self.delegates);
             for (child, turn) in children {
-                self.rpc("turn/interrupt", json!({"turnId":turn,"threadId":child}));
+                if !turn.is_empty() {
+                    self.rpc("turn/interrupt", json!({"turnId":turn,"threadId":child}));
+                }
             }
             self.rpc(
                 "turn/interrupt",
                 json!({"turnId":self.turn,"threadId":self.active.id}),
             );
+            if self.pending.contains_key(&self.serial) {
+                self.progress.stop_request = Some((self.turn.clone(), source));
+            }
         }
     }
 
@@ -1017,6 +1056,7 @@ impl Chat {
         self.loaded = false;
         self.instructions = None;
         self.ready = false;
+        self.control = Default::default();
         self.error = message;
         self.finish();
     }
@@ -1182,10 +1222,10 @@ impl Chat {
                     }
                 }
             } else if let Some(method) = self.pending.remove(&id) {
-                if self.catalog.control_write == Some(id) {
-                    self.catalog.control_write = None;
+                if self.control.write == Some(id) {
+                    self.control.write = None;
                     if !message["error"].is_null() {
-                        self.catalog.control_error = error_message(&message["error"]);
+                        self.control.error = error_message(&message["error"]);
                     } else {
                         self.read_layers();
                         self.rpc("config/mcpServer/reload", json!({}));
@@ -1193,7 +1233,8 @@ impl Chat {
                     return;
                 }
                 if method == "config/read" && !message["error"].is_null() {
-                    self.catalog.control_error = error_message(&message["error"]);
+                    self.control.configured = Some(false);
+                    self.control.error = error_message(&message["error"]);
                 }
                 if method == "thread/live-settings" {
                     self.complete_tuning(id, &message);
@@ -1633,27 +1674,7 @@ impl Chat {
                                 Entry::parse(item, turn["id"].as_str().unwrap_or_default())
                             })
                             .collect();
-                        if turn["status"] != "inProgress" {
-                            for item in &mut entries {
-                                item.running = false;
-                            }
-                        }
-                        if let Some(last) = entries
-                            .iter_mut()
-                            .rev()
-                            .find(|item| !item.user && item.label.is_empty())
-                        {
-                            last.elapsed = turn["durationMs"].as_u64().map(|ms| ms / 1000);
-                        }
-                        if turn["status"] == "failed" {
-                            entries.push(Entry {
-                                failed: true,
-                                turn_id: text(&turn["id"]),
-                                id: "turn-error".into(),
-                                label: error_message(&turn["error"]),
-                                ..Default::default()
-                            });
-                        }
+                        ending::seal(&mut entries, turn, None, "");
                         entries
                     })
                     .collect();
@@ -1735,7 +1756,11 @@ impl Chat {
             }
             "thread/settings/update" => self.start_input(result),
             "turn/start" | "review/start" => {
-                self.turn = text(&result["turn"]["id"]);
+                // If turn/started arrived first, the listener is already ready.
+                if self.busy && self.turn.is_empty() {
+                    self.turn = text(&result["turn"]["id"]);
+                    self.progress.awaiting_start = method == "turn/start" && !self.turn.is_empty();
+                }
                 self.consume_submission();
             }
             "turn/steer" | "thread/compact/start" => self.consume_submission(),
@@ -2016,42 +2041,37 @@ impl Chat {
                 }
                 self.turn = text(&params["turn"]["id"]);
                 self.busy = true;
+                self.progress.awaiting_start = false;
+                if let Some((id, source)) = self.progress.pending_stop.take()
+                    && id == self.turn
+                {
+                    self.request_stop(source);
+                }
             }
             "turn/completed" => {
                 if !self.turn.is_empty() && params["turn"]["id"] != self.turn {
                     return;
                 }
-                if let Some(last) = self
-                    .entries
-                    .iter_mut()
-                    .rev()
-                    .take_while(|item| !item.user)
-                    .find(|item| item.label.is_empty())
+                let turn = &params["turn"];
+                if turn["status"] == "failed" && (!turn["error"].is_null() || self.error.is_empty())
                 {
-                    last.elapsed = Some(self.since.elapsed().as_secs());
-                    last.size = None;
+                    self.error = error_message(&turn["error"]);
                 }
-                for item in self
-                    .entries
-                    .iter_mut()
-                    .rev()
-                    .take_while(|e| e.turn_id == params["turn"]["id"])
+                let end = ending::seal(
+                    &mut self.entries,
+                    turn,
+                    Some(self.since.elapsed().as_secs()),
+                    &self.error,
+                );
+                if end == Some(TurnEnd::Interrupted)
+                    && let Some((id, source)) = &self.progress.stop_request
+                    && let Some(entry) = self.entries.last_mut()
+                    && entry.turn_id == *id
+                    && entry.label.is_empty()
                 {
-                    item.running = false;
+                    entry.label = (*source).into();
                 }
-                self.completed_status(&params["turn"]["status"]);
-                if params["turn"]["status"] == "failed" {
-                    if !params["turn"]["error"].is_null() || self.error.is_empty() {
-                        self.error = error_message(&params["turn"]["error"]);
-                    }
-                    self.entries.push(Entry {
-                        failed: true,
-                        turn_id: text(&params["turn"]["id"]),
-                        id: "turn-error".into(),
-                        label: self.error.clone(),
-                        ..Default::default()
-                    });
-                }
+                self.completed_status(&turn["status"], end);
                 self.finish();
                 self.list(false);
             }
@@ -2114,6 +2134,9 @@ impl Chat {
                         if entry.media.is_empty() {
                             entry.media = std::mem::take(&mut previous.media);
                         }
+                        if entry.reply == Reply::Text && previous.reply != Reply::None {
+                            entry.reply = previous.reply;
+                        }
                         entry.expanded = previous.expanded;
                         entry.summary_index = previous.summary_index;
                         entry.born = previous.born;
@@ -2162,6 +2185,14 @@ impl Chat {
                             activity: (method == "item/commandExecution/outputDelta")
                                 .then_some(Activity::Command),
                             running: method == "item/commandExecution/outputDelta",
+                            reply: if matches!(
+                                method,
+                                "item/agentMessage/delta" | "item/plan/delta"
+                            ) {
+                                Reply::Text
+                            } else {
+                                Reply::None
+                            },
                             summary,
                             label: if summary {
                                 summary_label().into()

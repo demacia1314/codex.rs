@@ -1,0 +1,6 @@
+<resources>
+    <style name="LinkTheme" parent="LinkBase">
+        <item name="android:windowSplashScreenBackground">@color/link_night</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/prompt</item>
+    </style>
+</resources>

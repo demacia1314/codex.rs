@@ -211,7 +211,7 @@ impl App {
                 let cwd = c.active.cwd.clone();
                 self.new_chat(cwd);
             }
-            "stop" if c.busy && !c.turn.is_empty() => c.stop(),
+            "stop" if c.busy && !c.turn.is_empty() => c.stop_via_link(),
             "allow" | "deny" if approval(c).is_some_and(|(id, _)| a["approval"] == id) => {
                 c.approve(a["kind"] == "allow")
             }

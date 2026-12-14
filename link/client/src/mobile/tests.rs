@@ -1,0 +1,227 @@
+use super::*;
+
+struct Phone {
+    app: Link,
+    ctx: Context,
+    size: Vec2,
+    rx: tokio::sync::mpsc::Receiver<V>,
+}
+
+impl Phone {
+    fn new(size: Vec2) -> Self {
+        let ctx = Context::default();
+        ctx.style_mut(|s| {
+            s.visuals.override_text_color = Some(TEXT);
+            s.animation_time = 0.;
+        });
+        let mut app = Link::new(V::Null, true);
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (_, events) = std::sync::mpsc::sync_channel(1);
+        app.net = Some(Transport { tx, events });
+        Self { app, ctx, size, rx }
+    }
+    fn signed(&mut self) {
+        self.app
+            .account(json!({"user":"test","token":"fixture","id":"mobile","label":"Android"}));
+        self.app.data = json!({"devices":[{"label":"Studio PC","id":"pc","user":"test","connected":true,"online":true,"level":2}],
+            "friends":[{"user":"alice","accepted":true,"online":true,"level":0}]});
+    }
+    fn draw(&mut self, events: Vec<egui::Event>) -> FullOutput {
+        self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| self.app.show(ui, true));
+            },
+        )
+    }
+    fn find(&mut self, label: &str) -> Pos2 {
+        self.draw(vec![]);
+        let shapes = self.draw(vec![]).shapes;
+        let mut seen = Vec::new();
+        for item in &shapes {
+            if let Shape::Text(t) = &item.shape {
+                let r = t.visual_bounding_rect();
+                if item.clip_rect.contains(r.center()) {
+                    if t.galley.text() == label {
+                        return r.center();
+                    }
+                    seen.push(t.galley.text());
+                }
+            }
+        }
+        panic!("Missing {label} on {:?}, visible {seen:?}", self.size);
+    }
+    fn tap(&mut self, label: &str) {
+        let pos = self.find(label);
+        for pressed in [true, false] {
+            self.draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+}
+
+#[test]
+fn registration_names_the_field_and_disables_repeat_submission() {
+    let mut p = Phone::new(vec2(320., 810.));
+    p.tap("Register with an invite");
+    assert!(p.app.register);
+    p.tap("Choose a username");
+    assert_eq!(p.app.edit.as_ref().unwrap().field_id(), 0);
+    p.app.commit_edit(Some("test_phone".into()));
+    p.tap("Create account");
+    assert!(!p.app.error.is_empty() && p.rx.try_recv().is_err());
+    p.app.inputs[1] = "sample".into();
+    p.app.inputs[2] = "F456".into();
+    p.tap("Create account");
+    assert_eq!(p.rx.try_recv().unwrap()["op"], "register");
+    p.tap("Connecting");
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn bottom_tabs_and_permissions_are_reachable_without_implicit_grants() {
+    let mut p = Phone::new(vec2(306., 700.));
+    p.signed();
+    p.tap("Friends");
+    assert_eq!(p.app.tab, 1);
+    p.tap("@alice");
+    p.tap("Notes");
+    assert_eq!(p.app.confirm.as_ref().unwrap().1["op"], "grant");
+    let shield = p.find("Change friend access?");
+    let details = p.find("@alice  ·  Notes");
+    assert!(
+        details.y - shield.y >= 30.,
+        "modal title and explanation must leave space for the shield"
+    );
+    assert!(p.rx.try_recv().is_err());
+    p.tap("Cancel");
+    assert!(p.app.confirm.is_none());
+    p.tap("Me");
+    assert_eq!(p.app.tab, 2);
+    p.tap("Revoke");
+    p.tap("Cancel");
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn compact_chat_keeps_picker_and_send_separate_across_rotation() {
+    let mut p = Phone::new(vec2(284., 560.));
+    p.signed();
+    p.tap("Studio PC");
+    assert_eq!(p.rx.try_recv().unwrap()["op"], "watch");
+    p.app.change_view(json!({"title":"Task","thread":"one","threads":[{"title":"Other","id":"two"}],"rows":[{"text":"Test ".repeat(800)}]}));
+    p.tap("Task");
+    p.find("Other");
+    assert!(p.app.back(&p.ctx));
+    assert_eq!(p.app.target, "pc");
+    p.size = vec2(662., 276.);
+    p.tap("Message Codex");
+    assert_eq!(p.app.edit.as_ref().unwrap().field_id(), 5);
+    p.app.commit_edit(Some("hi".into()));
+    p.tap("Send");
+    assert_eq!(p.rx.try_recv().unwrap()["action"]["text"], "hi");
+    p.tap("Send");
+    assert!(p.rx.try_recv().is_err());
+    p.app.view["busy"] = true.into();
+    p.tap("Stop");
+    p.tap("Cancel");
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn app_theme_cannot_override_the_mint_actions_dark_text() {
+    let mut p = Phone::new(vec2(360., 785.));
+    p.find("Sign in");
+    let out = p.draw(vec![]);
+    let submit = out
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            Shape::Text(t) if t.galley.text() == "Sign in" => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let color = submit.galley.job.sections[0].format.color;
+    assert!(
+        color.r() < 50 && color.g() < 50 && color.b() < 50,
+        "{color:?}"
+    );
+}
+
+#[test]
+fn expired_connection_and_changed_approval_dismiss_before_confirmation() {
+    let mut p = Phone::new(vec2(320., 620.));
+    p.signed();
+    p.app.data["links"] = json!([{"id":"desktop","request":"id001","allowed":false,"user":"sam","label":"Studio","level":1}]);
+    p.tap("Allow 30 min");
+    assert_eq!(p.app.confirm.as_ref().unwrap().1["op"], "permit");
+    p.app.data["links"][0]["request"] = "id002".into();
+    p.draw(vec![]);
+    assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
+    p.app.data["links"] = V::Null;
+    p.app.error.clear();
+    p.tap("Studio PC");
+    assert_eq!(p.rx.try_recv().unwrap()["op"], "watch");
+    p.app.change_view(
+        json!({"thread":"one","turn":"one","approval":"approval1","request":"perform task"}),
+    );
+    p.tap("Review");
+    assert_eq!(p.app.confirm.as_ref().unwrap().1["action"]["kind"], "allow");
+    p.app.view["approval"] = "approval2".into();
+    p.draw(vec![]);
+    assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
+}
+
+#[test]
+fn mobile_receipts_retire_when_the_host_replies_and_drafts_stay_bounded() {
+    let mut p = Phone::new(vec2(285., 615.));
+    p.signed();
+    p.tap("Studio PC");
+    p.app.change_view(json!({"thread":"one","rows":[]}));
+    p.app.queued = true;
+    p.find("Added to device queue");
+    p.app
+        .change_view(json!({"thread":"one","rows":[{"text":"Reply"}]}));
+    assert!(!p.app.queued);
+    let line = p.find("Message Codex");
+    p.app.inputs[5] = "new draft\n".repeat(100);
+    let draft = p.find(&p.app.inputs[5].clone());
+    assert!(draft.y < line.y - 6. && draft.y > line.y - 32.);
+    assert!(p.find("Send").y > p.size.y - 55.);
+}
+
+#[test]
+fn reconnect_has_one_indicator_and_keeps_actionable_errors() {
+    let mut p = Phone::new(vec2(320., 620.));
+    p.signed();
+    p.tap("Studio PC");
+    p.app.online = false;
+    p.app.error = transport::OFFLINE.into();
+    p.find("Reconnecting");
+    let out = p.draw(vec![]);
+    let notices = out
+        .shapes
+        .iter()
+        .filter(|item| {
+            matches!(
+                &item.shape, Shape::Text(t) if t.galley.text().to_lowercase().contains("connect")
+            )
+        })
+        .count();
+    assert_eq!(notices, 1);
+    p.app.error = "Permission denied".into();
+    assert_eq!(p.app.mobile_notice(), Some("Permission denied"));
+}

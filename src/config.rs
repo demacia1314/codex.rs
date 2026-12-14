@@ -297,6 +297,7 @@ pub struct Settings {
     pub hide_branch: bool,
     pub hide_usage: bool,
     pub show_chat_title: bool,
+    pub computer_use: bool,
     pub routines: Vec<Routine>,
     pub projects: Vec<String>,
     pub pinned: Vec<String>,

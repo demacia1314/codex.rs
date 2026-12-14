@@ -536,13 +536,20 @@ async fn isolated_computer_use_config_round_trip() {
     let home = tempfile::tempdir().unwrap();
     let mut engine = Engine::launch(Default::default(), gateway, Some(home.path().to_owned()));
     wait(&mut engine, |msg| msg["id"] == 0).await;
-    let value = crate::control::settings(&std::env::current_exe().unwrap(), None);
+    let value = crate::control::settings(&std::env::current_exe().unwrap(), None, true);
     engine.send(json!({"id":11,"method":"config/value/write","params":value}));
     let reply = wait(&mut engine, |msg| msg["id"] == 11).await;
     assert!(reply["error"].is_null(), "{reply}");
     engine.send(json!({"id":12,"method":"config/read","params":{"includeLayers":true}}));
     let snapshot = wait(&mut engine, |msg| msg["id"] == 12).await;
     assert!(crate::control::configured(&snapshot["result"]));
+    let off = crate::control::settings(&std::env::current_exe().unwrap(), None, false);
+    engine.send(json!({"id":13,"method":"config/value/write","params":off}));
+    let reply = wait(&mut engine, |msg| msg["id"] == 13).await;
+    assert!(reply["error"].is_null(), "{reply}");
+    engine.send(json!({"id":14,"method":"config/read","params":{"includeLayers":true}}));
+    let snapshot = wait(&mut engine, |msg| msg["id"] == 14).await;
+    assert!(!crate::control::configured(&snapshot["result"]));
 }
 
 #[tokio::test]
@@ -1242,6 +1249,66 @@ async fn switch_provider_inside_live_thread_then_fork_transport_with_draft() {
     assert_eq!(chat.images, ["unsent.png"]);
     assert_eq!(gateway.events().len(), before);
     assert_eq!(chat.access, crate::engine::Access::ReadOnly);
+}
+
+#[tokio::test]
+async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
+    use crate::chat::{Chat, TurnEnd};
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let open = || {
+        Chat::with_engine(
+            Engine::launch(
+                Default::default(),
+                gateway.clone(),
+                Some(home.path().to_owned()),
+            ),
+            &settings,
+        )
+    };
+    let mut chat = open();
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "queue-delay-fixture interrupt".into();
+    chat.send();
+    settle(&mut chat, |c| {
+        !c.turn.is_empty() && c.entries.iter().any(|e| e.user)
+    })
+    .await;
+    let thread = chat.active.id.clone();
+    chat.stop();
+    settle(&mut chat, |c| !c.busy).await;
+    let last = chat.entries.last().unwrap();
+    assert_eq!(last.end, Some(TurnEnd::Interrupted));
+    assert!(!last.label.is_empty());
+    drop(chat);
+    let mut chat = open();
+    settle(&mut chat, |c| {
+        c.ready && c.history.iter().any(|t| t.id == thread)
+    })
+    .await;
+    let old = chat
+        .history
+        .iter()
+        .find(|t| t.id == thread)
+        .unwrap()
+        .clone();
+    chat.open(old);
+    settle(&mut chat, |c| {
+        !c.busy && c.loading.is_none() && !c.entries.is_empty()
+    })
+    .await;
+    assert_eq!(chat.entries.last().unwrap().end, Some(TurnEnd::Interrupted));
+    let before = gateway.events().len();
+    chat.prepare_continuation();
+    assert!(!chat.draft.is_empty() && !chat.busy);
+    assert_eq!(gateway.events().len(), before);
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert_eq!(chat.entries.last().unwrap().body, "Hello native");
+    assert_eq!(chat.entries.iter().filter(|e| e.end.is_some()).count(), 1);
 }
 
 #[tokio::test]

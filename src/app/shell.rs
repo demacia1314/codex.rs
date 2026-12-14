@@ -523,7 +523,6 @@ impl App {
                         Art::Avatar,
                         tr("账号与引擎", "Account & engine"),
                     ),
-                    (Page::Control, Art::Bot, tr("后台操作", "Computer Use")),
                     (
                         Page::Providers,
                         Art::Network,
@@ -1225,7 +1224,12 @@ impl App {
     }
 
     pub(super) fn resize(&self, ctx: &Context) {
-        if ctx.input(|input| input.viewport().maximized.unwrap_or(false)) {
+        // Drags that started inside a control keep that control's cursor, even
+        // at the window edge. A new press on the resize border still works.
+        if ctx.input(|input| input.viewport().maximized.unwrap_or(false))
+            || (ctx.is_using_pointer()
+                && ctx.input(|i| i.pointer.primary_down() && !i.pointer.primary_pressed()))
+        {
             return;
         }
         let Some(pos) = ctx.pointer_hover_pos() else {

@@ -18,6 +18,7 @@ public static class WindowFixture {
     [DllImport("user32.dll")] static extern int GetMessage(IntPtr msg, IntPtr h, int lo, int hi);
     [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(IntPtr msg);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h,int n);
+    public static void ShowSecond(bool visible) {ShowWindow(handles[1],visible?4:0);}
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x,int y,int w,int hgt, uint flags);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder title,int n);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -66,7 +67,8 @@ public static class WindowFixture {
 }
 $profileDir=Join-Path ([IO.Path]::GetTempPath()) ('codex-test-'+[guid]::NewGuid())
 $dir=[IO.Directory]::CreateDirectory((Join-Path $profileDir 'codex.rs')).FullName
-$file=Join-Path $dir 'uia-target.dpapi'
+$file=Join-Path $dir $(if($Legacy){'uia-target.dpapi'}else{'uia-desktop-v1.dpapi'})
+$event=$null
 function Save-FixtureGrant {
     $bytes=[Text.Encoding]::UTF8.GetBytes(($grant|ConvertTo-Json -Depth 4 -Compress))
     [IO.File]::WriteAllBytes($file,[Security.Cryptography.ProtectedData]::Protect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser))
@@ -78,6 +80,9 @@ function Invoke-WindowTool([string]$name, [hashtable]$parameters, [switch]$Expec
     $line=$hostProcess.StandardOutput.ReadLineAsync()
     if (!$line.Wait(12000)) {throw 'MCP timeout'}
     $script:ms=$clock.Elapsed.TotalMilliseconds
+    if ($h -contains [WindowFixture]::GetForegroundWindow()) {
+        throw "Fixture activated during $name"
+    }
     $result=($line.Result|ConvertFrom-Json).result
     if (!$result -or $result.isError -ne $ExpectFailure.IsPresent) {throw "Unexpected reply from $name $($line.Result)"}
     if (!$ExpectFailure){$result.content[0].text|ConvertFrom-Json}
@@ -86,7 +91,14 @@ try{
     $h=[WindowFixture]::Launch()
     $windows=@(foreach($n in 0,1){@{id="win$n";pid=$PID;hwnd=$h[$n].ToInt64();label="Sample $n"}})
     $grant=@{windows=$windows;nonce=[guid]::NewGuid().ToString();until=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+240}
+    $one='win0'
     if($Legacy){$grant+=$windows[0]}
+    else {
+        [WindowFixture]::ShowSecond($false)
+        # Use the test MCP pid as the excluded owner. Only enumerate our test
+        # process. No application names or controls from the desktop are read.
+        $grant=@{nonce=[guid]::NewGuid().ToString();scope='desktop-v1';owner=1;exe=$exe}
+    }
     Save-FixtureGrant
     $info=[Diagnostics.ProcessStartInfo]::new($exe,'--control-mcp')
     $info.Environment['LOCALAPPDATA']=$profileDir
@@ -97,30 +109,43 @@ try{
     $fg=[WindowFixture]::GetForegroundWindow()
     $hostProcess=[Diagnostics.Process]::Start($info)
     $hostProcess.StandardInput.AutoFlush=$true
-    $data=Invoke-WindowTool inspect_window @{window='win0'}
-    Write-Output "First inspection inc. process start $([math]::Round($ms,2)) ms"
+    if(!$Legacy){
+        $grant.owner=$hostProcess.Id
+        Save-FixtureGrant
+        Invoke-WindowTool list_windows @{pid=$PID} -ExpectFailure
+        $event=[Threading.EventWaitHandle]::new($true,[Threading.EventResetMode]::ManualReset,"Local\codex.rs.uia.$($grant.nonce)")
+        $list=Invoke-WindowTool list_windows @{pid=$PID;query='Sample'}
+        if($list.windows.Count -ne 1 -or $list.windows[0].title -ne 'Sample 0'){throw 'Initial window'}
+        $one=$list.windows[0].window
+    }
+    $data=Invoke-WindowTool inspect_window @{window=$one}
+    Write-Output "First inspection $([math]::Round($ms,2)) ms"
     if($data.controls.aid -contains '103'){throw 'Password edit exposed'}
     $edit=($data.controls|Where-Object role -eq 50004|Select-Object -First 1)
     if(!$edit){throw 'Missing text field'}
     $stale=$edit.id
     $field=$edit.aid
     if(!$Legacy){
-        if((Invoke-WindowTool list_windows @{}).windows.Count -ne 2){throw 'Window count'}
-        Invoke-WindowTool act_on_window @{window='win1';steps=@(@{id=$stale;op='set';value='x'})} -ExpectFailure
-        Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$stale;op='set';value='x'});after=@{window='win1'}} -ExpectFailure
-        $filter=Invoke-WindowTool inspect_window @{window='win0';query='ppl'}
+        [WindowFixture]::ShowSecond($true)
+        $list=Invoke-WindowTool list_windows @{pid=$PID;query='sample'}
+        if($list.windows.Count -ne 2 -or $list.windows.window -notcontains $one){throw 'Live window list'}
+        $two=($list.windows | Where-Object title -eq 'Sample 1').window
+        if(!$two -or $two -eq $one){throw 'Missing new window'}
+        Invoke-WindowTool act_on_window @{window=$two;steps=@(@{id=$stale;op='set';value='x'})} -ExpectFailure
+        Invoke-WindowTool act_on_window @{window=$one;steps=@(@{id=$stale;op='set';value='x'});after=@{window=$two}} -ExpectFailure
+        $filter=Invoke-WindowTool inspect_window @{window=$one;query='ppl'}
         if ($filter.controls.Count -ne 1 -or $filter.controls[0].label -ne 'Apply'){throw 'Failed query'}
-        Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$stale;op='set';value='x'})} -ExpectFailure
-        Invoke-WindowTool act_on_window @{window='win1';steps=@(@{label='Repeat';op='invoke'})} -ExpectFailure
-        Invoke-WindowTool act_on_window @{window='win1';steps=@(@{aid='103';op='set';value='x'})} -ExpectFailure
-        $batch=Invoke-WindowTool act_on_window @{window='win1';steps=@(@{aid=$field;op='set';value='hello'},@{label='Apply';op='invoke'},@{label='Active';op='toggle'});after=@{query='Active';limit=1}}
-        if($batch.completed -ne 3 -or $batch.view.window -ne 'win1' -or $batch.view.controls[0].label -ne 'Active'){throw 'Missing post-action snapshot'}
+        Invoke-WindowTool act_on_window @{window=$one;steps=@(@{id=$stale;op='set';value='x'})} -ExpectFailure
+        Invoke-WindowTool act_on_window @{window=$two;steps=@(@{label='Repeat';op='invoke'})} -ExpectFailure
+        Invoke-WindowTool act_on_window @{window=$two;steps=@(@{aid='103';op='set';value='x'})} -ExpectFailure
+        $batch=Invoke-WindowTool act_on_window @{window=$two;steps=@(@{aid=$field;op='set';value='hello'},@{label='Apply';op='invoke'},@{label='Active';op='toggle'});after=@{query='Active';limit=1}}
+        if($batch.completed -ne 3 -or $batch.view.window -ne $two -or $batch.view.controls[0].label -ne 'Active'){throw 'Missing post-action snapshot'}
         for($n=0; $n -lt 15 -and ![WindowFixture]::GetState(1); $n++){Start-Sleep -Milliseconds 10}
         if([WindowFixture]::GetState(1) -ne 1 -or [WindowFixture]::GetState(0) -ne 0){throw 'Wrong toggle state'}
         if([WindowFixture]::Text(1) -ne 'hello' -or [WindowFixture]::Text(0)){throw 'Wrong target'}
     }
     $results=foreach($i in 1..$Samples){
-        $tree=Invoke-WindowTool inspect_window @{window='win0'}
+        $tree=Invoke-WindowTool inspect_window @{window=$one}
         $read=$ms
         $id=($tree.controls|Where-Object role -eq 50004|Select-Object -First 1).id
         $null=Invoke-WindowTool act_on_window @{steps=@(@{op='set';id=$id;value="val$i"})}
@@ -128,7 +153,7 @@ try{
         if([WindowFixture]::Text(0) -ne "val$i"){throw 'Edit failed'}
         $direct=$null
         if(!$Legacy){
-            $null=Invoke-WindowTool act_on_window @{window='win0';steps=@(@{op='set';aid=$field;value="fast$i"})}
+            $null=Invoke-WindowTool act_on_window @{window=$one;steps=@(@{op='set';aid=$field;value="fast$i"})}
             $direct=$ms
             if([WindowFixture]::Text(0) -ne "fast$i"){throw 'Direct action failed'}
         }
@@ -141,21 +166,32 @@ try{
         Write-Output ("{0} ms n={1} median={2:N2} p95={3:N2}" -f $key,$Samples,$median,$v[[int][Math]::Ceiling($Samples*0.95)-1])
     }
     if(!$Legacy){
-        $fresh=Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$id;op='set';value='fresh'});after=@{}}
-        Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$id;op='set';value='stale'})} -ExpectFailure
+        $fresh=Invoke-WindowTool act_on_window @{window=$one;steps=@(@{id=$id;op='set';value='fresh'});after=@{}}
+        Invoke-WindowTool act_on_window @{window=$one;steps=@(@{id=$id;op='set';value='stale'})} -ExpectFailure
         $id=($fresh.view.controls|Where-Object role -eq 50004|Select-Object -First 1).id
-        $null=Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$id;op='set';value='reused'})}
+        $null=Invoke-WindowTool act_on_window @{window=$one;steps=@(@{id=$id;op='set';value='reused'})}
         if([WindowFixture]::Text(0) -ne 'reused'){throw 'Failed to reuse refreshed control'}
+        [WindowFixture]::ShowSecond($false)
+        Invoke-WindowTool inspect_window @{window=$two} -ExpectFailure
+        $null=$event.Reset()
+        Invoke-WindowTool list_windows @{pid=$PID} -ExpectFailure
+        Invoke-WindowTool act_on_window @{window=$one;steps=@(@{aid=$field;op='set';value='off'})} -ExpectFailure
+        $event.Dispose()
         $grant.nonce=[guid]::NewGuid().ToString()
+        $event=[Threading.EventWaitHandle]::new($true,[Threading.EventResetMode]::ManualReset,"Local\codex.rs.uia.$($grant.nonce)")
         Save-FixtureGrant
-        Invoke-WindowTool act_on_window @{window='win0';steps=@(@{id=$id;op='set';value='x'})} -ExpectFailure
-        $grant.until=0
-        Save-FixtureGrant
-        Invoke-WindowTool inspect_window @{window='win0'} -ExpectFailure
+        Invoke-WindowTool inspect_window @{window=$one} -ExpectFailure
+        $new=Invoke-WindowTool list_windows @{pid=$PID;query='Sample'}
+        if($new.windows.Count -ne 1 -or $new.windows[0].window -eq $one){throw 'Stale window id'}
+        Invoke-WindowTool act_on_window @{window=$new.windows[0].window;steps=@(@{id=$id;op='set';value='x'})} -ExpectFailure
+        $event.Dispose()
+        $event=$null
+        Invoke-WindowTool list_windows @{pid=$PID} -ExpectFailure
+        if([WindowFixture]::Text(0) -ne 'reused'){throw 'Action executed without permission'}
     }
     Remove-Item -LiteralPath $file
     Invoke-WindowTool act_on_window @{steps=@(@{op='set';id=$id;value='x'})} -ExpectFailure
-    if([WindowFixture]::GetForegroundWindow() -ne $fg){throw 'Foreground changed during test'}
+    if([WindowFixture]::GetForegroundWindow() -ne $fg){throw 'Foreground changed during test. Check for unrelated desktop activity and repeat in isolation.'}
     Write-Output 'Passed. Grant revoked, foreground unchanged.'
 }finally{
     if($hostProcess){
@@ -163,6 +199,7 @@ try{
         if(!$hostProcess.WaitForExit(3000)){$hostProcess.Kill()}
         $hostProcess.Dispose()
     }
+    if($event){$event.Dispose()}
     [WindowFixture]::Stop()
     if (Test-Path -LiteralPath $file){Remove-Item -LiteralPath $file}
     [IO.Directory]::Delete($dir)

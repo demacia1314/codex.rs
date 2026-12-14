@@ -1,5 +1,6 @@
 mod admin;
 mod invite;
+mod monitor;
 #[path = "../../password.rs"]
 mod password;
 
@@ -17,7 +18,10 @@ use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Semaphore, watch};
@@ -105,8 +109,39 @@ struct Hub {
     seq: u64,
     invitations: invite::Codes,
 }
+// Counters are independent of the database lock. The timer starts after
+// long-poll waiting. No request bodies, account names or addresses are stored.
+#[derive(Default)]
+struct Traffic {
+    requests: AtomicU64,
+    errors: AtomicU64,
+    inflight: AtomicU64,
+    micros: AtomicU64,
+}
+struct Inflight<'a>(&'a Traffic);
+impl Drop for Inflight<'_> {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Traffic {
+    fn begin(&self) -> Inflight<'_> {
+        self.inflight.fetch_add(1, Relaxed);
+        Inflight(self)
+    }
+    fn snapshot(&self, pending: usize) -> V {
+        let requests = self.requests.load(Relaxed);
+        let ms =
+            (requests > 0).then(|| self.micros.load(Relaxed) as f64 / (1000. * requests as f64));
+        json!({"requests":requests, "errors":self.errors.load(Relaxed),
+            "inflight":self.inflight.load(Relaxed), "pending":pending, "latencyMs":ms})
+    }
+}
+
 #[derive(Clone)]
 struct App {
+    traffic: Arc<Traffic>,
     hub: Arc<Mutex<Hub>>,
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     slots: Arc<Semaphore>,
@@ -115,6 +150,7 @@ struct App {
 impl App {
     fn new(db: Connection, invitations: invite::Codes) -> Self {
         Self {
+            traffic: Default::default(),
             hub: Arc::new(Mutex::new(Hub {
                 db,
                 live: HashMap::new(),
@@ -599,6 +635,23 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     if matches!(op, "register" | "login") {
         return login(app, body, ip);
     }
+    if op == "metrics" {
+        let pending = {
+            let mut h = app.lock()?;
+            let me = identity(&h.db, token)?;
+            if !me.admin {
+                return Err(DENY);
+            }
+            h.limit(format!("metrics:{}", me.id), 60)?;
+            h.live.values().map(|p| p.pending.len()).sum()
+        };
+        // Read a cached snapshot outside the relay lock. Never enumerate
+        // processes in response to a HTTP request or wake device long polls.
+        let mut result = monitor::snapshot();
+        result["relay"] = app.traffic.snapshot(pending);
+        result["version"] = json!(env!("CARGO_PKG_VERSION"));
+        return Ok(result);
+    }
     // Keep password hashing outside the relay lock. Re-check the session
     // after the hash, in case the administrator logged out during the work.
     let reset = if op == "resetPassword" {
@@ -670,6 +723,22 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     Ok(r)
 }
 async fn api(State(app): State<App>, headers: HeaderMap, Json(body): Json<V>) -> Result<Json<V>> {
+    let traffic = (body["op"] != "metrics").then(|| app.traffic.clone());
+    let _inflight = traffic.as_ref().map(|t| t.begin());
+    let mut start = Instant::now();
+    let result = request(app, headers, body, &mut start).await;
+    if let Some(t) = &traffic {
+        t.micros
+            .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+        if result.is_err() {
+            t.errors.fetch_add(1, Relaxed);
+        }
+        t.requests.fetch_add(1, Relaxed);
+    }
+    result
+}
+
+async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> Result<Json<V>> {
     let header = |key: &str| {
         headers
             .get(key)
@@ -701,6 +770,7 @@ async fn api(State(app): State<App>, headers: HeaderMap, Json(body): Json<V>) ->
         }
         cursor = *rx.borrow();
     }
+    *start = Instant::now();
     let mut result = tokio::task::spawn_blocking(move || call(&app, &body, &token, &ip))
         .await
         .map_err(|_| DB)??;
@@ -723,6 +793,7 @@ async fn main() {
         return;
     }
     let app = App::new(db, invite::Codes::open().expect("Cannot load invite.key"));
+    monitor::start();
     let gc = app.clone();
     tokio::spawn(async move {
         loop {
@@ -746,6 +817,15 @@ async fn main() {
         )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(220 * 1024))
+        .layer(axum::middleware::map_response(
+            |mut response: axum::response::Response| async move {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                response
+            },
+        ))
         .with_state(app);
     let socket = tokio::net::TcpListener::bind("127.0.0.1:29186")
         .await
@@ -760,6 +840,24 @@ mod tests {
         init(&db).unwrap();
         App::new(db, invite::Codes::test())
     }
+    #[tokio::test]
+    async fn dashboard_reads_do_not_count_as_relay_traffic() {
+        let app = boot();
+        for op in ["sync", "metrics", "admin"] {
+            assert!(
+                api(State(app.clone()), HeaderMap::new(), Json(json!({"op":op})))
+                    .await
+                    .is_err()
+            );
+        }
+        let snapshot = app.traffic.snapshot(3);
+        assert_eq!(snapshot["requests"], 2);
+        assert_eq!(snapshot["errors"], 2);
+        assert_eq!(snapshot["inflight"], 0);
+        assert_eq!(snapshot["pending"], 3);
+        assert!(snapshot["latencyMs"].is_number());
+    }
+
     #[test]
     fn scoped_revocable_grants() {
         let app = boot();
@@ -949,6 +1047,7 @@ mod tests {
         let user = |b| call(&app, &b, token, "test");
         for op in [
             "registration",
+            "metrics",
             "adminRevoke",
             "adminDisconnect",
             "resetPassword",
@@ -962,6 +1061,15 @@ mod tests {
         user(json!({"op":"publish","view":{"working":true,"title":"private content"}})).unwrap();
         form["op"] = json!("login");
         let other = call(&app, &form, "", "test").unwrap();
+        assert_eq!(
+            call(&app, &json!({"op":"metrics"}), "", "").unwrap_err(),
+            AUTH
+        );
+        let metrics = admin(json!({"op":"metrics"})).unwrap();
+        assert_eq!(metrics["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(metrics["relay"]["inflight"], 0);
+        assert!(metrics.get("users").is_none());
+        assert!(metrics.get("devices").is_none());
         let dashboard = admin(json!({"op":"admin"})).unwrap();
         assert_eq!(dashboard["stats"]["devices"], 2);
         assert_eq!(dashboard["stats"]["working"], 1);

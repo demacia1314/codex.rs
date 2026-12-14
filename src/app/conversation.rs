@@ -1,5 +1,5 @@
 use super::*;
-use crate::chat::{Entry, Phase};
+use crate::chat::{Entry, Phase, TurnEnd};
 use egui_commonmark::CommonMarkViewer;
 
 mod activity;
@@ -7,6 +7,8 @@ mod approval;
 mod children;
 mod find;
 mod heights;
+#[cfg(test)]
+mod recovery_tests;
 pub(super) use find::Find;
 pub(super) use heights::Heights;
 
@@ -99,6 +101,196 @@ fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
             format!("已 {} 无新事件", elapsed_label(age))
         });
     }
+}
+
+fn turn_end(ui: &mut Ui, entry: &Entry, end: TurnEnd) {
+    let (title, tone) = match end {
+        TurnEnd::Interrupted => (
+            tr("本轮已中断", "Turn interrupted"),
+            ui.visuals().warn_fg_color,
+        ),
+        TurnEnd::Failed => (
+            tr("本轮执行失败", "Turn failed"),
+            ui.visuals().error_fg_color,
+        ),
+        TurnEnd::MissingReply => (
+            tr(
+                "本轮已结束，未收到最终回复",
+                "Turn ended without a final reply",
+            ),
+            ui.visuals().warn_fg_color,
+        ),
+    };
+    ui.add_space(5.);
+    crate::widgets::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+            let center = r.center().round();
+            if end == TurnEnd::Failed {
+                for x in -2..=2 {
+                    for y in [x, -x] {
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(
+                                center + vec2(x as f32 * 3., y as f32 * 3.),
+                                Vec2::splat(3.),
+                            ),
+                            0,
+                            tone,
+                        );
+                    }
+                }
+            } else {
+                for dx in [-4., 4.] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(center + vec2(dx, 0.), vec2(4., 14.)),
+                        0,
+                        tone,
+                    );
+                }
+            }
+            ui.label(RichText::new(title).size(15.).strong().color(tone));
+            if let Some(seconds) = entry.elapsed {
+                ui.label(
+                    RichText::new(elapsed_label(seconds))
+                        .monospace()
+                        .size(13.)
+                        .color(muted(ui)),
+                );
+            }
+        });
+        if !entry.label.is_empty() {
+            let text = short(&entry.label, 240);
+            ui.add(
+                Label::new(RichText::new(&text).size(14.))
+                    .wrap()
+                    .selectable(true),
+            );
+            if text.len() < entry.label.len() {
+                ui.collapsing(tr("完整详情", "Full details"), |ui| {
+                    ui.add(Label::new(&entry.label).wrap().selectable(true));
+                });
+            }
+        }
+    });
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ComposerAction {
+    Send,
+    Steer,
+    Stop,
+}
+
+// A pointer release must still target the same action, chat and turn as
+// its press. These controls share a position while the engine changes state.
+fn composer_action(ui: &mut Ui, chat: &Chat, action: ComposerAction) -> Response {
+    let (enabled, tip) = match action {
+        ComposerAction::Send => (
+            chat.ready && !chat.busy && chat.has_input(),
+            crate::i18n::text("发送"),
+        ),
+        ComposerAction::Steer => (
+            chat.busy && !chat.turn.is_empty() && !chat.stopping() && chat.has_input(),
+            tr("追加指令", "Steer turn"),
+        ),
+        ComposerAction::Stop => (
+            chat.busy && !chat.turn.is_empty() && !chat.stopping(),
+            crate::i18n::text("停止"),
+        ),
+    };
+    let id = Id::new((
+        "composer-action",
+        action,
+        &chat.active.id,
+        &chat.active.cwd,
+        &chat.turn,
+        chat.since,
+        enabled,
+    ));
+    let (_, space) = ui.allocate_space(Vec2::splat(28.));
+    let rect = Rect::from_center_size(space.center(), Vec2::splat(28.));
+    let response = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tip));
+    let amount = ease(
+        ui.ctx()
+            .animate_bool(id.with("hover"), response.hovered() && enabled),
+    );
+    let pressed = ui.ctx().animate_bool_with_time(
+        id.with("press"),
+        response.is_pointer_button_down_on(),
+        ui.style().animation_time * 0.35,
+    );
+    let stop = action == ComposerAction::Stop;
+    let tone = if !enabled {
+        muted(ui)
+    } else if stop {
+        ui.visuals().error_fg_color
+    } else {
+        accent(ui)
+    };
+    let steer = action == ComposerAction::Steer;
+    crate::widgets::panel(
+        ui.painter(),
+        rect.shrink(pressed.round()),
+        tone.gamma_multiply(if steer {
+            0.1 + amount * 0.11
+        } else if enabled {
+            1.
+        } else {
+            0.45
+        }),
+        Stroke::new(
+            1_f32,
+            tone.gamma_multiply(if response.has_focus() { 1. } else { amount }),
+        ),
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        char::from(if stop { Icon::Square } else { Icon::ArrowUp }),
+        FontId::new(17., FontFamily::Name("icons".into())),
+        if steer { tone } else { ui.visuals().panel_fill },
+    );
+    if enabled {
+        response
+            .on_hover_text(tip)
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn continuation_button(ui: &mut Ui, chat: &Chat) -> Option<Response> {
+    if !chat.can_continue() {
+        return None;
+    }
+    Some(
+        ui.horizontal_wrapped(|ui| {
+            let existing = !chat.draft.is_empty() || !chat.images.is_empty();
+            let label = if existing {
+                tr("编辑已有草稿", "Edit draft")
+            } else {
+                tr("继续", "Continue")
+            };
+            let response = ui.pixel_button(label);
+            if !existing {
+                ui.weak(tr(
+                    "填入继续请求，确认后再发送",
+                    "Review the draft before sending.",
+                ));
+            }
+            response
+        })
+        .inner,
+    )
 }
 
 fn draft_limits(
@@ -485,6 +677,13 @@ impl App {
                                 phase_badge(ui, phase, age);
                             });
                         }
+                        if continuation_button(ui, &self.chat)
+                            .is_some_and(|button| button.clicked())
+                        {
+                            self.chat.prepare_continuation();
+                            self.focus_draft = true;
+                            ui.ctx().request_repaint();
+                        }
                         if !self.chat.retry_status.is_empty() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spinner();
@@ -835,6 +1034,10 @@ fn message(
             && !entry.label.is_empty()
         {
             anchor = Some(hit.highlight(ui, entry, !entry.summary));
+        }
+        if let Some(end) = entry.end {
+            turn_end(ui, entry, end);
+            return;
         }
         if entry.user {
             ui.add_space(24.0 + 6. * (1. - amount));
@@ -1506,63 +1709,18 @@ impl App {
                         self.access_button(ui, compact)
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let live = self.chat.busy;
-                        if live
-                            && !self.chat.turn.is_empty()
-                            && self.chat.has_input()
-                            && tool(ui, Icon::ArrowUp, tr("追加指令", "Steer turn")).clicked()
-                        {
-                            send = true;
-                        }
-                        let enabled = if live {
-                            !self.chat.turn.is_empty()
-                        } else {
-                            self.chat.ready && self.chat.has_input()
-                        };
-                        let (rect, reply) =
-                            ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                        let amount =
-                            ease(ui.ctx().animate_bool(reply.id, reply.hovered() && enabled));
-                        let pressed = ui.ctx().animate_bool_with_time(
-                            reply.id.with("press"),
-                            reply.is_pointer_button_down_on(),
-                            ui.style().animation_time * 0.35,
-                        );
-                        let center = rect.center();
-                        let tone = if live {
-                            ui.visuals().error_fg_color
-                        } else if enabled {
-                            accent(ui)
-                        } else {
-                            muted(ui)
-                        };
-                        crate::widgets::panel(
-                            ui.painter(),
-                            rect.shrink(pressed.round()),
-                            tone.gamma_multiply(if enabled { 1.0 } else { 0.45 }),
-                            Stroke::new(1.0_f32, accent(ui).gamma_multiply(amount)),
-                        );
-                        ui.painter().text(
-                            center,
-                            Align2::CENTER_CENTER,
-                            char::from(if live { Icon::Square } else { Icon::ArrowUp }),
-                            FontId::new(17.0, FontFamily::Name("icons".into())),
-                            ui.visuals().panel_fill,
-                        );
-                        if reply
-                            .on_hover_text(if live {
-                                crate::i18n::text("停止")
-                            } else {
-                                crate::i18n::text("发送")
-                            })
-                            .clicked()
-                            && enabled
-                        {
-                            if live {
-                                self.chat.stop();
-                            } else {
+                        if self.chat.busy {
+                            if !self.chat.turn.is_empty()
+                                && self.chat.has_input()
+                                && composer_action(ui, &self.chat, ComposerAction::Steer).clicked()
+                            {
                                 send = true;
                             }
+                            if composer_action(ui, &self.chat, ComposerAction::Stop).clicked() {
+                                self.chat.stop();
+                            }
+                        } else if composer_action(ui, &self.chat, ComposerAction::Send).clicked() {
+                            send = true;
                         }
                         ui.add_enabled_ui(self.chat.adjustable(), |ui| {
                             self.effort_button(ui, compact);

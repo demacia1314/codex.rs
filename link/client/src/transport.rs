@@ -2,6 +2,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value as V, json};
 use std::{sync::mpsc, time::Duration};
 use tokio::sync::mpsc::{self as queue, Sender};
+pub(super) const OFFLINE: &str = "Connection lost · reconnecting";
 const ENDPOINT: &str = "https://sub.demacia1314.icu/codex-link/api";
 pub enum Event {
     Account(V),
@@ -138,7 +139,7 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
     Transport { tx, events: read }
 }
 async fn post(client: &Client, token: &str, body: &V) -> Result<V, Event> {
-    let offline = || Event::Error("Connection lost · reconnecting".into());
+    let offline = || Event::Error(OFFLINE.into());
     let r = client
         .post(ENDPOINT)
         .bearer_auth(token)

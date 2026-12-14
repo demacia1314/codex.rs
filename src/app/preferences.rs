@@ -123,7 +123,6 @@ impl App {
                                     settings_card(ui, shortcuts);
                                 }
                                 Page::Account => self.account_page(ui),
-                                Page::Control => self.control.show(ui, &mut self.chat),
                                 Page::Projects => self.projects_page(ui),
                                 Page::Updates => self.update_settings(ui),
                                 Page::Log => self.log_page(ui),
@@ -401,6 +400,11 @@ impl App {
                 }
             });
         });
+        settings_card(ui, |ui| {
+            self.control.show(ui, &mut self.chat, &mut self.settings);
+            self.edit.computer_use = self.settings.computer_use;
+        });
+        ui.add_space(8.);
         settings_card(ui, |ui| self.appearance(ui));
         ui.add_space(8.);
         section(

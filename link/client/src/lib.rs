@@ -30,6 +30,8 @@ fn tint(ui: &Ui) -> Color32 {
         Color32::from_rgb(0, 109, 79)
     }
 }
+#[cfg(any(target_os = "android", test))]
+mod mobile;
 mod skin;
 use skin::{button, card};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +48,9 @@ pub struct Editor {
     destination: Option<DraftKey>,
 }
 impl Editor {
+    pub fn field_id(&self) -> usize {
+        self.id
+    }
     pub fn multiline(&self) -> bool {
         self.id == 5
     }
@@ -214,6 +219,16 @@ impl Link {
                 self.confirm = None;
             }
         }
+        // The relay acknowledges enqueueing before the host publishes its
+        // next turn. Retire the phone's transient receipt once it catches up.
+        if self.mobile
+            && self.queued
+            && (view["turn"] != self.view["turn"]
+                || view["rows"] != self.view["rows"]
+                || view["busy"] == true)
+        {
+            self.queued = false;
+        }
         self.view = view;
     }
 
@@ -250,6 +265,10 @@ impl Link {
     }
     pub fn back(&mut self, ctx: &Context) -> bool {
         if self.confirm.take().is_some() {
+            return true;
+        }
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile && mobile::dismiss_threads(ctx) {
             return true;
         }
         if !self.logged_in() {
@@ -419,6 +438,7 @@ impl Link {
             4 => Art::Agent(1),
             _ => Art::Write,
         };
+        #[cfg(any(target_os = "android", test))]
         if self.mobile {
             let val = if self.inputs[i].is_empty() {
                 hint
@@ -427,7 +447,7 @@ impl Link {
             } else {
                 &self.inputs[i]
             };
-            if skin::field(ui, art, val, hint, self.inputs[i].is_empty(), i == 5) {
+            if mobile::field(ui, i, art, val, hint, self.inputs[i].is_empty()) {
                 self.edit = Some(Editor {
                     name: hint.into(),
                     value: self.inputs[i].clone(),
@@ -436,7 +456,9 @@ impl Link {
                     destination: self.destination.clone(),
                 });
             }
-        } else {
+            return;
+        }
+        {
             let edit = if i == 5 {
                 TextEdit::multiline(&mut self.inputs[i]).desired_rows(3)
             } else {
@@ -490,20 +512,15 @@ impl Link {
         }
     }
     pub fn show(&mut self, ui: &mut Ui, en: bool) {
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile {
+            self.show_mobile(ui, en);
+            return;
+        }
         ui.spacing_mut().item_spacing = vec2(7., 8.);
         ui.spacing_mut().button_padding = vec2(10., 6.);
         let signed = self.logged_in();
-        skin::header(
-            ui,
-            signed,
-            self.online,
-            en,
-            if self.mobile {
-                None
-            } else {
-                Some(&mut self.pinned)
-            },
-        );
+        skin::header(ui, signed, self.online, en, Some(&mut self.pinned));
         if signed {
             let tab = self.tab;
             skin::tabs(ui, en, &mut self.tab);
@@ -529,6 +546,64 @@ impl Link {
             });
         if let Some((title, b)) = self.confirm.clone() {
             self.confirm_action(ui, en, title, b);
+        }
+    }
+    fn authenticate(&mut self, ctx: &Context, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if self.busy {
+            return;
+        }
+        let body = json!({
+            "op": if self.register { "register" } else { "login" },
+            "user": self.inputs[0].trim(),
+            "password": self.inputs[1],
+            "invite": self.inputs[2].trim(),
+            "label": self.inputs[3].trim()
+        });
+        let user = self.inputs[0].trim();
+        let invalid = if !valid_username(user) {
+            Some(l(
+                "用户名需为 3–32 位字母、数字、短横线或下划线",
+                "Use 3–32 letters, digits, dashes or underscores",
+            ))
+        } else if !password::valid(&self.inputs[1]) {
+            Some(l(
+                "密码至少 6 个字符，最多 256 字节",
+                "Use at least 6 characters and at most 256 bytes",
+            ))
+        } else if self.register && !matches!(self.inputs[2].trim().len(), 4 | 24) {
+            Some(l(
+                "请输入 4 位邀请码，旧版邀请码仍可使用",
+                "Enter 4 characters or a legacy invitation",
+            ))
+        } else if !(1..=72).contains(&self.inputs[3].trim().len()) {
+            Some(l(
+                "设备名不能为空，最多 72 字节",
+                "Enter a device name of up to 72 bytes",
+            ))
+        } else {
+            None
+        };
+        if let Some(msg) = invalid {
+            self.error = msg.into();
+        } else {
+            self.error.clear();
+            self.busy = self.send(ctx, body);
+        }
+    }
+    fn send_message(&mut self, ctx: &Context, en: bool, phone: bool) {
+        let l = |a, b| tr(en, a, b);
+        let text = self.inputs[5].clone();
+        if phone && text.chars().count() > 1200 {
+            self.error = l(
+                "手机留言最多 1200 个字符",
+                "Use up to 1,200 characters for notes",
+            )
+            .into();
+        } else if !phone && text.len() > 16000 {
+            self.error = l("消息最多 16000 字节", "Use up to 16,000 bytes per message").into();
+        } else {
+            self.action(ctx, if phone { "note" } else { "message" }, &text)
         }
     }
     fn content(&mut self, ui: &mut Ui, en: bool, page: Id) {
@@ -599,43 +674,7 @@ impl Link {
                         .add_enabled_ui(!self.busy, |ui| button(ui, label, true))
                         .inner
                     {
-                        let body = json!({
-                            "op": if self.register { "register" } else { "login" },
-                            "user": self.inputs[0].trim(),
-                            "password": self.inputs[1],
-                            "invite": self.inputs[2].trim(),
-                            "label": self.inputs[3].trim()
-                        });
-                        let user = self.inputs[0].trim();
-                        let invalid = if !valid_username(user) {
-                            Some(l(
-                                "用户名需为 3–32 位字母、数字、短横线或下划线",
-                                "Use 3–32 letters, digits, dashes or underscores",
-                            ))
-                        } else if !password::valid(&self.inputs[1]) {
-                            Some(l(
-                                "密码至少 6 个字符，最多 256 字节",
-                                "Use at least 6 characters and at most 256 bytes",
-                            ))
-                        } else if self.register && !matches!(self.inputs[2].trim().len(), 4 | 24) {
-                            Some(l(
-                                "请输入 4 位邀请码，旧版邀请码仍可使用",
-                                "Enter 4 characters or a legacy invitation",
-                            ))
-                        } else if !(1..=72).contains(&self.inputs[3].trim().len()) {
-                            Some(l(
-                                "设备名不能为空，最多 72 字节",
-                                "Enter a device name of up to 72 bytes",
-                            ))
-                        } else {
-                            None
-                        };
-                        if let Some(msg) = invalid {
-                            self.error = msg.into();
-                        } else {
-                            self.error.clear();
-                            self.busy = self.send(&ctx, body);
-                        }
+                        self.authenticate(&ctx, en);
                     }
                     let switch = if self.register {
                         l("返回登录", "Back")
@@ -796,6 +835,19 @@ impl Link {
                 "Read access shows the conversation shared by this device.",
             )
         };
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile {
+            let note = matches!(op, "grant" | "permit").then_some(access_note);
+            match mobile::confirm(ui, en, icon, heading, explanation, note, &b) {
+                Some(true) => {
+                    self.confirm = None;
+                    self.send(&ctx, b);
+                }
+                Some(false) => self.confirm = None,
+                None => {}
+            }
+            return;
+        }
         let modal = Modal::new(Id::new("link-confirm"))
             .backdrop_color(Color32::from_black_alpha(164))
             .frame(Frame::NONE)
@@ -1247,19 +1299,7 @@ impl Link {
                 )
                 .inner
             {
-                let text = self.inputs[5].clone();
-                if phone && text.chars().count() > 1200 {
-                    self.error = l(
-                        "手机留言最多 1200 个字符",
-                        "Use up to 1,200 characters for notes",
-                    )
-                    .into();
-                } else if !phone && text.len() > 16000 {
-                    self.error =
-                        l("消息最多 16000 字节", "Use up to 16,000 bytes per message").into();
-                } else {
-                    self.action(&ctx, if phone { "note" } else { "message" }, &text)
-                }
+                self.send_message(&ctx, en, phone);
             }
             if self.send_pending.is_some() {
                 ui.weak(l("发送中…", "Sending…"));

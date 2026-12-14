@@ -1,6 +1,6 @@
 [package]
 name="codex-link-server"
-version="0.8.2"
+version="0.8.3"
 edition="2024"
 publish=false
 [dependencies]
@@ -12,3 +12,6 @@ argon2={version="0.5",features=["std"]}
 sha2="0.10"
 hmac="0.12"
 rand="0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc="0.2"

@@ -1,16 +1,24 @@
 # codex.rs Link
 
-Open **Friends** at the bottom right of the Windows app or press **Ctrl+Shift+L**. Sign in there and in the native Android app. Use one Link account for your own devices. Choose **Register**, enter a username, device name and password, then use a four-character, case-insensitive single-use invitation from the administrator. User passwords must contain at least 6 characters and fit within 256 UTF-8 bytes. No QR code or email is required. Keep the Windows app running.
+Open **Friends** at the bottom right of the Windows app or press **Ctrl+Shift+L**. Sign in there and in the native Android app. Use one Link account for your own devices. Choose **Register with an invite** on Android or **Register** on Windows, enter a username, device name and password, then use a four-character, case-insensitive single-use invitation from the administrator. User passwords must contain at least 6 characters and fit within 256 UTF-8 bytes. No QR code or email is required. Keep the Windows app running.
 
 Use the keyboard’s **Done** action for sign-in fields. Messages accept line breaks. Confirm the edit, then tap **Send**. A queued message still needs to be processed by the receiving device. Up to 16 inactive drafts are kept in memory by device and chat until you sign out or the app process exits.
 
+<p align="center">
+  <img src="../assets/android-login.png" width="31%" alt="Android sign-in screen">
+  <img src="../assets/android-devices.png" width="31%" alt="Personal and shared devices">
+  <img src="../assets/android-friends.png" width="31%" alt="Friend requests and per-device access">
+  <br><sub>Android 15 emulator · Chinese interface · sample accounts and devices</sub>
+</p>
+
 ## Access
 
-- Devices on your account can see and control your online clients. Revoke lost devices under **Account**. Sessions expire after 30 days.
+- Devices on your account can see and control your online clients. Revoke lost devices under **Me** on Android or **Account** on Windows. Sessions expire after 30 days.
 - The Windows friends window supports pinning. Use the online filter to find an online friend or copy your username to share it. Presence counts accepted friends once per account. Device names and session data are subject to separate permissions.
 - To share a device, accept a friend request, then select **View** or **Control** on that device. Sharing starts private. A friend can see the shared device name and online status before connecting.
 - Each friend connection requires the receiving device to approve a specific request within 90 seconds. Access lasts up to 30 minutes. The owner can decline, disconnect, change the grant or remove the friend. Changes to grants invalidate active connections between the accounts.
 - **Control** can send messages, switch or create chats, stop a running turn and respond to supported tool approvals on Windows. This can change files and run commands with the permissions of that session. Only grant it to people you trust. Android can control the Windows client and receive notes. It does not expose the phone OS.
+- On Android use **Devices**, **Friends** and **Me** to open a session, review sharing and revoke devices. Tap the chat title to switch conversations. Tap **Done** to preview a draft, then **Send** to submit it. The queue receipt confirms relay acceptance. A short disconnection preserves unsent drafts in memory.
 - The Android UI and networking are Rust. A small Java bridge handles NativeActivity, keyboard dialogs and Android Keystore. The APK targets ARM64 devices with Android 8+ and OpenGL ES 3.0.
 
 ## Privacy
@@ -18,6 +26,14 @@ Use the keyboard’s **Done** action for sign-in fields. Messages accept line br
 Link is optional and separate from your model account. Live data passes through a trusted relay over HTTPS. The relay **can read** shared content. There is no end-to-end encryption. Signing in on Windows publishes up to 36 recent text messages (16,000 bytes total), 24 recent chat titles, current model, task state and supported approval prompts. Avoid sharing sessions containing secrets.
 
 Live snapshots and pending actions are held in memory. After a device stops reporting, it is considered offline after 40 seconds. A periodic sweep drops stale snapshots. Accounts, password hashes, session token hashes, friendships, grants, invitation hashes and audit metadata are stored in SQLite. Windows uses DPAPI and Android uses Keystore-backed AES-GCM to protect the saved device session.
+
+## Dashboard
+
+Sign in at `/codex-link/admin` as the administrator and open the overview. On Linux, the service samples the host every five seconds, keeping the last five minutes of trends in memory. Choose host, network, disk or Link to inspect a sample. Pause refreshing to hold the chart in place. Client polling stops when the page is hidden or another tab is selected.
+
+Expand **Service details and processes** for service CPU, resident memory, I/O, threads, file descriptors, the SQLite database and its WAL and shared memory files. Request counters cover the current service run, excluding metrics reads. Errors include client and authentication failures. Mean processing time excludes long-poll waits.
+
+Storage refers to the filesystem containing the service working directory. The process table combines the ten highest CPU and ten highest resident memory readings, deduplicated by process. CPU percentages use total host capacity. Only the relay host is monitored. The sampler does not collect command lines or environment variables. Unavailable measurements stay blank. There is no need to run the service as root.
 
 ## Build
 

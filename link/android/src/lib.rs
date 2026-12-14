@@ -100,16 +100,15 @@ impl eframe::App for Pocket {
             .safe_area
             .map(|s| s.map(|px| (px as f32 / scale).ceil().clamp(0., 100.) as i8))
             .unwrap_or([0, 32, 0, 40]);
-        let portrait = ctx.content_rect().height() >= ctx.content_rect().width();
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgb(7, 8, 8))
+                    .fill(Color32::from_rgb(9, 12, 16))
                     .inner_margin(Margin {
-                        left: 18 + left,
-                        right: 18 + right,
-                        top: 12 + top.max(if portrait { 32 } else { 0 }),
-                        bottom: 12 + bottom,
+                        left,
+                        right,
+                        top,
+                        bottom,
                     }),
             )
             .show(ctx, |ui| {
@@ -130,7 +129,14 @@ impl eframe::App for Pocket {
             self.editing = call(
                 &self.app,
                 "edit",
-                &json!([edit.name, edit.value, edit.secret, edit.multiline()]).to_string(),
+                &json!([
+                    edit.name,
+                    edit.value,
+                    edit.secret,
+                    edit.multiline(),
+                    edit.field_id()
+                ])
+                .to_string(),
             )
             .as_deref()
                 == Some("ok");
@@ -179,22 +185,22 @@ fn android_main(app: AndroidApp) {
             }
             ctx.set_fonts(fonts);
             let mut v = Visuals::dark();
-            v.panel_fill = Color32::from_rgb(7, 8, 8);
-            v.faint_bg_color = Color32::from_rgb(19, 20, 21);
-            v.extreme_bg_color = Color32::from_rgb(8, 9, 10);
+            v.panel_fill = Color32::from_rgb(9, 12, 16);
+            v.faint_bg_color = Color32::from_rgb(17, 23, 29);
+            v.extreme_bg_color = Color32::from_rgb(9, 12, 16);
             v.widgets.inactive.bg_fill = Color32::from_rgb(30, 32, 33);
             v.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(64, 69, 70));
-            v.override_text_color = Some(Color32::from_rgb(228, 238, 246));
-            v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(53, 58, 59));
-            v.weak_text_color = Some(Color32::from_rgb(169, 177, 178));
-            v.error_fg_color = Color32::from_rgb(255, 124, 145);
-            v.warn_fg_color = Color32::from_rgb(255, 204, 98);
+            v.override_text_color = Some(Color32::from_rgb(237, 245, 244));
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(38, 49, 58));
+            v.weak_text_color = Some(Color32::from_rgb(158, 175, 175));
+            v.error_fg_color = Color32::from_rgb(255, 125, 147);
+            v.warn_fg_color = Color32::from_rgb(255, 202, 97);
             ctx.set_visuals(v);
             let reduced = call(&app, "motion", "").as_deref() == Some("off");
             ctx.style_mut(|s| {
                 s.text_styles
                     .insert(TextStyle::Body, FontId::proportional(16.));
-                s.spacing.interact_size.y = 42.;
+                s.spacing.interact_size.y = 22.;
                 s.animation_time = if reduced { 0. } else { 0.16 };
             });
             let session = call(&app, "read", "")

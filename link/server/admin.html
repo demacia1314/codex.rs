@@ -238,6 +238,154 @@ dialog form{gap:8px}
 @media(max-height:680px){#gate{margin:10px auto 0}#scene{height:52px}#scene svg{height:50px}}
 @media(pointer:coarse){button,.entry button,.pager button{min-height:44px}}
 
+/* System monitor. Give each plot and value a fixed footprint while sampling. */
+body:has(#board:not([hidden])){max-width:1196px}
+#board:not([hidden]){font-variant-numeric:tabular-nums}
+body:has(#board:not([hidden])) header{height:62px;margin-bottom:16px}
+nav{margin:10px 0 16px;gap:0;justify-content:space-between}
+.metrics button{padding:12px 16px;gap:4px}
+.metrics strong{font-size:26px}
+#monitor{--sky:#81c7ff;--mono:Consolas,ui-monospace,monospace;margin:20px 0 14px;min-width:0}
+#monitor h3{font-size:15px;margin:0}
+.monitor-head{margin:0 0 10px;gap:9px}
+.monitor-head h2{display:flex;align-items:center;gap:8px}
+.monitor-head svg{color:var(--mint)}
+#sampleStatus{display:inline-flex;align-items:center;color:var(--dim);font-size:12px;gap:7px}
+#sampleStatus:before{content:"";width:6px;height:6px;background:currentColor}
+#sampleStatus[data-state=live]:before{background:var(--mint);animation:beat 2.8s ease-in-out infinite}
+#sampleStatus[data-state=warn]{color:var(--gold)}
+@keyframes beat{50%{box-shadow:0 0 0 3px #4ceca71a}}
+#monitorLive{min-height:30px;font-size:13px;margin-left:auto;padding:5px 10px;background:#0c1b15;color:var(--mint);border-color:#25533d}
+#monitorLive:hover{background:#153425}
+#monitorLive span:first-child{height:10px;width:9px;border-inline:3px solid currentColor}
+#monitorLive[aria-pressed=false]{background:#241c10;color:var(--gold);border-color:#594821}
+#monitorLive[aria-pressed=false] span:first-child{border:0;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.monitor-grid{display:grid;grid-template-columns:minmax(0,1.62fr) minmax(315px,1fr);gap:12px}
+.monitor-grid article{padding:16px 19px;min-width:0}
+.ranges{display:flex;gap:5px;align-items:center}
+.ranges button{min-height:30px;padding:4px 12px;font-size:13px;background:none;border:1px solid transparent;color:var(--dim)}
+.ranges button:hover{background:#192320;color:var(--ink)}
+.ranges button[aria-pressed=true]{background:#103024;color:var(--mint);border-color:#205d42}
+.ranges small{margin-left:auto;font-size:12px}
+.legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:baseline;gap:12px;margin:12px 0 15px}
+.legend div{display:flex;align-items:baseline;gap:9px;color:var(--mint)}
+.legend div+div,#point1,#resourceDetail summary svg{color:var(--sky)}
+.legend small:before{content:"";display:inline-block;width:8px;height:8px;margin-right:7px;background:var(--tone,var(--mint));vertical-align:1px}
+.legend div+div small{--tone:var(--sky)}
+.legend strong{font:600 clamp(18px,2vw,24px)/1.2 var(--mono);white-space:nowrap}
+#graph{position:relative;height:125px;margin:0 5px 27px 48px;cursor:crosshair;outline:none;touch-action:pan-y;background-image:linear-gradient(to right,#292d2e 1px,transparent 1px),linear-gradient(to bottom,#303536 1px,transparent 1px);background-size:10% 100%,100% 25%;box-shadow:inset -1px -1px #303536}
+#graph:focus-visible{outline:1px dashed var(--mint);outline-offset:3px}
+#graph svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;shape-rendering:geometricPrecision}
+#graph path[stroke]{fill:none;stroke-width:1.8;vector-effect:non-scaling-stroke;transition:d .32s cubic-bezier(.2,.8,.2,1)}
+#graph path[fill]{transition:d .32s cubic-bezier(.2,.8,.2,1)}
+#graph i{position:absolute;width:6px;height:6px;color:var(--mint);background:currentColor;translate:-50% -50%;box-shadow:0 0 0 2px #0b0d0f;pointer-events:none}
+#graph #point1{color:var(--sky)}
+#graph:not(:hover,:focus) i{transition:top .32s cubic-bezier(.2,.8,.2,1)}
+#graph span,#graph small{position:absolute;color:var(--dim);font:12px var(--mono);white-space:nowrap;pointer-events:none}
+#graph span{right:calc(100% + 8px);translate:0 -50%}
+#graphMid{top:50%}#graphBase{top:100%}
+#graph small{top:calc(100% + 9px)}
+#axisMid{left:50%;translate:-50%}#axisEnd{right:0}
+#graph #plotText{top:50%;right:50%;translate:50% -50%;font:13px system-ui,sans-serif;background:#121718;padding:4px 9px}
+#hair{position:absolute;top:0;bottom:0;border-left:1px dashed #c4e2f5;pointer-events:none}
+#graph:has(#hair:not([hidden])) #axisMid{color:var(--ink)}
+.capacity{display:flex;flex-direction:column;justify-content:space-between}
+.capacity .bar{justify-content:space-between;gap:6px}
+.capacity small{font-size:12px}
+#meters{display:grid;gap:13px;margin:12px 0 15px}
+.meter{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:baseline;gap:5px 9px;font-size:13px}
+.meter strong{color:var(--tone);font:600 15px var(--mono)}
+.track{grid-column:1/-1;background:#292d2f;height:8px;mask:repeating-linear-gradient(90deg,#000 0 calc(100% / 26 - 3px),transparent 0 calc(100% / 26))}
+.track i{display:block;background:var(--tone);height:100%;transform-origin:left;transition:transform .5s cubic-bezier(.22,.8,.2,1)}
+.load{border-top:1px solid var(--line);padding-top:10px}
+.load strong,#serverVer{font:14px var(--mono)}
+#resourceDetail{margin-top:12px;border:1px solid var(--line);background:var(--bg);clip-path:var(--cut)}
+#resourceDetail summary{display:flex;align-items:center;gap:9px;padding:14px 18px;cursor:pointer;font-size:14px;list-style:none;transition:background .16s}
+#resourceDetail summary::-webkit-details-marker{display:none}
+#resourceDetail summary:focus-visible{outline:2px solid var(--mint);outline-offset:-3px}
+#resourceDetail summary:hover{background:#131e1b}
+#serviceSummary{color:var(--dim);font-size:13px;overflow-wrap:anywhere}
+.expand{margin-left:auto;color:var(--mint);font-size:13px;white-space:nowrap}
+.expand:after{content:"";display:inline-block;width:6px;height:6px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg);margin-inline:10px 3px;transition:transform .18s ease-out}
+[open] .expand:after{transform:translateY(2px) rotate(225deg)}
+.details-body{border-top:1px solid var(--line);padding:16px 18px}
+[open] .details-body{animation:show .18s ease-out}
+.detail-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px 10px}
+.detail-grid small,.detail-grid strong{display:block;overflow-wrap:anywhere}
+.detail-grid strong{font:600 16px/1.4 var(--mono);margin-top:3px}
+.proc-head{margin:20px 0 8px;padding-top:16px;border-top:1px solid var(--line)}
+#processSearch{width:min(48%,245px);margin-left:auto}
+#processScroll{max-height:328px;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain}
+#processes thead{position:sticky;top:0;background:var(--bg);box-shadow:0 1px var(--line)}
+#processes{border-collapse:collapse;table-layout:fixed;width:100%;text-align:right;font:14px/1.3 var(--mono)}
+#processes th{text-align:right;color:var(--dim);font:13px system-ui,sans-serif}
+#processes th:first-child,#processes td:first-child{text-align:left;width:45%}
+#processes th:nth-child(2){width:14%}
+#processes th button{background:none;display:inline-flex;color:inherit;border:0;padding:4px;min-height:34px;gap:4px;font-size:13px}
+#processes th button:after{content:"↕"}
+#processes th[aria-sort=descending] button:after{content:"↓"}
+#processes th[aria-sort=ascending] button:after{content:"↑"}
+#processes th:not([aria-sort=none]) button,#processes button:hover{color:var(--mint)}
+#processes td{padding:9px 2px;border-top:1px solid #292e30;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#processes td:nth-child(2){color:var(--dim)}
+#processes td:nth-child(3){color:var(--mint)}
+#processes td:nth-child(4){color:var(--sky)}
+#processes td:nth-child(n+3){background-image:linear-gradient(90deg,transparent calc(100% - var(--share,0%)),color-mix(in srgb,currentColor 9%,transparent) 0)}
+#processes td:nth-child(4){padding-right:6px}
+#processes td:nth-child(3){padding-right:6px}
+#processes tr:hover td{background:#16231e}
+#processEmpty{padding:14px 0;text-align:center}
+.footnote{margin-top:10px;font-size:12px}
+#policy{padding:15px 18px}
+@media(max-width:920px){
+ .legend div{display:grid;gap:4px}
+ .capacity{justify-content:space-around}
+ #resourceDetail summary{flex-wrap:wrap;gap:5px 9px}
+ #serviceSummary{flex-basis:100%;order:2}
+}
+@media(max-width:780px){
+ .monitor-grid{grid-template-columns:1fr}
+ .legend div{display:flex}
+ .detail-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .metrics button{padding:10px 12px}
+ .metrics strong{font-size:22px}
+ .metrics small{font-size:12px}
+}
+@media(max-width:570px){
+ .monitor-grid article,.details-body,#resourceDetail summary{padding:12px}
+ .legend div{display:grid;gap:4px}
+ .legend{gap:5px}
+ .legend div+div{text-align:right}
+ .ranges button{padding:5px 10px;flex:auto;min-height:36px}
+ .ranges small{display:none}
+ .legend strong{font-size:clamp(15px,4.75vw,18px)}
+ #graph{height:100px;margin-right:2px}
+ .detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #processSearch{width:100%}
+ #processes th:first-child,#processes td:first-child{width:36%}
+ #processes th:nth-child(2){width:17%}
+ #processes{font-size:12px}
+ #processes th button{font-size:12px;gap:3px;padding-inline:0}
+ #board>.bar{flex-direction:row;align-items:baseline}
+ #sampleStatus{font-size:12px}
+ .monitor-head h2{font-size:16px}
+ #monitorLive{min-height:36px}
+}
+@media(pointer:coarse){
+ .ranges button,#monitorLive,#processes th button{min-height:42px}
+}
+@media(max-width:370px){
+ .monitor-head h2 svg,#resourceDetail summary svg{display:none}
+ #monitorLive{padding:4px 7px}
+ .monitor-head{gap:5px}
+ #processes th:nth-child(2),#processes td:nth-child(2){display:none}
+ #processes td:first-child:after{content:attr(data-pid);display:block;font-size:11px;color:var(--dim);margin-top:3px}
+ #serverVer{font-size:12px}
+ .detail-grid strong{font-size:14px}
+ .meter{gap:4px}
+ .meter strong{font-size:13px}
+}
+
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -289,11 +437,75 @@ dialog form{gap:8px}
 <button data-open="connections" style="--tone:var(--violet)">设备连接<strong id="totalLinks">—</strong><small id="pendingCount">—</small></button>
 <button data-open="codes" style="--tone:var(--gold)">可用邀请码<strong id="totalInvites">—</strong><small>生成与管理 →</small></button>
 </div>
+<div id="monitor">
+  <div class="bar monitor-head">
+    <h2><svg viewBox="0 0 20 18" aria-hidden="true"><path d="M0 10h5V6h2V2h2v4h2v6h2V8h3v2h4v2h-6v4h-3v-2H9V9H7v3H0Z"/></svg>系统监控</h2>
+    <span id="sampleStatus">等待读取</span>
+    <button id="monitorLive" aria-pressed="true" aria-label="自动刷新系统监控"><span aria-hidden="true"></span><span>每 5 秒</span></button>
+  </div>
+  <div class="monitor-grid">
+    <article class="trends">
+      <div class="ranges" role="group" aria-label="监测指标">
+        <button data-plot="host" aria-pressed="true">主机</button>
+        <button data-plot="net" aria-pressed="false">网络</button>
+        <button data-plot="disk" aria-pressed="false">磁盘</button>
+        <button data-plot="service" aria-pressed="false">Link</button>
+        <small>近 5 分钟</small>
+      </div>
+      <div class="legend"><div><small id="key0">CPU</small><strong id="value0">—</strong></div><div><small id="key1">内存</small><strong id="value1">—</strong></div></div>
+      <div id="graph" tabindex="0" role="group" aria-label="资源趋势图，可用左右方向键浏览采样点，按 Esc 返回实时值">
+        <span id="graphTop">100%</span><span id="graphMid">50%</span><span id="graphBase">0</span>
+        <svg viewBox="0 0 600 120" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="mintShade" x2="0" y2="1"><stop stop-color="#4ceca7" stop-opacity=".23"/><stop offset="1" stop-color="#4ceca7" stop-opacity=".01"/></linearGradient>
+            <linearGradient id="blueShade" x2="0" y2="1"><stop stop-color="#81c7ff" stop-opacity=".2"/><stop offset="1" stop-color="#81c7ff" stop-opacity=".01"/></linearGradient>
+          </defs>
+          <path id="fill0" fill="url(#mintShade)"/><path id="fill1" fill="url(#blueShade)"/>
+          <path id="line0" stroke="var(--mint)"/><path id="line1" stroke="var(--sky)"/>
+        </svg>
+        <i id="point0" hidden></i><i id="point1" hidden></i>
+        <div id="hair" hidden></div><span id="plotText">等待采样</span>
+        <small id="axisStart">−5 分</small><small id="axisMid">−2 分 30 秒</small><small id="axisEnd">现在</small>
+      </div>
+    </article>
+    <article class="capacity">
+      <div class="bar"><h3>主机资源</h3><small id="hostInfo"></small></div>
+      <div id="meters"></div>
+      <div class="bar load"><small>平均负载</small><strong id="loadAvg">—</strong><small>1 / 5 / 15 分</small></div>
+    </article>
+  </div>
+  <details id="resourceDetail">
+    <summary>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h16v7H2zm0 9h16v7H2z"/><path fill="#173744" d="M4 4h3v3H4zm0 9h3v3H4zM10 5h6v1h-6zm0 9h6v1h-6z"/></svg>
+      <strong>Link 服务</strong><small id="serverVer"></small>
+      <span id="serviceSummary"></span>
+      <span class="expand">服务详情与进程</span>
+    </summary>
+    <div class="details-body">
+      <div class="detail-grid" id="serviceMetrics"></div>
+      <p class="footnote">自服务启动起统计，不含监控请求。失败含鉴权和客户端错误，平均耗时不含长轮询等待。</p>
+      <div class="bar proc-head">
+        <h3>高占用进程</h3><small id="processCount"></small>
+        <input type="search" id="processSearch" aria-label="搜索进程名或 PID" aria-keyshortcuts="/" placeholder="进程名或 PID" title="按 / 搜索进程">
+      </div>
+      <div id="processScroll"><table id="processes">
+        <thead><tr>
+          <th scope="col">进程名</th><th scope="col">PID</th>
+          <th scope="col" aria-sort="descending"><button data-sort="cpu">CPU</button></th>
+          <th scope="col" aria-sort="none"><button data-sort="rss">内存</button></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p id="processEmpty">等待采样</p>
+      <p class="footnote">合并 CPU 和常驻内存占用前 10 名。CPU 按整机总算力计，条形长度表示相对各列最高值的比例。</p>
+    </div>
+  </details>
+</div>
 <article id="policy">
 <div class="grow"><h2>邀请注册</h2><p id="regInfo">正在读取注册设置…</p></div>
 <button id="regToggle" disabled>设置</button>
 </article>
-<div class="bar"><label id="autoLabel"><input type="checkbox" id="live" checked>每 30 秒刷新</label><small id="updated">同步中…</small></div>
+<div class="bar"><label id="autoLabel"><input type="checkbox" id="live" checked>每 30 秒更新业务数据</label><small id="updated">同步中…</small></div>
 <div class="bar" style="margin-top:24px"><h2 class="grow">最近操作</h2><button data-open="audit">全部记录 →</button></div>
 <section id="feed"></section>
 </div>
@@ -387,6 +599,7 @@ function openTab(id,focus=false){
   if(id!==was&&document.querySelector('nav').getBoundingClientRect().top<=0)
     document.querySelector('nav').scrollIntoView({block:'start'});
   indicator();
+  monitor.sync();
 }
 for(const [i,tab] of tabs.entries()){
   tab.onclick=()=>openTab(tab.dataset.tab);
@@ -418,26 +631,32 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&editing&&current==='codes')edit();
   if(e.key==='/'&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.target.matches('input,select')){
     const field=$(current).querySelector('input[type=search]');
-    if(field){e.preventDefault();field.focus();field.select()}
+    if(field){
+      e.preventDefault();
+      if(field.id==='processSearch')$('resourceDetail').open=true;
+      field.focus();field.select();
+    }
   }
 });
-async function api(op,data={}){
+async function api(op,data={},controller=new AbortController()){
   const session=token;
-  if(op!=='admin')$('msg').textContent=$('loginError').textContent='';
-  const controller=new AbortController();
+  if(op!=='admin'&&op!=='metrics')$('msg').textContent=$('loginError').textContent='';
   const timer=setTimeout(()=>controller.abort(),15000);
   try{
     const r=await fetch('./api',{method:'POST',redirect:'error',credentials:'omit',cache:'no-store',
       signal:controller.signal,headers:{'Content-Type':'application/json',Authorization:'Bearer '+session},
       body:JSON.stringify({op,...data})});
-    if(session!==token)throw new DOMException('','AbortError');
-    if(r.status===401)clear();
+    if(session!==token||controller.signal.aborted)throw new DOMException('','AbortError');
+    if(r.status===401){
+      clear();
+      if(op==='metrics')$('loginError').textContent='登录已失效，请重新登录';
+    }
     if(!r.ok)throw Error(({400:'请检查输入内容',401:'登录已失效，请重新登录',
       403:op==='login'?'账号或密码错误，或没有管理权限':'操作未获允许，目标状态可能已变，请刷新',
       409:op==='login'?'登录次数已达上限，请稍后重试':'此邀请码已使用、撤销或过期，请刷新',
       429:'请求频繁，请稍后再试'})[r.status]||'请求失败 · '+r.status);
     const result=await r.json();
-    if(session!==token)throw new DOMException('','AbortError');
+    if(session!==token||controller.signal.aborted)throw new DOMException('','AbortError');
     return result;
   }catch(e){
     if(controller.signal.aborted||e instanceof TypeError)throw Error('连接中断，请刷新确认操作结果');
@@ -473,6 +692,292 @@ function readable([t,u,e,v]){
 }
 const matches=(q,...values)=>!q||values.some(s=>s.toLowerCase().includes(q));
 const query=id=>$(id).value.trim().toLowerCase();
+// Monitoring has its own lifecycle. No requests or retained process data outside
+// an authenticated session. Sampling never replaces the focused controls.
+const monitor=(()=>{
+  const numeric=v=>Number.isFinite(v)&&v>=0;
+  const pct=v=>numeric(v)?v.toFixed(v>0&&v<1?2:1)+'%':'—';
+  const ratio=({used,total}={})=>numeric(used)&&numeric(total)&&total>0?100*used/total:null;
+  const bytes=(n,short=false)=>{
+    if(!numeric(n))return '—';
+    const i=Math.min(5,Math.floor(Math.log2(Math.max(1,n))/10));
+    const v=n/(1024**i),unit=['B','KiB','MiB','GiB','TiB','PiB'][i];
+    return Number(v.toFixed(i&&v<100?1:0))+(short?unit[0]:' '+unit);
+  };
+  const rate=n=>numeric(n)?bytes(n)+'/s':'—';
+  const count=n=>numeric(n)?n.toLocaleString('zh-CN'):'—';
+  const duration=n=>!numeric(n)?'—':n>=86400?Math.floor(n/86400)+' 天 '+Math.floor(n/3600%24)+' 时':
+    n>=3600?Math.floor(n/3600)+' 时 '+Math.floor(n/60%60)+' 分':n>=60?Math.floor(n/60)+' 分':Math.floor(n)+' 秒';
+  const clockTime=new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+  const validTime=s=>numeric(s)&&s>0&&s<8640000000000;
+  const stamp=s=>validTime(s)?clockTime.format(s*1000):'—';
+  const set=(node,text)=>{if(node.textContent!==text)node.textContent=text};
+  function append(parent,tag,text=''){
+    const node=document.createElement(tag);node.textContent=text;parent.append(node);return node;
+  }
+  const groups={
+    host:[['cpu','CPU'],['mem','内存']],
+    net:[['rx','下载'],['tx','上传']],
+    disk:[['read','读取'],['write','写入']],
+    service:[['serviceCpu','Link CPU'],['cpu','整机 CPU']]
+  };
+  let data=null,mode='host',history=[],picked=null,baseline=0,limit=100,release=0;
+  let pending=null,timer=0,nextAuto=0,paused=false,error=false,order='cpu',direction=-1;
+  const graph=$('graph');
+  const labels=[['memory','内存','var(--sky)'],['swap','交换空间','var(--violet)'],['disk','存储','var(--gold)']];
+  const meters=labels.map(([field,label,tone])=>{
+    const row=append($('meters'),'div');row.className='meter';row.style.setProperty('--tone',tone);
+    append(row,'span',label);
+    const detail=append(row,'small'),percent=append(row,'strong');
+    const track=append(row,'div');track.className='track';
+    const fill=append(track,'i');
+    return sample=>{
+      const item=sample[field]||{},value=ratio(item);
+      set(detail,item.total===0?'未启用':numeric(item.total)?bytes(item.used)+' / '+bytes(item.total):'暂无容量信息');
+      set(percent,pct(value));
+      detail.title='已用 / 总量 · 可用 '+bytes(item.available);
+      fill.style.transform='scaleX('+Math.min(1,(value||0)/100)+')';
+    };
+  });
+  const fields=[
+    ['服务运行时间',s=>duration(s.service?.uptime)],
+    ['进程 PID',s=>numeric(s.service?.pid)?String(s.service.pid):'—'],
+    ['线程 / 文件描述符',s=>count(s.service?.threads)+' / '+count(s.service?.fds)],
+    ['常驻内存',s=>bytes(s.service?.rss)],
+    ['已完成请求',s=>count(s.relay?.requests)],
+    ['失败请求',s=>count(s.relay?.errors),'含客户端错误和鉴权失败'],
+    ['处理中 / 待送达',s=>count(s.relay?.inflight)+' / '+count(s.relay?.pending),'处理中含长轮询，待送达按操作条数统计'],
+    ['平均耗时',s=>numeric(s.relay?.latencyMs)?Number(s.relay.latencyMs.toFixed(2))+' ms':'—','不含长轮询等待时间'],
+    ['进程读取',s=>rate(s.service?.read)],
+    ['进程写入',s=>rate(s.service?.write)],
+    ['数据库',s=>bytes(s.database?.size)],
+    ['WAL / SHM',s=>bytes(s.database?.wal)+' / '+bytes(s.database?.shm)]
+  ].map(([label,format,tip])=>{
+    const slot=append($('serviceMetrics'),'div');
+    append(slot,'small',label);
+    if(tip)slot.title=tip;
+    const value=append(slot,'strong');
+    return sample=>set(value,format(sample));
+  });
+
+  function renderProcesses(){
+    const q=query('processSearch');
+    const all=Array.isArray(data?.processes)?data.processes.filter(p=>p&&numeric(p.pid)):[];
+    const rows=all.filter(p=>matches(q,String(p.name||''),String(p.pid)));
+    rows.sort((a,b)=>{
+      const x=a[order],y=b[order];
+      if(numeric(x)!==numeric(y))return numeric(x)?-1:1;
+      return (numeric(x)?direction*(x-y):0)||a.pid-b.pid;
+    });
+    const body=$('processes').tBodies[0];
+    const peaks=['cpu','rss'].map(key=>Math.max(1,...all.map(p=>numeric(p[key])?p[key]:0)));
+    rows.forEach((p,i)=>{
+      const row=body.rows[i]||body.insertRow();
+      const name=String(p.name||'—');
+      const values=[name,String(p.pid),pct(p.cpu),bytes(p.rss)];
+      values.forEach((value,k)=>set(row.cells[k]||row.insertCell(),value));
+      row.cells[0].dataset.pid='PID '+p.pid;
+      [p.cpu,p.rss].forEach((n,k)=>row.cells[k+2].style.setProperty('--share',numeric(n)?n*100/peaks[k]+'%':'0%'));
+      row.title=name+' · PID '+p.pid+' · '+values[2]+' · '+values[3];
+    });
+    while(body.rows.length>rows.length)body.deleteRow(-1);
+    set($('processCount'),q?rows.length+' / '+all.length+' 项':all.length+' 项');
+    $('processEmpty').hidden=rows.length>0;
+    set($('processEmpty'),q?'未找到匹配的进程':'暂无进程数据');
+  }
+  $('processSearch').oninput=()=>{$('processScroll').scrollTop=0;renderProcesses()};
+  function sortBy(key,reset=false){
+    direction=key===order&&!reset?-direction:-1;
+    order=key;
+    $('processScroll').scrollTop=0;
+    for(const b of document.querySelectorAll('[data-sort]')){
+      b.parentElement.setAttribute('aria-sort',b.dataset.sort!==key?'none':direction===1?'ascending':'descending');
+    }
+    if(!reset)renderProcesses();
+  }
+  for(const b of document.querySelectorAll('[data-sort]'))b.onclick=()=>sortBy(b.dataset.sort);
+
+  // A fixed time window keeps cold-start samples honest. Missing data and
+  // interrupted sampling produce gaps instead of dropping the line to zero.
+  const xOf=t=>(t-baseline)*2;
+  const yOf=v=>Math.round((1-Math.min(1,v/limit))*1200)/10;
+  function drawSeries(points,key,i){
+    let line='',area='',prev;
+    for(const p of points){
+      if(!numeric(p[key])){prev=null;continue}
+      const x=xOf(p.ts),y=yOf(p[key]);
+      if(!prev||p.ts-prev.ts>12)line+='M'+x+' '+y+'h.01';
+      else{
+        const left=xOf(prev.ts),mid=(left+x)*.5;
+        line+='H'+mid+'V'+y+'H'+x;
+        area+='M'+left+' 120V'+yOf(prev[key])+'H'+mid+'V'+y+'H'+x+'V120Z';
+      }
+      prev=p;
+    }
+    for(const [id,path] of [['line'+i,line],['fill'+i,area]]){
+      const shape=$(id);
+      if(shape.getAttribute('d')!==path)shape.setAttribute('d',path);
+    }
+  }
+  function inspect(t){
+    const p=t===null?null:history.reduce((best,s)=>!best||Math.abs(s.ts-t)<Math.abs(best.ts-t)?s:best,null);
+    picked=p?.ts??null;
+    const at=p||history.at(-1),fmt=mode==='net'||mode==='disk'?rate:pct;
+    $('hair').hidden=!p;
+    if(p)$('hair').style.left=xOf(p.ts)/6+'%';
+    set($('axisMid'),!history.length?'−2 分 30 秒':p?stamp(p.ts):stamp(baseline+150));
+    for(const [i,[key,label]] of groups[mode].entries()){
+      set($('key'+i),label);
+      const value=at?.[key],mark=$('point'+i);
+      set($('value'+i),fmt(value));
+      mark.hidden=!numeric(value);
+      if(!mark.hidden){
+        mark.style.left=xOf(at.ts)/6+'%';
+        mark.style.top=yOf(value)/1.2+'%';
+      }
+    }
+  }
+  function plot(){
+    const keys=groups[mode].map(pair=>pair[0]);
+    const isRate=mode==='net'||mode==='disk';
+    const values=history.flatMap(p=>keys.map(k=>p[k])).filter(numeric);
+    const peak=Math.max(0,...values);
+    limit=isRate?2**Math.ceil(Math.log2(Math.max(2,peak))):
+      mode==='service'?[2,5,10,20,50,100].find(n=>n>=peak)||100:100;
+    set($('graphTop'),isRate?bytes(limit,true):limit+'%');
+    set($('graphMid'),isRate?bytes(limit/2,true):limit/2+'%');
+    set($('graphBase'),'0');
+    for(const [i,k] of keys.entries())drawSeries(history,k,i);
+    set($('axisStart'),history.length?stamp(baseline):'−5 分');
+    set($('axisEnd'),history.length?stamp(baseline+300):'现在');
+    $('plotText').hidden=values.length>0&&history.length>=3;
+    set($('plotText'),values.length?'正在收集趋势':data?'暂无该项采样':error?'暂时无法读取监测数据':'等待采样');
+    inspect(picked!==null&&picked>=baseline?picked:null);
+  }
+  function selectPlot(next,reset=false){
+    mode=next;picked=null;
+    for(const b of document.querySelectorAll('[data-plot]'))b.setAttribute('aria-pressed',String(b.dataset.plot===next));
+    if(!reset)plot();
+  }
+  for(const b of document.querySelectorAll('[data-plot]'))b.onclick=()=>selectPlot(b.dataset.plot);
+  graph.onpointermove=graph.onpointerdown=e=>{
+    if(!history.length)return;
+    clearTimeout(release);
+    const r=graph.getBoundingClientRect();
+    inspect(baseline+300*(e.clientX-r.left)/r.width);
+  };
+  function resumeLive(){clearTimeout(release);inspect(null)}
+  graph.onpointerup=e=>{
+    // A touch pointer leaves the graph on release. Keep the reading visible
+    // long enough to compare it with the axes, then return to the latest tick.
+    if(e.pointerType==='touch')release=setTimeout(resumeLive,4500);
+  };
+  graph.onpointerleave=e=>{if(e.pointerType!=='touch')resumeLive()};
+  graph.onpointercancel=graph.onblur=resumeLive;
+  document.addEventListener('pointerdown',e=>{
+    if(picked!==null&&!graph.contains(e.target))resumeLive();
+  });
+  graph.onkeydown=e=>{
+    if(e.key==='Escape'){resumeLive();return}
+    if(!history.length||!['ArrowLeft','ArrowRight','End','Home'].includes(e.key))return;
+    e.preventDefault();clearTimeout(release);
+    const last=history.length-1;
+    const index=picked===null?last:history.findIndex(p=>p.ts>=picked);
+    const next=({ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:last})[e.key];
+    inspect(history[Math.min(last,Math.max(next,0))].ts);
+  };
+  function render(){
+    const s=data||{},svc=s.service||{};
+    const points=Array.isArray(s.history)?s.history.filter(p=>p&&validTime(p.ts)).slice(-60):[];
+    const end=validTime(s.ts)?s.ts:points.at(-1)?.ts;
+    baseline=(end??300)-300;
+    const samples=new Map(points.filter(p=>p.ts>=baseline&&p.ts<=end).map(p=>[p.ts,p]));
+    if(numeric(end)){
+      const recent=samples.get(end)||{};
+      samples.set(end,{ts:end,cpu:s.cpu??recent.cpu,mem:ratio(s.memory||{})??recent.mem,
+        rx:s.network?.rx??recent.rx,tx:s.network?.tx??recent.tx,
+        read:s.disk?.read??recent.read,write:s.disk?.write??recent.write,
+        serviceCpu:svc.cpu??recent.serviceCpu});
+    }
+    history=[...samples.values()].sort((a,b)=>a.ts-b.ts);
+    const hostInfo=[];
+    if(numeric(s.cores))hostInfo.push(count(s.cores)+' 核');
+    if(numeric(s.uptime))hostInfo.push('已运行 '+duration(s.uptime));
+    set($('hostInfo'),hostInfo.join(' · ')||'暂无主机信息');
+    set($('loadAvg'),[0,1,2].map(i=>numeric(s.load?.[i])?s.load[i].toFixed(2):'—').join('  /  '));
+    set($('serverVer'),s.version?'v'+s.version:'');
+    const summary=[];
+    if(numeric(svc.cpu))summary.push('CPU '+pct(svc.cpu));
+    if(numeric(svc.rss))summary.push('内存 '+bytes(svc.rss));
+    if(numeric(s.relay?.inflight))summary.push(count(s.relay.inflight)+' 个请求处理中');
+    set($('serviceSummary'),summary.join(' · ')||'暂无进程统计');
+    for(const update of [...meters,...fields])update(s);
+    renderProcesses();plot();
+  }
+  function status(){
+    const el=$('sampleStatus'),live=$('monitorLive');
+    const stale=validTime(data?.ts)&&now()-data.ts>20;
+    const state=paused?'已暂停':error?'连接中断 · 将重试':data?.available===false?'主机数据不可用':
+      !data?'等待读取':stale?'数据延迟':numeric(data.ts)?stamp(data.ts):'暂无采样';
+    el.dataset.state=paused||!data&&!error?'idle':error||stale||data?.available===false?'warn':'live';
+    set(el,state);
+    el.title=validTime(data?.ts)?'上次采样 '+time(data.ts):state;
+    live.setAttribute('aria-pressed',String(!paused));
+    live.title=paused?'恢复自动刷新':'暂停自动刷新';
+    set(live.lastElementChild,paused?'恢复':'每 5 秒');
+  }
+  const visible=()=>token&&current==='overview'&&!$('board').hidden&&!document.hidden&&!$('exit').hasAttribute('aria-busy');
+  function stop(){
+    clearTimeout(timer);
+    pending?.abort();
+    pending=null;
+    if(picked!==null)resumeLive();
+  }
+  async function poll(force=false){
+    if(!visible()||pending||(paused&&!force))return;
+    clearTimeout(timer);
+    const request=new AbortController();
+    pending=request;
+    try{
+      const next=await api('metrics',{},request);
+      if(request!==pending||!visible())return;
+      if(!next||typeof next!=='object')throw Error();
+      if(validTime(data?.ts)&&!validTime(next.ts))throw Error();
+      if(!validTime(data?.ts)||next.ts>=data.ts){data=next;render()}
+      error=false;
+    }catch(e){
+      if(request!==pending||!visible())return;
+      error=true;
+      if(!data)plot();
+    }finally{
+      if(pending===request){
+        pending=null;status();
+        nextAuto=performance.now()+5000;
+        if(visible()&&!paused)timer=setTimeout(poll,5000);
+      }
+    }
+  }
+  function sync(){
+    if(!visible()||paused){stop();return}
+    if(pending)return;
+    clearTimeout(timer);
+    const wait=nextAuto-performance.now();
+    if(wait>0)timer=setTimeout(poll,wait);
+    else poll();
+  }
+  function reset(){
+    stop();paused=false;error=false;data=null;nextAuto=0;
+    $('processSearch').value='';
+    $('resourceDetail').open=false;
+    sortBy('cpu',true);selectPlot('host',true);
+    render();status();
+  }
+  $('monitorLive').onclick=()=>{paused=!paused;status();sync()};
+  document.addEventListener('visibilitychange',sync);
+  reset();
+  return {sync,stop,reset,refresh:()=>poll(true)};
+})();
+
 function ask(title,label,op,safe){
   const dialog=$('confirm'),reset=op==='resetPassword';
   $('toast').textContent='';
@@ -733,7 +1238,7 @@ function edit(id=''){
   }
 }
 function clear(){
-  token='';snapshot=null;version++;
+  token='';snapshot=null;version++;monitor.reset();
   clearTimeout(expiryTimer);clearTimeout(sessionTimer);clearTimeout(toastTimer);
   $('gate').hidden=false;
   $('refresh').hidden=$('board').hidden=$('exit').hidden=true;
@@ -771,8 +1276,8 @@ $('login').onsubmit=run(async()=>{
     }
   }
 });
-$('refresh').onclick=run(async()=>{await load();flash('已刷新')});
-$('exit').onclick=run(async()=>{try{await api('logout')}finally{clear()}});
+$('refresh').onclick=run(async()=>{await Promise.all([load(),monitor.refresh()]);if(token)flash('已刷新')});
+$('exit').onclick=run(async()=>{monitor.stop();try{await api('logout')}finally{clear()}});
 $('create').addEventListener('click',e=>{if(e.detail>1)e.preventDefault()});
 $('issue').onsubmit=run(async()=>{
   const data=$('unit').value==='never'?{neverExpires:true}:{ttlSeconds:Number($('unit').value)*Number($('ttl').value)};

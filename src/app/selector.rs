@@ -289,7 +289,11 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
                     std::env::var("VIEW").as_deref(),
                     Ok("selector-small" | "model-short")
                 ))
-            || (scene == "effort-picker" && std::env::var("VIEW").as_deref() == Ok("effort-small")))
+            || (scene == "effort-picker"
+                && matches!(
+                    std::env::var("VIEW").as_deref(),
+                    Ok("effort-small" | "effort-light")
+                )))
     {
         Popup::open_id(ui.ctx(), Popup::default_response_id(r));
     }

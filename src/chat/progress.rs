@@ -19,6 +19,11 @@ pub enum Phase {
 pub struct Progress {
     phase: Phase,
     last: Option<Instant>,
+    // The start RPC can return a reserved ID before the core accepts interrupts.
+    pub(super) awaiting_start: bool,
+    pub(super) pending_stop: Option<(String, &'static str)>,
+    // Only report a request sent by this client for this exact turn.
+    pub(super) stop_request: Option<(String, &'static str)>,
 }
 
 impl Progress {
@@ -60,6 +65,10 @@ impl Progress {
 }
 
 impl Chat {
+    pub(crate) fn stopping(&self) -> bool {
+        self.progress.pending_stop.is_some() || self.waiting("turn/interrupt")
+    }
+
     pub fn phase(&self) -> Option<(Phase, u64)> {
         use Phase::*;
         if !self.busy {
@@ -67,7 +76,7 @@ impl Chat {
         }
         let phase = if !self.approvals.is_empty() {
             Approval
-        } else if self.waiting("turn/interrupt") {
+        } else if self.stopping() {
             Stopping
         } else if !self.retry_status.is_empty() {
             Retry

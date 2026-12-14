@@ -1,0 +1,657 @@
+use super::*;
+use egui::collapsing_header::CollapsingState;
+
+fn status(en: bool, online: bool, working: bool) -> (&'static str, Color32) {
+    if !online {
+        (tr(en, "离线", "Offline"), SUB)
+    } else if working {
+        (tr(en, "工作中", "Working"), GOLD)
+    } else {
+        (tr(en, "在线", "Online"), MINT)
+    }
+}
+
+fn device_art(d: &V) -> Art {
+    if d["mobile"] == true {
+        Art::Phone
+    } else {
+        Art::Monitor
+    }
+}
+
+/// A continuous list, with actions identified by target and verb instead of
+/// row index. Presence refreshes may reorder the list during a gesture.
+struct Row<'a> {
+    icon: Art,
+    name: &'a str,
+    info: &'a str,
+    label: &'a str,
+    color: Color32,
+    disclosure: Option<Vec2>,
+}
+impl Row<'_> {
+    fn show(&self, ui: &mut Ui, key: impl std::hash::Hash) -> bool {
+        let r = space(ui, 75.);
+        if !ui.is_rect_visible(r) {
+            return false;
+        }
+        let (tap, down) = hit(
+            ui,
+            r,
+            key,
+            &format!("{} · {}", self.name, self.label),
+            self.disclosure.is_some(),
+        );
+        let side = (if self.label.is_empty() {
+            0.
+        } else {
+            (ui.painter()
+                .layout_no_wrap(
+                    self.label.to_owned(),
+                    FontId::proportional(12.5),
+                    self.color,
+                )
+                .size()
+                .x
+                + 16.)
+                .min(r.width() * 0.36)
+        }) + if self.disclosure.is_some() { 19. } else { 2. };
+        let p = ui.painter();
+        if down > 0. {
+            panel(
+                p,
+                r.shrink(1.),
+                MINT.gamma_multiply(down * 0.1),
+                Stroke::NONE,
+            );
+        }
+        let at = r.left_center() + vec2(22., 0.);
+        panel(
+            p,
+            Rect::from_center_size(at, vec2(44., 44.)),
+            RAISED,
+            Stroke::NONE,
+        );
+        paint(ui, self.icon, at, 32., down);
+        let w = r.width() - side - 60.;
+        line(
+            ui,
+            r.left_center() + vec2(56., -10.),
+            w,
+            self.name,
+            16.5,
+            TEXT,
+        );
+        line(ui, r.left_center() + vec2(56., 12.), w, self.info, 13., SUB);
+        if !self.label.is_empty() {
+            let tag = Rect::from_min_max(
+                r.right_center() - vec2(side, 12.),
+                r.right_center() + vec2(if self.disclosure.is_some() { -19. } else { -2. }, 12.),
+            );
+            chip(ui, tag, self.label, self.color);
+        }
+        if let Some(dir) = self.disclosure {
+            arrow(ui, r.right_center() - vec2(7., 0.), dir, self.color);
+        }
+        rule(ui, r.left_bottom() + vec2(56., -1.), r.width() - 56.);
+        tap
+    }
+}
+
+impl Link {
+    // Connection progress already has its own indicator. Keep the alert area
+    // for actionable errors, including errors unrelated to a reconnect.
+    pub(super) fn mobile_notice(&self) -> Option<&str> {
+        match self.error.as_str() {
+            "" => None,
+            transport::OFFLINE if !self.online => None,
+            message => Some(message),
+        }
+    }
+
+    pub(super) fn home(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let top = space(ui, 51.);
+        brand(ui, top);
+        let (state, c) = if self.online {
+            (l("已连接", "Connected"), MINT)
+        } else if self.error.is_empty() && self.data.is_null() {
+            (l("正在连接", "Connecting"), GOLD)
+        } else {
+            (l("正在重连", "Reconnecting"), GOLD)
+        };
+        let tag = top.with_min_x(top.right() - if en { 110. } else { 88. });
+        center(ui, tag.with_min_x(tag.left() + 19.), state, 13., c);
+        for i in 0..3 {
+            let h = (i + 1) as f32 * 4.;
+            block(
+                ui.painter(),
+                tag.left_center() + vec2(i as f32 * 5., 6. - h),
+                3.,
+                h,
+                if self.online || i == 0 { c } else { EDGE },
+            );
+        }
+        rule(ui, top.left_bottom(), top.width());
+        ui.add_space(12.);
+        if let Some(err) = self.mobile_notice() {
+            notice(ui, en, err);
+            ui.add_space(8.);
+        }
+        self.inbox(ui, en);
+        match self.tab {
+            1 => self.people(ui, en),
+            2 => self.profile(ui, en),
+            _ => self.peers(ui, en),
+        }
+    }
+
+    pub(super) fn inbox(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if !self.note.is_empty() {
+            panel_group(ui, |ui| {
+                section(ui, l("新留言", "New note"));
+                body(ui, &self.note, 15., TEXT);
+                let r = space(ui, 48.);
+                if action(
+                    ui,
+                    r,
+                    "dismiss-note",
+                    l("知道了", "Dismiss"),
+                    Tone::Text,
+                    true,
+                ) {
+                    self.note.clear();
+                }
+            });
+            ui.add_space(8.);
+        }
+        for item in array(&self.data["links"]).to_owned() {
+            let active = item["allowed"] == true;
+            let name = format!("@{}  ·  {}", txt(&item["user"]), txt(&item["label"]));
+            let scope = if item["level"] == 2 {
+                l("发送留言", "Send notes")
+            } else {
+                l("查看在线状态", "View status")
+            };
+            let key = (txt(&item["id"]), txt(&item["request"]));
+            panel_group(ui, |ui| {
+                section(
+                    ui,
+                    if active {
+                        l("正在共享", "Sharing now")
+                    } else {
+                        l("连接申请", "Connection request")
+                    },
+                );
+                body(ui, &name, 16., TEXT);
+                body(ui, scope, 14., GOLD);
+                ui.add_space(10.);
+                let r = space(ui, 48.);
+                let [refuse, permit] = pair(r);
+                if !active
+                    && action(
+                        ui,
+                        permit,
+                        ("permit", key),
+                        l("允许 30 分钟", "Allow 30 min"),
+                        Tone::Solid,
+                        self.online,
+                    )
+                {
+                    self.confirm = Some((
+                        format!("{name} · {scope} · 30 min"),
+                        json!({"op":"permit","device":item["id"],"request":item["request"],"level":item["level"]}),
+                    ));
+                }
+                if action(
+                    ui,
+                    if active { r } else { refuse },
+                    ("disconnect", key, active),
+                    if active {
+                        l("断开连接", "Disconnect")
+                    } else {
+                        l("拒绝", "Decline")
+                    },
+                    Tone::Danger,
+                    self.online,
+                ) {
+                    self.send(ui.ctx(), json!({"op":"disconnect","device":item["id"]}));
+                }
+            });
+            ui.add_space(8.);
+        }
+    }
+
+    fn peers(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let mut peers = array(&self.data["devices"]).to_owned();
+        let online = peers
+            .iter()
+            .filter(|v| self.online && v["online"] == true)
+            .count();
+        let working = peers
+            .iter()
+            .filter(|v| self.online && v["online"] == true && v["busy"] == true)
+            .count();
+        let r = space(ui, 80.);
+        line(
+            ui,
+            r.left_top() + vec2(0., 23.),
+            r.width() - 72.,
+            l("设备", "Devices"),
+            26.,
+            TEXT,
+        );
+        line(
+            ui,
+            r.left_bottom() - vec2(0., 23.),
+            r.width() - 61.,
+            &format!(
+                "{online} {}    ·    {working} {}",
+                l("台在线", "online"),
+                l("台工作中", "working")
+            ),
+            14.,
+            SUB,
+        );
+        paint(ui, Art::Network, r.right_center() - vec2(32., 0.), 49., 0.);
+        if peers.is_empty() {
+            let r = space(ui, 58.);
+            dots(ui, r.center(), MINT);
+            if self.online {
+                let r = space(ui, 35.);
+                center(ui, r, l("正在同步设备", "Syncing devices"), 15., SUB);
+            }
+            return;
+        }
+        peers.sort_by_key(|d| {
+            (
+                d["user"] != self.session["user"],
+                d["id"] == self.session["id"],
+                d["online"] != true,
+            )
+        });
+        let alone = peers.len() == 1 && peers[0]["id"] == self.session["id"];
+        let mut known = None;
+        for d in peers {
+            let own = d["user"] == self.session["user"];
+            if known != Some(own) {
+                if known.is_some() {
+                    ui.add_space(16.);
+                }
+                section(
+                    ui,
+                    if own {
+                        l("我的设备", "My devices")
+                    } else {
+                        l("好友共享", "Shared by friends")
+                    },
+                );
+                known = Some(own);
+            }
+            let id = txt(&d["id"]);
+            let me = d["id"] == self.session["id"];
+            let online = self.online && d["online"] == true;
+            let (state, color) = status(en, online, d["busy"] == true);
+            let scope = if me {
+                l("本机", "This phone")
+            } else if !own {
+                txt(&d["user"])
+            } else if d["mobile"] == true {
+                "Android"
+            } else {
+                l("电脑", "Desktop")
+            };
+            let mut info = format!("{scope}  ·  {state}");
+            if !own {
+                info.push_str(if d["level"] != 2 {
+                    l("  ·  只读", "  ·  View")
+                } else if d["mobile"] == true {
+                    l("  ·  留言", "  ·  Notes")
+                } else {
+                    l("  ·  可操作", "  ·  Control")
+                });
+            }
+            let (op, label, accent) = if !online || me {
+                ("", state, color)
+            } else if d["connected"] == true {
+                ("watch", l("打开", "Open"), MINT)
+            } else if d["waiting"] == true {
+                ("leave", l("取消申请", "Cancel"), GOLD)
+            } else {
+                ("connect", l("申请连接", "Request"), SKY)
+            };
+            if op.is_empty() {
+                info = scope.to_owned();
+            }
+            let row = Row {
+                icon: if me { Art::Phone } else { device_art(&d) },
+                name: txt(&d["label"]),
+                info: &info,
+                label,
+                color: accent,
+                disclosure: (!op.is_empty()).then_some(Vec2::X),
+            };
+            if row.show(ui, (op, id)) {
+                if op == "watch" {
+                    self.watch(ui.ctx(), id);
+                } else {
+                    self.send(ui.ctx(), json!({"op":op,"device":id}));
+                }
+            }
+        }
+        if alone {
+            ui.add_space(23.);
+            empty(
+                ui,
+                Art::Terminal,
+                l("连接另一台设备", "Link another device"),
+                l("在电脑上登录此账号即可同步", "Sign in on your PC to sync."),
+            );
+        }
+    }
+
+    fn people(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let (online, working) = self.presence().unwrap_or_default();
+        let mut friends = array(&self.data["friends"]).to_owned();
+        let r = space(ui, 56.);
+        line(
+            ui,
+            r.left_center(),
+            r.width() - 130.,
+            l("好友", "Friends"),
+            26.,
+            TEXT,
+        );
+        let [all, live] = pair(r.with_min_x(r.right() - 135.));
+        for (rec, mode, name) in [
+            (all, false, l("全部", "All")),
+            (live, true, l("在线", "Online")),
+        ] {
+            if hit(ui, rec, ("filter", mode), name, true).0 {
+                self.online_only = mode;
+            }
+            if self.online_only == mode {
+                chip(ui, rec.shrink2(vec2(0., 11.)), name, MINT);
+            } else {
+                center(ui, rec, name, 13., SUB);
+            }
+        }
+        ui.add_space(7.);
+        let [input, send] = split(space(ui, 50.), if en { 80. } else { 68. });
+        self.field(
+            &mut area(ui, input, "friend"),
+            4,
+            l("好友账号", "Friend’s username"),
+        );
+        let pending = self.friend_pending.is_some();
+        if action(
+            ui,
+            send,
+            "add",
+            if pending {
+                l("发送中", "Sending")
+            } else {
+                l("添加", "Add")
+            },
+            Tone::Solid,
+            self.online && !pending && !self.inputs[4].trim().is_empty(),
+        ) {
+            self.request_friend(ui.ctx(), en);
+        }
+        ui.add_space(16.);
+        section(
+            ui,
+            &format!(
+                "{online} {}   ·   {working} {}",
+                l("人在线", "online"),
+                l("人工作中", "working")
+            ),
+        );
+        friends.sort_by_key(|f| {
+            (
+                f["accepted"] == true || f["incoming"] != true,
+                f["working"] != true,
+                f["online"] != true,
+            )
+        });
+        let mut visible = 0;
+        for f in &friends {
+            let accepted = f["accepted"] == true;
+            let incoming = f["incoming"] == true;
+            let live = self.online && f["online"] == true;
+            if self.online_only && accepted && !live {
+                continue;
+            }
+            visible += 1;
+            let id = txt(&f["user"]);
+            let name = format!("@{id}");
+            let scopes = [
+                l("私密", "Private"),
+                l("只读", "Status"),
+                l("留言", "Notes"),
+            ];
+            let permission = scopes
+                .get(f["level"].as_u64().unwrap_or_default() as usize)
+                .copied()
+                .unwrap_or(scopes[0]);
+            let info = if accepted {
+                format!("{}  ·  {}", l("本机权限", "Access"), permission)
+            } else if incoming {
+                l("收到好友申请", "Incoming request").into()
+            } else {
+                l("等待对方接受", "Request sent").into()
+            };
+            let (label, c) = if accepted {
+                status(en, live, f["working"] == true)
+            } else {
+                (l("待处理", "Pending"), GOLD)
+            };
+            let key = ui.make_persistent_id(("friend", txt(&self.session["id"]), id));
+            let mut open =
+                CollapsingState::load_with_default_open(ui.ctx(), key, !accepted && incoming);
+            let row = Row {
+                icon: Art::agent(id),
+                name: &name,
+                info: &info,
+                label,
+                color: c,
+                disclosure: Some(if open.is_open() { Vec2::Y } else { Vec2::X }),
+            };
+            if row.show(ui, key.with("toggle")) {
+                open.toggle(ui);
+            }
+            open.show_body_unindented(ui, |ui| {
+                panel_group(ui, |ui| {
+                    if ui
+                        .painter()
+                        .layout_no_wrap(name.clone(), FontId::proportional(16.5), TEXT)
+                        .size()
+                        .x
+                        > ui.available_width() - 124.
+                    {
+                        body(ui, &name, 14., TEXT);
+                        ui.add_space(8.);
+                    }
+                    if accepted {
+                        body(
+                            ui,
+                            l(
+                                "仅共享本机，每次连接都需要你同意。",
+                                "Each connection requires approval on this phone.",
+                            ),
+                            13.5,
+                            SUB,
+                        );
+                        ui.add_space(8.);
+                        let r = space(ui, 48.);
+                        let w = (r.width() - 8.) / 3.;
+                        for (level, text) in scopes.iter().enumerate() {
+                            let rec = Rect::from_min_size(
+                                r.min + vec2((w + 4.) * level as f32, 0.),
+                                vec2(w, r.height()),
+                            );
+                            let active = f["level"] == level;
+                            if action(
+                                ui,
+                                rec,
+                                key.with(level),
+                                text,
+                                if active { Tone::Solid } else { Tone::Subtle },
+                                self.online,
+                            ) && !active
+                            {
+                                let b = json!({"op":"grant","user":id,"level":level});
+                                if level == 0 {
+                                    self.send(ui.ctx(), b);
+                                } else {
+                                    self.confirm = Some((format!("{name}  ·  {text}"), b));
+                                }
+                            }
+                        }
+                        ui.add_space(8.);
+                    }
+                    let r = space(ui, 48.);
+                    let [cancel, accept] = pair(r);
+                    let incoming = !accepted && incoming;
+                    if incoming
+                        && action(
+                            ui,
+                            accept,
+                            key.with("accept"),
+                            l("接受", "Accept"),
+                            Tone::Solid,
+                            self.online,
+                        )
+                    {
+                        self.send(ui.ctx(), json!({"op":"accept","user":id}));
+                    }
+                    let caption = if accepted {
+                        l("移除好友", "Remove friend")
+                    } else if incoming {
+                        l("拒绝", "Decline")
+                    } else {
+                        l("撤回申请", "Cancel request")
+                    };
+                    if action(
+                        ui,
+                        if incoming { cancel } else { r },
+                        key.with(("remove", accepted, incoming)),
+                        caption,
+                        Tone::Danger,
+                        self.online,
+                    ) {
+                        self.confirm = Some((name.clone(), json!({"op":"remove","user":id})));
+                    }
+                });
+            });
+        }
+        if visible == 0 {
+            ui.add_space(24.);
+            empty(
+                ui,
+                Art::Chat,
+                if friends.is_empty() {
+                    l("还没有好友", "No friends yet")
+                } else {
+                    l("暂无在线好友", "No friends online")
+                },
+                l("用 Link 账号发送好友申请", "Add a friend by Link username."),
+            );
+        }
+    }
+
+    fn profile(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let name = format!("@{}", txt(&self.session["user"]));
+        let r = space(ui, 102.);
+        let (tap, press) = hit(ui, r, "copy", l("复制账号", "Copy username"), true);
+        panel(
+            ui.painter(),
+            r.shrink(press),
+            FACE.lerp_to_gamma(MINT, 0.055),
+            Stroke::new(1_f32, EDGE),
+        );
+        paint(ui, Art::Avatar, r.left_center() + vec2(35., 0.), 46., press);
+        let w = r.width() - 84.;
+        line(ui, r.left_center() + vec2(68., -21.), w, &name, 19., TEXT);
+        line(
+            ui,
+            r.left_center() + vec2(68., 2.),
+            w,
+            txt(&self.session["label"]),
+            14.,
+            SUB,
+        );
+        line(
+            ui,
+            r.left_center() + vec2(68., 25.),
+            w,
+            l("复制账号", "Copy username"),
+            13.5,
+            MINT,
+        );
+        if tap {
+            self.copy_requested = true;
+        }
+        ui.add_space(18.);
+        section(ui, l("其他已登录设备", "Other signed-in devices"));
+        let mut count = 0;
+        for d in array(&self.data["devices"])
+            .iter()
+            .filter(|d| d["user"] == self.session["user"] && d["id"] != self.session["id"])
+        {
+            count += 1;
+            let id = txt(&d["id"]);
+            let suffix = id.get(id.len().saturating_sub(6)..).unwrap_or_default();
+            let (state, _) = status(en, self.online && d["online"] == true, d["busy"] == true);
+            let info = format!("{state}  ·  #{suffix}");
+            let row = Row {
+                icon: device_art(d),
+                name: txt(&d["label"]),
+                info: &info,
+                label: l("移除", "Revoke"),
+                color: ROSE,
+                disclosure: self.online.then_some(Vec2::X),
+            };
+            if row.show(ui, ("revoke", id)) {
+                self.confirm = Some((
+                    format!("{}  ·  #{suffix}", row.name),
+                    json!({"op":"revoke","device":id}),
+                ));
+            }
+        }
+        if count == 0 {
+            empty(
+                ui,
+                Art::Phone,
+                l("仅此设备", "Only this phone"),
+                l("其他登录设备会显示在这里", "Signed-in devices appear here."),
+            );
+        }
+        ui.add_space(18.);
+        body(
+            ui,
+            l(
+                "退出或移除设备会撤销对应设备的共享权限。",
+                "Signing out or revoking a device ends sharing on that device.",
+            ),
+            13.5,
+            SUB,
+        );
+        ui.add_space(12.);
+        let r = space(ui, 50.);
+        if action(
+            ui,
+            r,
+            "logout",
+            l("退出本机", "Sign out of this phone"),
+            Tone::Danger,
+            true,
+        ) {
+            self.confirm = Some((l("退出登录", "Sign out").into(), json!({"op":"logout"})));
+        }
+    }
+}

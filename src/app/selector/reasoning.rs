@@ -1,6 +1,7 @@
 //! Model-specific effort stops and service tiers share a single popover.
 //! Only advertised protocol values ever enter the chat state.
 use super::*;
+use eframe::egui::emath::GuiRounding;
 
 // Positions are in model stops. Follow the pointer synchronously. Only a click,
 // key press or release runs the short, critically damped return to a stop.
@@ -44,6 +45,7 @@ impl Detent {
 
     fn settle(&mut self, slot: usize, now: f64, motion: bool) {
         if self.held.is_some() || slot != self.target {
+            self.pulse = now;
             self.from = self.sample(now, motion);
             self.held = None;
             self.target = slot;
@@ -65,10 +67,24 @@ impl Detent {
             self.pulse = now;
         }
         self.held = Some(slot);
-        // A monotonic soft detent, with no delay or overshoot at the ends.
-        let u = pos.fract();
-        self.from = pos + 0.42 * (ease(u) - u);
+        // Magnetic only near a notch. A wide two-stop scale should not pull
+        // the grip away from the pointer by a fraction of the whole track.
+        let distance = pos - nearest as f32;
+        let radius = (12. / stride).min(0.44);
+        self.from = pos - distance * 0.56 * (1. - ease(distance.abs() / radius));
         slot
+    }
+}
+
+// winit 0.30 maps both Grab and Grabbing to IDC_SIZEALL (four arrows)
+// on Windows. Use the native hand there and show the press on the grip.
+fn effort_cursor(held: bool) -> CursorIcon {
+    if cfg!(windows) {
+        CursorIcon::PointingHand
+    } else if held {
+        CursorIcon::Grabbing
+    } else {
+        CursorIcon::Grab
     }
 }
 
@@ -80,7 +96,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     let stride = ((width - pad * 2.) / last.max(1) as f32).max(1.);
     let (rect, mut r) = ui.allocate_exact_size(vec2(width, 44.), Sense::click_and_drag());
     let from = rect.left() + pad;
-    let at = |value: f32| pos2(from + stride * value, rect.top() + 13.);
+    let at = |value: f32| pos2(from + stride * value, rect.top() + 12.);
     let id = r.id.with(("detent", levels));
     let mut slider = ui
         .data(|d| d.get_temp::<Detent>(id))
@@ -101,7 +117,7 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             let origin = origin.unwrap_or(pos);
             let thumb = at(slider.sample(now, motion));
             let offset = origin - thumb;
-            if offset.x.abs() <= 8. && offset.y.abs() <= 10. {
+            if offset.x.abs() <= 12. && offset.y.abs() <= 11. {
                 slider.grab = offset.x / stride;
             }
             r.request_focus();
@@ -152,26 +168,32 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             ),
         )
     });
-    let r = r.on_hover_cursor(CursorIcon::ResizeHorizontal);
-    if let Some(pos) = r.hover_pos() {
-        let hovered = ((pos.x - from) / stride).round().clamp(0., last as f32) as usize;
-        if slider.held.is_none() {
-            let name = slash::effort_name(&levels[hovered]);
-            let tip = if levels[hovered] == "persistent" {
-                format!(
-                    "{name} · {}",
-                    tr(
-                        "持续模式可能消耗更多用量",
-                        "Persistent mode may increase usage"
-                    )
-                )
-            } else {
-                name.to_string()
-            };
-            r.clone().on_hover_text(tip);
-        }
+    // Hover alone drops out when a drag crosses the widget boundary.
+    // Hold the hand until release, including the initial press frame.
+    let held = slider.held.is_some();
+    if held || r.hovered() || (release && r.contains_pointer()) {
+        ui.ctx().set_cursor_icon(effort_cursor(held));
     }
-    let pointer = at(value);
+    let hovered = r
+        .hover_pos()
+        .filter(|_| !held)
+        .map(|pos| ((pos.x - from) / stride).round().clamp(0., last as f32) as usize);
+    if let Some(hovered) = hovered {
+        let name = slash::effort_name(&levels[hovered]);
+        let tip = if levels[hovered] == "persistent" {
+            format!(
+                "{name} · {}",
+                tr(
+                    "持续模式可能消耗更多用量",
+                    "Persistent mode may increase usage"
+                )
+            )
+        } else {
+            name.to_string()
+        };
+        r.clone().on_hover_text(tip);
+    }
+    let pointer = at(value).round_to_pixels(ui.painter().pixels_per_point());
     let tone = |i: usize| color(ui, rank(&levels[i]));
     let tint = tone(value.floor() as usize)
         .lerp_to_gamma(tone(value.ceil() as usize), ease(value.fract()));
@@ -181,53 +203,93 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     ));
     let grip = ease(ui.ctx().animate_bool_with_time(
         r.id.with("held"),
-        slider.held.is_some(),
-        ui.style().animation_time * 0.45,
+        held,
+        ui.style().animation_time * 0.4,
     ));
     let p = ui.painter();
     let bg = ui.visuals().panel_fill;
-    let track = Rect::from_two_pos(at(0.) - vec2(4., 3.5), at(last as f32) + vec2(4., 3.5));
+    // Fill a recessed 14 pt rail with 10 pt cells. Rounded physical edges
+    // and a single mesh keep the separators crisp at fractional DPI.
+    let ppp = p.pixels_per_point();
+    let track = Rect::from_two_pos(at(0.) - vec2(5., 5.), at(last as f32) + vec2(5., 5.));
+    let bed = bg.lerp_to_gamma(tint, 0.08);
     crate::widgets::panel(
         p,
         track.expand(2.),
-        bg.lerp_to_gamma(tint, 0.06),
-        Stroke::new(1.0_f32, bg.lerp_to_gamma(tint, 0.32 + active * 0.28)),
+        bed,
+        Stroke::new(1.0_f32, bg.lerp_to_gamma(tint, 0.34 + active * 0.24)),
     );
-    let blocks = (track.width() / 7.).round().max(1.) as usize;
+    let blocks = (track.width() / 8.).round().max(1.) as usize;
     let pitch = track.width() / blocks as f32;
+    let mut rail = Mesh::default();
+    let rim = bg.lerp_to_gamma(tint, 0.21);
     for i in 0..blocks {
-        let x = track.left() + (i as f32 + 0.5) * pitch;
-        let base = if x <= pointer.x {
-            tint.lerp_to_gamma(ink(ui), (1. - (pointer.x - x) / 46.).max(0.) * 0.34)
+        let left = track.left() + i as f32 * pitch;
+        let cell = Rect::from_min_size(
+            pos2(left + 0.5, track.top()),
+            vec2(pitch - 1., track.height()),
+        )
+        .round_to_pixels(ppp);
+        let lit = cell.center().x <= pointer.x;
+        let face = if lit {
+            let shine = (1. - (pointer.x - cell.center().x) / 48.).max(0.);
+            tint.lerp_to_gamma(Color32::WHITE, shine * (0.13 + grip * 0.10))
         } else {
-            bg.lerp_to_gamma(tint, 0.16)
+            rim
         };
-        p.rect_filled(
-            Rect::from_center_size(pos2(x, pointer.y), vec2(pitch - 1., 5.)),
-            0,
-            base,
-        );
+        rail.add_colored_rect(cell, face);
+        if lit {
+            let mut bevel = cell;
+            bevel.set_height(2.);
+            rail.add_colored_rect(bevel, face.lerp_to_gamma(Color32::WHITE, 0.3));
+            rail.add_colored_rect(
+                bevel.translate(vec2(0., cell.height() - 2.)),
+                face.lerp_to_gamma(Color32::BLACK, 0.2),
+            );
+        }
     }
-    let font =
-        FontId::proportional((TextStyle::Body.resolve(ui.style()).size - 2.).clamp(12., 13.));
+    p.add(rail);
+    let room = (stride.min(2. * pad) - 2.).max(1.);
+    let font = FontId::proportional(
+        (TextStyle::Body.resolve(ui.style()).size - 2.)
+            .clamp(12., 13.)
+            .min((room / 2.).max(11.)),
+    );
     for (i, name) in levels.iter().enumerate() {
         let stop = at(i as f32);
         let selected = i == index;
-        let col = if selected { tone(index) } else { muted(ui) };
-        p.rect_filled(
-            Rect::from_center_size(stop, vec2(1.5, if selected { 12. } else { 9. })),
-            0,
-            if i as f32 <= value { tint } else { col },
-        );
+        let preview = hovered == Some(i);
+        let col = if selected {
+            tone(index)
+        } else if preview {
+            ink(ui)
+        } else {
+            muted(ui)
+        };
+        let notch = if preview || selected {
+            tone(i)
+        } else {
+            muted(ui)
+        };
+        for dy in [-6., 6.] {
+            let tick = Rect::from_center_size(
+                stop + vec2(0., dy),
+                vec2(if preview { 4. } else { 2. }, if preview { 4. } else { 2. }),
+            );
+            p.rect_filled(tick.round_to_pixels(ppp), 0, notch);
+        }
         let full = slash::effort_name(name);
-        let room = (stride.min(2. * pad) - 3.).max(1.);
         let mut galley = p.layout_no_wrap(full.to_owned(), font.clone(), col);
         if galley.size().x > room {
             // Model-specific names must remain recognizable even on a dense scale.
             let short = match name.as_str() {
                 "minimal" => tr("最低", "Min"),
                 "medium" => tr("中", "Med"),
+                "xhigh" if room < 38. => tr("极高", "XH"),
                 "xhigh" => tr("极高", "X-high"),
+                "high" => tr("高", "Hi"),
+                "ultra" => tr("超高", "U"),
+                "persistent" if room < 32. => tr("持续", "P"),
                 "persistent" => tr("持续", "Pers."),
                 _ => full,
             };
@@ -236,23 +298,48 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             job.wrap.break_anywhere = true;
             galley = p.layout_job(job);
         }
-        let pos = stop + vec2(0., 19. - if selected { grip + 0.8 * pulse } else { 0. });
+        let pos = stop + vec2(0., 21.);
         p.galley(pos - galley.size() * 0.5, galley, col);
     }
-    // A pixel-cut thumb tracks the pointer directly and eases onto the selected stop on release.
-    let size = 14. + 2. * active + 2. * grip;
-    p.rect_filled(
-        Rect::from_center_size(pointer, Vec2::splat(size + 6. + pulse * 4.)),
-        4,
-        tint.gamma_multiply(0.07 + 0.06 * active + 0.08 * pulse),
-    );
+    // A notched, solid grip with three grooves. The press changes the
+    // silhouette but never the position of its center or nearby text.
+    let width = (21. + 2. * active + grip).min(pad * 2.);
+    let thumb = Rect::from_center_size(pointer, vec2(width, 20. - 2. * grip)).round_to_pixels(ppp);
+    let pulse_width = 2. + pulse * 3.;
+    let halo = thumb.expand2(vec2(pulse_width, 2.)).intersect(rect);
     crate::widgets::panel(
         p,
-        Rect::from_center_size(pointer, Vec2::splat(size)),
-        tint,
-        Stroke::new(2.0_f32, bg),
+        halo,
+        tint.gamma_multiply(0.08 + 0.10 * active + 0.12 * pulse),
+        Stroke::NONE,
     );
-    p.rect_filled(Rect::from_center_size(pointer, Vec2::splat(5.)), 0, bg);
+    let face = tint.lerp_to_gamma(Color32::WHITE, 0.08 + 0.08 * active + 0.20 * pulse);
+    crate::widgets::panel(p, thumb, face, Stroke::new(2_f32, bg));
+    let highlight =
+        Rect::from_center_size(pos2(pointer.x, thumb.top() + 3.), vec2(width - 12., 2.));
+    p.rect_filled(
+        highlight.round_to_pixels(ppp),
+        0,
+        face.lerp_to_gamma(Color32::WHITE, 0.55),
+    );
+    let shadow = highlight.translate(vec2(0., thumb.height() - 6.));
+    p.rect_filled(
+        shadow.round_to_pixels(ppp),
+        0,
+        face.lerp_to_gamma(Color32::BLACK, 0.32),
+    );
+    let grooves = if ui.visuals().dark_mode {
+        bg
+    } else {
+        Color32::WHITE
+    };
+    for dx in [-4., 0., 4.] {
+        let groove = Rect::from_center_size(
+            pointer + vec2(dx, 0.),
+            vec2(2., if dx == 0. { 8. } else { 6. }),
+        );
+        p.rect_filled(groove.round_to_pixels(ppp), 0, grooves);
+    }
     changed.then_some(index)
 }
 
@@ -543,6 +630,99 @@ fn dragging_snaps_to_available_model_levels_and_keyboard_steps_work() {
         }]),
         2
     );
+}
+
+#[test]
+fn compact_effort_keeps_the_hand_during_capture_and_commits_only_on_release() {
+    let levels = [
+        "",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "ultra",
+        "max",
+        "persistent",
+    ]
+    .map(String::from);
+    for (visuals, motion) in [(Visuals::dark(), true), (Visuals::light(), false)] {
+        let ctx = Context::default();
+        ctx.set_visuals(visuals);
+        ctx.style_mut(|s| s.animation_time = if motion { 0.2 } else { 0. });
+        let mut selected = 0;
+        let mut frame = |pos: Pos2, change: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = change {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(310., 100.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        // The central panel has a 310 pt minimum width. Give
+                        // the scale its own 240 pt child, as in the popup.
+                        ui.scope(|ui| {
+                            ui.set_width(240.);
+                            assert_eq!(ui.available_width(), 240.);
+                            if let Some(i) = effort_scale(ui, &levels, &levels[selected]) {
+                                selected = i;
+                            }
+                        });
+                    });
+                },
+            );
+            (selected, output.platform_output.cursor_icon)
+        };
+        let start = pos2(12., 12.);
+        let end = pos2(228., 12.);
+        let (hover, drag) = if cfg!(windows) {
+            (CursorIcon::PointingHand, CursorIcon::PointingHand)
+        } else {
+            (CursorIcon::Grab, CursorIcon::Grabbing)
+        };
+        frame(start, None);
+        assert_eq!(frame(start, None), (0, hover));
+        assert_eq!(frame(start, Some(true)), (0, drag));
+        assert_eq!(frame(pos2(270., 72.), None), (0, drag));
+        assert_eq!(frame(end, None), (0, drag));
+        assert_eq!(frame(end, Some(false)), (9, hover));
+        assert_eq!(frame(end, None), (9, hover));
+        assert_eq!(frame(end, Some(true)), (9, drag));
+        let outside = pos2(30., 72.);
+        assert_eq!(frame(outside, None), (9, drag));
+        assert_eq!(frame(outside, Some(false)), (1, CursorIcon::Default));
+        assert_eq!(frame(outside, None), (1, CursorIcon::Default));
+    }
+}
+
+#[test]
+fn magnetic_pull_is_bounded_in_points_even_with_only_two_stops() {
+    for stride in [22., 45., 90., 292.] {
+        let mut slider = Detent::new(0);
+        slider.grab = 6. / stride;
+        let mut previous = -1.;
+        for step in 0..=100 {
+            let raw = step as f32 / 100.;
+            slider.drag(raw + slider.grab, stride, 1, 0.);
+            let value = slider.sample(0., true);
+            assert!(value > previous && (value - raw).abs() * stride < 2.);
+            previous = value;
+        }
+        slider.settle(1, 0., true);
+        assert_eq!(slider.grab, 0.);
+        assert_eq!(slider.sample(0.2, true), 1.);
+    }
 }
 
 #[test]

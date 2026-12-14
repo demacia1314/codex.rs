@@ -1,0 +1,306 @@
+//! Pixel-aligned painting. Hit rectangles never move with their press animation.
+use super::*;
+use egui::emath::GuiRounding;
+
+pub(super) const FACE: Color32 = Color32::from_rgb(17, 23, 29);
+pub(super) const RAISED: Color32 = Color32::from_rgb(24, 33, 42);
+pub(super) const EDGE: Color32 = Color32::from_rgb(42, 55, 65);
+pub(super) const TEXT: Color32 = Color32::from_rgb(237, 245, 244);
+pub(super) const SUB: Color32 = Color32::from_rgb(158, 175, 175);
+pub(super) const MINT: Color32 = Color32::from_rgb(50, 231, 161);
+pub(super) const GOLD: Color32 = Color32::from_rgb(255, 202, 97);
+pub(super) const ROSE: Color32 = Color32::from_rgb(255, 125, 147);
+pub(super) const SKY: Color32 = Color32::from_rgb(106, 198, 255);
+const INK: Color32 = Color32::from_rgb(6, 29, 24);
+
+pub(super) fn space(ui: &mut Ui, h: f32) -> Rect {
+    ui.allocate_space(vec2(ui.available_width(), h)).1
+}
+pub(super) fn area(ui: &mut Ui, r: Rect, key: impl std::hash::Hash) -> Ui {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(key)
+            .max_rect(r)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(r));
+    child
+}
+pub(super) fn block(p: &Painter, at: Pos2, w: f32, h: f32, color: Color32) {
+    let rect = Rect::from_min_size(at, vec2(w, h)).round_to_pixels(p.pixels_per_point());
+    p.rect_filled(rect, 0, color);
+}
+pub(super) fn rule(ui: &Ui, at: Pos2, len: f32) {
+    block(ui.painter(), at, len, 1., EDGE);
+}
+pub(super) fn line(ui: &Ui, at: Pos2, width: f32, text: &str, size: f32, color: Color32) {
+    if width <= 0. {
+        return;
+    }
+    let mut job =
+        text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = text::TextWrapping::truncate_at_width(width);
+    let g = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(at - vec2(0., g.size().y * 0.5), g, color);
+}
+pub(super) fn center(ui: &Ui, r: Rect, label: &str, size: f32, color: Color32) {
+    let g = WidgetText::from(RichText::new(label).size(size).color(color)).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        r.width().max(1.),
+        TextStyle::Body,
+    );
+    ui.painter().galley(r.center() - g.size() * 0.5, g, color);
+}
+pub(super) fn body(ui: &mut Ui, text: &str, size: f32, color: Color32) {
+    ui.add(
+        Label::new(RichText::new(text).size(size).color(color))
+            .wrap()
+            .selectable(false),
+    );
+}
+pub(super) fn tick(ui: &Ui) -> f32 {
+    if ui.style().animation_time <= 0. {
+        return 0.;
+    }
+    ui.ctx().request_repaint();
+    ui.input(|i| (i.time % 120.) as f32)
+}
+pub(super) fn dots(ui: &Ui, at: Pos2, c: Color32) {
+    let t = tick(ui) * 6.;
+    for i in 0..3 {
+        let phase = (t - i as f32 * 1.2).cos() * 0.5 + 0.5;
+        block(
+            ui.painter(),
+            at + vec2(i as f32 * 8. - 10., -2. - 3. * phase),
+            4.,
+            4.,
+            c.gamma_multiply(0.48 + 0.52 * phase),
+        );
+    }
+}
+pub(super) fn hit(
+    ui: &Ui,
+    r: Rect,
+    key: impl std::hash::Hash,
+    label: &str,
+    enabled: bool,
+) -> (bool, f32) {
+    let id = ui.make_persistent_id(key);
+    let rsp = ui.interact(
+        r,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    rsp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    let pressed = ui.ctx().animate_bool_with_time(
+        id.with("down"),
+        rsp.is_pointer_button_down_on(),
+        ui.style().animation_time * 0.55,
+    );
+    (enabled && rsp.clicked(), pressed)
+}
+pub(super) fn arrow(ui: &Ui, center: Pos2, dir: Vec2, c: Color32) {
+    for i in -2i32..=2 {
+        block(
+            ui.painter(),
+            center + dir * (2. - 2. * i.abs() as f32) + dir.rot90() * (i as f32 * 2.)
+                - vec2(1., 1.),
+            2.4,
+            2.4,
+            c,
+        );
+    }
+}
+pub(super) fn chip(ui: &Ui, r: Rect, title: &str, c: Color32) {
+    panel(ui.painter(), r, FACE.lerp_to_gamma(c, 0.09), Stroke::NONE);
+    center(ui, r.shrink(2.), title, 12.5, c);
+}
+#[derive(Clone, Copy)]
+pub(super) enum Tone {
+    Solid,
+    Subtle,
+    Danger,
+    Text,
+}
+pub(super) fn action(
+    ui: &Ui,
+    r: Rect,
+    key: impl std::hash::Hash,
+    label: &str,
+    tone: Tone,
+    enabled: bool,
+) -> bool {
+    let (clicked, press) = hit(ui, r, key, label, enabled);
+    let (bg, fg) = match tone {
+        Tone::Solid => (MINT, INK),
+        Tone::Danger => (FACE.lerp_to_gamma(ROSE, 0.10), ROSE),
+        Tone::Subtle => (RAISED, TEXT),
+        Tone::Text => (Color32::TRANSPARENT, MINT),
+    };
+    let rect = r.shrink2(vec2(press, 1. + press));
+    let (bg, fg) = if enabled {
+        (bg.lerp_to_gamma(fg, press * 0.15), fg)
+    } else {
+        (FACE, SUB)
+    };
+    panel(ui.painter(), rect, bg, Stroke::NONE);
+    if matches!(tone, Tone::Solid) && enabled {
+        block(
+            ui.painter(),
+            rect.left_bottom() + vec2(5., -2.),
+            rect.width() - 10.,
+            2.,
+            INK.gamma_multiply(0.34),
+        );
+    }
+    center(ui, r.shrink2(vec2(4., 0.)), label, 15.5, fg);
+    clicked
+}
+pub(super) fn pair(r: Rect) -> [Rect; 2] {
+    [
+        r.with_max_x(r.center().x - 4.),
+        r.with_min_x(r.center().x + 4.),
+    ]
+}
+pub(super) fn split(r: Rect, right: f32) -> [Rect; 2] {
+    [
+        r.with_max_x(r.right() - right - 8.),
+        r.with_min_x(r.right() - right),
+    ]
+}
+
+// Reserve exactly the same wrapped height in the footer and field. Limit
+// preview rows; Android's full editor retains the entire draft.
+fn preview(ui: &Ui, text: &str, w: f32) -> std::sync::Arc<Galley> {
+    let mut job = text::LayoutJob::simple(
+        text.to_owned(),
+        FontId::proportional(16.),
+        TEXT,
+        (w - 56.).max(1.),
+    );
+    job.wrap.max_rows = if ui.ctx().content_rect().height() < 410. {
+        1
+    } else {
+        3
+    };
+    ui.painter().layout_job(job)
+}
+pub(super) fn draft_height(ui: &Ui, text: &str, w: f32) -> f32 {
+    if text.is_empty() {
+        50.
+    } else {
+        (preview(ui, text, w).size().y + 20.).max(50.)
+    }
+}
+
+pub(crate) fn input(ui: &mut Ui, id: usize, art: Art, val: &str, hint: &str, empty: bool) -> bool {
+    let h = match id {
+        0..=3 => 58.,
+        5 if !empty => draft_height(ui, val, ui.available_width()),
+        _ => 50.,
+    };
+    let r = space(ui, h);
+    let (clicked, press) = hit(ui, r, ("input", id), hint, ui.is_enabled());
+    let rect = r.shrink2(vec2(press, 1. + press));
+    panel(
+        ui.painter(),
+        rect,
+        FACE.lerp_to_gamma(MINT, press * 0.07),
+        Stroke::new(1_f32, EDGE.lerp_to_gamma(MINT, press)),
+    );
+    if id == 5 && !empty {
+        let g = preview(ui, val, r.width());
+        ui.painter()
+            .galley(r.left_center() + vec2(46., -g.size().y * 0.5), g, TEXT);
+        paint(
+            ui,
+            Art::Keyboard,
+            r.left_center() + vec2(23., 0.),
+            24.,
+            press,
+        );
+        return clicked;
+    }
+    let caption = hint.split(" · ").next().unwrap_or(hint);
+    let rich = id <= 3;
+    let mut at = r.left_center() + vec2(46., 0.);
+    let w = r.width() - if rich { 72. } else { 56. };
+    paint(
+        ui,
+        if id == 5 { Art::Keyboard } else { art },
+        r.left_center() + vec2(23., 0.),
+        24.,
+        press,
+    );
+    if rich {
+        line(
+            ui,
+            at - vec2(0., 10.),
+            w,
+            caption,
+            12.5,
+            if empty { SUB } else { MINT },
+        );
+        arrow(ui, r.right_center() - vec2(16., 0.), Vec2::X, SUB);
+        at.y += 9.;
+    }
+    let value = if rich && empty {
+        hint.split_once(" · ").map_or(val, |(_, tip)| tip)
+    } else {
+        val
+    };
+    line(
+        ui,
+        at,
+        w,
+        value,
+        if empty { 14. } else { 16. },
+        if empty { SUB } else { TEXT },
+    );
+    clicked
+}
+pub(super) fn section(ui: &mut Ui, title: &str) {
+    let r = space(ui, 36.);
+    block(ui.painter(), r.left_center() - vec2(0., 7.), 3., 14., MINT);
+    line(
+        ui,
+        r.left_center() + vec2(11., 0.),
+        r.width() - 11.,
+        title,
+        14.,
+        SUB,
+    );
+}
+pub(super) fn empty(ui: &mut Ui, art: Art, title: &str, detail: &str) {
+    let r = space(ui, 100.);
+    paint(ui, art, r.center_top() + vec2(0., 26.), 40., 0.);
+    center(
+        ui,
+        r.with_min_y(r.top() + 50.).with_max_y(r.top() + 73.),
+        title,
+        17.,
+        TEXT,
+    );
+    center(ui, r.with_min_y(r.top() + 76.), detail, 13., SUB);
+}
+pub(super) fn panel_group(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    let slot = ui.painter().add(Shape::Noop);
+    let r = Frame::NONE
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            show(ui);
+        })
+        .response
+        .rect;
+    ui.painter().set(
+        slot,
+        pixel::panel_shape(ui.painter(), r, FACE, Stroke::new(1_f32, EDGE)),
+    );
+}

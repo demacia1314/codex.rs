@@ -85,72 +85,13 @@ pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     ui.add_space(3.);
 }
 
-pub(super) fn field(
-    ui: &mut Ui,
-    art: Art,
-    display: &str,
-    hint: &str,
-    empty: bool,
-    multiline: bool,
-) -> bool {
-    let width = ui.available_width();
-    let mut job = egui::text::LayoutJob::simple(
-        display.to_owned(),
-        FontId::proportional(15.),
-        Color32::PLACEHOLDER,
-        (width - 56.).max(1.),
-    );
-    job.wrap.max_rows = if multiline && !empty { 3 } else { 1 };
-    job.wrap.break_anywhere = !multiline;
-    let text = ui.painter().layout_job(job);
-    let height = (text.size().y + 28.).max(48.);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let (over, down) = hover(ui, &r);
-    let bg = ui.visuals().extreme_bg_color;
-    let line = border(ui).lerp_to_gamma(tint(ui), over);
-    let p = ui.painter();
-    panel(
-        p,
-        rect.shrink(down),
-        bg.lerp_to_gamma(tint(ui), down * 0.06),
-        Stroke::new(1_f32, line),
-    );
-    paint(ui, art, rect.left_center() + vec2(22., 0.), 22., over);
-    if !empty {
-        let caption = hint.split(" · ").next().unwrap_or(hint);
-        let helper = WidgetText::from(RichText::new(caption).size(11.)).into_galley(
-            ui,
-            Some(TextWrapMode::Truncate),
-            (rect.width() - 56.).max(1.),
-            TextStyle::Body,
-        );
-        p.galley(
-            rect.left_top() + vec2(43., 6.),
-            helper,
-            ui.visuals().weak_text_color(),
-        );
-    }
-    let color = if empty {
-        ui.visuals().weak_text_color()
-    } else {
-        ink(ui)
-    };
-    p.galley(
-        rect.left_center() + vec2(43., if empty { 0. } else { 7. } - text.size().y * 0.5),
-        text,
-        color,
-    );
-    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-    r.on_hover_cursor(CursorIcon::Text).clicked()
-}
-
 pub(super) fn notice(ui: &mut Ui, en: bool, message: &str) {
     let text = if en {
         message
     } else {
         match message {
             "Session expired" => "登录已过期，请重新登录",
-            "Connection lost · reconnecting" => "连接中断，正在重连",
+            transport::OFFLINE => "连接中断，正在重连",
             "Could not reach Link. Check your connection and try again." => {
                 "暂时无法连接，请检查网络后重试"
             }

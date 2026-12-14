@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "egui",
  "reqwest",
@@ -363,11 +363,12 @@ dependencies = [
 
 [[package]]
 name = "codex-link-server"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "argon2",
  "axum",
  "hmac",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
  "serde_json",
@@ -377,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "codex-pocket"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "android-activity",
  "codex-link",

@@ -1,0 +1,458 @@
+use super::*;
+
+fn picker_id() -> Id {
+    Id::new("link-mobile-picker")
+}
+
+pub(crate) fn dismiss(ctx: &Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<String>(picker_id()).is_some())
+}
+
+fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
+    let mut choice = None;
+    let r = ui.available_rect_before_wrap();
+    let response = Modal::new(Id::new("mobile-threads"))
+        .backdrop_color(Color32::from_black_alpha(185))
+        .frame(Frame::NONE)
+        .show(ui.ctx(), |ui| {
+            ui.set_width((r.width() - 16.).clamp(190., 422.));
+            panel_group(ui, |ui| {
+                section(ui, tr(en, "切换对话", "Switch conversation"));
+                ScrollArea::vertical()
+                    .id_salt("thread-list")
+                    .max_height((r.height() - 158.).clamp(58., 466.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let threads = array(&view["threads"]);
+                        if threads.is_empty() {
+                            body(
+                                ui,
+                                tr(en, "暂无其他会话", "No other conversations"),
+                                14.,
+                                SUB,
+                            );
+                            ui.add_space(8.);
+                        }
+                        for thread in threads {
+                            let id = txt(&thread["id"]);
+                            if id.is_empty() {
+                                continue;
+                            }
+                            let text = match txt(&thread["title"]) {
+                                "" => tr(en, "新对话", "New chat"),
+                                text => text,
+                            };
+                            let active = thread["id"] == view["thread"];
+                            let row = space(ui, 54.);
+                            let (tapped, pressed) = hit(ui, row, ("open", id), text, true);
+                            paint(
+                                ui,
+                                Art::Chat,
+                                row.left_center() + vec2(15., 0.),
+                                22.,
+                                pressed,
+                            );
+                            line(
+                                ui,
+                                row.left_center() + vec2(34., 0.),
+                                row.width() - 53.,
+                                text,
+                                15.,
+                                if active { MINT } else { TEXT },
+                            );
+                            if active {
+                                block(
+                                    ui.painter(),
+                                    row.right_center() - vec2(12., 3.),
+                                    6.,
+                                    6.,
+                                    MINT,
+                                );
+                            }
+                            rule(ui, row.left_bottom() - vec2(0., 1.), row.width());
+                            if tapped {
+                                if !active {
+                                    choice = Some(id.to_owned());
+                                }
+                                dismiss(ui.ctx());
+                            }
+                        }
+                    });
+                ui.add_space(9.);
+                let cancel = space(ui, 48.);
+                if action(
+                    ui,
+                    cancel,
+                    "close-picker",
+                    tr(en, "取消", "Cancel"),
+                    Tone::Subtle,
+                    true,
+                ) {
+                    dismiss(ui.ctx());
+                }
+            });
+        });
+    if response.should_close() {
+        dismiss(ui.ctx());
+    }
+    choice
+}
+
+fn message(ui: &mut Ui, en: bool, item: &V) {
+    let user = item["user"] == true;
+    let text = txt(&item["text"]);
+    if text.is_empty() {
+        return;
+    }
+    if user {
+        let w = ui.available_width();
+        let galley = ui.painter().layout(
+            text.to_owned(),
+            FontId::proportional(16.),
+            TEXT,
+            w * 0.85 - 25.,
+        );
+        let r = space(ui, galley.size().y + 22.);
+        if ui.is_rect_visible(r) {
+            let bubble = r.with_min_x(r.right() - galley.size().x - 24.);
+            panel(
+                ui.painter(),
+                bubble,
+                FACE.lerp_to_gamma(MINT, 0.14),
+                Stroke::new(1_f32, FACE.lerp_to_gamma(MINT, 0.36)),
+            );
+            ui.painter()
+                .galley(bubble.left_top() + vec2(12., 11.), galley, TEXT);
+        }
+    } else {
+        let header = space(ui, 28.);
+        paint(
+            ui,
+            Art::Prompt,
+            header.left_center() + vec2(11., 0.),
+            20.,
+            0.,
+        );
+        line(
+            ui,
+            header.left_center() + vec2(28., 0.),
+            header.width() - 30.,
+            "Codex",
+            14.,
+            MINT,
+        );
+        ui.add_space(5.);
+        body(ui, text, 16., TEXT);
+    }
+    ui.add_space(if en { 19. } else { 17. });
+}
+
+impl Link {
+    pub(super) fn remote(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let ctx = ui.ctx().clone();
+        let r = ui.available_rect_before_wrap();
+        let short = r.height() < 400.;
+        let Some(peer) = array(&self.data["devices"])
+            .iter()
+            .find(|d| d["id"] == self.target && d["connected"] == true && d["online"] == true)
+        else {
+            dismiss(&ctx);
+            self.watch(&ctx, "");
+            ctx.request_repaint();
+            return;
+        };
+        let loaded = self.online && self.view.is_object();
+        let phone = self.view["mobile"] == true;
+        let control = loaded && peer["level"] == 2;
+        let busy = self.view["busy"] == true;
+        let switch = control && !phone;
+        let head = r.with_max_y(r.top() + if short { 56. } else { 70. });
+        let back = head.with_max_x(head.left() + 44.);
+        if hit(ui, back, "back", l("返回", "Back"), true).0 {
+            dismiss(&ctx);
+            self.leave(&ctx);
+            ctx.request_repaint();
+            return;
+        }
+        arrow(ui, back.left_center() + vec2(13., 0.), -Vec2::X, MINT);
+        let title = match txt(&self.view["title"]) {
+            _ if !loaded || phone => txt(&peer["label"]),
+            "" => l("新对话", "New chat"),
+            title => title,
+        };
+        let label = if !loaded {
+            if peer["mobile"] == true {
+                "Android".to_owned()
+            } else {
+                l("电脑", "Desktop").to_owned()
+            }
+        } else if phone {
+            l("已连接", "Connected").to_owned()
+        } else {
+            format!(
+                "{}  ·  {}",
+                txt(&peer["label"]),
+                match txt(&self.view["model"]) {
+                    "" => "Codex",
+                    model => model,
+                }
+            )
+        };
+        let title_rect = head
+            .with_min_x(back.right())
+            .with_max_x(head.right() - if switch { 49. } else { 0. });
+        line(
+            ui,
+            title_rect.left_center() - vec2(0., 10.),
+            title_rect.width() - if switch { 20. } else { 1. },
+            title,
+            17.,
+            TEXT,
+        );
+        line(
+            ui,
+            title_rect.left_center() + vec2(0., 12.),
+            title_rect.width() - 4.,
+            &label,
+            12.5,
+            SUB,
+        );
+        if switch {
+            arrow(ui, title_rect.right_center() - vec2(13., 9.), Vec2::Y, MINT);
+            if hit(
+                ui,
+                title_rect,
+                "threads",
+                l("切换对话", "Switch conversation"),
+                true,
+            )
+            .0
+            {
+                ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
+            }
+            let new = head.with_min_x(head.right() - 48.);
+            let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), true);
+            paint(ui, Art::Write, new.center(), 27., press);
+            if tap {
+                self.action(&ctx, "new", "");
+            }
+        }
+        rule(ui, head.left_bottom(), head.width());
+        let progress_id = ui.id().with(("queued", txt(&self.view["thread"])));
+        let mut receipt = SUB;
+        if self.queued {
+            let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(progress_id, Instant::now));
+            if let Some(left) = Duration::from_millis(2500).checked_sub(start.elapsed()) {
+                let fade = Duration::from_secs_f32(ui.style().animation_time);
+                if left > fade || fade.is_zero() {
+                    ctx.request_repaint_after(left.saturating_sub(fade));
+                } else {
+                    receipt = SUB.gamma_multiply(left.as_secs_f32() / fade.as_secs_f32());
+                    ctx.request_repaint();
+                }
+            } else {
+                self.queued = false;
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<Instant>(progress_id));
+        }
+        let extra = self.send_pending.is_some() || self.queued;
+        let draft = if control {
+            draft_height(ui, &self.inputs[5], split(r, 62.)[0].width())
+        } else {
+            0.
+        };
+        let foot = if control {
+            draft + if extra { 36. } else { 13. }
+        } else {
+            33.
+        };
+        let bottom = r.with_min_y(r.bottom() - foot);
+        let mut middle = r
+            .with_min_y(head.bottom() + 1.)
+            .with_max_y(bottom.top() - 1.);
+        if !loaded {
+            dismiss(&ctx);
+            dots(
+                ui,
+                middle.center() - vec2(0., 15.),
+                if self.online { MINT } else { GOLD },
+            );
+            center(
+                ui,
+                middle.translate(vec2(0., 15.)),
+                if self.online {
+                    l("同步会话中", "Loading conversation")
+                } else {
+                    l("正在重新连接", "Reconnecting")
+                },
+                15.,
+                SUB,
+            );
+            if let Some(err) = self.mobile_notice() {
+                notice(&mut area(ui, bottom, "err"), en, err);
+            }
+            return;
+        }
+        if !self.error.is_empty() && middle.height() > 95. {
+            let banner = middle.with_max_y(middle.top() + 50.);
+            middle.min.y = banner.bottom();
+            let mut child = area(ui, banner, "errors");
+            ScrollArea::vertical().show(&mut child, |ui| notice(ui, en, &self.error));
+        }
+        let approval = switch && self.view["approval"].is_string();
+        if (busy || approval) && !phone {
+            let info = middle.with_min_y(middle.bottom() - 49.);
+            middle.max.y = info.top();
+            if approval {
+                let [deny, review] = pair(info);
+                if action(
+                    ui,
+                    deny,
+                    ("deny", txt(&self.view["approval"])),
+                    l("拒绝", "Deny"),
+                    Tone::Danger,
+                    true,
+                ) {
+                    self.action(&ctx, "deny", "");
+                }
+                if action(
+                    ui,
+                    review,
+                    ("review", txt(&self.view["approval"])),
+                    l("审核请求", "Review"),
+                    Tone::Solid,
+                    true,
+                ) {
+                    self.action(&ctx, "allow", "");
+                }
+            } else {
+                dots(ui, info.left_center() + vec2(15., 1.), GOLD);
+                line(
+                    ui,
+                    info.left_center() + vec2(34., 0.),
+                    info.width() - 120.,
+                    l("正在工作", "Working"),
+                    14.,
+                    GOLD,
+                );
+                if control
+                    && action(
+                        ui,
+                        info.with_min_x(info.right() - 78.),
+                        ("stop", txt(&self.view["turn"])),
+                        l("停止", "Stop"),
+                        Tone::Danger,
+                        true,
+                    )
+                {
+                    self.action(&ctx, "stop", "");
+                }
+            }
+        }
+        let key = (&self.target, txt(&self.view["thread"]));
+        let mut list = area(ui, middle, ("history", key));
+        ScrollArea::vertical()
+            .id_salt("messages")
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(&mut list, |ui| {
+                ui.add_space(14.);
+                self.inbox(ui, en);
+                if phone {
+                    empty(
+                        ui,
+                        Art::Phone,
+                        l("已连接到手机", "Phone connected"),
+                        if control {
+                            l("向这台手机发送一条留言", "Send a note to this phone.")
+                        } else {
+                            l("仅显示在线状态", "Online status only")
+                        },
+                    );
+                    return;
+                }
+                let rows = array(&self.view["rows"]);
+                if rows.is_empty() {
+                    empty(
+                        ui,
+                        Art::Terminal,
+                        l("还没有消息", "No messages yet"),
+                        if busy {
+                            l("等待电脑回复…", "Waiting for a reply…")
+                        } else if control {
+                            l("发送消息，开始对话", "Send a message to get started.")
+                        } else {
+                            l("等待主机更新", "Waiting for the host")
+                        },
+                    );
+                }
+                for item in rows {
+                    message(ui, en, item);
+                }
+                if approval {
+                    section(ui, l("需要审批", "Approval required"));
+                    body(ui, txt(&self.view["request"]), 15., GOLD);
+                    ui.add_space(10.);
+                }
+            });
+        rule(ui, bottom.min, bottom.width());
+        if control {
+            let [edit, send] = split(
+                bottom
+                    .with_min_y(bottom.bottom() - draft - 6.)
+                    .with_max_y(bottom.bottom() - 6.),
+                62.,
+            );
+            self.field(
+                &mut area(ui, edit, "compose"),
+                5,
+                if phone {
+                    l("给手机留言", "Send a note")
+                } else {
+                    l("给 Codex 发消息", "Message Codex")
+                },
+            );
+            let can_send = (phone || !busy)
+                && !self.inputs[5].trim().is_empty()
+                && self.send_pending.is_none();
+            if action(
+                ui,
+                send.with_min_y(send.bottom() - 50.),
+                ("send", &self.target, txt(&self.view["thread"])),
+                l("发送", "Send"),
+                Tone::Solid,
+                can_send,
+            ) {
+                self.send_message(&ctx, en, phone);
+            }
+            if extra {
+                line(
+                    ui,
+                    bottom.left_top() + vec2(1., 16.),
+                    bottom.width(),
+                    if self.send_pending.is_some() {
+                        l("发送中…", "Sending…")
+                    } else {
+                        l("已提交至设备队列", "Added to device queue")
+                    },
+                    13.,
+                    receipt,
+                );
+            }
+        } else {
+            center(ui, bottom, l("只读访问", "View only"), 13., SUB);
+        }
+        let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
+        if let Some(id) = picking {
+            if switch && self.target == id {
+                if let Some(choice) = picker(ui, en, &self.view) {
+                    self.action(&ctx, "open", &choice);
+                }
+            } else {
+                dismiss(&ctx);
+            }
+        }
+    }
+}

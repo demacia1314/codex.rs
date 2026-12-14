@@ -1,0 +1,11 @@
+<resources>
+    <color name="link_night">#090C10</color>
+    <style name="LinkBase" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/link_night</item>
+        <item name="android:colorBackground">@color/link_night</item>
+        <item name="android:statusBarColor">@color/link_night</item>
+        <item name="android:navigationBarColor">@color/link_night</item>
+        <item name="android:colorAccent">#32E7A1</item>
+    </style>
+    <style name="LinkTheme" parent="LinkBase" />
+</resources>
