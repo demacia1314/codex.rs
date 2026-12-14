@@ -52,14 +52,16 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(id) = child {
-                            let name = self
-                                .chat
-                                .agents
-                                .iter()
-                                .find(|a| a.id == id)
-                                .map(|a| a.agent.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(id);
+                            let name = self.chat.agent_index(id).map(|i| {
+                                let alias = Chat::agent_alias(i);
+                                let role = &self.chat.children[i].agent;
+                                if role.is_empty() {
+                                    alias.into_owned()
+                                } else {
+                                    format!("{alias} · {role}")
+                                }
+                            });
+                            let name = name.as_deref().unwrap_or(id);
                             ui.colored_label(
                                 warn,
                                 format!("{} · {}", tr("子任务", "Subagent"), short(name, 26)),

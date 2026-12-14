@@ -152,7 +152,7 @@ pub struct Entry {
     pub(crate) end: Option<TurnEnd>,
     pub activity: Option<Activity>,
     pub caption: Option<Box<str>>,
-    pub agent_id: Option<Box<str>>,
+    pub agent_slot: Option<usize>,
     pub running: bool,
     pub expanded: bool,
     pub turn_id: String,
@@ -394,7 +394,6 @@ impl Entry {
             }
             "contextCompaction" => entry.label = crate::i18n::text("已压缩上下文").into(),
             "subAgentActivity" => {
-                entry.agent_id = item["agentThreadId"].as_str().map(Into::into);
                 entry.label = format!(
                     "{} · {}",
                     if crate::i18n::english() {
@@ -1354,19 +1353,20 @@ impl Chat {
                             .filter(|e| e.expanded)
                             .map(|e| (&e.turn_id, &e.id))
                             .collect();
-                        let mut fresh: Vec<_> =
-                            child["turns"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .flat_map(|turn| {
-                                    turn["items"].as_array().into_iter().flatten().filter_map(
-                                        |item| {
-                                            Entry::parse(item, turn["id"].as_str().unwrap_or(""))
-                                        },
-                                    )
-                                })
-                                .collect();
+                        let mut fresh: Vec<_> = child["turns"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|turn| {
+                                turn["items"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|item| {
+                                        self.parse_entry(item, turn["id"].as_str().unwrap_or(""))
+                                    })
+                            })
+                            .collect();
                         for entry in &mut fresh {
                             entry.expanded = expanded.contains(&(&entry.turn_id, &entry.id));
                         }
@@ -1799,7 +1799,7 @@ impl Chat {
                             .into_iter()
                             .flatten()
                             .filter_map(|item| {
-                                Entry::parse(item, turn["id"].as_str().unwrap_or_default())
+                                self.parse_entry(item, turn["id"].as_str().unwrap_or_default())
                             })
                             .collect();
                         ending::seal(&mut entries, turn, None, "");
@@ -2247,7 +2247,7 @@ impl Chat {
                     self.busy && !self.turn.is_empty() && params["turnId"] == self.turn,
                 );
                 let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
-                if let Some(mut entry) = Entry::parse(item, turn_id) {
+                if let Some(mut entry) = self.parse_entry(item, turn_id) {
                     if let Some(slot) = self.entries.iter().rposition(|prior| {
                         prior.id == entry.id && prior.turn_id == turn_id
                             || entry.user

@@ -1,6 +1,86 @@
 use super::*;
+use std::borrow::Cow;
+
+// Presentation only. Children are appended in first-observed order, with
+// duplicate activity and list events merged by their engine thread ID.
+// The roster must never replace an ID, role, tool argument or model input.
+const NAMES: &[(&str, &str)] = &[
+    ("奥特曼", "Sam Altman"),
+    ("马斯克", "Elon Musk"),
+    ("图灵", "Alan Turing"),
+    ("李飞飞", "Fei-Fei Li"),
+    ("辛顿", "Geoffrey Hinton"),
+    ("黄仁勋", "Jensen Huang"),
+    ("吴恩达", "Andrew Ng"),
+    ("哈萨比斯", "Demis Hassabis"),
+    ("苏茨克维", "Ilya Sutskever"),
+    ("杨立昆", "Yann LeCun"),
+    ("本吉奥", "Yoshua Bengio"),
+    ("卡帕西", "Andrej Karpathy"),
+    ("香农", "Claude Shannon"),
+    ("麦卡锡", "John McCarthy"),
+    ("明斯基", "Marvin Minsky"),
+    ("西蒙", "Herbert Simon"),
+    ("萨顿", "Richard Sutton"),
+    ("西尔弗", "David Silver"),
+    ("霍普菲尔德", "John Hopfield"),
+    ("阿莫代伊", "Dario Amodei"),
+    ("王小川", "Wang Xiaochuan"),
+    ("梁文锋", "Liang Wenfeng"),
+    ("周志华", "Zhou Zhihua"),
+    ("姚期智", "Andrew Yao"),
+];
 
 impl Chat {
+    pub(crate) fn agent_alias(index: usize) -> Cow<'static, str> {
+        let (zh, en) = NAMES[index % NAMES.len()];
+        let name = if crate::i18n::english() { en } else { zh };
+        let round = index / NAMES.len();
+        if round == 0 {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(format!("{name} #{}", round + 1))
+        }
+    }
+
+    pub(crate) fn agent_index(&self, id: &str) -> Option<usize> {
+        self.children.iter().position(|child| child.id == id)
+    }
+
+    // Format once, when ingesting an activity. Live events and history
+    // use the same label for search, the transcript and remote clients.
+    pub(crate) fn parse_entry(&self, item: &Value, turn: &str) -> Option<Entry> {
+        let mut entry = Entry::parse(item, turn)?;
+        let id = match item["type"].as_str() {
+            Some("subAgentActivity") => item["agentThreadId"].as_str(),
+            Some("collabAgentToolCall") => {
+                match item["receiverThreadIds"].as_array().map(Vec::as_slice) {
+                    Some([one]) => one.as_str(),
+                    _ => None,
+                }
+            }
+            _ => return Some(entry),
+        };
+        if let Some(i) = id.and_then(|id| self.agent_index(id)) {
+            entry.agent_slot = Some(i);
+            let name = Self::agent_alias(i);
+            if item["type"] == "subAgentActivity" {
+                let path = item["agentPath"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_start_matches("/root/");
+                entry.label = name.into_owned();
+                if !path.is_empty() && path != entry.label {
+                    entry.label.push_str(" · ");
+                    entry.label.push_str(path);
+                }
+            } else {
+                entry.label = format!("{name} · {}", entry.label);
+            }
+        }
+        Some(entry)
+    }
+
     // Clients may receive both a collab call and an activity for one child.
     // Remember the identity across the two formats, never count a call twice.
     pub(crate) fn observe_agent(
@@ -93,6 +173,54 @@ impl Chat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn aliases_follow_threads_across_spawn_replay_and_late_updates() {
+        let (engine, _wire) = Engine::test_channel();
+        let mut chat = Chat::with_engine(engine, &Settings::default());
+        chat.active.id = "parent".into();
+        let spawn = json!({"id":"call","type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["A"],"prompt":"inspect logs"});
+        let first = json!({"id":"event","type":"subAgentActivity","kind":"started","agentThreadId":"A","agentPath":"/root/logs"});
+        chat.observe_agent_item(&spawn, true);
+        chat.observe_agent("B", "test", "", "active", true);
+        chat.observe_agent_item(&first, false);
+        chat.observe_agent("C", "audit", "", "completed", false);
+        chat.observe_agent_item(&spawn, false);
+        assert_eq!(chat.children.len(), 3);
+        for (i, id) in ["A", "B", "C"].iter().enumerate() {
+            assert_eq!(chat.agent_index(id), Some(i));
+        }
+        assert_eq!(
+            &NAMES[..3],
+            &[
+                ("奥特曼", "Sam Altman"),
+                ("马斯克", "Elon Musk"),
+                ("图灵", "Alan Turing")
+            ]
+        );
+        let alias = Chat::agent_alias(0);
+        let entry = chat.parse_entry(&first, "t").unwrap();
+        assert_eq!(entry.label, format!("{alias} · logs"));
+        assert_eq!(entry.agent_slot, Some(0));
+        assert!(
+            chat.parse_entry(&spawn, "t")
+                .unwrap()
+                .label
+                .starts_with(alias.as_ref())
+        );
+        assert_eq!(chat.children[0].title, "inspect logs");
+        assert_eq!(chat.children[0].agent, "logs");
+        assert!(entry.body.ends_with('A'));
+        assert_eq!(chat.agent_index("missing"), None);
+        let n = NAMES.len() * 3;
+        assert_eq!(
+            (0..n)
+                .map(Chat::agent_alias)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            n
+        );
+    }
+
     #[tokio::test]
     async fn switching_to_the_current_task_preserves_tracking_and_outcome() {
         let (engine, _wire) = Engine::test_channel();

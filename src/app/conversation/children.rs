@@ -13,13 +13,11 @@ fn agent_status(ui: &Ui, agent: &Thread) -> (&'static str, Color32) {
     super::super::shell::status_badge(ui, state)
 }
 
-fn agent_name(agent: &Thread) -> &str {
-    if !agent.agent.is_empty() {
-        &agent.agent
-    } else if !agent.title.is_empty() {
-        &agent.title
+fn agent_role(child: &Thread) -> &str {
+    if child.agent.is_empty() {
+        &child.title
     } else {
-        &agent.id
+        &child.agent
     }
 }
 
@@ -43,23 +41,9 @@ fn dock_bounds(available: Rect, count: usize) -> Option<(Rect, usize)> {
     Some((Rect::from_min_size(origin, size), limit))
 }
 
-// Resolve hash collisions between neighboring avatars, sharing the same
-// palette assignment in the dock, list, and transcript header.
-fn agent_art(children: &[Thread], index: usize) -> Art {
-    let mut used = 0_u8;
-    for (i, child) in children.iter().take(6).enumerate() {
-        let Art::Agent(mut color) = Art::agent(&child.id) else {
-            unreachable!()
-        };
-        while used & (1 << color) != 0 {
-            color = (color + 1) % 6;
-        }
-        if i == index {
-            return Art::Agent(color);
-        }
-        used |= 1 << color;
-    }
-    Art::agent(&children[index].id)
+// The dock, transcript and list share one avatar for each name.
+pub(super) fn agent_art(index: usize) -> Art {
+    Art::Agent((index % 6) as u8)
 }
 
 fn status_mark(ui: &Ui, at: Pos2, status: &str, base: Color32, tint: Color32) {
@@ -180,9 +164,9 @@ impl App {
                         );
                     }
                     let at = r.center();
-                    pixel::paint(ui, agent_art(&self.chat.children, i), at, 23., k);
+                    pixel::paint(ui, agent_art(i), at, 23., k);
                     status_mark(ui, at + vec2(9., 9.), &child.status, base, tint);
-                    let name = agent_name(child);
+                    let name = Chat::agent_alias(i);
                     response.widget_info(|| {
                         WidgetInfo::labeled(WidgetType::Button, true, format!("{name} · {state}"))
                     });
@@ -190,16 +174,21 @@ impl App {
                         select = Some(child.id.clone());
                     }
                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                    let mut hint = Tooltip::for_enabled(&response);
-                    hint.popup = hint.popup.align(eframe::egui::emath::RectAlign::LEFT);
-                    hint.gap(10.).show(|ui| {
-                        ui.set_max_width(240.);
-                        ui.strong(name);
-                        ui.colored_label(tint, state);
-                        if !child.title.is_empty() && child.title != name {
-                            ui.add(Label::new(&child.title).wrap());
-                        }
-                    });
+                    if response.hovered() || response.has_focus() {
+                        let mut hint = Tooltip::for_widget(&response);
+                        hint.popup = hint.popup.align(eframe::egui::emath::RectAlign::LEFT);
+                        hint.gap(10.).show(|ui| {
+                            ui.set_max_width(240.);
+                            ui.horizontal(|ui| {
+                                ui.strong(name.as_ref());
+                                ui.colored_label(tint, state);
+                            });
+                            let role = agent_role(child);
+                            if !role.is_empty() {
+                                ui.add(Label::new(role).truncate());
+                            }
+                        });
+                    }
                 }
                 let more = self.chat.children.len() - limit;
                 if more > 0 {
@@ -244,7 +233,7 @@ impl App {
     pub(super) fn agent_sidebar(&mut self, ui: &mut Ui) {
         let current = self.chat.preview_agent.clone();
         let listing = current.is_empty();
-        let index = self.chat.children.iter().position(|t| t.id == current);
+        let index = self.chat.agent_index(&current);
         let row = index.map(|i| &self.chat.children[i]);
         let title = if listing {
             format!(
@@ -253,7 +242,7 @@ impl App {
                 self.chat.children.len()
             )
         } else {
-            row.map(agent_name).unwrap_or(&current).to_owned()
+            index.map_or_else(|| current.clone(), |i| Chat::agent_alias(i).into_owned())
         };
         let running = row.is_some_and(|t| matches!(t.status.as_str(), "active" | "running"));
         let mut back = false;
@@ -269,10 +258,7 @@ impl App {
                 if listing {
                     Art::Network
                 } else {
-                    index.map_or_else(
-                        || Art::agent(&current),
-                        |i| agent_art(&self.chat.children, i),
-                    )
+                    index.map_or_else(|| Art::agent(&current), agent_art)
                 },
                 r.center(),
                 24.,
@@ -303,8 +289,14 @@ impl App {
                 ui.painter().rect_filled(r, 0, color);
                 ui.colored_label(color, state);
                 ui.weak(tr("只读", "Read only"));
+                if !row.agent.is_empty() {
+                    ui.add(
+                        Label::new(RichText::new(&row.agent).color(muted(ui)).size(12.)).truncate(),
+                    )
+                    .on_hover_text(&row.agent);
+                }
             });
-            if !row.title.is_empty() && row.title != title {
+            if !row.title.is_empty() && row.title != title && row.title != row.agent {
                 ui.add(Label::new(RichText::new(&row.title).color(muted(ui)).size(12.)).truncate())
                     .on_hover_text(&row.title);
             }
@@ -331,7 +323,7 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (i, child) in self.chat.children.iter().enumerate() {
-                        if agent_button(ui, child, agent_art(&self.chat.children, i)) {
+                        if agent_button(ui, child, i) {
                             selected = Some(child.id.clone());
                         }
                     }
@@ -412,10 +404,10 @@ impl App {
     }
 }
 
-fn agent_button(ui: &mut Ui, child: &Thread, art: Art) -> bool {
+fn agent_button(ui: &mut Ui, child: &Thread, index: usize) -> bool {
     let (state, tint) = agent_status(ui, child);
-    let name = agent_name(child);
-    let has_task = !child.title.is_empty() && child.title != name;
+    let role = agent_role(child);
+    let has_task = !role.is_empty();
     let size = vec2(ui.available_width(), if has_task { 66. } else { 49. });
     let (r, response) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(r) {
@@ -436,7 +428,9 @@ fn agent_button(ui: &mut Ui, child: &Thread, art: Art) -> bool {
         Stroke::new(1_f32, tint.gamma_multiply(0.21 + 0.4 * k)),
     );
     let at = r.left_center() + vec2(22., 0.);
-    pixel::paint(ui, art, at, 27., k);
+    pixel::paint(ui, agent_art(index), at, 27., k);
+    let alias = Chat::agent_alias(index);
+    let name = alias.as_ref();
     status_mark(
         ui,
         at + vec2(10., 9.),
@@ -464,7 +458,7 @@ fn agent_button(ui: &mut Ui, child: &Thread, art: Art) -> bool {
         };
         draw(name, y, right.left() - r.left() - 53., 14., fg);
         if has_task {
-            draw(&child.title, y + 21., r.width() - 56., 12., muted(ui));
+            draw(role, y + 21., r.width() - 56., 12., muted(ui));
         }
     }
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
@@ -475,6 +469,9 @@ fn agent_button(ui: &mut Ui, child: &Thread, art: Art) -> bool {
             ui.colored_label(tint, state);
             ui.strong(name);
             if has_task {
+                ui.label(role);
+            }
+            if !child.title.is_empty() && child.title != role {
                 ui.label(&child.title);
             }
         })

@@ -1317,9 +1317,8 @@ impl App {
                                 ] {
                                     let item = serde_json::json!({"id":id,"agentThreadId":id,"type":"subAgentActivity","kind":state,"agentPath":format!("/root/{name}"),"model":"demo","reasoningEffort":"high"});
                                     self.chat.observe_agent(id, name, "", state, false);
-                                    self.chat
-                                        .entries
-                                        .push(crate::chat::Entry::parse(&item, "t1").unwrap());
+                                    let activity = self.chat.parse_entry(&item, "t1").unwrap();
+                                    self.chat.entries.push(activity);
                                 }
                                 if view == "agent-cards" {
                                     self.show_command("subagents");

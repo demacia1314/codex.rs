@@ -43,7 +43,7 @@ pub(super) fn art(entry: &Entry) -> Art {
             }
         }
         _ if entry.summary => Art::Chip,
-        _ if let Some(id) = entry.agent_id.as_deref() => Art::agent(id),
+        _ if let Some(i) = entry.agent_slot => super::children::agent_art(i),
         _ if entry.label.starts_with("Collaboration ·") || entry.label.starts_with("协作 ·") => {
             Art::Network
         }

@@ -2,15 +2,15 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.8.6 · 非官方客户端
+Windows x64 · 0.8.7 · 非官方客户端
 
-[下载已发布的 v0.8.6 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.6) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/SHA256SUMS.txt)
+[下载已发布的 v0.8.7 单文件程序](https://github.com/demacia1314/codex.rs/releases/download/v0.8.7/codex-rs-windows-x64.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.8.7) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.8.7/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
 ## 设备、好友与 Android
 
-[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.6/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android ARM64](https://github.com/demacia1314/codex.rs/releases/download/v0.8.7/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
 - Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 Link 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。
@@ -102,7 +102,7 @@ EXE 尚未签名。在下载目录中运行 `Get-FileHash .\codex-rs-windows-x64
 - 完全访问需确认，可为当前项目保存。切换到只读或在设置的项目页撤销即可清除记忆。工作区写入也按项目记忆。临时追问、后台自动化、未授权目录不会继承主会话的完全访问。操作系统、组织策略、账号授权和 MCP 表单仍可能需要用户操作。
 - 聊天里可以展开模型提供的思考摘要。重试期间显示状态，失败后保留错误提示。长会话的屏外消息按总高度占位，变更统计仅在 diff 更新时重算。
 - 点击模型旁的推理档位，拖动像素滑条、点击刻度或用左右键选择强度。点击闪电切换标准与加速，点亮表示已加速。模型提供 Ultrafast 时，右键或按住 Shift 点击闪电可切换。新对话和重启后按模型、路由恢复推理强度及支持的速度档位，最多记住 128 组。历史会话已有的设置优先。悬停查看上次引擎确认的值，或使用 /status 核对。引擎确认不保证上游采用该配置。
-- 有子任务时，聊天区右侧会浮出子代理图标。点击图标在右栏打开对应的只读会话，主对话与草稿保持不变。图标放不下时可点剩余数量打开完整列表，窄窗可从标题栏进入。标题栏和 /subagents 也可以打开列表。主任务停止时也会请求中断本轮已识别的活动子任务。已启动的子任务保留原权限，主会话改为完全访问不会替它批准旧请求。右侧子会话有独立的滚动位置。详见[命令表](COMMANDS.md)和[功能对照与验证范围](PARITY.md)。
+- 有子任务时，聊天区右侧会浮出子代理图标。每个主对话按子代理首次出现的顺序分配显示名，如奥特曼、马斯克、图灵。悬停可见名字、状态和任务标识。显示名仅用于辨认，实际运行仍使用原有的线程 ID 和指令。点击图标在右栏打开对应的只读会话，主对话与草稿保持不变。图标放不下时可点剩余数量打开完整列表，窄窗可从标题栏进入。标题栏和 /subagents 也可以打开列表。主任务停止时也会请求中断本轮已识别的活动子任务。已启动的子任务保留原权限，主会话改为完全访问不会替它批准旧请求。右侧子会话有独立的滚动位置。详见[命令表](COMMANDS.md)和[功能对照与验证范围](PARITY.md)。
 - 在「账号与引擎」可导入多个自有账号，在「供应商与模型」可设置加权轮询。新版本继续读取原来的 Provider 配置，保存时同步更新加密备份。
 
 ## 本机账号
@@ -170,7 +170,7 @@ cargo clippy --locked --release --workspace --all-targets --all-features -- -D w
 ./tools/test-standalone.ps1
 ```
 
-v0.8.6 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
+v0.8.7 的发布包使用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
 
 `tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `50c90d2e9294930c2a5ee77eb106498f1e2a096e`。`build.rs` 将运行组件压缩嵌入发行文件。
 

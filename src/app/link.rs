@@ -88,23 +88,31 @@ fn snapshot(c: &Chat) -> V {
         })
         .take(36)
     {
-        let mut start = entry.body.len().saturating_sub(remaining);
-        while !entry.body.is_char_boundary(start) {
+        // A child activity otherwise contains just raw model and thread IDs.
+        let named;
+        let body = if entry.agent_slot.is_some() {
+            named = format!("{}\n{}", entry.label, entry.body);
+            &named
+        } else {
+            &entry.body
+        };
+        let mut start = body.len().saturating_sub(remaining);
+        while !body.is_char_boundary(start) {
             start += 1;
         }
-        let mut tail = &entry.body[start..];
+        let mut tail = &body[start..];
         // A control character may need six wire bytes. Keep each of the five
         // possible projections small enough to publish together.
         while !tail.is_empty()
             && serde_json::to_string(tail).map_or(usize::MAX, |s| s.len()) > encoded
         {
             start += tail.len().div_ceil(4);
-            while !entry.body.is_char_boundary(start) {
+            while !body.is_char_boundary(start) {
                 start += 1;
             }
-            tail = &entry.body[start..];
+            tail = &body[start..];
         }
-        if tail.is_empty() && !entry.body.is_empty() {
+        if tail.is_empty() && !body.is_empty() {
             break;
         }
         let mut row = json!({"text":tail,"user":entry.user});
@@ -166,6 +174,25 @@ fn snapshot(c: &Chat) -> V {
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
  "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
 }
+#[tokio::test]
+async fn remote_subagent_labels_match_the_desktop_and_keep_task_details() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.active.id = "root".into();
+    c.observe_agent("child", "logs", "", "started", true);
+    let item = json!({"type":"subAgentActivity","kind":"started","id":"signal",
+        "agentThreadId":"child","agentPath":"/root/logs","model":"demo","reasoningEffort":"high"});
+    let entry = c.parse_entry(&item, "t1").unwrap();
+    let label = format!("{} · logs", Chat::agent_alias(0));
+    assert_eq!(entry.label, label);
+    c.entries.push(entry);
+    let view = snapshot(&c);
+    let text = view["rows"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with(&label));
+    assert!(text.contains("demo") && text.ends_with("child"));
+    assert_eq!(view["thread"], "root");
+}
+
 #[tokio::test]
 async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
     let (engine, _rx) = crate::engine::Engine::test_channel();
