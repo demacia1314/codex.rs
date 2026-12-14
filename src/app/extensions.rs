@@ -1,4 +1,6 @@
 mod add;
+mod list;
+mod mcp;
 use super::*;
 use crate::chat::Plugin;
 use serde_json::{Value, json};
@@ -9,8 +11,8 @@ pub(super) struct Browser {
     pub(super) adding: bool,
     creator: add::Creator,
     confirm: Option<Plugin>,
-    tool: Option<(String, String, String)>,
-    arguments: String,
+    tool: Option<mcp::Inspection>,
+    index: list::Index,
     skill: SkillPreview,
     source: String,
     source_action: Option<(&'static str, String)>,
@@ -86,16 +88,9 @@ impl SkillPreview {
             }
             self.job = None;
         }
-        ScrollArea::vertical()
-            .id_salt(("skill", path))
-            .max_height(310.)
-            .show(ui, |ui| {
-                ui.add(
-                    Label::new(RichText::new(&self.content).monospace())
-                        .wrap()
-                        .selectable(true),
-                );
-            });
+        ui.push_id(("skill", path), |ui| {
+            blocks::limited(ui, &self.content, BlockKind::Source, 310.);
+        });
     }
 }
 fn valid_source(source: &str) -> bool {
@@ -163,10 +158,11 @@ impl Browser {
                 *pick_source = true;
             }
             let source = self.source.trim();
-            if ui.add_enabled(valid_source(source),crate::widgets::Button::new(tr("添加来源", "Add source"))).clicked() {
+            let valid = !source.is_empty() && valid_source(source);
+            if ui.add_enabled(valid,crate::widgets::Button::new(tr("添加来源", "Add source"))).clicked() {
                 self.source_action = Some(("marketplace/add",source.to_owned()));
             }
-            if !source.is_empty() && !valid_source(source) {
+            if !source.is_empty() && !valid {
                 ui.weak(tr("请选择本机绝对路径或不含凭据与查询参数的 HTTPS 仓库地址。", "Use an absolute local path or an HTTPS repository URL without credentials or query parameters."));
             }
         });
@@ -199,6 +195,24 @@ pub(super) fn web_link(ui: &mut Ui, url: &str, caption: &str) {
     }
 }
 
+fn insert_button(ui: &mut Ui) -> bool {
+    ui.add(crate::widgets::Button::new(tr("插入对话", "Use in chat")).selected(true))
+        .on_hover_text(tr(
+            "将引用添加到当前草稿",
+            "Insert a reference into your draft",
+        ))
+        .clicked()
+}
+
+fn toggle(ui: &mut Ui, expanded: bool) -> bool {
+    ui.pixel_button(if expanded {
+        tr("收起", "Collapse")
+    } else {
+        tr("查看详情", "View details")
+    })
+    .clicked()
+}
+
 impl App {
     pub(super) fn extension_panel(&mut self, ui: &mut Ui) {
         if self.chat.waiting("initialize") {
@@ -224,7 +238,9 @@ impl App {
                 ("apps", tr("连接器", "Apps"), Art::MintFolder),
                 ("hooks", "Hooks", Art::Terminal),
             ] {
-                if add::tab(ui, key, title, art, browser.tab == key).clicked() {
+                if add::tab(ui, key, title, art, browser.tab == key).navigated()
+                    && browser.tab != key
+                {
                     browser.tab = key;
                     browser.confirm = None;
                     browser.source_action = None;
@@ -236,20 +252,25 @@ impl App {
         ui.add_space(4.);
         browser.creator.poll(&mut self.chat, &mut browser.adding);
         let tab = browser.tab;
-        if tab == "agents.md" {
-            self.instructions.show(ui, &self.chat);
-            return;
+        self.chat.ensure_catalog(tab);
+        let mut area = ScrollArea::vertical()
+            .id_salt(("extensions", tab))
+            .auto_shrink([false, false]);
+        if tab != "agents.md" && browser.index.new_filter(self.tools.filter.trim()) {
+            area = area.vertical_scroll_offset(0.);
         }
-        if tab == "apps"
-            && self.chat.ready
-            && !self.chat.catalog.apps_loaded
-            && !self.chat.waiting("app/list")
-        {
-            self.chat.catalog.apps_loaded = true;
-            self.chat.rpc("app/list", json!({"limit":100}));
-        }
-        let query = self.tools.filter.trim().to_lowercase();
-        let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
+        area.show(ui, |ui| {
+            if tab == "agents.md" {
+                self.instructions.show(ui, &self.chat);
+            } else {
+                self.extension_content(ui, tab);
+            }
+        });
+    }
+
+    fn extension_content(&mut self, ui: &mut Ui, tab: &'static str) {
+        let browser = &mut self.extensions_ui;
+        let query = self.tools.filter.trim();
         let details_anchor = ui.separator();
         let mut rpc = None;
         let mut pick_source = false;
@@ -273,9 +294,10 @@ impl App {
             "market" => "plugin/list",
             _ => "plugin/installed",
         });
-        let searching = self.chat.waiting("plugin/search");
-        if pending || loading || searching {
-            ui.spinner();
+        let searching = tab == "market" && self.chat.waiting("plugin/search");
+        if pending || loading || searching || calling {
+            let slot = Rect::from_center_size(details_anchor.rect.center(), Vec2::splat(14.));
+            Spinner::new().paint_at(ui, slot);
         }
         if matches!(tab, "skills" | "mcp") {
             let skill = tab == "skills";
@@ -304,6 +326,7 @@ impl App {
                     browser.adding = !browser.adding;
                 }
                 if !skill
+                    && !self.chat.waiting("config/mcpServer/reload")
                     && tool(
                         ui,
                         Icon::RefreshCw,
@@ -367,6 +390,10 @@ impl App {
             }
         }
         let catalog = &self.chat.catalog;
+        let remote = tab == "market" && !query.is_empty() && catalog.search == query;
+        if browser.index.update(&self.chat, tab, query, remote) {
+            browser.tool = None;
+        }
         for warning in &catalog.warnings {
             ui.colored_label(ui.visuals().warn_fg_color, warning);
         }
@@ -378,18 +405,18 @@ impl App {
             ));
             web_link(ui, label(&app["installUrl"]), tr("连接", "Connect"));
         }
-        let mut count = 0;
+        let count;
         match tab {
             "skills" => {
-                for (enabled, skills) in [(true, &self.chat.skills), (false, &catalog.disabled)] {
-                    let filtered = skills.iter().filter(|(name, description, path)| {
-                        matches(name) || matches(description) || matches(path)
-                    });
-                    let n = filtered.clone().count();
+                count = browser.index.rows.len() + browser.index.disabled.len();
+                for (enabled, skills, filtered) in [
+                    (true, &self.chat.skills, &browser.index.rows),
+                    (false, &catalog.disabled, &browser.index.disabled),
+                ] {
+                    let n = filtered.len();
                     if n == 0 {
                         continue;
                     }
-                    count += n;
                     let section = if enabled {
                         tr("已启用", "Enabled")
                     } else {
@@ -400,66 +427,63 @@ impl App {
                         .id_salt(key)
                         .default_open(enabled || !query.is_empty())
                         .show(ui, |ui| {
-                            for (name, description, path) in filtered {
-                                ui.push_id((path, name), |ui| {
-                                    let preview = short(
-                                        description.lines().next().unwrap_or(""),
-                                        (ui.available_width() / 15.).max(4.) as usize,
-                                    );
-                                    let title = if preview.is_empty() {
-                                        format!("${name}")
-                                    } else {
-                                        format!("${name}    ·    {preview}")
-                                    };
-                                    add::card(ui, Art::Star, |ui| {
-                                        ui.horizontal_top(|ui| {
-                                            if enabled
-                                                && !path.is_empty()
-                                                && tool(
-                                                    ui,
-                                                    Icon::Plus,
-                                                    tr("加入对话", "Insert into chat"),
+                            let active = browser
+                                .index
+                                .expanded
+                                .filter(|(on, _)| *on == enabled)
+                                .map(|(_, i)| i);
+                            list::rows(
+                                ui,
+                                if enabled { "enabled" } else { "disabled" },
+                                n,
+                                active,
+                                |ui, layout, i, expanded| {
+                                    let (name, description, path) = &skills[filtered[i]];
+                                    let source = std::path::Path::new(path)
+                                        .parent()
+                                        .and_then(|p| p.to_str())
+                                        .unwrap_or(path);
+                                    list::Card {
+                                        art: Art::Star,
+                                        title: &format!("${name}"),
+                                        status: section,
+                                        tint: if enabled { accent(ui) } else { muted(ui) },
+                                        source,
+                                        description,
+                                    }
+                                    .show(ui, layout, |ui| {
+                                        if toggle(ui, expanded) {
+                                            browser.index.expanded =
+                                                (!expanded).then_some((enabled, i));
+                                        }
+                                        if enabled && !path.is_empty() && insert_button(ui) {
+                                            mention = Some(format!("[${name}]({path}) "));
+                                        }
+                                    });
+                                    if expanded {
+                                        crate::widgets::card(ui, |ui| {
+                                            ui.add(Label::new(description).wrap().selectable(true));
+                                            browser.skill.show(ui, path);
+                                            if ui
+                                                .add_enabled(
+                                                    !pending && !path.is_empty(),
+                                                    crate::widgets::Button::new(if enabled {
+                                                        tr("停用技能", "Disable skill")
+                                                    } else {
+                                                        tr("启用技能", "Enable skill")
+                                                    }),
                                                 )
                                                 .clicked()
                                             {
-                                                mention = Some(format!("[${name}]({path}) "));
+                                                rpc = Some((
+                                                    "skills/config/write",
+                                                    json!({"path":path,"enabled":!enabled}),
+                                                ));
                                             }
-                                            ui.vertical(|ui| {
-                                                CollapsingHeader::new(RichText::new(title).color(
-                                                    if enabled { ink(ui) } else { muted(ui) },
-                                                ))
-                                                .id_salt("details")
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        Label::new(description)
-                                                            .wrap()
-                                                            .selectable(true),
-                                                    );
-                                                    browser.skill.show(ui, path);
-                                                    if ui
-                                                        .add_enabled(
-                                                            !pending && !path.is_empty(),
-                                                            crate::widgets::Button::new(
-                                                                if enabled {
-                                                                    tr("停用技能", "Disable skill")
-                                                                } else {
-                                                                    tr("启用技能", "Enable skill")
-                                                                },
-                                                            ),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        rpc = Some((
-                                                            "skills/config/write",
-                                                            json!({"path":path,"enabled":!enabled}),
-                                                        ));
-                                                    }
-                                                });
-                                            });
                                         });
-                                    });
-                                });
-                            }
+                                    }
+                                },
+                            );
                         });
                     ui.separator();
                 }
@@ -471,9 +495,6 @@ impl App {
                         "Start or continue a chat in this engine to run tools manually.",
                     ));
                 }
-                if calling {
-                    ui.spinner();
-                }
                 if !catalog.tool_result.is_empty() {
                     ui.collapsing(
                         tr("上次调用或读取结果", "Last tool or resource result"),
@@ -481,190 +502,101 @@ impl App {
                             for path in &catalog.tool_media {
                                 super::attachments::inline(ui, &mut self.chat.media, path);
                             }
-                            ui.add(
-                                Label::new(RichText::new(&catalog.tool_result).monospace())
-                                    .wrap()
-                                    .selectable(true),
-                            );
+                            blocks::limited(ui, &catalog.tool_result, BlockKind::Output, 310.);
                         },
                     );
                 }
-                web_link(
+                if !catalog.oauth.is_empty() {
+                    web_link(
+                        ui,
+                        &catalog.oauth,
+                        tr("在浏览器中授权", "Authorize in browser"),
+                    );
+                }
+                count = browser.index.servers.len();
+                if let Some(action) = mcp::show(
                     ui,
-                    &catalog.oauth,
-                    tr("在浏览器中授权", "Authorize in browser"),
-                );
-                for server in &catalog.servers {
-                    let name = label(&server["name"]);
-                    let environment = label(&server["environmentId"]);
-                    let tools = server["tools"].as_object();
-                    let show_all = matches(name);
-                    let visible = tools.into_iter().flatten().filter(|(key, tool)| {
-                        show_all || matches(key) || matches(label(&tool["description"]))
-                    });
-                    let resources =
-                        server["resources"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|item| {
-                                show_all
-                                    || matches(label(&item["name"]))
-                                    || matches(label(&item["uri"]))
-                            });
-                    let templates = server["resourceTemplates"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|item| {
-                            show_all
-                                || matches(label(&item["name"]))
-                                || matches(label(&item["uriTemplate"]))
-                        });
-                    if !show_all
-                        && visible.clone().next().is_none()
-                        && resources.clone().next().is_none()
-                        && templates.clone().next().is_none()
-                    {
-                        continue;
-                    }
-                    count += 1;
-                    let resources_count = resources.clone().count() + templates.clone().count();
-                    let tools_count = visible.clone().count();
-                    let status = server["toolsError"].as_str();
-                    let header = if crate::i18n::english() {
-                        format!(
-                            "{name}    ·    {tools_count} tools    ·    {resources_count} resources"
-                        )
-                    } else {
-                        format!(
-                            "{name}    ·    {tools_count} 个工具    ·    {resources_count} 个资源"
-                        )
-                    };
-                    let key = (name, environment, !query.is_empty());
-                    let auth = match label(&server["authStatus"]) {
-                        "notLoggedIn" => tr("未授权", "Sign in required"),
-                        "bearerToken" => tr("令牌", "Token"),
-                        "oAuth" | "oauth" => "OAuth",
-                        _ => "",
-                    };
-                    let summary = RichText::new(format!("{header}    {environment}    {auth}"))
-                        .strong()
-                        .color(if status.is_some() {
-                            ui.visuals().error_fg_color
-                        } else {
-                            ink(ui)
-                        });
-                    ui.add_space(5.);
-                    add::card(ui, Art::Network, |ui| {
-                        CollapsingHeader::new(summary).id_salt(key)
-                        .default_open(!query.is_empty() || status.is_some()).show(ui, |ui| {
-                        if server["authStatus"]=="notLoggedIn" && !pending && ui.pixel_button(tr("授权","Authorize")).clicked(){
-                            rpc = Some(("mcpServer/oauth/login", json!({"name":name})));
-                        }
-                    if let Some(error) = status {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    }
-                    let resource_count = resources_count;
-                    if resource_count > 0 {
-                        CollapsingHeader::new(format!("{} · {resource_count}",tr("资源与模板", "Resources and templates")))
-                            .id_salt((key,"resources")).default_open(!query.is_empty()).show(ui,|ui| {
-                                for item in resources {
-                                    let uri = label(&item["uri"]);
-                                    ui.strong(label(&item["name"]));
-                                    ui.add(Label::new(uri).wrap());
-                                    let can_read = self.chat.loaded && !self.chat.busy && !calling && !uri.is_empty();
-                                    if ui.add_enabled(can_read,crate::widgets::Button::new(tr("读取资源", "Read resource"))).clicked() {
-                                        let mut params = json!({"server":name,"uri":uri,"threadId":self.chat.active.id});
-                                        if !environment.is_empty() {params["environmentId"]=json!(environment);}
-                                        rpc = Some(("mcpServer/resource/read",params));
-                                        details_anchor.scroll_to_me(Some(Align::Min));
-                                    }
-                                }
-                                for item in templates {
-                                    ui.strong(label(&item["name"]));
-                                    ui.add(Label::new(label(&item["uriTemplate"])).wrap());
-                                }
-                            });
-                    }
-                    CollapsingHeader::new(format!(
-                        "{} · {}",
-                        tr("工具", "Tools"),
-                        tools.map_or(0, |tools| tools.len())
-                    ))
-                    .id_salt((key, "tools"))
-                    .default_open(!query.is_empty())
-                    .show(ui, |ui| {
-                        for (key, tool) in visible {
-                            ui.horizontal_wrapped(|ui|{
-                                ui.strong(key);
-                                if self.chat.loaded&&!self.chat.busy&&!calling&&ui.pixel_button(tr("查看参数","Inspect arguments")).clicked(){
-                                    browser.tool=Some((name.into(),environment.into(),key.clone()));browser.arguments="{}".into();
-                                }
-                            });
-                            ui.add(Label::new(label(&tool["description"])).wrap());
-                            if browser.tool.as_ref().is_some_and(|(server,scope,selected)|server==name&&scope==environment&&selected==key){
-                                ui.monospace(serde_json::to_string_pretty(&tool["inputSchema"]).unwrap_or_default());
-                                ui.add(crate::widgets::TextEdit::multiline(&mut browser.arguments).desired_rows(3).desired_width(f32::INFINITY));
-                                ui.label(tr("直接调用可能修改外部数据，使用该服务已授予的权限。","Direct calls use the service’s granted permissions and may change external data."));
-                                let args=serde_json::from_str::<serde_json::Map<String,Value>>(&browser.arguments);
-                                if let Err(error)=&args {ui.colored_label(ui.visuals().error_fg_color,error.to_string());}
-                                ui.horizontal(|ui|{
-                                    if ui.pixel_button(tr("取消","Cancel")).clicked(){browser.tool=None;}
-                                    if ui.add_enabled(self.chat.loaded&&!self.chat.busy&&args.is_ok(),crate::widgets::Button::new(tr("确认调用","Confirm call"))).clicked(){
-                                        let mut params=json!({"server":name,"tool":key,"threadId":self.chat.active.id,"arguments":args.unwrap()});
-                                        if let Some(environment)=server["environmentId"].as_str(){params["environmentId"]=json!(environment);}
-                                        rpc=Some(("mcpServer/tool/call",params));browser.tool=None;details_anchor.scroll_to_me(Some(Align::Min));
-                                    }
-                                });
-                            }
-                        }
-                    });
-                    });
-                    });
+                    &self.chat,
+                    &mut browser.index,
+                    &mut browser.tool,
+                    pending,
+                    calling,
+                    &details_anchor,
+                ) {
+                    rpc = Some(action);
                 }
             }
             "apps" => {
-                for app in &catalog.apps {
+                count = browser.index.rows.len();
+                let active = browser.index.expanded.map(|(_, i)| i);
+                list::rows(ui, "apps", count, active, |ui, layout, i, expanded| {
+                    let app = &catalog.apps[browser.index.rows[i]];
                     let name = label(&app["name"]);
-                    if !matches(name) {
-                        continue;
+                    let enabled = app["isAccessible"] == true && app["isEnabled"] != false;
+                    let description = label(&app["description"]);
+                    list::Card {
+                        art: Art::MintFolder,
+                        title: name,
+                        description,
+                        source: tr("连接器", "App"),
+                        status: if enabled {
+                            tr("已连接", "Connected")
+                        } else {
+                            tr("未连接", "Not connected")
+                        },
+                        tint: if enabled { accent(ui) } else { muted(ui) },
                     }
-                    count += 1;
-                    add::card(ui, Art::MintFolder, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if app["isAccessible"] == true && app["isEnabled"] != false {
-                                if tool(ui, Icon::Plus, tr("加入对话", "Insert into chat"))
-                                    .clicked()
-                                {
-                                    mention =
-                                        Some(format!("[${name}](app://{}) ", label(&app["id"])));
-                                }
-                            } else {
+                    .show(ui, layout, |ui| {
+                        if toggle(ui, expanded) {
+                            browser.index.expanded = (!expanded).then_some((true, i));
+                        }
+                        if enabled && insert_button(ui) {
+                            mention = Some(format!("[${name}](app://{}) ", label(&app["id"])));
+                        }
+                    });
+                    if expanded {
+                        crate::widgets::card(ui, |ui| {
+                            ui.strong(name);
+                            ui.add(Label::new(description).wrap().selectable(true));
+                            if !enabled {
                                 web_link(ui, label(&app["installUrl"]), tr("连接", "Connect"));
                             }
-                            ui.strong(name);
                         });
-                        ui.small(label(&app["description"]));
-                    });
-                }
+                    }
+                });
             }
             "hooks" => {
-                for hook in &catalog.hooks {
-                    if !matches(label(&hook["eventName"])) && !matches(label(&hook["sourcePath"])) {
-                        continue;
+                count = browser.index.rows.len();
+                let active = browser.index.expanded.map(|(_, i)| i);
+                list::rows(ui, "hooks", count, active, |ui, layout, i, expanded| {
+                    let hook = &catalog.hooks[browser.index.rows[i]];
+                    let path = label(&hook["sourcePath"]);
+                    let message = label(&hook["statusMessage"]);
+                    list::Card {
+                        art: Art::Terminal,
+                        title: label(&hook["eventName"]),
+                        description: message,
+                        source: path,
+                        status: hook["trustStatus"].as_str().unwrap_or("Hook"),
+                        tint: muted(ui),
                     }
-                    count += 1;
-                    add::card(ui, Art::Terminal, |ui| {
-                        ui.strong(format!(
-                            "{} · {}",
-                            label(&hook["eventName"]),
-                            label(&hook["trustStatus"])
-                        ));
-                        ui.label(label(&hook["sourcePath"]));
-                        ui.small(label(&hook["statusMessage"]));
+                    .show(ui, layout, |ui| {
+                        if toggle(ui, expanded) {
+                            browser.index.expanded = (!expanded).then_some((true, i));
+                        }
+                        if !path.is_empty()
+                            && ui.pixel_button(tr("复制路径", "Copy path")).clicked()
+                        {
+                            ui.ctx().copy_text(path.to_owned());
+                        }
                     });
-                }
+                    if expanded {
+                        crate::widgets::card(ui, |ui| {
+                            ui.add(Label::new(path).wrap().selectable(true));
+                            ui.add(Label::new(message).wrap().selectable(true));
+                        });
+                    }
+                });
             }
             _ => {
                 if let Some(plugin) = &browser.confirm {
@@ -775,35 +707,51 @@ impl App {
                     }
                     ui.separator();
                 }
-                let remote = tab == "market"
-                    && !query.is_empty()
-                    && catalog.search == self.tools.filter.trim();
                 let plugins = if remote {
                     &catalog.matches
                 } else {
                     &catalog.plugins
                 };
-                for plugin in plugins {
-                    if (tab == "plugins" && !plugin.installed)
-                        || !(remote
-                            || matches(&plugin.name)
-                            || matches(&plugin.description)
-                            || matches(&plugin.market))
+                count = browser.index.rows.len();
+                list::rows(ui, tab, count, None, |ui, layout, i, _| {
+                    let plugin = &plugins[browser.index.rows[i]];
+                    let (status, tint) = match (plugin.installed, plugin.enabled, plugin.available)
                     {
-                        continue;
-                    }
-                    count += 1;
-                    ui.horizontal_wrapped(|ui| {
-                        if plugin.installed
-                            && plugin.enabled
-                            && tool(ui, Icon::Plus, tr("加入对话", "Insert into chat")).clicked()
-                        {
-                            mention = Some(format!("[@{}](plugin://{}) ", plugin.name, plugin.id));
+                        (true, true, _) => (tr("已启用", "Enabled"), accent(ui)),
+                        (true, false, _) => (tr("已停用", "Disabled"), muted(ui)),
+                        (false, _, false) => {
+                            (tr("不可安装", "Unavailable"), ui.visuals().warn_fg_color)
                         }
+                        _ => (tr("可安装", "Available"), accent(ui)),
+                    };
+                    let source = if plugin.market.is_empty() {
+                        tr("未知来源", "Unknown source").to_owned()
+                    } else {
+                        format!("{} · {}", tr("来源", "Source"), short(&plugin.market, 180))
+                    };
+                    list::Card {
+                        art: if plugin.installed {
+                            Art::Plugin
+                        } else {
+                            Art::Globe
+                        },
+                        title: &plugin.name,
+                        status,
+                        tint,
+                        source: &source,
+                        description: &plugin.description,
+                    }
+                    .show(ui, layout, |ui| {
                         if ui
                             .add_enabled(
                                 !pending && rpc.is_none(),
-                                crate::widgets::Button::new(tr("详情", "Details")),
+                                crate::widgets::Button::new(
+                                    if !plugin.installed && plugin.available {
+                                        tr("查看并安装", "View & install")
+                                    } else {
+                                        tr("查看详情", "View details")
+                                    },
+                                ),
                             )
                             .clicked()
                         {
@@ -811,24 +759,11 @@ impl App {
                             rpc = Some(("plugin/read", plugin.params.clone()));
                             details_anchor.scroll_to_me(Some(Align::Min));
                         }
-                        ui.strong(&plugin.name);
-                        ui.small(&plugin.market);
-                        if plugin.installed {
-                            ui.small(if plugin.enabled {
-                                tr("已启用", "Enabled")
-                            } else {
-                                tr("未启用", "Disabled")
-                            });
-                        } else if !plugin.available {
-                            ui.small(tr("不可安装", "Unavailable"));
+                        if plugin.installed && plugin.enabled && insert_button(ui) {
+                            mention = Some(format!("[@{}](plugin://{}) ", plugin.name, plugin.id));
                         }
                     });
-                    if !plugin.description.is_empty() {
-                        ui.add(Label::new(RichText::new(&plugin.description).weak()).truncate())
-                            .on_hover_text(&plugin.description);
-                    }
-                    ui.separator();
-                }
+                });
                 if remote
                     && catalog.next_cursor.is_some()
                     && !searching
@@ -840,7 +775,8 @@ impl App {
             }
         }
         if count == 0 && !loading && !searching && !browser.adding {
-            let (art, message) = if !query.is_empty() {
+            let filtered = !query.is_empty();
+            let (art, message) = if filtered {
                 (Art::Search, tr("没有匹配的项目", "No matching items"))
             } else {
                 match tab {
@@ -883,12 +819,10 @@ impl App {
                     let (slot, _) = ui.allocate_exact_size(Vec2::splat(39.), Sense::hover());
                     pixel::paint(ui, art, slot.center(), 34., 0.);
                     ui.label(message);
-                    if !query.is_empty()
-                        && ui.pixel_button(tr("清除搜索", "Clear search")).clicked()
-                    {
+                    if filtered && ui.pixel_button(tr("清除搜索", "Clear search")).clicked() {
                         self.tools.filter.clear();
                     } else if tab == "plugins"
-                        && query.is_empty()
+                        && !filtered
                         && ui
                             .pixel_button(tr("浏览市场", "Browse marketplace"))
                             .clicked()

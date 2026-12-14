@@ -1,22 +1,6 @@
 use super::*;
 use serde_json::Value;
 
-fn block(ui: &mut Ui, text: &str) {
-    Frame::NONE
-        .fill(ui.visuals().panel_fill)
-        .stroke(line(ui))
-        .corner_radius(4)
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.add(
-                Label::new(RichText::new(text).monospace().size(14.))
-                    .selectable(true)
-                    .wrap(),
-            );
-        });
-}
-
 impl App {
     pub(super) fn approval_card(&mut self, ctx: &Context, request: &Value) {
         let p = &request["params"];
@@ -104,21 +88,16 @@ impl App {
                     ui.add_space(4.);
                     let mut shown = false;
                     if let Some(cmd) = p["command"].as_str() {
-                        block(ui, cmd);
+                        blocks::literal(ui, cmd, BlockKind::Command);
                         shown = true;
-                        ui.horizontal(|ui| {
-                            if tool(ui, Icon::Copy, tr("复制命令", "Copy command")).clicked() {
-                                ui.ctx().copy_text(cmd.into());
-                            }
-                            ui.weak(tr("仅允许本次执行", "One execution only"));
-                        });
+                        ui.weak(tr("仅允许本次执行", "One execution only"));
                     }
                     if method == "item/fileChange/requestApproval"
                         && let Some(entry) = self.chat.entries.iter().rev().find(|e| {
                             p["itemId"] == e.id && p["turnId"] == e.turn_id && !e.body.is_empty()
                         })
                     {
-                        block(ui, &entry.body);
+                        blocks::literal(ui, &entry.body, BlockKind::Diff);
                         shown = true;
                     }
                     for (key, title) in [
@@ -129,9 +108,10 @@ impl App {
                     ] {
                         if !p[key].is_null() {
                             ui.strong(title);
-                            block(
+                            blocks::literal(
                                 ui,
                                 &serde_json::to_string_pretty(&p[key]).unwrap_or_default(),
+                                BlockKind::Json,
                             );
                             shown = true;
                         }
@@ -139,7 +119,11 @@ impl App {
                     CollapsingHeader::new(tr("请求详情", "Request details"))
                         .default_open(!shown)
                         .show(ui, |ui| {
-                            block(ui, &serde_json::to_string_pretty(p).unwrap_or_default());
+                            blocks::literal(
+                                ui,
+                                &serde_json::to_string_pretty(p).unwrap_or_default(),
+                                BlockKind::Json,
+                            );
                         });
                 });
             ui.separator();

@@ -53,9 +53,9 @@ session_fields! {
 }
 impl Chat {
     pub fn cancel_navigation(&mut self) {
-        if let Some((id, _)) = self.loading.take() {
-            self.pending.remove(&id);
-        }
+        // A sent read cannot be cancelled on the wire. Let it drain so a
+        // rapid sequence of open / back never queues unbounded full histories.
+        self.loading = None;
     }
     // Keep the current document visible until the requested snapshot is complete.
     pub fn navigate(&mut self, thread: Thread) {
@@ -81,20 +81,32 @@ impl Chat {
             self.activate(pos);
             return;
         }
+        if let Some((id, _)) = &self.history_read {
+            self.loading = Some((*id, thread));
+            return;
+        }
         self.rpc(
             "thread/read",
             json!({"threadId":thread.id,"includeTurns":true}),
         );
         if self.ready {
             self.pending.insert(self.serial, "history/read");
+            self.history_read = Some((self.serial, thread.id.clone()));
             self.loading = Some((self.serial, thread));
         }
     }
     pub(super) fn finish_navigation(&mut self, id: u64, message: &Value) {
-        if !self.loading.as_ref().is_some_and(|s| s.0 == id) {
+        let Some((_, requested)) = self.history_read.take_if(|r| r.0 == id) else {
+            return;
+        };
+        let Some((_, thread)) = self.loading.take_if(|r| r.0 == id) else {
+            return;
+        };
+        if requested != thread.id {
+            // Superseded replies (including errors) never enter the document.
+            self.navigate(thread);
             return;
         }
-        let (_, thread) = self.loading.take().unwrap();
         if message["result"]["thread"]["id"] != thread.id {
             self.error = error_message(&message["error"]);
             return;
@@ -330,4 +342,52 @@ impl Chat {
             !discard
         });
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn burst_navigation_reads_only_first_and_last_and_never_reopens_on_cancel() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    let ctx = Context::default();
+    chat.ready = true;
+    let thread = |n| Thread {
+        id: format!("t{n}"),
+        ..Default::default()
+    };
+    chat.active = thread(0);
+    chat.draft = "untouched".into();
+    chat.navigate(thread(1));
+    let read = wire.try_recv().unwrap();
+    for n in 2..=300 {
+        chat.navigate(thread(n));
+    }
+    assert!(wire.try_recv().is_err());
+    assert_eq!(chat.active.id, "t0");
+    assert_eq!(chat.loading.as_ref().unwrap().1.id, "t300");
+    chat.dispatch_packet(&ctx, json!({"id":read["id"],"error":{"message":"stale"}}));
+    assert!(chat.error.is_empty());
+    let latest = wire.try_recv().unwrap();
+    assert_eq!(latest["params"]["threadId"], "t300");
+    chat.navigate(thread(0));
+    chat.dispatch_packet(
+        &ctx,
+        json!({"id":latest["id"],"result":{"thread":{"id":"t300","turns":[]}}}),
+    );
+    assert!(chat.loading.is_none() && chat.history_read.is_none());
+    assert_eq!(chat.active.id, "t0");
+    assert_eq!(chat.draft, "untouched");
+    chat.navigate(thread(2));
+    let read = wire.try_recv().unwrap();
+    chat.navigate(thread(3));
+    chat.navigate(thread(2));
+    chat.dispatch_packet(
+        &ctx,
+        json!({"id":read["id"],"result":{"thread":{"id":"t2","turns":[]}}}),
+    );
+    assert_eq!(chat.active.id, "t2");
+    assert!(chat.loading.is_none());
+    chat.navigate(thread(0));
+    assert_eq!(chat.active.id, "t0");
+    assert_eq!(chat.draft, "untouched");
 }

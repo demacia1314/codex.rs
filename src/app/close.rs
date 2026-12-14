@@ -119,7 +119,10 @@ impl eframe::App for Desktop<'_> {
         #[cfg(feature = "ui-smoke")]
         crate::trace_close("on_exit");
         TARGET.set(Target::default());
-        if let Some(app) = self.inner.take() {
+        if let Some(mut app) = self.inner.take() {
+            if app.save_choice_at.is_some() {
+                app.persist();
+            }
             app.ctx.set_request_repaint_callback(|_| {});
             let writing = app.shelf.pending()
                 || app.media_export.is_some()

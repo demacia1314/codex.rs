@@ -57,7 +57,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 // Platform bridge only. Rust owns the screen, network, state machine and authorization.
 public final class LinkActivity extends NativeActivity {
     static { System.loadLibrary("codex_pocket"); }
-    private static native void signal(int event);
+    static native void signal(int event);
     private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8;
     private static final int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
         MINT = 0xff32e7a1, FOCUS = 0xff28a87d, TEXT = 0xffedf5f4, MUTED = 0xff9eafaf;
@@ -140,6 +140,29 @@ public final class LinkActivity extends NativeActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+    private static final int INSTALL_ACCESS = 484;
+    private String requestedVersion;
+    void requestInstallAccess(String version) {
+        runOnUiThread(() -> {
+            requestedVersion = version;
+            try {
+                startActivityForResult(new android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:" + getPackageName())), INSTALL_ACCESS);
+            } catch (RuntimeException ex) {
+                requestedVersion = null;
+                UpdateInstaller.denied(this);
+            }
+        });
+    }
+    @Override protected void onActivityResult(int code, int resultCode, android.content.Intent data) {
+        super.onActivityResult(code, resultCode, data);
+        if (code != INSTALL_ACCESS || requestedVersion == null) return;
+        String version = requestedVersion;
+        requestedVersion = null;
+        if (getPackageManager().canRequestPackageInstalls()) UpdateInstaller.start(this, version);
+        else UpdateInstaller.denied(this);
     }
     @Override protected void onResume() {
         super.onResume();
@@ -539,15 +562,29 @@ public final class LinkActivity extends NativeActivity {
 
     public String bridge(String op,String data){
         try {
+            if (op.equals("updateCache")) return getCacheDir().getAbsolutePath();
+            if (op.equals("checkNow")) return UpdateInstaller.checkNow(this) ? "yes" : "no";
+            if (op.equals("installUpdate")) return UpdateInstaller.start(this, data);
+            if (op.equals("installResult")) return UpdateInstaller.status.getAndSet("");
             if(op.equals("motion")) return android.animation.ValueAnimator.areAnimatorsEnabled()?"on":"off";
             if(op.equals("locale")) return java.util.Locale.getDefault().getLanguage();
-            if(op.equals("copyUser")){
-                android.content.ClipboardManager clipboard=getSystemService(android.content.ClipboardManager.class);
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Link",data));
-                if(android.os.Build.VERSION.SDK_INT<33){
-                    runOnUiThread(()->android.widget.Toast.makeText(this,
-                        java.util.Locale.getDefault().getLanguage().equals("zh")?"账号已复制":"Username copied",
-                        android.widget.Toast.LENGTH_SHORT).show());
+            if (op.equals("copyUser") || op.equals("copyText")) {
+                boolean account = op.equals("copyUser");
+                android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+                android.content.ClipData clip = android.content.ClipData.newPlainText("Link", data);
+                if (!account && Build.VERSION.SDK_INT >= 33) {
+                    // Avoid exposing command arguments in Android's clipboard preview.
+                    android.os.PersistableBundle flags = new android.os.PersistableBundle();
+                    flags.putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(flags);
+                }
+                clipboard.setPrimaryClip(clip);
+                if (Build.VERSION.SDK_INT < 33) {
+                    boolean zh = java.util.Locale.getDefault().getLanguage().equals("zh");
+                    String message = account ? (zh ? "账号已复制" : "Username copied")
+                            : (zh ? "文本已复制" : "Text copied");
+                    runOnUiThread(() -> android.widget.Toast.makeText(this, message,
+                            android.widget.Toast.LENGTH_SHORT).show());
                 }
                 return "ok";
             }

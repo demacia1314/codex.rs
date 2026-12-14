@@ -1,7 +1,20 @@
 use super::*;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Default)]
 pub struct Catalog {
+    /// Distinct across documents that can be parked and resumed in this UI.
+    pub revision: u64,
+    requested: HashSet<&'static str>,
+    cursors: HashMap<&'static str, HashSet<String>>,
+    warnings_by_request: BTreeMap<&'static str, Vec<String>>,
+    skills_again: bool,
+    server_thread: Option<String>,
+    account: String,
     pub plugins: Vec<Plugin>,
     pub mcp_names: Vec<String>,
     pub config_version: Option<String>,
@@ -21,6 +34,98 @@ pub struct Catalog {
     pub tool_media: Vec<String>,
     pub authorizations: Vec<Value>,
     pub warnings: Vec<String>,
+}
+
+impl Catalog {
+    fn changed(&mut self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn replace_apps(&mut self, apps: Vec<Value>) {
+        self.cursors.remove("app/list");
+        if !self.authorizations.is_empty() {
+            let accessible: HashSet<_> = apps
+                .iter()
+                .filter(|app| app["isAccessible"] == true)
+                .filter_map(|app| app["id"].as_str())
+                .collect();
+            self.authorizations.retain(|needed| {
+                !needed["id"]
+                    .as_str()
+                    .is_some_and(|id| accessible.contains(id))
+            });
+        }
+        self.apps = apps;
+        self.changed();
+    }
+
+    fn warnings<'a>(&mut self, method: &'static str, errors: impl Iterator<Item = &'a Value>) {
+        let group = self.warnings_by_request.entry(method).or_default();
+        group.clear();
+        group.extend(
+            errors
+                .filter_map(|item| item["message"].as_str())
+                .map(str::to_owned),
+        );
+        self.warnings.clear();
+        self.warnings
+            .extend(self.warnings_by_request.values().flatten().cloned());
+        self.warnings.sort_unstable();
+        self.warnings.dedup();
+    }
+
+    // A repeated cursor must never turn an idle panel into an RPC loop.
+    fn next<'a>(&mut self, method: &'static str, result: &'a Value) -> Option<&'a str> {
+        let cursor = result["nextCursor"].as_str().filter(|s| !s.is_empty())?;
+        self.cursors
+            .entry(method)
+            .or_default()
+            .insert(cursor.to_owned())
+            .then_some(cursor)
+    }
+
+    fn merge_plugins(&mut self, result: &Value, installed: bool) {
+        // Either request can finish first. Merge once by ID; the installed
+        // snapshot wins over marketplace metadata regardless of arrival order.
+        let mut ids: HashMap<_, _> = self
+            .plugins
+            .iter()
+            .enumerate()
+            .map(|(index, plugin)| (plugin.id.clone(), index))
+            .collect();
+        for market in result["marketplaces"].as_array().into_iter().flatten() {
+            for item in market["plugins"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(&index) = ids.get(id) {
+                    let old = &mut self.plugins[index];
+                    if installed || (!old.installed && item["installed"] == true) {
+                        *old = Plugin::parse(market, item);
+                        if installed {
+                            old.installed = item["installed"] != false;
+                        }
+                    }
+                } else {
+                    let mut plugin = Plugin::parse(market, item);
+                    if installed {
+                        plugin.installed = item["installed"] != false;
+                    }
+                    ids.insert(plugin.id.clone(), self.plugins.len());
+                    self.plugins.push(plugin);
+                }
+            }
+        }
+        self.plugins.sort_unstable_by(|left, right| {
+            right
+                .installed
+                .cmp(&left.installed)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        self.changed();
+    }
 }
 
 #[derive(Clone)]
@@ -97,6 +202,26 @@ pub fn is_scoped(method: &str) -> bool {
 }
 
 impl Chat {
+    /// Mark all fixture tabs as loaded so a smoke test never fetches over them.
+    #[cfg(feature = "ui-smoke")]
+    pub fn finish_catalog_fixture(&mut self) {
+        self.ready = true;
+        self.pending.clear();
+        self.catalog.account.clone_from(&self.account);
+        self.catalog.requested.extend([
+            "plugin/installed",
+            "plugin/list",
+            "config/read",
+            "skills/list",
+            "mcpServerStatus/list",
+            "app/list",
+            "hooks/list",
+        ]);
+        self.catalog.apps_loaded = true;
+        self.catalog.server_thread = self.loaded.then(|| self.active.id.clone());
+        self.catalog.changed();
+    }
+
     pub fn waiting(&self, name: &str) -> bool {
         self.pending.values().any(|method| *method == name)
     }
@@ -110,15 +235,34 @@ impl Chat {
     }
 
     pub fn load_skills(&mut self, reload: bool) {
-        self.pending.retain(|_, method| *method != "skills/list");
+        if self.waiting("skills/list") {
+            // Coalesce filesystem notifications, but don't accept a scan that
+            // began before the last change as the final answer.
+            self.catalog.skills_again |= reload;
+            return;
+        }
+        self.catalog.skills_again = false;
+        self.catalog.requested.insert("skills/list");
         self.rpc(
             "skills/list",
             json!({"cwds":self.cwds(),"forceReload":reload}),
         );
     }
 
+    pub(super) fn catalog_failed(&mut self, method: &str) {
+        // A tab is marked requested even on failure. Only explicit refreshes
+        // or a later change may retry it, never the next paint pass.
+        if method == "skills/list" && self.catalog.skills_again {
+            self.load_skills(true);
+        }
+    }
+
     pub fn reload_servers(&mut self) {
+        self.catalog.server_thread = self.loaded.then(|| self.active.id.clone());
+        self.catalog.requested.insert("mcpServerStatus/list");
+        self.catalog.cursors.remove("mcpServerStatus/list");
         self.catalog.servers.clear();
+        self.catalog.changed();
         self.pending
             .retain(|_, method| *method != "mcpServerStatus/list");
         self.server_page(None);
@@ -133,6 +277,7 @@ impl Chat {
     }
 
     pub fn read_layers(&mut self) {
+        self.catalog.requested.insert("config/read");
         self.pending.retain(|_, method| *method != "config/read");
         // Keep the last confirmed state during a background configuration refresh.
         self.control.error.clear();
@@ -147,46 +292,152 @@ impl Chat {
     }
 
     pub fn search_plugins(&mut self, query: &str, more: bool) {
-        if more
-            && (self.catalog.search != query
-                || self.catalog.next_cursor.is_none()
-                || self.waiting("plugin/search"))
-        {
+        let query = query.trim();
+        if self.waiting("plugin/search") && self.catalog.search == query {
             return;
         }
-        if !more {
+        if more {
+            if self.catalog.search != query || self.catalog.next_cursor.is_none() {
+                return;
+            }
+        } else {
             self.pending.retain(|_, method| *method != "plugin/search");
+            self.catalog.cursors.remove("plugin/search");
             self.catalog.matches.clear();
             self.catalog.search = query.into();
             self.catalog.next_cursor = None;
+            self.catalog.changed();
         }
         if !query.is_empty() {
             self.rpc("plugin/search", json!({"cwds":self.cwds(),"searchTerm":query,"limit":50,"cursor":self.catalog.next_cursor}));
         }
     }
 
-    pub fn refresh_catalog(&mut self) {
-        self.catalog.warnings.clear();
-        self.catalog.plugins.clear();
-        self.catalog.search.clear();
-        self.catalog.matches.clear();
-        self.catalog.next_cursor = None;
-        self.catalog.detail = Value::Null;
-        self.catalog.apps.clear();
-        self.catalog.apps_loaded = false;
-        self.pending.retain(|_, method| {
-            !is_scoped(method)
-                || matches!(*method, "mcpServer/oauth/login" | "configRequirements/read")
-        });
-        self.read_layers();
-        self.load_skills(true);
-        self.reload_servers();
-        self.rpc("plugin/list", json!({"cwds":self.cwds()}));
-        self.rpc("plugin/installed", json!({"cwds":self.cwds()}));
-        self.rpc("hooks/list", json!({"cwds":self.cwds()}));
+    /// Called on entry and paint. Remember empty lists too, so switching back
+    /// to an empty tab or encountering a transport error doesn't start a scan.
+    pub fn ensure_catalog(&mut self, tab: &str) {
+        if !self.ready {
+            return;
+        }
+        if self.catalog.account != self.account {
+            self.catalog.account.clone_from(&self.account);
+            self.invalidate_plugins();
+            self.invalidate_apps();
+            self.catalog.authorizations.clear();
+            self.catalog.oauth.clear();
+            self.catalog.requested.remove("mcpServerStatus/list");
+        }
+        if matches!(tab, "market" | "mcp") && !self.catalog.requested.contains("config/read") {
+            self.read_layers();
+        }
+        let method = match tab {
+            "market" => "plugin/list",
+            "skills" => "skills/list",
+            "hooks" => "hooks/list",
+            "mcp" => "mcpServerStatus/list",
+            "apps" => "app/list",
+            "" | "plugins" => "plugin/installed",
+            _ => return,
+        };
+        if self.catalog.requested.contains(method)
+            && !(tab == "mcp"
+                && self.catalog.server_thread.as_ref() != self.loaded.then_some(&self.active.id))
+        {
+            return;
+        }
+        match method {
+            "skills/list" => self.load_skills(false),
+            "mcpServerStatus/list" => {
+                if !self.waiting("config/mcpServer/reload") {
+                    self.reload_servers();
+                }
+            }
+            "app/list" => {
+                self.catalog.requested.insert(method);
+                self.catalog.apps_loaded = true;
+                self.rpc(method, json!({"limit":100}));
+            }
+            _ => {
+                self.catalog.requested.insert(method);
+                self.rpc(method, json!({"cwds":self.cwds()}));
+            }
+        }
     }
 
-    pub(super) fn catalog_response(&mut self, method: &str, result: &Value) -> bool {
+    fn invalidate_plugins(&mut self) {
+        self.pending.retain(|_, method| {
+            !matches!(*method, "plugin/list" | "plugin/installed" | "plugin/read")
+        });
+        self.catalog.requested.remove("plugin/list");
+        self.catalog.requested.remove("plugin/installed");
+        self.catalog.plugins.clear();
+        self.catalog.detail = Value::Null;
+        self.search_plugins("", false);
+    }
+
+    fn invalidate_apps(&mut self) {
+        self.pending.retain(|_, method| *method != "app/list");
+        self.catalog.requested.remove("app/list");
+        self.catalog.cursors.remove("app/list");
+        self.catalog.apps.clear();
+        self.catalog.apps_loaded = false;
+        self.catalog.changed();
+    }
+
+    pub fn refresh_catalog(&mut self, tab: &str) {
+        if !self.ready {
+            return;
+        }
+        match tab {
+            "skills" if !self.waiting("skills/list") => self.load_skills(true),
+            "mcp"
+                if !self.waiting("config/mcpServer/reload")
+                    && !self.waiting("mcpServerStatus/list") =>
+            {
+                self.read_layers();
+                self.reload_servers();
+            }
+            "apps" if !self.waiting("app/list") => self.invalidate_apps(),
+            "hooks" if !self.waiting("hooks/list") => {
+                self.catalog.requested.remove("hooks/list");
+            }
+            "market" if !self.waiting("plugin/list") => {
+                self.invalidate_plugins();
+                self.read_layers();
+            }
+            "" | "plugins" if !self.waiting("plugin/installed") => self.invalidate_plugins(),
+            _ => return,
+        }
+        self.ensure_catalog(tab);
+    }
+
+    fn after_catalog_write(&mut self, method: &str) {
+        let marketplace = method.starts_with("marketplace/");
+        let plugins = method != "config/value/write"
+            || self.catalog.requested.contains("plugin/list")
+            || self.catalog.requested.contains("plugin/installed");
+        self.read_layers();
+        if plugins {
+            self.invalidate_plugins();
+            self.ensure_catalog("plugins");
+            self.ensure_catalog("market");
+            self.load_skills(true);
+            self.invalidate_apps();
+            self.pending.retain(|_, name| *name != "hooks/list");
+            self.catalog.hooks.clear();
+            self.catalog.requested.remove("hooks/list");
+        }
+        if !marketplace {
+            // Reload once, then list only if the user has opened MCP. Issuing
+            // the list before reload completes used to race the new settings.
+            self.pending.retain(|_, name| {
+                !matches!(*name, "mcpServerStatus/list" | "config/mcpServer/reload")
+            });
+            self.rpc("config/mcpServer/reload", json!({}));
+        }
+    }
+
+    pub(super) fn catalog_response(&mut self, method: &str, result: &mut Cow<'_, Value>) -> bool {
         let data = result["data"].as_array().into_iter().flatten();
         let catalog = &mut self.catalog;
         match method {
@@ -217,34 +468,41 @@ impl Chat {
                 }
             }
             "plugin/search" => {
+                let mut ids: HashSet<_> =
+                    catalog.matches.iter().map(|item| item.id.clone()).collect();
                 for hit in data {
+                    let Some(id) = hit["plugin"]["id"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    if !ids.insert(id.to_owned()) {
+                        continue;
+                    }
                     let market =
                         json!({"name":hit["marketplaceName"],"path":hit["marketplacePath"]});
-                    let plugin = Plugin::parse(&market, &hit["plugin"]);
-                    if !plugin.id.is_empty()
-                        && !catalog.matches.iter().any(|item| item.id == plugin.id)
-                    {
-                        catalog.matches.push(plugin);
-                    }
+                    catalog.matches.push(Plugin::parse(&market, &hit["plugin"]));
                 }
-                catalog.next_cursor = result["nextCursor"]
-                    .as_str()
-                    .filter(|cursor| !cursor.is_empty())
-                    .map(str::to_owned);
+                catalog.next_cursor = catalog.next("plugin/search", result).map(str::to_owned);
+                catalog.changed();
             }
             "marketplace/add" | "marketplace/remove" | "marketplace/upgrade" => {
-                self.refresh_catalog();
-                self.catalog.warnings.extend(
-                    result["errors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|item| text(&item["message"])),
+                catalog.warnings(
+                    "marketplace",
+                    result["errors"].as_array().into_iter().flatten(),
                 );
+                self.after_catalog_write(method);
             }
             "skills/list" => {
+                if catalog.skills_again {
+                    self.load_skills(true);
+                    return true;
+                }
                 self.skills.clear();
                 catalog.disabled.clear();
+                catalog.warnings(
+                    "skills/list",
+                    data.clone()
+                        .flat_map(|group| group["errors"].as_array().into_iter().flatten()),
+                );
                 for group in data {
                     for skill in group["skills"].as_array().into_iter().flatten() {
                         let target = if skill["enabled"] == false {
@@ -258,72 +516,48 @@ impl Chat {
                             text(&skill["path"]),
                         ));
                     }
-                    catalog.warnings.extend(
-                        group["errors"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|error| text(&error["message"])),
-                    );
                 }
+                catalog.changed();
             }
             "plugin/list" | "plugin/installed" => {
-                if method == "plugin/list" {
-                    catalog.plugins.retain(|plugin| plugin.installed);
-                }
-                for market in result["marketplaces"].as_array().into_iter().flatten() {
-                    for item in market["plugins"].as_array().into_iter().flatten() {
-                        let mut plugin = Plugin::parse(market, item);
-                        if method == "plugin/installed" {
-                            plugin.installed = item["installed"] != false;
-                        }
-                        if let Some(existing) =
-                            catalog.plugins.iter_mut().find(|old| old.id == plugin.id)
-                        {
-                            if plugin.installed {
-                                *existing = plugin;
-                            }
-                        } else {
-                            catalog.plugins.push(plugin);
-                        }
-                    }
-                }
-                catalog.plugins.sort_by(|left, right| {
-                    right
-                        .installed
-                        .cmp(&left.installed)
-                        .then(left.name.cmp(&right.name))
-                });
-                catalog.warnings.extend(
+                let installed = method == "plugin/installed";
+                catalog.merge_plugins(result, installed);
+                catalog.warnings(
+                    if installed {
+                        "plugin/installed"
+                    } else {
+                        "plugin/list"
+                    },
                     result["marketplaceLoadErrors"]
                         .as_array()
                         .into_iter()
-                        .flatten()
-                        .map(|error| text(&error["message"])),
+                        .flatten(),
                 );
             }
-            "plugin/read" => catalog.detail = result["plugin"].clone(),
+            "plugin/read" => {
+                catalog.detail = result
+                    .to_mut()
+                    .get_mut("plugin")
+                    .map(Value::take)
+                    .unwrap_or_default()
+            }
             "plugin/install" | "plugin/uninstall" | "config/value/write" => {
-                catalog.authorizations = result["appsNeedingAuth"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                self.rpc("config/mcpServer/reload", json!({}));
-                self.refresh_catalog();
+                catalog.authorizations = take_array(result.to_mut(), "appsNeedingAuth");
+                self.after_catalog_write(method);
             }
             "skills/config/write" => self.load_skills(true),
             "hooks/list" => {
-                catalog.hooks = data
-                    .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-                    .cloned()
-                    .collect()
+                catalog.hooks = take_array(result.to_mut(), "data")
+                    .into_iter()
+                    .flat_map(|mut group| take_array(&mut group, "hooks"))
+                    .collect();
+                catalog.changed();
             }
             "mcpServer/oauth/login" => catalog.oauth = text(&result["authorizationUrl"]),
             "mcpServer/tool/call" | "mcpServer/resource/read" => {
-                let mut result = result.clone();
                 catalog.tool_media.clear();
-                crate::media::tool_images(&mut result, &mut catalog.tool_media);
-                let mut output = serde_json::to_string_pretty(&result).unwrap_or_default();
+                crate::media::tool_images(result.to_mut(), &mut catalog.tool_media);
+                let mut output = serde_json::to_string_pretty(result.as_ref()).unwrap_or_default();
                 if let Some((boundary, _)) = output.char_indices().nth(65536) {
                     output.truncate(boundary);
                     output.push_str(crate::i18n::text("\n… 输出已截断"));
@@ -331,18 +565,25 @@ impl Chat {
                 catalog.tool_result = output;
                 self.busy = !self.turn.is_empty();
             }
-            "config/mcpServer/reload" => self.reload_servers(),
+            "config/mcpServer/reload" => {
+                if catalog.requested.contains("mcpServerStatus/list") {
+                    self.reload_servers();
+                }
+            }
             "app/list" | "mcpServerStatus/list" => {
                 let (target, name) = if method == "app/list" {
                     (&mut catalog.apps, "app/list")
                 } else {
                     (&mut catalog.servers, "mcpServerStatus/list")
                 };
-                target.extend(data.cloned());
-                if let Some(cursor) = result["nextCursor"]
-                    .as_str()
-                    .filter(|value| !value.is_empty())
-                {
+                let rows = take_array(result.to_mut(), "data");
+                if target.is_empty() {
+                    *target = rows;
+                } else {
+                    target.extend(rows);
+                }
+                catalog.changed();
+                if let Some(cursor) = catalog.next(name, result) {
                     if name == "mcpServerStatus/list" {
                         self.server_page(Some(cursor));
                     } else {
@@ -356,9 +597,164 @@ impl Chat {
     }
 }
 
+fn take_array(value: &mut Value, field: &str) -> Vec<Value> {
+    value
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> (Chat, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        let (engine, wire) = Engine::test_channel();
+        let mut chat = Chat::with_engine(engine, &Settings::default());
+        chat.pending.clear();
+        chat.ready = true;
+        (chat, wire)
+    }
+
+    fn reply(chat: &mut Chat, request: &Value, result: Value) {
+        chat.receive_packet(
+            &Context::default(),
+            json!({"id":request["id"],"result":result}),
+        );
+    }
+
+    #[tokio::test]
+    async fn paint_reuses_pending_empty_and_failed_lists_until_refresh() {
+        let (mut chat, mut wire) = fixture();
+        for _ in 0..50 {
+            chat.ensure_catalog("market");
+        }
+        let config = wire.try_recv().unwrap();
+        let list = wire.try_recv().unwrap();
+        assert_eq!(config["method"], "config/read");
+        assert_eq!(list["method"], "plugin/list");
+        reply(&mut chat, &list, json!({"marketplaces":[]}));
+        chat.ensure_catalog("skills");
+        let skill = wire.try_recv().unwrap();
+        assert_eq!(skill["method"], "skills/list");
+        assert_eq!(skill["params"]["forceReload"], false);
+        chat.receive_packet(
+            &Context::default(),
+            json!({"id":skill["id"],"error":{"message":"offline"}}),
+        );
+        for _ in 0..80 {
+            chat.ensure_catalog("market");
+            chat.ensure_catalog("skills");
+        }
+        assert!(wire.try_recv().is_err());
+        for _ in 0..20 {
+            chat.refresh_catalog("skills");
+        }
+        assert_eq!(wire.try_recv().unwrap()["params"]["forceReload"], true);
+        assert!(wire.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn skill_notifications_merge_without_accepting_a_stale_project_scan() {
+        let (mut chat, mut wire) = fixture();
+        chat.load_skills(false);
+        let first = wire.try_recv().unwrap();
+        for _ in 0..32 {
+            chat.load_skills(true);
+        }
+        assert!(wire.try_recv().is_err());
+        let stale = json!({"data":[{"skills":[{"name":"stale"}]}]});
+        reply(&mut chat, &first, stale.clone());
+        assert!(chat.skills.is_empty());
+        let next = wire.try_recv().unwrap();
+        assert_eq!(next["params"]["forceReload"], true);
+        assert!(wire.try_recv().is_err());
+        chat.reset(r"C:\second".into());
+        let current = wire.try_recv().unwrap();
+        reply(
+            &mut chat,
+            &current,
+            json!({"data":[{"skills":[{"name":"current"}]}]}),
+        );
+        reply(&mut chat, &next, stale);
+        assert_eq!(chat.skills[0].0, "current");
+    }
+
+    #[tokio::test]
+    async fn app_push_supersedes_pending_page_and_same_length_results_change_revision() {
+        let (mut chat, mut wire) = fixture();
+        chat.ensure_catalog("apps");
+        let first = wire.try_recv().unwrap();
+        let mut packet =
+            json!({"id":first["id"],"result":{"data":[{"id":"one"}],"nextCursor":"next"}});
+        let ptr = packet["result"]["data"].as_array().unwrap().as_ptr();
+        chat.receive_packet(&Context::default(), std::mem::take(&mut packet));
+        assert_eq!(
+            ptr,
+            chat.catalog.apps.as_ptr(),
+            "the live path must move large lists"
+        );
+        let page = wire.try_recv().unwrap();
+        let revision = chat.catalog.revision;
+        chat.notify(json!({"method":"app/list/updated","params":{"data":[{"id":"current"}]}}));
+        reply(&mut chat, &page, json!({"data":[{"id":"stale"}]}));
+        assert_eq!(chat.catalog.apps, [json!({"id":"current"})]);
+        assert_ne!(revision, chat.catalog.revision);
+        chat.account = "other".into();
+        chat.ensure_catalog("apps");
+        assert!(chat.catalog.apps.is_empty());
+        assert_eq!(wire.try_recv().unwrap()["method"], "app/list");
+    }
+
+    #[tokio::test]
+    async fn mcp_waits_for_reload_and_stops_on_a_repeated_cursor() {
+        let (mut chat, mut wire) = fixture();
+        chat.ensure_catalog("mcp");
+        assert_eq!(wire.try_recv().unwrap()["method"], "config/read");
+        let stale = wire.try_recv().unwrap();
+        chat.response("config/value/write", &json!({}));
+        assert_eq!(wire.try_recv().unwrap()["method"], "config/read");
+        let reload = wire.try_recv().unwrap();
+        assert_eq!(reload["method"], "config/mcpServer/reload");
+        chat.ensure_catalog("mcp");
+        reply(&mut chat, &stale, json!({"data":[{"name":"stale"}]}));
+        assert!(wire.try_recv().is_err());
+        reply(&mut chat, &reload, json!({}));
+        for name in ["one", "two"] {
+            let request = wire.try_recv().unwrap();
+            assert_eq!(request["method"], "mcpServerStatus/list");
+            reply(
+                &mut chat,
+                &request,
+                json!({"data":[{"name":name}],"nextCursor":"repeat"}),
+            );
+        }
+        assert!(wire.try_recv().is_err());
+        assert_eq!(chat.catalog.servers.len(), 2);
+        chat.loaded = true;
+        chat.active.id = "thread".into();
+        chat.ensure_catalog("mcp");
+        assert_eq!(wire.try_recv().unwrap()["params"]["threadId"], "thread");
+    }
+
+    #[test]
+    fn marketplace_merge_is_order_independent_and_preserves_installed_state() {
+        let plugins: Vec<_> = (0..1500)
+            .map(|i| json!({"id":format!("p{i}@x"),"name":format!("p{i}")}))
+            .collect();
+        let all = json!({"marketplaces":[{"name":"x","plugins":plugins}]});
+        let installed = json!({"marketplaces":[{"name":"x","plugins":[{"id":"p14@x","name":"p14","enabled":true}]}]});
+        for first in [true, false] {
+            let mut catalog = Catalog::default();
+            for local in [first, !first] {
+                catalog.merge_plugins(if local { &installed } else { &all }, local);
+            }
+            assert_eq!(catalog.plugins.len(), 1500);
+            assert_eq!(catalog.plugins[0].id, "p14@x");
+            assert!(catalog.plugins[0].installed && catalog.plugins[0].enabled);
+        }
+    }
+
     #[test]
     fn plugin_source_and_policy_are_preserved() {
         let item = json!({"name":"docs","id":"docs@one","availability":"DISABLED_BY_ADMIN"});

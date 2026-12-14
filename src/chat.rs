@@ -166,6 +166,7 @@ pub struct Entry {
     pub media: Vec<String>,
     pub failed: bool,
     pub summary: bool,
+    pub file_change: bool,
     pub summary_index: u64,
     pub size: Option<(f32, f32)>,
 }
@@ -302,6 +303,7 @@ impl Entry {
                 }
             }
             "fileChange" => {
+                entry.file_change = true;
                 let changes = item["changes"].as_array()?;
                 entry.label = if crate::i18n::english() {
                     format!("File changes · {}", changes.len())
@@ -471,6 +473,7 @@ pub struct Chat {
     restoring: bool,
     worker_focus: String,
     pub loading: Option<(u64, Thread)>,
+    history_read: Option<(u64, String)>,
     pub busy: bool,
     pub tracked: bool,
     pub approvals: VecDeque<Value>,
@@ -479,6 +482,7 @@ pub struct Chat {
     pub efforts: HashMap<String, Vec<String>>,
     pub default_model: String,
     pub fast_tiers: HashMap<String, String>,
+    choices: Vec<crate::config::ModelChoice>,
     pub tier: Option<String>,
     pub report: Value,
     pub queued: Vec<Value>,
@@ -582,6 +586,7 @@ impl Chat {
             restoring: false,
             worker_focus: String::new(),
             loading: None,
+            history_read: None,
             busy: false,
             tracked: false,
             approvals: VecDeque::new(),
@@ -589,6 +594,7 @@ impl Chat {
             efforts: Default::default(),
             default_model: String::new(),
             fast_tiers: Default::default(),
+            choices: Vec::new(),
             tier: None,
             report: Value::Null,
             queued: Vec::new(),
@@ -724,6 +730,7 @@ impl Chat {
         self.draft.clear();
         self.images.clear();
         self.approvals.clear();
+        self.fill_model_choice();
         if self.ready {
             self.error.clear();
             self.load_skills(false);
@@ -846,6 +853,8 @@ impl Chat {
         }
         self.pool = thread.provider == POOL;
         self.model.clear();
+        self.effort.clear();
+        self.tier = None;
         self.active = thread;
     }
 
@@ -1046,6 +1055,7 @@ impl Chat {
 
     fn disconnected(&mut self, message: String) {
         self.loading = None;
+        self.history_read = None;
         self.pending.clear();
         self.library = Default::default();
         self.login = None;
@@ -1184,7 +1194,7 @@ impl Chat {
         }
     }
 
-    fn receive_packet(&mut self, ctx: &Context, message: Value) {
+    fn receive_packet(&mut self, ctx: &Context, mut message: Value) {
         if message["method"] == "account/chatgptAuthTokens/refresh" && message.get("id").is_some() {
             if self.external_auth.request_refresh(ctx, &message).is_err() {
                 self.engine
@@ -1300,6 +1310,7 @@ impl Chat {
                     self.agent_request = None;
                 }
                 if !message["error"].is_null() {
+                    self.catalog_failed(method);
                     if method == "turn/steer" {
                         self.reject_echo();
                     }
@@ -1353,13 +1364,21 @@ impl Chat {
                         .map(Thread::from)
                         .collect();
                 } else {
-                    self.response(method, &message["result"]);
+                    self.accept_response(method, std::borrow::Cow::Owned(message["result"].take()));
                 }
             }
         }
     }
 
     fn response(&mut self, method: &str, result: &Value) {
+        self.accept_response(method, std::borrow::Cow::Borrowed(result));
+    }
+
+    fn accept_response(&mut self, method: &str, mut response: std::borrow::Cow<'_, Value>) {
+        if self.catalog_response(method, &mut response) {
+            return;
+        }
+        let result = response.as_ref();
         if method == "thread/fork"
             && let Some((pool, _)) = &self.route_change
         {
@@ -1382,9 +1401,6 @@ impl Chat {
                     .map(str::to_owned)
                     .collect()
             });
-        }
-        if self.catalog_response(method, result) {
-            return;
         }
         match method {
             "externalAgentConfig/detect" => self.import_result = result.clone(),
@@ -1490,6 +1506,10 @@ impl Chat {
                 }
                 if let Some(cursor) = result["nextCursor"].as_str() {
                     self.rpc("model/list", json!({"cursor":cursor,"limit":100}));
+                }
+                // model/list may arrive in pages after the desktop has opened.
+                if !self.busy && !self.pool {
+                    self.fill_model_choice();
                 }
             }
             "thread/list" => {
@@ -1613,7 +1633,10 @@ impl Chat {
                     .or(result["reasoningEffort"].as_str())
                     .unwrap_or_default()
                     .to_owned();
-                self.tier = result["serviceTier"].as_str().map(str::to_owned);
+                self.tier = thread["serviceTier"]
+                    .as_str()
+                    .or_else(|| result["serviceTier"].as_str())
+                    .map(str::to_owned);
                 if method == "thread/fork" {
                     self.clear_agent_preview();
                     if let Some(id) = self.agent_request.take() {
@@ -1652,6 +1675,8 @@ impl Chat {
                     self.actual_tier.clear();
                     self.report = Value::Null;
                 }
+                // Respect explicit historical effort/tier, fill missing fields only.
+                self.fill_model_choice();
                 self.search_dirty_from = 0;
                 for item in thread["turns"]
                     .as_array()
@@ -1810,7 +1835,7 @@ impl Chat {
         self.rpc("model/list", json!({"limit":100}));
     }
 
-    fn notify(&mut self, message: Value) {
+    fn notify(&mut self, mut message: Value) {
         let params = &message["params"];
         let method = message["method"].as_str().unwrap_or_default();
         if method == "serverRequest/resolved" {
@@ -1912,15 +1937,13 @@ impl Chat {
         }
         if method == "app/list/updated" {
             if self.catalog.apps_loaded
-                && let Some(apps) = params["data"].as_array()
+                && let Some(apps) = message
+                    .get_mut("params")
+                    .and_then(|params| params.get_mut("data"))
+                    .and_then(Value::as_array_mut)
             {
                 self.pending.retain(|_, method| *method != "app/list");
-                self.catalog.apps.clone_from(apps);
-                self.catalog.authorizations.retain(|needed| {
-                    !apps
-                        .iter()
-                        .any(|app| app["id"] == needed["id"] && app["isAccessible"] == true)
-                });
+                self.catalog.replace_apps(std::mem::take(apps));
             }
             return;
         }

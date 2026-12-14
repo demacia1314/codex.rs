@@ -1,4 +1,5 @@
 mod admin;
+mod console;
 mod invite;
 mod monitor;
 #[path = "../../password.rs"]
@@ -86,7 +87,8 @@ fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS friends(a TEXT REFERENCES users(name), b TEXT REFERENCES users(name), sender TEXT, accepted INTEGER DEFAULT 0, PRIMARY KEY(a,b));
  CREATE TABLE IF NOT EXISTS grants(device TEXT REFERENCES devices(id) ON DELETE CASCADE, friend TEXT REFERENCES users(name), level INTEGER, PRIMARY KEY(device,friend));
  CREATE TEMP TABLE connections(src TEXT,dst TEXT,allowed INTEGER,until INTEGER,request TEXT NOT NULL, PRIMARY KEY(src,dst));
- CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, event TEXT, target TEXT);").map_err(sql)
+ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, event TEXT, target TEXT);").map_err(sql)?;
+    invite::init(db)
 }
 #[derive(Default)]
 struct Live {
@@ -229,6 +231,10 @@ impl Hub {
     }
 }
 fn login(app: &App, b: &V, ip: &str) -> Result<V> {
+    issue_session(app, b, ip, None)
+}
+
+fn issue_session(app: &App, b: &V, ip: &str, console: Option<&str>) -> Result<V> {
     let _slot = app.slots.try_acquire().map_err(|_| BUSY)?;
     let user = username(b)?;
     let pass = field(b, "password", password::MAX_BYTES)?;
@@ -300,11 +306,18 @@ fn login(app: &App, b: &V, ip: &str) -> Result<V> {
             |r| r.get(0),
         )
         .map_err(|_| DENY)?;
-    if admin != (b["admin"] == true) {
+    if admin != (b["admin"] == true) || (console.is_some() && !admin) {
         return Err(DENY);
     }
     db.execute("DELETE FROM devices WHERE expires<=unixepoch()", [])
         .map_err(sql)?;
+    if let Some(previous) = console {
+        db.execute(
+            "DELETE FROM devices WHERE owner=? AND token=?",
+            params![user, hash(previous)],
+        )
+        .map_err(sql)?;
+    }
     let count: i64 = db
         .query_row("SELECT count(*) FROM devices WHERE owner=?", [&user], |r| {
             r.get(0)
@@ -316,13 +329,21 @@ fn login(app: &App, b: &V, ip: &str) -> Result<V> {
     let token = key();
     let id = key()[..24].to_string();
     db.execute(
-        "INSERT INTO devices VALUES(?,?,?,?,unixepoch()+?)",
+        "INSERT INTO devices VALUES(?,?,?,?,?)",
         params![
             id,
             user,
             label,
             hash(&token),
-            if admin { 3600 } else { 2592000 }
+            // Persistent browser sessions are revoked explicitly. Bearer clients
+            // use the original lifetime and never receive a console cookie.
+            if console.is_some() {
+                i64::MAX
+            } else if admin {
+                now() + 3600
+            } else {
+                now() + 2592000
+            }
         ],
     )
     .map_err(sql)?;
@@ -433,6 +454,8 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         op,
         "admin"
             | "invite"
+            | "copy_invite"
+            | "save_invite"
             | "retime"
             | "cancel"
             | "disable"
@@ -691,6 +714,9 @@ fn call(app: &App, body: &V, token: &str, ip: &str) -> Result<V> {
     if op == "publish" {
         h.limit(format!("publish:{}", me.id), 240)?
     }
+    if op == "save_invite" && me.admin {
+        h.limit(format!("invite-save:{}", me.user), 10)?;
+    }
     if op == "request" {
         h.limit(format!("friend:{}", me.user), 10)?
     }
@@ -811,6 +837,7 @@ async fn main() {
     });
     let router = Router::new()
         .route("/api", post(api))
+        .route("/admin/api", post(console::api))
         .route(
             "/admin",
             get(|| async { Html(include_str!("../admin.html")) }),

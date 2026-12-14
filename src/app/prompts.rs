@@ -1,4 +1,57 @@
-use std::fs;
+use std::{
+    fs,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+// Keep using the last good list while a slow home directory is being read.
+// Rapidly creating chats never queues work or blocks the UI thread.
+#[derive(Default)]
+pub(super) struct Refresh {
+    pending: Option<mpsc::Receiver<Vec<Prompt>>>,
+    last: Option<Instant>,
+}
+
+impl Refresh {
+    pub fn start(ctx: &eframe::egui::Context) -> Self {
+        let mut refresh = Self::default();
+        refresh.request(ctx);
+        refresh
+    }
+
+    pub fn request(&mut self, ctx: &eframe::egui::Context) {
+        if self.pending.is_some()
+            || self
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        if std::thread::Builder::new()
+            .name("prompts".into())
+            .spawn(move || {
+                let _ = tx.send(load());
+                ctx.request_repaint();
+            })
+            .is_ok()
+        {
+            self.pending = Some(rx);
+            self.last = Some(Instant::now());
+        }
+    }
+
+    pub fn poll(&mut self, prompts: &mut Vec<Prompt>) {
+        let Some(rx) = &self.pending else { return };
+        match rx.try_recv() {
+            Ok(items) => *prompts = items,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pending = None;
+    }
+}
 
 pub(super) struct Prompt {
     pub command: String,

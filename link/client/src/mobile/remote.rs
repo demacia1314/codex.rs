@@ -105,6 +105,9 @@ fn message(ui: &mut Ui, en: bool, item: &V) {
         return;
     }
     if user {
+        if item["truncated"] == true {
+            transcript::partial(ui, en);
+        }
         let w = ui.available_width();
         let galley = ui.painter().layout(
             text.to_owned(),
@@ -142,7 +145,7 @@ fn message(ui: &mut Ui, en: bool, item: &V) {
             MINT,
         );
         ui.add_space(5.);
-        body(ui, text, 16., TEXT);
+        transcript::reply(ui, item, en, true);
     }
     ui.add_space(if en { 19. } else { 17. });
 }
@@ -162,20 +165,27 @@ impl Link {
             ctx.request_repaint();
             return;
         };
-        let loaded = self.online && self.view.is_object();
+        let loaded = self.view.is_object();
         let phone = self.view["mobile"] == true;
-        let control = loaded && peer["level"] == 2;
-        let busy = self.view["busy"] == true;
+        let control = self.online && loaded && peer["level"] == 2;
+        let busy = self.online && self.view["busy"] == true;
         let switch = control && !phone;
         let head = r.with_max_y(r.top() + if short { 56. } else { 70. });
         let back = head.with_max_x(head.left() + 44.);
-        if hit(ui, back, "back", l("返回", "Back"), true).0 {
+        let shared = peer["user"] != self.session["user"];
+        let back_label = if shared {
+            l("断开", "Leave")
+        } else {
+            l("返回", "Back")
+        };
+        if hit(ui, back, "back", back_label, true).0 {
             dismiss(&ctx);
             self.leave(&ctx);
             ctx.request_repaint();
             return;
         }
-        arrow(ui, back.left_center() + vec2(13., 0.), -Vec2::X, MINT);
+        arrow(ui, back.center() - vec2(3., 9.), -Vec2::X, MINT);
+        center(ui, back.translate(vec2(-3., 11.)), back_label, 11.5, MINT);
         let title = match txt(&self.view["title"]) {
             _ if !loaded || phone => txt(&peer["label"]),
             "" => l("新对话", "New chat"),
@@ -187,8 +197,14 @@ impl Link {
             } else {
                 l("电脑", "Desktop").to_owned()
             }
+        } else if shared {
+            format!(
+                "@{}  ·  {}",
+                txt(&peer["user"]),
+                access::scope(en, phone, &peer["level"])
+            )
         } else if phone {
-            l("已连接", "Connected").to_owned()
+            access::scope(en, true, &peer["level"]).to_owned()
         } else {
             format!(
                 "{}  ·  {}",
@@ -233,7 +249,14 @@ impl Link {
             }
             let new = head.with_min_x(head.right() - 48.);
             let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), true);
-            paint(ui, Art::Write, new.center(), 27., press);
+            paint(ui, Art::Write, new.center() - vec2(0., 8.), 21., press);
+            center(
+                ui,
+                new.translate(vec2(0., 14.)),
+                l("新建", "New"),
+                11.5,
+                MINT,
+            );
             if tap {
                 self.action(&ctx, "new", "");
             }
@@ -295,11 +318,13 @@ impl Link {
             }
             return;
         }
-        if !self.error.is_empty() && middle.height() > 95. {
+        if let Some(error) = self.mobile_notice()
+            && middle.height() > 95.
+        {
             let banner = middle.with_max_y(middle.top() + 50.);
             middle.min.y = banner.bottom();
             let mut child = area(ui, banner, "errors");
-            ScrollArea::vertical().show(&mut child, |ui| notice(ui, en, &self.error));
+            ScrollArea::vertical().show(&mut child, |ui| notice(ui, en, error));
         }
         let approval = switch && self.view["approval"].is_string();
         if (busy || approval) && !phone {
@@ -333,7 +358,11 @@ impl Link {
                     ui,
                     info.left_center() + vec2(34., 0.),
                     info.width() - 120.,
-                    l("正在工作", "Working"),
+                    if control && !self.inputs[5].trim().is_empty() {
+                        l("任务结束后可发送", "Send when done")
+                    } else {
+                        l("正在工作", "Working")
+                    },
                     14.,
                     GOLD,
                 );
@@ -364,7 +393,11 @@ impl Link {
                     empty(
                         ui,
                         Art::Phone,
-                        l("已连接到手机", "Phone connected"),
+                        if self.online {
+                            l("已连接到手机", "Phone connected")
+                        } else {
+                            l("手机", "Phone")
+                        },
                         if control {
                             l("向这台手机发送一条留言", "Send a note to this phone.")
                         } else {
@@ -374,7 +407,7 @@ impl Link {
                     return;
                 }
                 let rows = array(&self.view["rows"]);
-                if rows.is_empty() {
+                if rows.is_empty() && !approval {
                     empty(
                         ui,
                         Art::Terminal,
@@ -388,12 +421,14 @@ impl Link {
                         },
                     );
                 }
-                for item in rows {
-                    message(ui, en, item);
+                for (index, item) in rows.iter().enumerate() {
+                    ui.push_id(("link-message", index, txt(&item["text"])), |ui| {
+                        message(ui, en, item)
+                    });
                 }
                 if approval {
                     section(ui, l("需要审批", "Approval required"));
-                    body(ui, txt(&self.view["request"]), 15., GOLD);
+                    transcript::approval(ui, en, true, txt(&self.view["request"]));
                     ui.add_space(10.);
                 }
             });
@@ -442,7 +477,25 @@ impl Link {
                 );
             }
         } else {
-            center(ui, bottom, l("只读访问", "View only"), 13., SUB);
+            center(
+                ui,
+                bottom,
+                if !self.online {
+                    l(
+                        "正在重连 · 上次同步内容只读",
+                        "Reconnecting · Read-only snapshot",
+                    )
+                } else if phone {
+                    l("只看状态，不能留言", "Status only · Notes disabled")
+                } else {
+                    l(
+                        "仅可查看，不能发送消息或审批",
+                        "View only · No messages or approvals",
+                    )
+                },
+                13.,
+                if self.online { SUB } else { GOLD },
+            );
         }
         let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
         if let Some(id) = picking {

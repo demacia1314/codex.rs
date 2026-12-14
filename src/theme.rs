@@ -258,6 +258,9 @@ pub fn icon(symbol: Icon, size: f32) -> RichText {
 }
 pub fn tool(ui: &mut Ui, symbol: Icon, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let hover = ui
         .ctx()
         .animate_bool(response.id.with("hover"), response.hovered());
@@ -271,12 +274,14 @@ pub fn tool(ui: &mut Ui, symbol: Icon, label: &str) -> Response {
     } else {
         ink(ui)
     };
-    crate::widgets::panel(
-        ui.painter(),
-        rect.shrink(press.round()),
-        tint.gamma_multiply(hover * 0.10),
-        Stroke::new(1.0_f32, tint.gamma_multiply(hover * 0.25)),
-    );
+    if hover > 0. {
+        crate::widgets::panel(
+            ui.painter(),
+            rect.shrink(press.round()),
+            tint.gamma_multiply(hover * 0.10),
+            Stroke::new(1.0_f32, tint.gamma_multiply(hover * 0.25)),
+        );
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,

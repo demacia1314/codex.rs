@@ -59,7 +59,7 @@ impl App {
             self.notice = crate::i18n::text("引擎尚未连接").into();
             return;
         }
-        self.chat.refresh_catalog();
+        self.chat.ensure_catalog(self.extensions_ui.tab);
     }
 
     fn start_routine(&mut self, index: usize) {
@@ -83,42 +83,40 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.inner_margin(26))
             .show(ctx, |ui| {
-                let progress = reveal(ctx, self.entered);
-                ui.multiply_opacity(progress);
-                ui.add_space((1.0 - progress) * 12.0);
-                ScrollArea::vertical()
-                    .id_salt(self.page as u8)
-                    .show(ui, |ui| {
-                        if self.page == Page::Plugins {
-                            ui.horizontal_wrapped(|ui| {
-                                let (slot, _) =
-                                    ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
-                                pixel::paint(ui, Art::Plugin, slot.center(), 28., 0.);
-                                ui.heading(crate::i18n::text("插件与技能"));
-                                if tool(ui, Icon::RefreshCw, crate::i18n::text("重新读取"))
-                                    .clicked()
-                                {
-                                    if self.extensions_ui.tab == "agents.md" {
-                                        self.instructions.refresh();
-                                    } else {
-                                        self.extensions();
-                                    }
-                                }
-                                if self.extensions_ui.tab != "agents.md" {
-                                    ui.add(
-                                        crate::widgets::TextEdit::singleline(
-                                            &mut self.tools.filter,
-                                        )
-                                        .hint_text(crate::i18n::text("搜索名称"))
-                                        .desired_width(150.0),
-                                    );
-                                }
-                            });
-                            self.extension_panel(ui);
-                        } else {
-                            self.routines(ui);
+                // Keep tab hit targets stationary, even on the first frame.
+                if self.page == Page::Plugins {
+                    // Lists own their scroll state. The heading and tab bar stay
+                    // put as the number of matches changes underneath them.
+                    let tab = self.extensions_ui.tab;
+                    let width = (ui.available_width() - 250.).clamp(130., 294.);
+                    ui.horizontal_wrapped(|ui| {
+                        let (slot, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
+                        pixel::paint(ui, Art::Plugin, slot.center(), 28., 0.);
+                        ui.heading(crate::i18n::text("插件与技能"));
+                        if tab != "agents.md" {
+                            ui.add(
+                                crate::widgets::TextEdit::singleline(&mut self.tools.filter)
+                                    .hint_text(tr("搜索当前列表", "Search this list"))
+                                    .desired_width(width),
+                            );
+                        }
+                        if tool(ui, Icon::RefreshCw, tr("刷新当前页", "Refresh this tab")).clicked()
+                        {
+                            if tab == "agents.md" {
+                                self.instructions.refresh();
+                            } else if self.chat.ready {
+                                self.chat.refresh_catalog(tab);
+                            } else {
+                                self.extensions();
+                            }
                         }
                     });
+                    self.extension_panel(ui);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt(self.page as u8)
+                        .show(ui, |ui| self.routines(ui));
+                }
             });
     }
 
@@ -557,11 +555,12 @@ impl App {
         {
             self.changes.open(ui.ctx(), &self.chat.active.cwd);
         }
-        ScrollArea::both()
-            .max_height(ui.available_height() * 0.50)
-            .show(ui, |ui| {
-                ui.monospace(&self.tools.status);
-            });
+        blocks::limited(
+            ui,
+            &self.tools.status,
+            BlockKind::Output,
+            ui.available_height() * 0.50,
+        );
         ui.separator();
         ui.add(
             crate::widgets::TextEdit::multiline(&mut self.tools.commit)

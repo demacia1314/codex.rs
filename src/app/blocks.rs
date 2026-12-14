@@ -1,0 +1,161 @@
+//! Shared presentation of Markdown and literal, read-only tool data.
+use super::*;
+use crate::chat::{Activity, Entry};
+use codex_link::snippet::{self, Kind};
+use egui_commonmark::CommonMarkViewer;
+
+pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
+    cache.render_code = Some(|ui, language, job| {
+        if matches!(language, Some("diff" | "patch")) {
+            literal(ui, &job.text, Kind::Diff);
+        } else {
+            snippet::highlighted(ui, job, language, crate::i18n::english());
+        }
+    });
+    CommonMarkViewer::new().show(ui, cache, text);
+}
+
+pub(super) fn literal(ui: &mut Ui, text: &str, kind: Kind<'_>) {
+    if !text.is_empty() {
+        snippet::show(ui, text, kind, crate::i18n::english(), false);
+    }
+}
+
+pub(super) fn limited(ui: &mut Ui, text: &str, kind: Kind<'_>, max_height: f32) {
+    if !text.is_empty() {
+        snippet::limited(ui, text, kind, crate::i18n::english(), false, max_height);
+    }
+}
+
+// Both transcript rows and subagent previews use the original command as the
+// clipboard source. A shortened caption or the exit status is never part of it.
+pub(super) fn tool_label(ui: &mut Ui, entry: &Entry) {
+    if matches!(
+        entry.activity,
+        Some(Activity::Command | Activity::Skill | Activity::Instructions)
+    ) {
+        literal(ui, &entry.label, Kind::Command);
+    } else if !entry.label.is_empty() {
+        ui.add(
+            Label::new(RichText::new(&entry.label).monospace().color(muted(ui)))
+                .wrap()
+                .selectable(true),
+        );
+    }
+}
+
+pub(super) fn tool_output(ui: &mut Ui, entry: &Entry) {
+    let kind = if entry.file_change {
+        Kind::Diff
+    } else {
+        Kind::Output
+    };
+    limited(ui, &entry.body, kind, 280.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &Context, text: &str, width: f32, events: Vec<Event>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    markdown(ui, &mut CommonMarkCache::default(), text);
+                });
+            },
+        )
+    }
+    fn bounds(out: &FullOutput, needle: &str) -> Vec<Rect> {
+        out.shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    fn click(ctx: &Context, text: &str, width: f32, pos: Pos2) -> Vec<String> {
+        [true, false]
+            .into_iter()
+            .flat_map(|pressed| {
+                frame(
+                    ctx,
+                    text,
+                    width,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                )
+                .platform_output
+                .commands
+            })
+            .filter_map(|c| {
+                if let OutputCommand::CopyText(text) = c {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_and_streaming_code_does_not_share_a_row_with_its_list_label() {
+        let code = "abcdefghXYZ".repeat(36);
+        let source = format!(
+            "1. Run this command\n\n    ~~~sh\n    echo {code}\n    ~~~\n\n2. Verify the result\n\n~~~rust\nfn demo() {{"
+        );
+        for width in [210., 360., 920.] {
+            let out = frame(&Context::default(), &source, width, vec![]);
+            let label = bounds(&out, "Run this")[0];
+            let body = bounds(&out, "echo")[0];
+            let next = bounds(&out, "Verify")[0];
+            assert!(
+                body.top() > label.bottom() && body.bottom() < next.top(),
+                "{label:?}, {body:?}, {next:?}"
+            );
+            assert!(body.right() <= width + 1., "{body:?}");
+            assert!(bounds(&out, "demo")[0].top() > next.bottom());
+        }
+    }
+
+    #[test]
+    fn isolated_copy_target_in_short_unnamed_shell_and_indented_code() {
+        let command = "-np 4 -c 393216 --kv-unified";
+        let source = format!("~~~\n{command}\n~~~\n\n~~~sh\n{command}\n~~~\n\n    echo indented\n");
+        for theme in [Visuals::dark(), Visuals::light()] {
+            let ctx = Context::default();
+            ctx.set_visuals(theme);
+            let w = 540.;
+            let out = frame(&ctx, &source, w, vec![]);
+            let rows = bounds(&out, command);
+            assert_eq!(rows.len(), 2);
+            assert!(rows[0].bottom() < rows[1].top());
+            assert!(click(&ctx, &source, w, rows[0].center()).is_empty());
+            for row in rows {
+                let pos = pos2(w - 20., row.center().y);
+                assert!(row.right() < pos.x - 16.);
+                assert_eq!(click(&ctx, &source, w, pos), [command]);
+            }
+            let row = bounds(&out, "indented")[0];
+            assert_eq!(
+                click(&ctx, &source, w, pos2(w - 20., row.center().y)),
+                ["echo indented"]
+            );
+        }
+    }
+}

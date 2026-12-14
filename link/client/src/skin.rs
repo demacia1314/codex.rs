@@ -85,27 +85,68 @@ pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     ui.add_space(3.);
 }
 
+pub(super) fn notice_text(en: bool, message: &str) -> &str {
+    let l = |a, b| tr(en, a, b);
+    match message {
+        "Session expired" => l(
+            "登录已失效，请重新登录 Link。",
+            "Your session ended. Sign in to Link again.",
+        ),
+        transport::OFFLINE => l("连接中断，正在重连…", "Connection lost. Reconnecting…"),
+        "Network unavailable" | "Could not reach Link. Check your connection and try again." => l(
+            "暂时无法连接 Link，请检查网络后重试。",
+            "Could not reach Link. Check your connection and try again.",
+        ),
+        "TLS unavailable" => l(
+            "无法建立安全连接，请检查系统时间和网络。",
+            "Secure connection unavailable. Check your clock and network.",
+        ),
+        "Check username and password" => l(
+            "登录失败，请检查 Link 账号和密码。",
+            "Sign-in failed. Check your Link username and password.",
+        ),
+        "Username unavailable" => l(
+            "此账号不可用，请换一个账号名。",
+            "Choose another username. This one is unavailable.",
+        ),
+        "Registration paused" => l(
+            "管理员已暂停注册。已有账号仍可直接登录。",
+            "Registration is paused. Existing users can still sign in.",
+        ),
+        "Invalid or expired invitation" => l(
+            "邀请码无效、已使用或已过期，请向管理员索取新码。",
+            "This invite is invalid, used or expired. Ask your administrator for a new code.",
+        ),
+        "Slow down and try again" => l(
+            "操作过于频繁，请稍后重试。",
+            "Too many attempts. Please wait before trying again.",
+        ),
+        "Friend request unavailable" => l(
+            "申请未发送，请核对对方的 Link 账号和已有申请。",
+            "Request not sent. Check the Link username and your pending requests.",
+        ),
+        "Device offline" => l(
+            "目标设备已离线，请在它上线后重试。",
+            "That device is offline. Retry when it reconnects.",
+        ),
+        "Permission denied" => l(
+            "操作未获许可，请检查共享权限和连接状态。",
+            "Access denied. Check sharing permissions and connection status.",
+        ),
+        "Invalid input" => l(
+            "提交的内容无效，请核对后重试。",
+            "Invalid input. Check the entries and retry.",
+        ),
+        "Busy · retry" => l(
+            "发送队列已满，请稍后重试。",
+            "The send queue is full. Try again shortly.",
+        ),
+        _ => message,
+    }
+}
+
 pub(super) fn notice(ui: &mut Ui, en: bool, message: &str) {
-    let text = if en {
-        message
-    } else {
-        match message {
-            "Session expired" => "登录已过期，请重新登录",
-            transport::OFFLINE => "连接中断，正在重连",
-            "Could not reach Link. Check your connection and try again." => {
-                "暂时无法连接，请检查网络后重试"
-            }
-            "Check username and password" => "请检查账号和密码",
-            "Username unavailable" => "此账号不可用，请更换账号",
-            "Invalid or expired invitation" => "邀请码无效或已过期",
-            "Slow down and try again" => "操作过于频繁，请稍后重试",
-            "Friend request unavailable" => "无法发送申请，请核对好友账号",
-            "Device offline" => "设备已离线",
-            "Permission denied" => "没有此操作的权限",
-            "Busy · retry" => "正在忙，请稍后重试",
-            _ => message,
-        }
-    };
+    let text = notice_text(en, message);
     let c = ui.visuals().error_fg_color;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(3., 16.), Sense::hover());
@@ -250,7 +291,7 @@ pub(super) fn identity(ui: &mut Ui, art: Art, title: &str, secondary: &str) {
     });
 }
 
-pub(super) fn editor(ui: &mut Ui, art: Art, edit: TextEdit<'_>, hint: &str) {
+pub(super) fn editor(ui: &mut Ui, art: Art, edit: TextEdit<'_>, hint: &str) -> Response {
     let p = ui.painter().clone();
     let bg = p.add(Shape::Noop);
     let r = ui.add(
@@ -275,7 +316,7 @@ pub(super) fn editor(ui: &mut Ui, art: Art, edit: TextEdit<'_>, hint: &str) {
         ),
     );
     paint(ui, art, r.rect.left_center() + vec2(21., 0.), 22., over);
-    r.on_hover_text(hint);
+    r.on_hover_text(hint)
 }
 
 pub(super) fn activity(ui: &mut Ui, en: bool, online: bool, working: bool, me: bool) {

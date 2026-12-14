@@ -483,10 +483,7 @@ impl App {
             && !self.chat.busy
             && (self.chat.pool != next.pool || self.chat.model != next.model)
         {
-            self.chat.effort.clear();
-            self.chat.tier = None;
-            self.chat.pool = next.pool;
-            self.chat.model.clone_from(&next.model);
+            self.chat.use_model(next.pool, &next.model);
         }
         self.settings = next;
         self.notice = format!(

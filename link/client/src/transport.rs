@@ -7,6 +7,8 @@ const ENDPOINT: &str = "https://sub.demacia1314.icu/codex-link/api";
 pub enum Event {
     Account(V),
     State(V),
+    SyncLost,
+    Published(Result<(), Duration>),
     Done,
     MessageResult(bool),
     FriendResult(bool),
@@ -18,10 +20,10 @@ pub struct Transport {
     pub events: mpsc::Receiver<Event>,
 }
 pub fn start(ctx: egui::Context, session: &V) -> Transport {
-    let (tx, mut rx) = queue::channel::<V>(24);
+    let (tx, rx) = queue::channel::<V>(24);
     // Backpressure while Android has suspended the renderer.
     let (events, read) = mpsc::sync_channel(12);
-    let mut token = session["token"].as_str().unwrap_or("").to_owned();
+    let token = session["token"].as_str().unwrap_or("").to_owned();
     std::thread::spawn(move || {
         let emit = |e| {
             let _ = events.send(e);
@@ -37,120 +39,206 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
             let Ok(client) = Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
+                // A lost reply is not proof that a remote action did not run.
+                .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(6))
                 .timeout(Duration::from_secs(23))
-                .build() else {
-                    return emit(Event::Error("TLS unavailable".into()));
+                .build()
+            else {
+                return emit(Event::Error("TLS unavailable".into()));
+            };
+            run(token, rx, emit, async |token, body| {
+                post(&client, token, body).await
+            })
+            .await;
+        });
+    });
+    Transport { tx, events: read }
+}
+
+enum Failure {
+    Temporary,
+    Limited(u64),
+    Rejected(String),
+    Expired,
+}
+
+#[derive(Default)]
+struct Retry(u8);
+
+impl Retry {
+    fn delay(&mut self, failure: &Failure) -> Duration {
+        self.0 = self.0.saturating_add(1);
+        let power = 1_u64 << (self.0 - 1).min(5);
+        match failure {
+            Failure::Temporary if self.0 == 1 => Duration::from_millis(160),
+            Failure::Temporary => Duration::from_secs(power / 2),
+            Failure::Limited(after) => Duration::from_secs((3 * power).max(*after).min(300)),
+            _ => Duration::from_secs(30),
+        }
+    }
+}
+
+// Retry only reads and idempotent snapshots. The timer belongs to the poll
+// branch so watch, leave and logout remain responsive even under rate limits.
+async fn run(
+    mut token: String,
+    mut rx: queue::Receiver<V>,
+    emit: impl Fn(Event),
+    request: impl AsyncFn(&str, &V) -> Result<V, Failure>,
+) {
+    let mut ack: Vec<V> = Vec::new();
+    let mut target = String::new();
+    let mut cursor = V::Null;
+    let mut revision = V::Null;
+    let mut sync = Retry::default();
+    let mut publish = Retry::default();
+    let mut resume = tokio::time::Instant::now();
+    loop {
+        let req =
+            json!({"op":"sync","ack":ack,"device":target,"cursor":cursor,"revision":revision});
+        let reply = tokio::select! {
+            data = async {
+                if sync.0 > 0 { tokio::time::sleep_until(resume).await; }
+                request(&token, &req).await
+            }, if !token.is_empty() => data,
+            cmd = rx.recv() => {
+                let Some(body) = cmd else { break };
+                let op = body["op"].as_str().unwrap_or_default();
+                if op == "watch" {
+                    target = body["device"].as_str().unwrap_or("").into();
+                    revision = V::Null;
+                    cursor = V::Null;
+                    continue;
+                }
+                if token.is_empty() && !matches!(op, "login" | "register") {
+                    continue;
+                }
+                let message = op == "send"
+                    && matches!(body["action"]["kind"].as_str(), Some("message" | "note"));
+                // Also block commands already queued between the first failed
+                // poll and the UI learning that its last snapshot is stale.
+                let result = if sync.0 > 0 && matches!(op, "send" | "permit" | "publish") {
+                    Err(Failure::Temporary)
+                } else {
+                    request(&token, &body).await
                 };
-            let mut ack: Vec<V> = Vec::new();
-            let mut target = String::new();
-            let mut cursor = V::Null;
-            let mut revision = V::Null;
-            loop {
-                let req = json!({"op":"sync","ack":ack,"device":target,"cursor":cursor,"revision":revision});
-                // Only cancel the long poll. A mutation that has started must finish once.
-                let reply = tokio::select! {
-                    data = post(&client, &token, &req), if !token.is_empty() => data,
-                    cmd = rx.recv() => {
-                        let Some(body) = cmd else { break };
-                        let op = body["op"].as_str().unwrap_or_default();
-                        if op == "watch" {
-                            target = body["device"].as_str().unwrap_or("").into();
-                            revision = V::Null;
-                            cursor = V::Null;
-                            continue;
+                match result {
+                    Ok(data) if matches!(op, "login" | "register" | "logout") => {
+                        let account = if op == "logout" { V::Null } else { data };
+                        token = account["token"].as_str().unwrap_or("").to_owned();
+                        emit(Event::Account(account));
+                    }
+                    Ok(_) => {
+                        if message {
+                            emit(Event::MessageResult(true));
+                        } else if op == "request" {
+                            emit(Event::FriendResult(true));
+                        } else if op == "publish" {
+                            publish = Retry::default();
+                            emit(Event::Published(Ok(())));
+                        } else {
+                            emit(Event::Done);
                         }
-                        if token.is_empty() && !matches!(op, "login" | "register") {
-                            continue;
-                        }
-                        let message = op == "send"
-                            && matches!(body["action"]["kind"].as_str(), Some("message" | "note"));
-                        match post(&client, &token, &body).await {
-                            Ok(data) if matches!(op, "login" | "register" | "logout") => {
-                                let account = if op == "logout" { V::Null } else { data };
-                                token = account["token"].as_str().unwrap_or("").to_owned();
-                                emit(Event::Account(account));
-                            }
-                            Ok(_) => {
-                                if message {
-                                    emit(Event::MessageResult(true));
-                                } else if op == "request" {
-                                    emit(Event::FriendResult(true));
-                                } else if op != "publish" {
-                                    emit(Event::Done);
-                                }
-                                cursor = V::Null;
-                                continue;
-                            }
-                            Err(Event::Expired) => {
-                                token.clear();
-                                emit(Event::Expired);
-                            }
-                            Err(e) => {
-                                if message {
-                                    emit(Event::MessageResult(false));
-                                } else if op == "request" {
-                                    emit(Event::FriendResult(false));
-                                }
-                                // A lost response may invalidate the view in the UI. Force a
-                                // complete snapshot even when the peer did not change.
-                                revision = V::Null;
-                                cursor = V::Null;
-                                emit(e);
-                                continue;
-                            }
-                        }
-                        target.clear();
-                        ack.clear();
-                        revision = V::Null;
                         cursor = V::Null;
                         continue;
                     }
-                };
-                match reply {
-                    Ok(mut data) => {
-                        cursor = data["cursor"].take();
-                        revision = data["revision"].clone();
-                        if let Some(items) = data["actions"].as_array_mut() {
-                            items.retain(|item| !ack.contains(&item["receipt"]));
-                            ack = items.iter().map(|item| item["receipt"].clone()).collect();
-                            if !ack.is_empty() { cursor = V::Null; }
-                        }
-                        emit(Event::State(data));
-                    }
-                    Err(Event::Expired) => {
+                    Err(Failure::Expired) => {
                         token.clear();
-                        target.clear();
-                        ack.clear();
-                        revision = V::Null;
-                        cursor = V::Null;
                         emit(Event::Expired);
                     }
                     Err(e) => {
                         revision = V::Null;
                         cursor = V::Null;
-                        emit(e);
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        if op == "publish" {
+                            // The UI rebuilds the newest snapshot on retry. Never
+                            // queue a backlog of stale snapshots while offline.
+                            emit(Event::Published(Err(publish.delay(&e))));
+                            if let Failure::Rejected(reason) = e {
+                                emit(Event::Error(reason));
+                            }
+                            continue;
+                        }
+                        if message {
+                            emit(Event::MessageResult(false));
+                        } else if op == "request" {
+                            emit(Event::FriendResult(false));
+                        }
+                        emit(Event::Error(match e {
+                            Failure::Limited(_) => "Slow down and try again".into(),
+                            Failure::Rejected(reason) => reason,
+                            _ => OFFLINE.into(),
+                        }));
+                        continue;
                     }
                 }
+                target.clear();
+                ack.clear();
+                sync = Retry::default();
+                publish = Retry::default();
+                revision = V::Null;
+                cursor = V::Null;
+                continue;
             }
-        });
-    });
-    Transport { tx, events: read }
+        };
+        match reply {
+            Ok(mut data) => {
+                sync = Retry::default();
+                cursor = data["cursor"].take();
+                revision = data["revision"].clone();
+                if let Some(items) = data["actions"].as_array_mut() {
+                    let receipts = items.iter().map(|item| item["receipt"].clone()).collect();
+                    items.retain(|item| !ack.contains(&item["receipt"]));
+                    ack = receipts;
+                    if !ack.is_empty() {
+                        cursor = V::Null;
+                    }
+                }
+                emit(Event::State(data));
+            }
+            Err(Failure::Expired) => {
+                token.clear();
+                target.clear();
+                ack.clear();
+                sync = Retry::default();
+                publish = Retry::default();
+                revision = V::Null;
+                cursor = V::Null;
+                emit(Event::Expired);
+            }
+            Err(e) => {
+                // A fresh snapshot also bypasses the 14 s long poll.
+                revision = V::Null;
+                cursor = V::Null;
+                resume = tokio::time::Instant::now() + sync.delay(&e);
+                if sync.0 > 1 || !matches!(e, Failure::Temporary) {
+                    emit(Event::SyncLost);
+                }
+                if let Failure::Rejected(reason) = e {
+                    emit(Event::Error(reason));
+                }
+            }
+        }
+    }
 }
-async fn post(client: &Client, token: &str, body: &V) -> Result<V, Event> {
-    let offline = || Event::Error(OFFLINE.into());
-    let r = client
-        .post(ENDPOINT)
-        .bearer_auth(token)
-        .json(body)
-        .send()
-        .await
-        .map_err(|_| offline())?;
+
+async fn post(client: &Client, token: &str, body: &V) -> Result<V, Failure> {
+    let mut req = client.post(ENDPOINT).bearer_auth(token).json(body);
+    if body["op"] == "publish" || (body["op"] == "sync" && body["cursor"].is_null()) {
+        req = req.timeout(Duration::from_secs(8));
+    }
+    let r = req.send().await.map_err(|_| Failure::Temporary)?;
     match r.status() {
-        StatusCode::OK => r.json::<V>().await.map_err(|_| offline()),
-        StatusCode::UNAUTHORIZED => Err(Event::Expired),
-        status if status.is_client_error() => Err(Event::Error(
+        StatusCode::OK => r.json::<V>().await.map_err(|_| Failure::Temporary),
+        StatusCode::UNAUTHORIZED => Err(Failure::Expired),
+        StatusCode::TOO_MANY_REQUESTS => Err(Failure::Limited(
+            r.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .unwrap_or_default(),
+        )),
+        StatusCode::REQUEST_TIMEOUT => Err(Failure::Temporary),
+        status if status.is_client_error() => Err(Failure::Rejected(
             r.text()
                 .await
                 .unwrap_or_default()
@@ -158,6 +246,132 @@ async fn post(client: &Client, token: &str, body: &V) -> Result<V, Event> {
                 .take(110)
                 .collect(),
         )),
-        _ => Err(offline()),
+        _ => Err(Failure::Temporary),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retry_is_quick_once_then_bounded_and_respects_rate_limits() {
+        let mut retry = Retry::default();
+        assert_eq!(retry.delay(&Failure::Temporary), Duration::from_millis(160));
+        for seconds in [1, 2, 4, 8, 16, 16] {
+            assert_eq!(
+                retry.delay(&Failure::Temporary),
+                Duration::from_secs(seconds)
+            );
+        }
+        assert_eq!(
+            Retry::default().delay(&Failure::Limited(47)),
+            Duration::from_secs(47)
+        );
+        assert_eq!(
+            Retry::default().delay(&Failure::Limited(0)),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gateway_retry_keeps_receipts_and_logout_interrupts_rate_limit() {
+        let (tx, rx) = queue::channel(8);
+        let (events, mut received) = queue::unbounded_channel();
+        let calls = Cell::new(0);
+        let worker = run(
+            "fixture".into(),
+            rx,
+            |e| events.send(e).unwrap(),
+            async |_, body| {
+                if body["op"] == "logout" {
+                    return Ok(V::Null);
+                }
+                assert_eq!(body["op"], "sync", "stale action escaped during backoff");
+                match calls.replace(calls.get() + 1) {
+                    0 => Ok(json!({"cursor":2,"revision":5,"actions":[{"receipt":"once"}]})),
+                    1 => {
+                        assert_eq!(body["revision"], 5);
+                        Err(Failure::Temporary)
+                    }
+                    2 => {
+                        assert!(body["cursor"].is_null() && body["revision"].is_null());
+                        assert_eq!(body["ack"], json!(["once"]));
+                        Ok(json!({"cursor":2,"revision":5,"actions":[{"receipt":"once"}]}))
+                    }
+                    3 => Err(Failure::Limited(60)),
+                    _ => panic!("rate limit bypassed"),
+                }
+            },
+        );
+        let scenario = async {
+            assert!(
+                matches!(received.recv().await, Some(Event::State(v)) if v["actions"].as_array().unwrap().len()==1)
+            );
+            assert!(
+                matches!(received.recv().await, Some(Event::State(v)) if v["actions"]==json!([]))
+            );
+            assert!(matches!(received.recv().await, Some(Event::SyncLost)));
+            tx.send(json!({"op":"watch","device":"next"}))
+                .await
+                .unwrap();
+            tx.send(json!({"op":"send","action":{"kind":"message"}}))
+                .await
+                .unwrap();
+            tx.send(json!({"op":"logout"})).await.unwrap();
+            assert!(matches!(
+                received.recv().await,
+                Some(Event::MessageResult(false))
+            ));
+            assert!(matches!(received.recv().await, Some(Event::Error(_))));
+            assert!(matches!(
+                received.recv().await,
+                Some(Event::Account(V::Null))
+            ));
+        };
+        tokio::select! {
+            _ = worker => panic!("worker stopped"),
+            result = tokio::time::timeout(Duration::from_secs(3),scenario) => result.unwrap(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lost_message_reply_is_never_replayed() {
+        let (tx, rx) = queue::channel(8);
+        let (events, mut received) = queue::unbounded_channel();
+        let sends = Cell::new(0);
+        let worker = run(
+            "fixture".into(),
+            rx,
+            |e| events.send(e).unwrap(),
+            async |_, body| match body["op"].as_str() {
+                Some("send") => {
+                    assert_eq!(sends.replace(1), 0);
+                    Err(Failure::Temporary)
+                }
+                Some("sync") if sends.get() == 1 => {
+                    sends.set(2);
+                    Ok(json!({"cursor":3}))
+                }
+                Some("sync") => std::future::pending().await,
+                _ => panic!("unexpected command"),
+            },
+        );
+        tx.send(json!({"op":"send","action":{"kind":"message"}}))
+            .await
+            .unwrap();
+        let scenario = async {
+            assert!(matches!(
+                received.recv().await,
+                Some(Event::MessageResult(false))
+            ));
+            assert!(matches!(received.recv().await, Some(Event::Error(_))));
+            assert!(matches!(received.recv().await, Some(Event::State(_))));
+        };
+        tokio::select! {
+            _ = worker => panic!("worker stopped"),
+            result = tokio::time::timeout(Duration::from_secs(3),scenario) => result.unwrap(),
+        }
     }
 }

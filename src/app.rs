@@ -12,6 +12,8 @@ use std::{sync::mpsc, time::Duration};
 
 mod appearance;
 mod attachments;
+mod blocks;
+use codex_link::snippet::Kind as BlockKind;
 mod changes;
 mod close;
 mod console;
@@ -32,6 +34,7 @@ mod quota;
 mod route_stats;
 mod selector;
 mod shell;
+use shell::NavigationClick;
 mod slash;
 mod split;
 mod tools;
@@ -61,6 +64,7 @@ pub struct App {
     ctx: Context,
     close_area: Option<(Rect, LayerId)>,
     settings: Settings,
+    save_choice_at: Option<Instant>,
     transition: Transition,
     updater: crate::update::Updater,
     picker: selector::Picker,
@@ -100,6 +104,7 @@ pub struct App {
     slash: slash::Palette,
     side: Option<Chat>,
     prompts: Vec<prompts::Prompt>,
+    prompt_refresh: prompts::Refresh,
     previous: Page,
     window_title: String,
     entered: Instant,
@@ -113,13 +118,15 @@ impl App {
         let transition = Transition::new(ctx, &settings);
         let mut chat = Chat::desktop(ctx, gateway.clone(), &settings);
         chat.restore_permissions(&settings);
+        chat.load_model_choices(&settings);
         let cache_models = settings.models();
         Self {
             extensions_ui: Default::default(),
             instructions: Default::default(),
             slash: Default::default(),
             side: None,
-            prompts: prompts::load(),
+            prompts: vec![],
+            prompt_refresh: prompts::Refresh::start(ctx),
             ctx: ctx.clone(),
             close_area: None,
             updater: Default::default(),
@@ -134,6 +141,7 @@ impl App {
             #[cfg(feature = "ui-smoke")]
             capture_frame: None,
             edit: settings.clone(),
+            save_choice_at: None,
             transition,
             settings,
             gateway,
@@ -166,6 +174,7 @@ impl App {
     }
 
     fn persist(&mut self) {
+        self.save_choice_at = None;
         self.edit.pinned.clone_from(&self.settings.pinned);
         self.edit.presets.clone_from(&self.settings.presets);
         if let Err(error) = self.settings.save() {
@@ -177,12 +186,23 @@ impl App {
         }
     }
 
+    // Slider changes are committed on release. Coalesce repeated key presses
+    // before encrypting settings, without delaying the engine update.
+    fn adjust_reasoning(&mut self) {
+        self.chat.adjust_live();
+        if self.chat.remember_model_choice(&mut self.settings) {
+            self.edit.reasoning.clone_from(&self.settings.reasoning);
+            self.save_choice_at = Some(Instant::now() + Duration::from_millis(350));
+            self.ctx.request_repaint();
+        }
+    }
+
     fn new_chat(&mut self, cwd: String) {
         self.chat.reset(cwd);
         self.reset_view();
-        self.prompts = prompts::load();
-        self.chat.model = self.settings.model.clone();
-        self.chat.pool = self.settings.pool;
+        self.prompt_refresh.request(&self.ctx);
+        self.chat
+            .use_model(self.settings.pool, &self.settings.model);
     }
 
     fn choose_access(&mut self, access: crate::engine::Access) {
@@ -227,6 +247,7 @@ impl App {
         self.chat.active.cwd = cwd;
         self.chat.recent_drafts = recent;
         self.chat.restore_permissions(&self.settings);
+        self.chat.load_model_choices(&self.settings);
         self.chat.draft = draft;
         self.chat.images = images;
     }
@@ -243,6 +264,14 @@ fn close_window(ctx: &Context) {
 
 impl App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.prompt_refresh.poll(&mut self.prompts);
+        if let Some(deadline) = self.save_choice_at {
+            if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(delay);
+            } else {
+                self.persist();
+            }
+        }
         self.updater.poll(ctx, !self.settings.disable_update_checks);
         match self.updater.state {
             crate::update::State::Restarting => {
@@ -277,14 +306,17 @@ impl App {
             let starting = self.chat.waiting("initialize");
             let target = self.chat.loading.as_ref().map(|(_, t)| t.id.clone());
             self.chat.poll(ctx);
+            if self.chat.ready {
+                self.updater.cleanup_after_startup();
+            }
             self.control.sync(
                 &mut self.chat,
                 self.settings.computer_use,
                 self.page == Page::Settings,
             );
             if target.as_ref().is_some_and(|id| id == &self.chat.active.id) {
-                self.reset_view();
-                if self.nav.searching && !self.search.trim().is_empty() {
+                self.reset_document();
+                if self.page == Page::Chat && self.nav.searching && !self.search.trim().is_empty() {
                     self.find.open(self.search.trim());
                 }
             }
@@ -563,6 +595,163 @@ fn age(timestamp: i64) -> String {
 
 #[cfg(feature = "ui-smoke")]
 impl App {
+    fn catalog_fixture(&mut self, view: &str) {
+        use crate::chat::Plugin;
+        use serde_json::json;
+        self.page = Page::Plugins;
+        self.tools.filter.clear();
+        self.extensions_ui.tab = match view {
+            "plugins" => "market",
+            "apps" => "apps",
+            "hooks" => "hooks",
+            "skills-panel" => "skills",
+            "mcp-panel" => "mcp",
+            _ => "plugins",
+        };
+        self.chat.error.clear();
+        self.chat.active.cwd = "C:/example/Atlas".into();
+        self.chat.catalog = Default::default();
+        let catalog = &mut self.chat.catalog;
+        catalog.plugins = [
+            (
+                "openai-templates",
+                "openai-curated-remote",
+                tr(
+                    "从精选模板快速创建演示文稿和项目文档。",
+                    "Start a presentation or project brief from a curated template.",
+                ),
+                true,
+                true,
+                true,
+            ),
+            (
+                "release-notes",
+                "team-tools",
+                tr(
+                    "整理近期提交，生成带有版本号的更新日志。",
+                    "Turn recent commits into a versioned changelog.",
+                ),
+                false,
+                false,
+                true,
+            ),
+            (
+                "design-review",
+                "studio",
+                tr(
+                    "对照设计稿检查间距、对比度和键盘导航。",
+                    "Review spacing, contrast and keyboard navigation against a design.",
+                ),
+                true,
+                true,
+                true,
+            ),
+            (
+                "data-explorer",
+                "team-tools",
+                tr(
+                    "分析表格并找出异常数据。",
+                    "Profile tables and flag unusual values.",
+                ),
+                true,
+                false,
+                true,
+            ),
+            (
+                "deployment-map",
+                "studio",
+                tr(
+                    "查看服务依赖和部署环境。",
+                    "Explore service dependencies and deployment targets.",
+                ),
+                false,
+                false,
+                false,
+            ),
+            (
+                "test-recorder",
+                "team-tools",
+                tr(
+                    "录制测试步骤并生成可复用的检查清单。",
+                    "Capture test steps and turn them into reusable checks.",
+                ),
+                true,
+                true,
+                true,
+            ),
+        ]
+        .map(
+            |(name, market, description, installed, enabled, available)| Plugin {
+                id: format!("{name}@{market}"),
+                name: name.into(),
+                market: market.into(),
+                description: description.into(),
+                params: json!({"pluginName":name,"remoteMarketplaceName":market}),
+                installed,
+                enabled,
+                available,
+            },
+        )
+        .to_vec();
+        self.chat.skills = [
+            (
+                "audit",
+                tr(
+                    "核对项目结构与依赖版本。",
+                    "Check project structure and dependency versions.",
+                ),
+            ),
+            (
+                "bench",
+                tr(
+                    "运行性能基准，标出帧耗时的变化。",
+                    "Run benchmarks and identify changes in frame time.",
+                ),
+            ),
+            (
+                "review",
+                tr(
+                    "审查当前变更并标注潜在回归。",
+                    "Review local changes and flag potential regressions.",
+                ),
+            ),
+            (
+                "theme",
+                tr("预览暗色与亮色主题。", "Preview dark and light themes."),
+            ),
+        ]
+        .map(|(name, description)| {
+            (
+                name.into(),
+                description.into(),
+                format!("C:/example/skills/{name}/SKILL.md"),
+            )
+        })
+        .to_vec();
+        catalog.disabled = vec![(
+            "docs".into(),
+            tr("生成接口文档。", "Generate API documentation.").into(),
+            "C:/example/skills/docs/SKILL.md".into(),
+        )];
+        catalog.servers = vec![
+            json!({"name":"workspace","environmentId":"Atlas","tools":{"read_file":{},"list":{},"find":{}},"resources":[{"name":"Roadmap","uri":"notes://roadmap"}],"authStatus":"oAuth"}),
+            json!({"name":"design-library","environmentId":"Studio","tools":{"list_components":{}},"authStatus":"notLoggedIn"}),
+            json!({"name":"docs","environmentId":"Atlas","tools":{"search":{},"read":{}},"resources":[{"name":"Guide","uri":"docs://guide"},{"name":"API","uri":"docs://api"}],"authStatus":"bearerToken"}),
+        ];
+        catalog.apps = [
+            ("Calendar",tr("查看近期日程和会议。","Check upcoming events and meetings."),true),
+            ("Project Drive",tr("检索项目文件和共享文档。","Search shared documents and project files."),false),
+            ("Issue Tracker",tr("查看缺陷、优先级和负责人。","Find issues, their priority and their owners."),true),
+            ("Notes",tr("检索工作笔记。","Find notes across notebooks."),false),
+        ].map(|(name,description,connected)|json!({"name":name,"id":name,"description":description,"isAccessible":connected,"isEnabled":connected})).to_vec();
+        catalog.hooks = [
+            ("SessionStart","Trusted",tr("加载项目偏好设置。","Load workspace preferences.")),
+            ("PreToolUse","Pending",tr("运行工具前检查目标路径。","Review target paths before running tools.")),
+            ("Stop","Trusted",tr("将测试结果写入本地摘要。","Save test results to a local summary.")),
+        ].map(|(event,status,message)|json!({"eventName":event,"trustStatus":status,"statusMessage":message,"sourcePath":format!("C:/example/Atlas/hooks/{event}.json")})).to_vec();
+        self.chat.finish_catalog_fixture();
+    }
+
     fn capture(&mut self, ctx: &Context) {
         let frame = ctx.cumulative_frame_nr();
         if frame == 6
@@ -606,15 +795,10 @@ impl App {
                 Ok("projects") => self.page = Page::Projects,
                 Ok("about") => self.page = Page::Updates,
                 Ok("automations") => self.page = Page::Routines,
-                Ok(view @ ("installed" | "apps" | "hooks")) => {
-                    self.page = Page::Plugins;
-                    self.extensions_ui.tab = match view {
-                        "apps" => "apps",
-                        "hooks" => "hooks",
-                        _ => "plugins",
-                    };
-                    self.extensions();
-                }
+                Ok(
+                    view @ ("installed" | "plugins" | "skills-panel" | "mcp-panel" | "apps"
+                    | "hooks"),
+                ) => self.catalog_fixture(view),
                 Ok(view @ ("download" | "update-ready" | "update" | "install")) => {
                     self.updater.example(view)
                 }
@@ -636,11 +820,6 @@ impl App {
                 Ok("stats") => {
                     self.page = Page::Log;
                     self.gateway.example_stats();
-                }
-                Ok("plugins") => {
-                    self.page = Page::Plugins;
-                    self.extensions_ui.tab = "market";
-                    self.extensions();
                 }
                 Ok("presets") => {
                     self.settings.presets[0] = "/review base main".into();
@@ -763,15 +942,16 @@ impl App {
                     | "find" | "files" | "files-narrow" | "git" | "git-narrow" | "archive"
                     | "drafts" | "queue" | "media" | "media-hover" | "history-menu" | "background"
                     | "commands-closed" | "commands-open" | "commands-find" | "mcp-log"
-                    | "instructions" | "skills-panel" | "mcp-panel" | "activity" | "effort-picker"
-                    | "welcome" | "access-picker" | "selector-small" | "effort-small"
-                    | "link-preview" | "approval" | "approval-small" | "agent-strip"
-                    | "agent-cards" | "current" | "skill-create" | "mcp-create" | "rewind"
-                    | "split" | "rename-title" | "interrupted" | "effort-light",
+                    | "instructions" | "activity" | "effort-picker" | "welcome" | "access-picker"
+                    | "selector-small" | "effort-small" | "link-preview" | "approval"
+                    | "approval-small" | "agent-strip" | "agent-cards" | "current" | "skill-create"
+                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
+                    | "effort-light" | "snippets" | "snippets-light" | "snippets-small"
+                    | "snippets-long",
                 ) => {
                     if matches!(
                         std::env::var("VIEW").as_deref(),
-                        Ok("light" | "effort-light")
+                        Ok("light" | "effort-light" | "snippets-light")
                     ) {
                         self.settings.dark = false;
                     }
@@ -782,6 +962,7 @@ impl App {
                             | "git-narrow"
                             | "selector-small"
                             | "effort-small"
+                            | "snippets-small"
                             | "approval-small")
                     ) {
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790.0, 550.0)));
@@ -872,8 +1053,34 @@ impl App {
                     }
                     if let Ok(view) = std::env::var("VIEW") {
                         match view.as_str() {
+                            "snippets" | "snippets-light" | "snippets-small" | "snippets-long" => {
+                                self.chat.entries.truncate(2);
+                                self.chat.entries[0].body = tr(
+                                    "把参数和示例分开给我。",
+                                    "Show the flags and the example separately.",
+                                )
+                                .into();
+                                self.chat.entries[1].body = format!(
+                                    "{}\n\n```\n-np 4 -c 393216 --kv-unified\n```\n\n{}\n\n```rust\nfn main() {{\n    println!(\"Hello, world!\");\n}}\n```",
+                                    tr("启动参数", "Launch flags"),
+                                    tr("Rust 示例", "Rust example")
+                                );
+                                if view == "snippets-small" {
+                                    self.settings.typography.code = 21;
+                                }
+                                if view == "snippets-long" {
+                                    self.chat.entries[1].body = format!(
+                                        "1. Run the following\n\n    ~~~sh\n    echo {}\n    ~~~\n\n2. Check the diff\n\n> ```diff\n> @@ -1,1 +1,1 @@\n> -enabled=false\n> +enabled=true\n> ```",
+                                        "abc中文".repeat(36)
+                                    );
+                                }
+                            }
                             "effort-light" | "effort-picker" | "effort-small" => {
                                 self.chat.ready = true;
+                                if view == "effort-small" {
+                                    self.chat.tier = Some("default".into());
+                                    self.chat.ultra_tiers.clear();
+                                }
                                 self.chat.efforts.insert(
                                     self.chat.model.clone(),
                                     [
@@ -914,7 +1121,7 @@ impl App {
                                 self.settings.panel_widths = [300, 360];
                                 self.details = true;
                             }
-                            "skills-panel" | "mcp-panel" | "skill-create" | "mcp-create" => {
+                            "skill-create" | "mcp-create" => {
                                 self.extensions_ui.adding = view.ends_with("create");
                                 self.chat.active.cwd = std::env::current_dir()
                                     .unwrap()
@@ -1184,45 +1391,6 @@ impl App {
         };
         if self.files.open {
             self.files.preview_first(ctx);
-        }
-        if std::env::var("VIEW").as_deref() == Ok("skills-panel") && frame > 6 {
-            self.chat.skills = [
-                (
-                    "audit",
-                    tr(
-                        "核对项目结构与依赖版本。",
-                        "Check project structure and dependency versions.",
-                    ),
-                ),
-                (
-                    "bench",
-                    tr(
-                        "运行本地性能基准，标出帧耗时的变化。",
-                        "Run benchmarks and identify changes in frame time.",
-                    ),
-                ),
-                ("review", tr("审查当前变更。", "Review local changes.")),
-                (
-                    "theme",
-                    tr("预览暗色与亮色主题。", "Preview dark and light themes."),
-                ),
-            ]
-            .map(|(name, d)| {
-                (
-                    name.into(),
-                    d.into(),
-                    format!("C:/example/skills/{name}/SKILL.md"),
-                )
-            })
-            .to_vec();
-            self.chat.catalog.disabled = vec![(
-                "docs".into(),
-                "Documentation".into(),
-                "C:/example/skills/docs/SKILL.md".into(),
-            )];
-        }
-        if std::env::var("VIEW").as_deref() == Ok("mcp-panel") && frame > 6 {
-            self.chat.catalog.servers=["workspace","design","docs"].map(|name|serde_json::json!({"name":name,"tools":{"read_file":{},"list":{},"find":{}},"resources":[{"name":"notes"}],"authStatus":"oAuth"})).to_vec();
         }
         if std::env::var("VIEW").as_deref() == Ok("history-menu") && frame > 6 {
             self.menu_preview(ctx);

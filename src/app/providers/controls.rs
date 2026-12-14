@@ -10,13 +10,11 @@ pub(in crate::app) fn segments(
 ) {
     let size = TextStyle::Button.resolve(ui.style()).size.clamp(13., 18.);
     let font = FontId::proportional(size);
-    let widths = labels.map(|s| {
+    let captions = labels.map(|s| {
         ui.painter()
-            .layout_no_wrap(s.to_owned(), font.clone(), ink(ui))
-            .size()
-            .x
-            + 31.
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER)
     });
+    let widths = captions.each_ref().map(|caption| caption.size().x + 31.);
     let w = widths[0] + widths[1];
     let (rect, _) =
         ui.allocate_exact_size(vec2(w, if underline { 38. } else { 34. }), Sense::hover());
@@ -42,6 +40,9 @@ pub(in crate::app) fn segments(
             *value = i == 1;
         }
         hover[i] = res.hovered() || res.has_focus();
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
     }
     let phase = ease(ui.ctx().animate_bool(id, *value));
     let track = Rect::from_min_size(
@@ -83,11 +84,9 @@ pub(in crate::app) fn segments(
         } else {
             muted(ui)
         };
-        ui.painter().text(
-            r.center() - vec2(0., if underline { 2. } else { 0. }),
-            Align2::CENTER_CENTER,
-            labels[i],
-            font.clone(),
+        ui.painter().galley(
+            r.center() - captions[i].size() * 0.5 - vec2(0., if underline { 2. } else { 0. }),
+            captions[i].clone(),
             color,
         );
     }
@@ -153,7 +152,8 @@ pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut E
                             ui.set_height(46.);
                             for (n, p) in providers.iter().enumerate() {
                                 let active = n == editor.index;
-                                let name = short(&label(p), 18);
+                                let full_name = label(p);
+                                let name = short(&full_name, 18);
                                 let count = if p.enabled {
                                     p.mappings().count().to_string()
                                 } else {
@@ -161,14 +161,19 @@ pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut E
                                 };
                                 let title = format!("{name}  ·  {count}");
                                 let font = FontId::proportional(14.5);
-                                let w = ui
-                                    .painter()
-                                    .layout_no_wrap(title.clone(), font.clone(), ink(ui))
-                                    .size()
-                                    .x
-                                    + 50.;
+                                let caption =
+                                    ui.painter()
+                                        .layout_no_wrap(title, font, Color32::PLACEHOLDER);
+                                let w = caption.size().x + 50.;
                                 let (outer, res) =
                                     ui.allocate_exact_size(vec2(w, 45.), Sense::click());
+                                if active && editor.reveal_tab {
+                                    res.scroll_to_me(Some(Align::Center));
+                                    editor.reveal_tab = false;
+                                }
+                                if !ui.is_rect_visible(outer) {
+                                    continue;
+                                }
                                 let key = ui.id().with(&p.id);
                                 let phase = ease(ui.ctx().animate_bool(key, active));
                                 let hover = ui.ctx().animate_bool(key.with("hover"), res.hovered());
@@ -210,11 +215,9 @@ pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut E
                                     22.,
                                     hover,
                                 );
-                                ui.painter().text(
-                                    r.left_center() + vec2(35., 1.),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    font,
+                                ui.painter().galley(
+                                    r.left_center() + vec2(35., 1. - caption.size().y * 0.5),
+                                    caption,
                                     if active {
                                         accent(ui)
                                     } else if p.enabled {
@@ -223,13 +226,9 @@ pub(super) fn folders(ui: &mut Ui, providers: &mut Vec<Provider>, editor: &mut E
                                         muted(ui)
                                     },
                                 );
-                                if active && editor.reveal_tab {
-                                    res.scroll_to_me(Some(Align::Center));
-                                    editor.reveal_tab = false;
-                                }
                                 if res
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(p.display_name())
+                                    .on_hover_text(full_name)
                                     .clicked()
                                 {
                                     clicked = Some(n);

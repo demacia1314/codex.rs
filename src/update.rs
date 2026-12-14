@@ -1,3 +1,5 @@
+mod cleanup;
+
 use crate::i18n::text;
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
@@ -7,7 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
@@ -215,11 +217,18 @@ async fn check_api(client: &Client) -> Result<State> {
     Ok(release.newer()?.map_or(State::Current, State::Available))
 }
 
-fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
+// The download is delete-pending from creation until the verified swap.
+// Windows also closes the handle on a crash, unlike a path-only TempPath.
+pub struct Staged {
+    file: fs::File,
+    temp: tempfile::TempPath,
+}
+
+fn stage(path: &Path) -> Result<Staged> {
     let directory = path.parent().context(text("无法定位安装目录"))?;
-    tempfile::Builder::new()
+    let mut temp = tempfile::Builder::new()
         .prefix(".codex-rs-")
-        .tempfile_in(directory)
+        .make_in(directory, cleanup::new_download)
         .with_context(|| {
             format!(
                 "{} {}",
@@ -230,13 +239,18 @@ fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
                 },
                 directory.display()
             )
-        })
+        })?;
+    cleanup::disposition(temp.as_file(), true)?;
+    // The file handle now owns cleanup. Never unlink a later namesake.
+    temp.disable_cleanup(true);
+    let (file, temp) = temp.into_parts();
+    Ok(Staged { file, temp })
 }
 
 // Never buffer the full executable. Re-read the file on disk before a swap,
 // including when the user leaves a verified package waiting for hours.
-fn verify(package: &Package, path: &Path) -> Result<()> {
-    let mut file = fs::File::open(path)?;
+fn verify(package: &Package, file: &mut fs::File) -> Result<()> {
+    file.rewind()?;
     ensure!(
         file.metadata()?.len() == package.size,
         "{}",
@@ -246,7 +260,7 @@ fn verify(package: &Package, path: &Path) -> Result<()> {
     file.read_exact(&mut magic)?;
     let mut hash = Sha256::new();
     hash.update(magic);
-    std::io::copy(&mut file, &mut hash)?;
+    std::io::copy(file, &mut hash)?;
     ensure!(
         &magic == b"MZ" && format!("{:x}", hash.finalize()) == package.digest,
         "{}",
@@ -266,8 +280,9 @@ async fn download(
         env!("CARGO_PKG_REPOSITORY"),
         package.version
     );
-    let (file, staged) = stage(&std::env::current_exe()?)?.into_parts();
-    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
+    let staged = stage(&std::env::current_exe()?)?;
+    let file = tokio::fs::File::from_std(staged.file.try_clone()?);
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut response = client()?.get(url).send().await?.error_for_status()?;
     let mut received = 0u64;
     let mut tick = Instant::now();
@@ -300,13 +315,13 @@ async fn download(
     Ok(State::Ready(package, staged))
 }
 
-fn replace(path: &Path, package: &Package, staged: tempfile::TempPath) -> Result<PathBuf> {
+fn replace(path: &Path, package: &Package, mut staged: Staged) -> Result<PathBuf> {
     ensure!(
-        path.parent() == staged.parent(),
+        path.parent() == staged.temp.parent(),
         "{}",
         text("无法定位安装目录")
     );
-    verify(package, &staged)?;
+    verify(package, &mut staged.file)?;
     let backup = path.with_extension(format!("previous-{VERSION}.exe"));
     ensure!(
         !backup.try_exists()?,
@@ -314,22 +329,29 @@ fn replace(path: &Path, package: &Package, staged: tempfile::TempPath) -> Result
         text("请先移走已有备份"),
         backup.display()
     );
-    fs::rename(path, &backup)?;
-    if let Err(error) = staged.persist_noclobber(path) {
-        fs::rename(&backup, path)
+    cleanup::move_new(path, &backup)?;
+    let swap = cleanup::disposition(&staged.file, false)
+        .and_then(|()| cleanup::move_new(&staged.temp, path));
+    if let Err(error) = swap {
+        let _ = cleanup::disposition(&staged.file, true);
+        cleanup::move_new(&backup, path)
             .with_context(|| format!("{} {}", text("请从备份恢复"), backup.display()))?;
-        return Err(error.error.into());
+        return Err(error.into());
     }
     Ok(backup)
 }
 
-fn install_at(path: &Path, package: Package, staged: tempfile::TempPath) -> Result<State> {
+fn install_at(path: &Path, package: Package, staged: Staged) -> Result<State> {
+    let original = fs::File::open(path)?;
     let backup = replace(path, &package, staged)?;
     if let Err(error) = std::process::Command::new(path).spawn() {
-        fs::rename(&backup, path)
+        cleanup::rollback(&backup, path, &package)
             .with_context(|| format!("{} {}", text("请从备份恢复"), backup.display()))?;
         return Err(error.into());
     }
+    // A missing receipt may leave a backup behind. It must never turn a
+    // successful install into a failure or authorize a deletion by name.
+    let _ = cleanup::record(path, original, &package);
     Ok(State::Restarting)
 }
 
@@ -343,7 +365,7 @@ pub enum State {
     Available(Package),
     Downloading(u64),
     Verifying,
-    Ready(Package, tempfile::TempPath),
+    Ready(Package, Staged),
     Installing,
     Restarting,
     Failed(String),
@@ -355,12 +377,20 @@ pub struct Updater {
     pub offer: Option<Package>,
     pub dismissed: bool,
     pub since: Option<Instant>,
+    cleanup_started: bool,
     next: Option<Instant>,
     task: Option<tokio::task::JoinHandle<()>>,
     events: Option<mpsc::Receiver<State>>,
 }
 
 impl Updater {
+    pub fn cleanup_after_startup(&mut self) {
+        if !cfg!(any(test, feature = "ui-smoke")) && !self.cleanup_started {
+            self.cleanup_started = true;
+            tokio::spawn(cleanup::after_startup());
+        }
+    }
+
     #[cfg(feature = "ui-smoke")]
     pub fn example(&mut self, view: &str) {
         let p = Package {
@@ -373,9 +403,7 @@ impl Updater {
         self.state = match view {
             "download" => State::Downloading(124_400_000),
             "install" => State::Installing,
-            "update-ready" => {
-                State::Ready(p, tempfile::NamedTempFile::new().unwrap().into_temp_path())
-            }
+            "update-ready" => State::Ready(p, stage(&std::env::temp_dir().join(FILE)).unwrap()),
             _ => State::Available(p),
         };
     }
@@ -518,7 +546,7 @@ mod tests {
             pkg.version, pkg.size, pkg.digest
         );
         if let Ok(file) = std::env::var("CODEX_RS_VERIFY_PUBLIC_PACKAGE") {
-            verify(&pkg, Path::new(&file))?;
+            verify(&pkg, &mut fs::File::open(file)?)?;
         }
         Ok(())
     }
@@ -604,10 +632,11 @@ mod tests {
         assert!(candidate.newer().is_err());
     }
 
-    fn fixture(path: &Path, data: &[u8]) -> tempfile::TempPath {
-        let temp = stage(path).unwrap().into_temp_path();
-        fs::write(&temp, data).unwrap();
-        temp
+    fn fixture(path: &Path, data: &[u8]) -> Staged {
+        use std::io::Write;
+        let mut staged = stage(path).unwrap();
+        staged.file.write_all(data).unwrap();
+        staged
     }
 
     #[test]

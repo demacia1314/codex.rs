@@ -20,6 +20,7 @@ const BACK: u8 = 1;
 const RESUME: u8 = 2;
 const EDIT_CLOSED: u8 = 4;
 const INSETS: u8 = 8;
+const INSTALL_RESULT: u8 = 16;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_signal(
@@ -74,6 +75,11 @@ impl eframe::App for Pocket {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let events = EVENTS.swap(0, Ordering::Acquire);
         self.link.tick(ctx);
+        self.link.updater.poll(ctx);
+        if events & INSTALL_RESULT != 0 {
+            let status = call(&self.app, "installResult", "").unwrap_or_default();
+            self.link.updater.install_result(ctx, &status);
+        }
         if self.editing && events & EDIT_CLOSED != 0 {
             let result = call(&self.app, "poll", "").unwrap_or_default();
             self.link
@@ -114,6 +120,20 @@ impl eframe::App for Pocket {
             .show(ctx, |ui| {
                 self.link.show(ui, self.en);
             });
+        if let Some(version) = self.link.updater.take_install() {
+            let status = call(&self.app, "installUpdate", &version).unwrap_or_default();
+            self.link.updater.install_result(ctx, &status);
+        }
+        for text in self.link.take_text_copies(ctx) {
+            if call(&self.app, "copyText", &text).as_deref() != Some("ok") {
+                self.link.error(if self.en {
+                    "Could not copy text"
+                } else {
+                    "文本复制失败"
+                });
+                ctx.request_repaint();
+            }
+        }
         if let Some(username) = self.link.take_account_copy()
             && call(&self.app, "copyUser", username).as_deref() != Some("ok")
         {
@@ -175,11 +195,13 @@ fn android_main(app: AndroidApp) {
                         f.index = 2;
                     }
                     fonts.font_data.insert("system-cjk".into(), Arc::new(f));
-                    fonts
-                        .families
-                        .entry(FontFamily::Proportional)
-                        .or_default()
-                        .push("system-cjk".into());
+                    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                        fonts
+                            .families
+                            .entry(family)
+                            .or_default()
+                            .push("system-cjk".into());
+                    }
                     break;
                 }
             }
@@ -200,6 +222,8 @@ fn android_main(app: AndroidApp) {
             ctx.style_mut(|s| {
                 s.text_styles
                     .insert(TextStyle::Body, FontId::proportional(16.));
+                s.text_styles
+                    .insert(TextStyle::Monospace, FontId::monospace(14.));
                 s.spacing.interact_size.y = 22.;
                 s.animation_time = if reduced { 0. } else { 0.16 };
             });
@@ -207,9 +231,14 @@ fn android_main(app: AndroidApp) {
                 .and_then(|v| serde_json::from_str::<V>(&v).ok())
                 .unwrap_or_default();
             let en = call(&app, "locale", "").as_deref() != Some("zh");
+            let mut link = Link::new(session, true);
+            let cache = call(&app, "updateCache", "").unwrap_or_default();
+            let check = call(&app, "checkNow", "").as_deref() == Some("yes");
+            link.updater
+                .init(ctx, &cache, check, cfg!(target_arch = "aarch64"));
             Ok(Box::new(Pocket {
                 app,
-                link: Link::new(session, true),
+                link,
                 editing: false,
                 safe_area: None,
                 en,

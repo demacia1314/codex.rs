@@ -43,7 +43,8 @@ pub(super) fn manage(
             )?;
             let invites = list(
                 db,
-                "SELECT code,expires,used FROM invites
+                "SELECT code,expires,used,EXISTS(SELECT 1 FROM invite_vault WHERE id=invites.code)
+                 FROM invites
                  WHERE (used IS NULL AND (expires IS NULL OR expires>unixepoch()))
                  OR rowid IN (SELECT rowid FROM invites ORDER BY rowid DESC LIMIT 100)
                  ORDER BY (used IS NULL AND (expires IS NULL OR expires>unixepoch())) DESC, rowid DESC",
@@ -52,7 +53,8 @@ pub(super) fn manage(
                     Ok(json!([
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, Option<String>>(2)?
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?
                     ]))
                 },
             )?;
@@ -104,7 +106,9 @@ pub(super) fn manage(
                 json!({"users":users,"invites":invites,"logs":logs,"now":t,"devices":devices,"connections":connections,"stats":stats}),
             );
         }
-        "invite" | "retime" | "cancel" => return h.invitations.manage(db, &me.user, b, op),
+        "invite" | "retime" | "cancel" | "copy_invite" | "save_invite" => {
+            return h.invitations.manage(db, &me.user, b, op);
+        }
 
         "registration" => {
             let enabled = b["enabled"].as_bool().ok_or(BAD)?;

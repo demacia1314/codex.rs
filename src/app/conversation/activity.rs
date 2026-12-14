@@ -50,9 +50,7 @@ pub(super) fn art(entry: &Entry) -> Art {
         Some(Activity::Search) => Art::Search,
         Some(Activity::Skill) => Art::Star,
         Some(Activity::Instructions) => Art::Files,
-        _ if entry.label.starts_with("文件变更") || entry.label.starts_with("File changes") => {
-            Art::Files
-        }
+        _ if entry.file_change => Art::Files,
         _ => Art::Chat,
     }
 }

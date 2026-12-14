@@ -31,7 +31,7 @@ Push-Location $work
 try {
     & "$Tools/aapt2.exe" compile --dir "$PSScriptRoot/res" -o resources.zip
     & "$Tools/aapt2.exe" link -o base.apk --manifest "$PSScriptRoot/AndroidManifest.xml" -I $Platform resources.zip
-    & "$java/javac.exe" -encoding UTF-8 --release 11 -classpath $Platform -d classes "$PSScriptRoot/LinkActivity.java"
+    & "$java/javac.exe" -encoding UTF-8 --release 11 -classpath $Platform -d classes "$PSScriptRoot/LinkActivity.java" "$PSScriptRoot/UpdateInstaller.java"
     $classes = (Get-ChildItem -Path classes -Filter '*.class' -Recurse).FullName
     & "$java/java.exe" -cp "$Tools/lib/d8.jar" com.android.tools.r8.D8 --min-api 26 --lib $Platform --output . $classes
     & "$java/jar.exe" uf base.apk classes.dex lib/$abi/libcodex_pocket.so

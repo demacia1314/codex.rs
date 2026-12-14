@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{ModelChoice, Speed};
 use crate::engine::Access;
 use std::path::Path;
 
@@ -10,6 +11,75 @@ pub struct Tuning {
 }
 
 impl Chat {
+    // Only the interactive desktop opts in. Background routines and temporary
+    // side chats must not silently acquire a paid service tier.
+    pub fn load_model_choices(&mut self, settings: &Settings) {
+        self.choices.clone_from(&settings.reasoning);
+        self.fill_model_choice();
+    }
+
+    pub fn use_model(&mut self, pool: bool, model: &str) {
+        self.pool = pool;
+        model.clone_into(&mut self.model);
+        self.effort.clear();
+        self.tier = None;
+        self.fill_model_choice();
+    }
+
+    pub(super) fn fill_model_choice(&mut self) {
+        let Some(saved) = self
+            .choices
+            .iter()
+            .find(|c| self.pool == c.pool && self.effective_model() == c.model)
+        else {
+            return;
+        };
+        if self.effort.is_empty()
+            && !saved.effort.is_empty()
+            && self.levels().contains(&saved.effort)
+        {
+            self.effort.clone_from(&saved.effort);
+        }
+        if !self.pool && self.tier.is_none() {
+            self.tier = match saved.speed {
+                Some(Speed::Standard) => Some("default"),
+                Some(Speed::Fast) => self.offered_tier(false),
+                Some(Speed::Ultrafast) => self.offered_tier(true),
+                None => None,
+            }
+            .map(str::to_owned);
+        }
+    }
+
+    pub fn remember_model_choice(&mut self, settings: &mut Settings) -> bool {
+        let model = self.effective_model();
+        if model.is_empty() || self.temporary {
+            return false;
+        }
+        let speed = match self.tier.as_deref() {
+            _ if self.pool => None,
+            Some("default") => Some(Speed::Standard),
+            Some(t) if Some(t) == self.offered_tier(false) => Some(Speed::Fast),
+            Some(t) if Some(t) == self.offered_tier(true) => Some(Speed::Ultrafast),
+            _ => None,
+        };
+        let choice = ModelChoice {
+            pool: self.pool,
+            model: model.into(),
+            effort: self.effort.clone(),
+            speed,
+        };
+        let choices = &mut settings.reasoning;
+        if choices.contains(&choice) {
+            return false;
+        }
+        choices.retain(|c| c.pool != choice.pool || c.model != choice.model);
+        choices.insert(0, choice);
+        choices.truncate(128);
+        self.choices.clone_from(choices);
+        true
+    }
+
     pub fn adjustable(&self) -> bool {
         self.loading.is_none()
             && (!self.busy || (!self.turn.is_empty() && !self.active.id.is_empty()))
@@ -361,4 +431,53 @@ async fn live_tuning_coalesces_per_session_and_never_resubmits() {
     assert_eq!(chat.tuning.synced, Some(false));
     assert!(chat.busy);
     assert_eq!(chat.turn, "one");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn choices_survive_restart_and_rebind_only_to_advertised_model_tiers() {
+    let mut settings = Settings::default();
+    let mut chat = Chat::with_engine(Engine::test_channel().0, &settings);
+    let catalog = |tier: &str| json!({"data":[{"model":"demo","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":tier,"name":"Fast"}]}]});
+    chat.response("model/list", &catalog("old-priority"));
+    chat.effort = "high".into();
+    chat.tier = Some("old-priority".into());
+    assert!(chat.remember_model_choice(&mut settings));
+    assert!(!chat.remember_model_choice(&mut settings));
+    chat.use_model(true, "demo");
+    assert!(chat.effort.is_empty() && chat.tier.is_none());
+    chat.effort = "medium".into();
+    assert!(chat.remember_model_choice(&mut settings));
+    let encoded = serde_json::to_vec(&settings).unwrap();
+    let settings: Settings = serde_json::from_slice(&encoded).unwrap();
+    assert!(!String::from_utf8(encoded).unwrap().contains("old-priority"));
+    let mut chat = Chat::with_engine(Engine::test_channel().0, &settings);
+    chat.load_model_choices(&settings);
+    assert!(chat.tier.is_none());
+    chat.response("model/list", &catalog("new-id"));
+    assert_eq!(chat.effort, "high");
+    assert_eq!(chat.tier.as_deref(), Some("new-id"));
+    chat.use_model(true, "demo");
+    assert_eq!(chat.effort, "medium");
+    assert!(chat.tier.is_none());
+    chat.use_model(false, "demo");
+    chat.reset(String::new());
+    assert_eq!(chat.effort, "high");
+    let mut params = json!({});
+    chat.apply_turn_settings(&mut params);
+    assert_eq!(params["effort"], "high");
+    assert_eq!(params["serviceTier"], "new-id");
+    chat.efforts.clear();
+    chat.fast_tiers.clear();
+    chat.use_model(false, "demo");
+    assert!(chat.effort.is_empty() && chat.tier.is_none());
+    chat.response("model/list", &catalog("new-id"));
+    let mut settings = settings;
+    chat.effort.clear();
+    chat.tier = Some("default".into());
+    assert!(chat.remember_model_choice(&mut settings));
+    chat.use_model(true, "demo");
+    chat.use_model(false, "demo");
+    assert!(chat.effort.is_empty());
+    assert_eq!(chat.tier.as_deref(), Some("default"));
 }

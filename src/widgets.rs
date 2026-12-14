@@ -102,16 +102,6 @@ impl Widget for Button {
                 ui.style().animation_time * 0.35,
             );
             let tone = accent(ui);
-            let fill = self.fill.unwrap_or_else(|| {
-                if self.selected {
-                    current(ui.ctx()).selection.color()
-                } else {
-                    surface(ui)
-                }
-            });
-            let fill = Color32::from(
-                Rgba::from(fill) * (1.0 - hover * 0.08) + Rgba::from(tone) * (hover * 0.08),
-            );
             let face = rect
                 .shrink2(vec2(0.0, 1.0))
                 .shrink(press)
@@ -134,6 +124,14 @@ impl Widget for Button {
                     );
                 }
             } else {
+                let fill = self.fill.unwrap_or_else(|| surface(ui));
+                let fill = if hover == 0. {
+                    fill
+                } else {
+                    Color32::from(
+                        Rgba::from(fill) * (1.0 - hover * 0.08) + Rgba::from(tone) * (hover * 0.08),
+                    )
+                };
                 panel(
                     ui.painter(),
                     face,
@@ -225,6 +223,9 @@ impl PixelUi for Ui {
         r.widget_info(|| {
             WidgetInfo::selected(WidgetType::Checkbox, self.is_enabled(), *checked, g.text())
         });
+        if !self.is_rect_visible(rect) {
+            return r;
+        }
         let tone = accent(self);
         let hover = self
             .ctx()
@@ -286,6 +287,9 @@ impl PixelUi for Ui {
                 galley.text(),
             )
         });
+        if !self.is_rect_visible(rect) {
+            return response;
+        }
         let center = pos2(rect.left() + 12.0, rect.center().y);
         let border = if *checked || response.hovered() || response.has_focus() {
             Stroke::new(1.0_f32, accent(self))
@@ -397,6 +401,9 @@ impl<'text> TextEdit<'text> {
         let background = ui.painter().add(Shape::Noop);
         let padding = vec2(10.0, 6.0);
         let output = self.inner.frame(false).margin(padding).show(ui);
+        if !ui.is_rect_visible(output.response.rect) {
+            return output;
+        }
         let fill = current(ui.ctx()).sidebar.color();
         let focus = ui.ctx().animate_bool_with_time(
             output.response.id.with("lit"),

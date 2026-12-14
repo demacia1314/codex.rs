@@ -275,6 +275,29 @@ impl Default for Typography {
     }
 }
 
+// Store the meaning of the tier, not the account-specific service tier ID.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Speed {
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub pool: bool,
+    pub model: String,
+    pub effort: String,
+    pub speed: Option<Speed>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinkWindow {
+    /// Outer origin in signed desktop pixels, client size in logical points.
+    pub position: [i32; 2],
+    pub size: [f32; 2],
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -285,6 +308,7 @@ pub struct Settings {
     pub typography: Typography,
     pub sidebar_sizes: [u16; 4],
     pub panel_widths: [u16; 2],
+    pub link_window: Option<LinkWindow>,
     pub sidebar_folded: [bool; 4],
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
@@ -304,6 +328,7 @@ pub struct Settings {
     pub presets: [String; 9],
     #[serde(default)]
     pub workspace_access: std::collections::BTreeMap<String, String>,
+    pub reasoning: Vec<ModelChoice>,
     pub model: String,
     pub pool: bool,
 }

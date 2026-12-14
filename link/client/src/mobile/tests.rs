@@ -23,8 +23,8 @@ impl Phone {
     fn signed(&mut self) {
         self.app
             .account(json!({"user":"test","token":"fixture","id":"mobile","label":"Android"}));
-        self.app.data = json!({"devices":[{"label":"Studio PC","id":"pc","user":"test","connected":true,"online":true,"level":2}],
-            "friends":[{"user":"alice","accepted":true,"online":true,"level":0}]});
+        self.app.update_roster(json!({"devices":[{"label":"Studio PC","id":"pc","user":"test","connected":true,"online":true,"level":2}],
+            "friends":[{"user":"alice","accepted":true,"online":true,"level":0}]}));
     }
     fn draw(&mut self, events: Vec<egui::Event>) -> FullOutput {
         self.ctx.run(
@@ -44,7 +44,8 @@ impl Phone {
         self.draw(vec![]);
         let shapes = self.draw(vec![]).shapes;
         let mut seen = Vec::new();
-        for item in &shapes {
+        // Modal controls may have the same label as the page below.
+        for item in shapes.iter().rev() {
             if let Shape::Text(t) = &item.shape {
                 let r = t.visual_bounding_rect();
                 if item.clip_rect.contains(r.center()) {
@@ -58,9 +59,16 @@ impl Phone {
         panic!("Missing {label} on {:?}, visible {seen:?}", self.size);
     }
     fn tap(&mut self, label: &str) {
+        self.tap_commands(label);
+    }
+    fn tap_commands(&mut self, label: &str) -> Vec<OutputCommand> {
         let pos = self.find(label);
+        self.tap_at(pos)
+    }
+    fn tap_at(&mut self, pos: Pos2) -> Vec<OutputCommand> {
+        let mut commands = Vec::new();
         for pressed in [true, false] {
-            self.draw(vec![
+            let frame = self.draw(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
                     pos,
@@ -69,7 +77,9 @@ impl Phone {
                     modifiers: Modifiers::NONE,
                 },
             ]);
+            commands.extend(frame.platform_output.commands);
         }
+        commands
     }
 }
 
@@ -114,6 +124,30 @@ fn bottom_tabs_and_permissions_are_reachable_without_implicit_grants() {
     p.tap("Revoke");
     p.tap("Cancel");
     assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn phone_sharing_distinguishes_notes_from_desktop_and_rechecks_consent() {
+    let mut p = Phone::new(vec2(340., 750.));
+    p.signed();
+    p.tap("Friends");
+    p.tap("@alice");
+    p.find("Off");
+    p.tap("Status");
+    assert_eq!(p.app.confirm.as_ref().unwrap().1["level"], 1);
+    p.tap("Cancel");
+    assert!(p.rx.try_recv().is_err());
+    p.tap("Notes");
+    p.tap("Confirm");
+    assert_eq!(
+        p.rx.try_recv().unwrap(),
+        json!({"op":"grant","user":"alice","level":2})
+    );
+    Arc::make_mut(&mut p.app.data)["links"] = json!([{"id":"tablet","request":"pending","allowed":false,"user":"alice","label":"Tablet","level":1}]);
+    p.tap("Allow 30 min");
+    Arc::make_mut(&mut p.app.data)["links"][0]["level"] = 2.into();
+    p.draw(vec![]);
+    assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
 }
 
 #[test]
@@ -165,13 +199,13 @@ fn app_theme_cannot_override_the_mint_actions_dark_text() {
 fn expired_connection_and_changed_approval_dismiss_before_confirmation() {
     let mut p = Phone::new(vec2(320., 620.));
     p.signed();
-    p.app.data["links"] = json!([{"id":"desktop","request":"id001","allowed":false,"user":"sam","label":"Studio","level":1}]);
+    Arc::make_mut(&mut p.app.data)["links"] = json!([{"id":"desktop","request":"id001","allowed":false,"user":"sam","label":"Studio","level":1}]);
     p.tap("Allow 30 min");
     assert_eq!(p.app.confirm.as_ref().unwrap().1["op"], "permit");
-    p.app.data["links"][0]["request"] = "id002".into();
+    Arc::make_mut(&mut p.app.data)["links"][0]["request"] = "id002".into();
     p.draw(vec![]);
     assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
-    p.app.data["links"] = V::Null;
+    Arc::make_mut(&mut p.app.data)["links"] = V::Null;
     p.app.error.clear();
     p.tap("Studio PC");
     assert_eq!(p.rx.try_recv().unwrap()["op"], "watch");
@@ -224,4 +258,95 @@ fn reconnect_has_one_indicator_and_keeps_actionable_errors() {
     assert_eq!(notices, 1);
     p.app.error = "Permission denied".into();
     assert_eq!(p.app.mobile_notice(), Some("Permission denied"));
+}
+
+#[test]
+fn native_clipboard_only_consumes_egui_text_events_once() {
+    let mut p = Phone::new(vec2(320., 620.));
+    p.signed();
+    p.app.copy_requested = true;
+    let output = p.ctx.run(RawInput::default(), |ctx| {
+        ctx.copy_text("abc\t一\r\n".into());
+        ctx.open_url(OpenUrl::new_tab("about:blank"));
+        ctx.copy_text("two".into());
+        assert_eq!(p.app.take_text_copies(ctx), ["abc\t一\r\n", "two"]);
+        assert!(p.app.take_text_copies(ctx).is_empty());
+    });
+    assert!(matches!(
+        output.platform_output.commands.as_slice(),
+        [OutputCommand::OpenUrl(_)]
+    ));
+    assert_eq!(p.app.take_account_copy(), Some("test"));
+}
+
+#[test]
+fn user_fences_and_incomplete_tail_are_not_rendered_as_copyable_code() {
+    let mut p = Phone::new(vec2(295., 740.));
+    p.signed();
+    p.tap("Studio PC");
+    let task = "~~~sh\nuser text\n~~~";
+    let tail = "leftover\n~~~\nthis is prose";
+    p.app.change_view(json!({"thread":"one","rows":[
+        {"user":true,"text":task},
+        {"text":tail,"truncated":true}
+    ]}));
+    p.find(task);
+    p.find(tail);
+    p.find("Only the end was shared. View the full message on the host.");
+    assert!(
+        !p.draw(vec![])
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Copy") })
+    );
+}
+
+#[test]
+fn touch_copy_emits_only_the_exact_block_or_literal_request() {
+    let command = "echo `keep these`\n~~~x\n  # literal\n~~~";
+    let code = "fn test() {\r\n    // 示例\r\n}\r\n";
+    for (view, expected) in [
+        (
+            json!({"thread":"one","rows":[{"text":format!("before\n~~~rust\n{code}~~~\nafter")}]}),
+            code,
+        ),
+        (
+            json!({"thread":"one","approval":"review","request":command}),
+            command,
+        ),
+    ] {
+        let mut p = Phone::new(vec2(370., 730.));
+        p.signed();
+        p.tap("Studio PC");
+        p.rx.try_recv().unwrap();
+        p.app.change_view(view);
+        let events = p.tap_commands("Copy");
+        assert!(matches!(events.as_slice(), [OutputCommand::CopyText(value)] if value==expected));
+        assert!(p.rx.try_recv().is_err() && p.app.confirm.is_none());
+        if p.app.view["approval"].is_string() {
+            p.tap("Review");
+            let events = p.tap_commands("Copy");
+            assert!(
+                matches!(events.as_slice(), [OutputCommand::CopyText(value)] if value==expected)
+            );
+            assert!(p.rx.try_recv().is_err() && p.app.confirm.is_some());
+            p.tap("Cancel");
+            assert!(p.rx.try_recv().is_err() && p.app.confirm.is_none());
+        }
+    }
+}
+
+#[test]
+fn compact_shell_copy_hit_target_is_separate_from_the_single_visible_line() {
+    let mut p = Phone::new(vec2(284., 600.));
+    p.signed();
+    p.tap("Studio PC");
+    p.rx.try_recv().unwrap();
+    p.app
+        .change_view(json!({"thread":"one","rows":[{"text":"~~~sh\r\npwd\r\n~~~"}]}));
+    let line = p.find("pwd");
+    assert!(p.tap_at(line).is_empty());
+    let events = p.tap_at(pos2(p.size.x - 43., line.y));
+    assert!(matches!(events.as_slice(), [OutputCommand::CopyText(value)] if value=="pwd\r\n"));
+    assert!(p.rx.try_recv().is_err() && p.app.edit.is_none());
 }

@@ -40,35 +40,6 @@ pub(super) fn tab(ui: &mut Ui, key: &str, title: &str, art: Art, active: bool) -
     res.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-pub(super) fn card(ui: &mut Ui, art: Art, body: impl FnOnce(&mut Ui)) {
-    let slot = ui.painter().add(Shape::Noop);
-    let r = Frame::NONE
-        .inner_margin(Margin::symmetric(10, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_top(|ui| {
-                let (icon, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
-                pixel::paint(ui, art, icon.center(), 22., 0.);
-                ui.vertical(body);
-            });
-        })
-        .response
-        .rect;
-    let tint = if ui.rect_contains_pointer(r) {
-        accent(ui)
-    } else {
-        ink(ui)
-    };
-    ui.painter()
-        .set(slot, Shape::rect_filled(r, 2, tint.gamma_multiply(0.055)));
-    ui.painter().vline(
-        r.left(),
-        r.y_range(),
-        Stroke::new(2_f32, tint.gamma_multiply(0.24)),
-    );
-    ui.add_space(3.);
-}
-
 #[derive(Default)]
 pub(super) struct Creator {
     skill: [String; 3],

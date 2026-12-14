@@ -343,28 +343,239 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
     changed.then_some(index)
 }
 
-impl App {
-    fn speed(&self) -> usize {
-        for i in [1, 2] {
-            if let Some(id) = self.chat.offered_tier(i == 2)
-                && self.chat.tier.as_deref() == Some(id)
-            {
-                return i;
-            }
+/// Keep the protocol IDs from the model. A Fast tier can be called
+/// "priority", and some models only advertise Ultrafast.
+#[derive(Clone, Copy)]
+struct Speeds<'a> {
+    fast: Option<&'a str>,
+    ultra: Option<&'a str>,
+    current: Option<&'a str>,
+}
+
+impl<'a> Speeds<'a> {
+    fn for_chat(chat: &'a Chat) -> Self {
+        Self {
+            fast: chat.offered_tier(false),
+            ultra: chat.offered_tier(true),
+            current: chat.tier.as_deref(),
         }
-        0
     }
 
+    fn available(self) -> bool {
+        self.fast.is_some() || self.ultra.is_some()
+    }
+
+    fn ultrafast(self) -> bool {
+        self.ultra.is_some() && self.ultra == self.current
+    }
+
+    fn active(self) -> bool {
+        self.ultrafast() || (self.fast.is_some() && self.fast == self.current)
+    }
+
+    fn label(self) -> &'static str {
+        if self.ultrafast() {
+            tr("超快", "Ultrafast")
+        } else if self.active() {
+            tr("快速", "Fast")
+        } else {
+            tr("标准", "Standard")
+        }
+    }
+
+    fn tooltip(self) -> String {
+        if !self.available() {
+            return tr(
+                "当前账号或模型不支持加速",
+                "Speed boost isn’t available for this account or model",
+            )
+            .into();
+        }
+        let next = if self.active() {
+            tr("恢复标准速度", "Return to standard speed")
+        } else if self.fast.is_some() {
+            tr("开启快速模式", "Enable Fast")
+        } else {
+            tr("开启超快模式", "Enable Ultrafast")
+        };
+        let mut tip = format!(
+            "{} · {next}\n{}",
+            self.label(),
+            tr("单击或按空格", "Click or press Space")
+        );
+        if self.fast.is_some() && self.ultra.is_some() {
+            tip.push_str(tr(
+                "\n右键、Shift + 单击或 Shift + 空格切换超快模式",
+                "\nRight-click, Shift+click or Shift+Space to toggle Ultrafast",
+            ));
+        }
+        tip.push_str(tr(
+            "\n加速可能增加用量",
+            "\nFaster tiers may increase usage",
+        ));
+        tip
+    }
+
+    // Space and Enter become a primary click in egui. Ignore auto-repeat
+    // regardless of Shift so holding either key can't cycle service tiers.
+    fn activate(self, response: &Response) -> Option<&'a str> {
+        if !response.enabled() || !self.available() {
+            return None;
+        }
+        let secondary = response.secondary_clicked();
+        if !secondary && !response.clicked() {
+            return None;
+        }
+        let (shift, repeat) = response.ctx.input(|i| {
+            (
+                i.modifiers.shift,
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            key: Key::Space | Key::Enter,
+                            pressed: true,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                }),
+            )
+        });
+        if !secondary && repeat && !response.clicked_by(PointerButton::Primary) {
+            return None;
+        }
+        if secondary || (shift && self.ultra.is_some()) {
+            let ultra = self.ultra?;
+            return Some(if self.ultrafast() { "default" } else { ultra });
+        }
+        if self.active() {
+            Some("default")
+        } else {
+            self.fast.or(self.ultra)
+        }
+    }
+}
+
+fn speed_id(ui: &Ui) -> Id {
+    ui.make_persistent_id("reasoning-boost")
+}
+
+fn speed_toggle<'a>(ui: &mut Ui, mut tiers: Speeds<'a>) -> Option<&'a str> {
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
+    let hit = Rect::from_center_size(bar.right_center() - vec2(18., 0.), vec2(36., bar.height()));
+    let available = tiers.available();
+    let mut r = ui.interact(
+        hit,
+        speed_id(ui),
+        if available {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let changed = tiers.activate(&r);
+    if let Some(next) = changed {
+        tiers.current = Some(next);
+        r.mark_changed();
+    }
+    let enabled = available && r.enabled();
+    let focused = enabled && r.has_focus();
+    let lit = ease(ui.ctx().animate_bool(r.id.with("boost"), tiers.active()));
+    let hover = ease(
+        ui.ctx()
+            .animate_bool(r.id.with("over"), focused || (enabled && r.hovered())),
+    );
+    let down = ui.ctx().animate_bool_with_time(
+        r.id.with("press"),
+        enabled && r.is_pointer_button_down_on(),
+        ui.style().animation_time * 0.35,
+    );
+    let pulse = 4. * lit * (1. - lit);
+    let p = ui.painter();
+    let ppp = p.pixels_per_point();
+    let bg = ui.visuals().panel_fill;
+    let idle = if available {
+        muted(ui).lerp_to_gamma(ink(ui), 0.3 * hover)
+    } else {
+        bg.lerp_to_gamma(muted(ui), 0.55)
+    };
+    let tint = idle.lerp_to_gamma(color(ui, 3), lit);
+    let label = p.layout_no_wrap(
+        text("推理强度").to_owned(),
+        FontId::proportional(13.),
+        ink(ui),
+    );
+    let left = bar.left_center() + vec2(10., 0.);
+    let end = left.x + label.size().x;
+    if end < hit.left() - 6. {
+        p.rect_filled(
+            Rect::from_center_size(bar.left_center() + vec2(2., 0.), vec2(3., 13.))
+                .round_to_pixels(ppp),
+            0,
+            accent(ui),
+        );
+        p.galley(left - vec2(0., label.size().y * 0.5), label, ink(ui));
+        if end + 24. < hit.left() {
+            p.hline(
+                end + 10. ..=hit.left() - 10.,
+                bar.center().y,
+                Stroke::new(1_f32, bg.lerp_to_gamma(muted(ui), 0.17)),
+            );
+        }
+    }
+
+    let face = hit.shrink(1. + down).round_to_pixels(ppp);
+    let edge = if focused {
+        accent(ui)
+    } else {
+        bg.lerp_to_gamma(tint, 0.17 + 0.33 * hover + 0.42 * lit)
+    };
+    crate::widgets::panel(
+        p,
+        face,
+        bg.lerp_to_gamma(tint, 0.04 + 0.11 * lit + 0.07 * hover + 0.12 * pulse),
+        Stroke::new(1_f32, edge),
+    );
+    let center = (hit.center() + vec2(0., down - hover - pulse)).round_to_pixels(ppp);
+    glyph(ui, center, Mark::Bolt(tiers.ultrafast()), tint, 0.);
+    // A short spark on the transition. No idle repaint, no layout shifts.
+    if pulse > 0. {
+        for sign in [-1., 1.] {
+            let at = hit.center() + vec2(sign * (9. + pulse * 4.), sign * -5.);
+            p.rect_filled(
+                Rect::from_center_size(at, Vec2::splat(2.)).round_to_pixels(ppp),
+                0,
+                tint.gamma_multiply(pulse),
+            );
+        }
+    }
+    let tip = tiers.tooltip();
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, tiers.active(), &tip));
+    // Keep the help above the switch so the slider remains reachable.
+    let mut help = if focused && !r.hovered() {
+        Tooltip::for_widget(&r)
+    } else {
+        Tooltip::for_enabled(&r)
+    };
+    help.popup = help.popup.align(eframe::emath::RectAlign::TOP_END);
+    help.width(bar.width()).gap(8.).show(|ui| {
+        ui.label(tip);
+    });
+    r.on_hover_cursor(if enabled {
+        CursorIcon::PointingHand
+    } else {
+        CursorIcon::NotAllowed
+    });
+    changed
+}
+
+impl App {
     pub(in crate::app) fn effort_button(&mut self, ui: &mut Ui, compact: bool) {
         let power = rank(&self.chat.effort);
-        let speed = self.speed();
+        let tiers = Speeds::for_chat(&self.chat);
         let name = slash::effort_name(&self.chat.effort);
-        let current = match speed {
-            1 => format!("{name} · Fast"),
-            2 => format!("{name} · Ultrafast"),
-            _ => name.to_string(),
-        };
-        let mut tip = format!("{} · {current}", text("推理强度"));
+        let mut tip = format!("{} · {name} · {}", text("推理强度"), tiers.label());
         let acknowledged = [&self.chat.actual_effort, &self.chat.actual_tier]
             .into_iter()
             .filter(|v| !v.is_empty())
@@ -379,21 +590,27 @@ impl App {
         }
         let r = launch(
             ui,
-            if compact { "" } else { &current },
-            if compact && speed > 0 {
-                Mark::Bolt(speed == 2)
+            if compact { "" } else { name },
+            if tiers.active() {
+                Mark::Bolt(tiers.ultrafast())
             } else {
                 Mark::Power(power)
             },
-            color(ui, power),
-            power > 0,
+            color(ui, if tiers.active() { 3 } else { power }),
+            power > 0 || tiers.active(),
             210.,
-        )
-        .on_hover_text(tip);
+        );
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), &tip));
+        let r = r.on_hover_text(tip);
+        let focus_boost = tiers.available() && r.clicked() && !r.clicked_by(PointerButton::Primary);
         let width = (ui.ctx().content_rect().width() - 60.).clamp(240., 366.);
         menu(ui, &r, width + 20., "effort-picker").show(|ui| {
             ui.set_width(width);
             self.effort_picker(ui);
+            if focus_boost {
+                let id = speed_id(ui);
+                ui.memory_mut(|m| m.request_focus(id));
+            }
         });
     }
 
@@ -416,11 +633,15 @@ impl App {
         levels.insert(0, String::new());
         let previous = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 4.;
-        self.speed_row(ui);
+        if let Some(tier) = speed_toggle(ui, Speeds::for_chat(&self.chat)) {
+            self.chat.tier = Some(tier.to_owned());
+            self.adjust_reasoning();
+            ui.ctx().request_repaint();
+        }
         if levels.len() > 1 {
             if let Some(i) = effort_scale(ui, &levels, &self.chat.effort) {
                 self.chat.effort = levels.swap_remove(i);
-                self.chat.adjust_live();
+                self.adjust_reasoning();
                 ui.ctx().request_repaint();
             }
         } else {
@@ -431,149 +652,123 @@ impl App {
         }
         ui.spacing_mut().item_spacing.y = previous;
     }
+}
 
-    fn speed_row(&mut self, ui: &mut Ui) {
-        let current = self.speed();
-        let fast = self.chat.offered_tier(false).is_some();
-        let ultra = self.chat.offered_tier(true).is_some();
-        let count = if fast && ultra { 3. } else { 2. };
-        let (bar, row) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
-        let width = ((bar.width() - 68.) / count).clamp(0., 92.);
-        let left = bar.right() - count * width;
-        let room = left - bar.left();
-        let title = if room > 133. {
-            text("推理强度")
-        } else {
-            tr("推理", "Effort")
-        };
-        let p = ui.painter();
-        let font = FontId::proportional(13.);
-        let label = p.layout_no_wrap(title.to_owned(), font.clone(), ink(ui));
-        if room >= label.size().x + 8. {
-            p.rect_filled(
-                Rect::from_center_size(bar.left_center() + vec2(2., 0.), vec2(3., 13.)),
-                0,
-                accent(ui),
-            );
-            p.galley(
-                bar.left_center() + vec2(10., -label.size().y * 0.5),
-                label,
-                ink(ui),
-            );
-        }
-        let mut x = left;
-        for (i, name) in [tr("标准", "Standard"), "Fast", "Ultrafast"]
-            .into_iter()
-            .enumerate()
-        {
-            if (i == 2 && !ultra) || (i == 1 && !fast && ultra) {
-                continue;
+#[test]
+fn single_bolt_respects_model_tiers_and_click_modifiers() {
+    for (fast, ultra, primary) in [
+        (Some("priority"), Some("boost"), Some("priority")),
+        (None, Some("boost"), Some("boost")),
+        (Some("priority"), None, Some("priority")),
+        (None, None, None),
+    ] {
+        let ctx = Context::default();
+        ctx.set_visuals(Visuals::light());
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let pos = pos2(222., 14.);
+        let frame = |current, modifiers, change: Option<(PointerButton, bool)>| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some((button, pressed)) = change {
+                events.push(Event::PointerButton {
+                    pos,
+                    pressed,
+                    button,
+                    modifiers,
+                });
             }
-            let hit = Rect::from_min_size(pos2(x, bar.top()), vec2(width, bar.height()));
-            x += width;
-            let available = i == 0 || fast || ultra;
-            let r = ui.interact(
-                hit,
-                row.id.with(i),
-                if available {
-                    Sense::click()
-                } else {
-                    Sense::hover()
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 110.))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        result = speed_toggle(
+                            ui,
+                            Speeds {
+                                fast,
+                                ultra,
+                                current,
+                            },
+                        )
+                        .or(result);
+                    });
                 },
             );
-            let selected = i == current;
-            let over = available && (r.hovered() || r.has_focus());
-            let hover = ease(ui.ctx().animate_bool(r.id.with("over"), over));
-            let on = ease(ui.ctx().animate_bool(r.id.with("on"), selected));
-            let down = ui.ctx().animate_bool_with_time(
-                r.id.with("down"),
-                available && r.is_pointer_button_down_on(),
-                ui.style().animation_time * 0.35,
+            result
+        };
+        let click = |current, button, modifiers| {
+            assert_eq!(frame(current, modifiers, Some((button, true))), None);
+            frame(current, modifiers, Some((button, false)))
+        };
+        frame(None, Modifiers::NONE, None);
+        assert_eq!(
+            click(None, PointerButton::Primary, Modifiers::NONE),
+            primary
+        );
+        if primary.is_some() {
+            assert_eq!(
+                click(primary, PointerButton::Primary, Modifiers::NONE),
+                Some("default")
             );
-            let rect = hit.shrink2(vec2(1.5, 1.)).shrink(down);
-            let bg = ui.visuals().panel_fill;
-            let tint = if available {
-                color(ui, [1, 3, 4][i])
-            } else {
-                muted(ui)
-            };
-            crate::widgets::panel(
-                ui.painter(),
-                rect,
-                bg.lerp_to_gamma(tint, 0.04 + on * 0.1 + hover * 0.06),
-                Stroke::new(
-                    1_f32,
-                    bg.lerp_to_gamma(tint, 0.2 + on * 0.55 + hover * 0.23),
-                ),
-            );
-            let color = if selected {
-                tint
-            } else if available {
-                ink(ui)
-            } else {
-                muted(ui)
-            };
-            let name_galley = ui
-                .painter()
-                .layout_no_wrap(name.to_owned(), font.clone(), color);
-            let space = if i == 2 { 24. } else { 19. };
-            let icon = space + name_galley.size().x + 9. <= rect.width();
-            let text_only = name_galley.size().x + 6. <= rect.width();
-            let center = rect.center();
-            if icon || !text_only {
-                let at = center - vec2(if icon { name_galley.size().x * 0.5 } else { 0. }, 0.);
-                if i == 0 {
-                    pixel::paint(ui, Art::Clock, at, 15., hover);
-                } else {
-                    glyph(ui, at, Mark::Bolt(i == 2), tint, hover * 0.5);
-                }
-            }
-            if text_only {
-                let at = center + vec2(if icon { space * 0.5 } else { 0. }, 0.);
-                ui.painter()
-                    .galley(at - name_galley.size() * 0.5, name_galley, color);
-            }
-            r.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::SelectableLabel,
-                    ui.is_enabled() && available,
-                    selected,
-                    name,
-                )
-            });
-            let tip = if !available {
-                tr(
-                    "当前账号或模型未提供 Fast。",
-                    "Fast is unavailable for this account or model.",
-                )
-                .to_string()
-            } else if i == 0 {
-                name.to_string()
-            } else {
-                format!(
-                    "{name} · {}",
-                    tr("加速可能增加用量", "Faster tiers may increase usage")
-                )
-            };
-            if r.on_hover_text(tip)
-                .on_hover_cursor(if available {
-                    CursorIcon::PointingHand
-                } else {
-                    CursorIcon::NotAllowed
-                })
-                .clicked()
-                && available
-                && !selected
-            {
-                self.chat.tier = if i == 0 {
-                    Some("default".to_owned())
-                } else {
-                    self.chat.offered_tier(i == 2).map(str::to_owned)
-                };
-                self.chat.adjust_live();
-                ui.ctx().request_repaint();
-            }
         }
+        assert_eq!(
+            click(None, PointerButton::Secondary, Modifiers::NONE),
+            ultra
+        );
+        assert_eq!(
+            click(None, PointerButton::Primary, Modifiers::SHIFT),
+            ultra.or(fast)
+        );
+    }
+}
+
+#[test]
+fn focused_bolt_supports_keyboard_ultrafast_and_ignores_repeat() {
+    let ctx = Context::default();
+    let frame = |key, modifiers, pressed, repeat| {
+        let mut result = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 190.))),
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat,
+                    modifiers,
+                }],
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let id = speed_id(ui);
+                    ui.memory_mut(|m| m.request_focus(id));
+                    result = speed_toggle(
+                        ui,
+                        Speeds {
+                            fast: Some("priority"),
+                            ultra: Some("boost"),
+                            current: Some("default"),
+                        },
+                    )
+                    .or(result);
+                });
+            },
+        );
+        result
+    };
+    for (key, modifiers, expected) in [
+        (Key::Enter, Modifiers::NONE, "priority"),
+        (Key::Space, Modifiers::SHIFT, "boost"),
+    ] {
+        assert_eq!(frame(key, modifiers, true, false), Some(expected));
+        assert_eq!(frame(key, modifiers, true, true), None);
+        assert_eq!(frame(key, modifiers, false, false), None);
     }
 }
 
@@ -796,6 +991,26 @@ async fn compact_picker_keeps_height_for_dense_levels_and_three_speeds() {
     app.chat
         .ultra_tiers
         .insert("fixture".into(), "ultra".into());
+    app.chat.effort = "high".into();
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            for compact in [true, false] {
+                let mut sizes = Vec::new();
+                for tier in ["default", "fast", "ultra"] {
+                    app.chat.tier = Some(tier.into());
+                    let rect = ui
+                        .scope(|ui| {
+                            ui.set_max_width(240.);
+                            app.effort_button(ui, compact);
+                        })
+                        .response
+                        .rect;
+                    sizes.push(rect.size());
+                }
+                assert!(sizes.windows(2).all(|s| s[0] == s[1]));
+            }
+        });
+    });
     for width in [240., 292., 366.] {
         for effort in ["high", "persistent"] {
             app.chat.effort = effort.into();

@@ -11,14 +11,6 @@ fn status(en: bool, online: bool, working: bool) -> (&'static str, Color32) {
     }
 }
 
-fn device_art(d: &V) -> Art {
-    if d["mobile"] == true {
-        Art::Phone
-    } else {
-        Art::Monitor
-    }
-}
-
 /// A continuous list, with actions identified by target and verb instead of
 /// row index. Presence refreshes may reorder the list during a gesture.
 struct Row<'a> {
@@ -166,14 +158,11 @@ impl Link {
             });
             ui.add_space(8.);
         }
-        for item in array(&self.data["links"]).to_owned() {
+        let roster = self.data.clone();
+        for item in array(&roster["links"]) {
             let active = item["allowed"] == true;
             let name = format!("@{}  ·  {}", txt(&item["user"]), txt(&item["label"]));
-            let scope = if item["level"] == 2 {
-                l("发送留言", "Send notes")
-            } else {
-                l("查看在线状态", "View status")
-            };
+            let scope = access::scope(en, true, &item["level"]);
             let key = (txt(&item["id"]), txt(&item["request"]));
             panel_group(ui, |ui| {
                 section(
@@ -200,7 +189,7 @@ impl Link {
                     )
                 {
                     self.confirm = Some((
-                        format!("{name} · {scope} · 30 min"),
+                        format!("{name} · {scope} · {}", l("30 分钟", "30 min")),
                         json!({"op":"permit","device":item["id"],"request":item["request"],"level":item["level"]}),
                     ));
                 }
@@ -225,7 +214,8 @@ impl Link {
 
     fn peers(&mut self, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
-        let mut peers = array(&self.data["devices"]).to_owned();
+        let roster = self.data.clone();
+        let peers = array(&roster["devices"]);
         let online = peers
             .iter()
             .filter(|v| self.online && v["online"] == true)
@@ -265,13 +255,6 @@ impl Link {
             }
             return;
         }
-        peers.sort_by_key(|d| {
-            (
-                d["user"] != self.session["user"],
-                d["id"] == self.session["id"],
-                d["online"] != true,
-            )
-        });
         let alone = peers.len() == 1 && peers[0]["id"] == self.session["id"];
         let mut known = None;
         for d in peers {
@@ -288,45 +271,69 @@ impl Link {
                         l("好友共享", "Shared by friends")
                     },
                 );
+                if !own {
+                    body(
+                        ui,
+                        l(
+                            "每次需对方同意，连接最长 30 分钟。",
+                            "Each connection needs approval and lasts up to 30 minutes.",
+                        ),
+                        13.,
+                        SUB,
+                    );
+                }
                 known = Some(own);
             }
             let id = txt(&d["id"]);
             let me = d["id"] == self.session["id"];
             let online = self.online && d["online"] == true;
             let (state, color) = status(en, online, d["busy"] == true);
-            let scope = if me {
-                l("本机", "This phone")
-            } else if !own {
-                txt(&d["user"])
-            } else if d["mobile"] == true {
-                "Android"
-            } else {
-                l("电脑", "Desktop")
-            };
-            let mut info = format!("{scope}  ·  {state}");
-            if !own {
-                info.push_str(if d["level"] != 2 {
-                    l("  ·  只读", "  ·  View")
-                } else if d["mobile"] == true {
-                    l("  ·  留言", "  ·  Notes")
-                } else {
-                    l("  ·  可操作", "  ·  Control")
-                });
-            }
+            let phone = d["mobile"] == true;
+            let connected = d["connected"] == true;
+            let waiting = d["waiting"] == true;
             let (op, label, accent) = if !online || me {
                 ("", state, color)
-            } else if d["connected"] == true {
-                ("watch", l("打开", "Open"), MINT)
-            } else if d["waiting"] == true {
+            } else if connected {
+                let label = match (phone, d["level"] == 2) {
+                    (true, true) => l("写留言", "Note"),
+                    (true, false) => l("看状态", "Status"),
+                    (false, true) => l("远程对话", "Chat"),
+                    (false, false) => l("看对话", "View chat"),
+                };
+                ("watch", label, MINT)
+            } else if waiting {
                 ("leave", l("取消申请", "Cancel"), GOLD)
             } else {
                 ("connect", l("申请连接", "Request"), SKY)
             };
-            if op.is_empty() {
-                info = scope.to_owned();
-            }
+            let user = txt(&d["user"]);
+            let info = if me {
+                format!("{}  ·  @{user}", l("本机", "This phone"))
+            } else if !own {
+                let scope = if waiting && online {
+                    l("等待同意", "Awaiting approval")
+                } else {
+                    access::peer_scope(en, d)
+                };
+                format!("{scope}  ·  @{user}")
+            } else if !online {
+                l("设备上线后即可连接", "Connect when online").to_owned()
+            } else {
+                format!(
+                    "{}  ·  {state}",
+                    if phone {
+                        "Android"
+                    } else {
+                        l("电脑", "Desktop")
+                    }
+                )
+            };
             let row = Row {
-                icon: if me { Art::Phone } else { device_art(&d) },
+                icon: if me {
+                    Art::Phone
+                } else {
+                    access::device_art(d)
+                },
                 name: txt(&d["label"]),
                 info: &info,
                 label,
@@ -355,7 +362,8 @@ impl Link {
     fn people(&mut self, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
         let (online, working) = self.presence().unwrap_or_default();
-        let mut friends = array(&self.data["friends"]).to_owned();
+        let roster = self.data.clone();
+        let friends = array(&roster["friends"]);
         let r = space(ui, 56.);
         line(
             ui,
@@ -394,7 +402,7 @@ impl Link {
             if pending {
                 l("发送中", "Sending")
             } else {
-                l("添加", "Add")
+                l("申请", "Invite")
             },
             Tone::Solid,
             self.online && !pending && !self.inputs[4].trim().is_empty(),
@@ -410,15 +418,8 @@ impl Link {
                 l("人工作中", "working")
             ),
         );
-        friends.sort_by_key(|f| {
-            (
-                f["accepted"] == true || f["incoming"] != true,
-                f["working"] != true,
-                f["online"] != true,
-            )
-        });
         let mut visible = 0;
-        for f in &friends {
+        for f in friends {
             let accepted = f["accepted"] == true;
             let incoming = f["incoming"] == true;
             let live = self.online && f["online"] == true;
@@ -428,17 +429,13 @@ impl Link {
             visible += 1;
             let id = txt(&f["user"]);
             let name = format!("@{id}");
-            let scopes = [
-                l("私密", "Private"),
-                l("只读", "Status"),
-                l("留言", "Notes"),
-            ];
-            let permission = scopes
-                .get(f["level"].as_u64().unwrap_or_default() as usize)
-                .copied()
-                .unwrap_or(scopes[0]);
+            let scopes = access::choices(en, true);
             let info = if accepted {
-                format!("{}  ·  {}", l("本机权限", "Access"), permission)
+                format!(
+                    "{}  ·  {}",
+                    l("本机", "Phone"),
+                    access::scope(en, true, &f["level"])
+                )
             } else if incoming {
                 l("收到好友申请", "Incoming request").into()
             } else {
@@ -476,15 +473,7 @@ impl Link {
                         ui.add_space(8.);
                     }
                     if accepted {
-                        body(
-                            ui,
-                            l(
-                                "仅共享本机，每次连接都需要你同意。",
-                                "Each connection requires approval on this phone.",
-                            ),
-                            13.5,
-                            SUB,
-                        );
+                        section(ui, l("对方在这台手机上的权限", "Access to this phone"));
                         ui.add_space(8.);
                         let r = space(ui, 48.);
                         let w = (r.width() - 8.) / 3.;
@@ -511,6 +500,21 @@ impl Link {
                                 }
                             }
                         }
+                        ui.add_space(8.);
+                        body(ui, access::explain(en, true, &f["level"]), 14., TEXT);
+                        ui.add_space(6.);
+                        body(ui, access::grant_note(en), 13., SUB);
+                        ui.add_space(12.);
+                    } else if incoming {
+                        body(
+                            ui,
+                            l(
+                                "接受后可查看彼此的在线状态，设备默认不共享。",
+                                "Friends see your presence. Your devices stay private by default.",
+                            ),
+                            13.5,
+                            SUB,
+                        );
                         ui.add_space(8.);
                     }
                     let r = space(ui, 48.);
@@ -581,7 +585,11 @@ impl Link {
             ui,
             r.left_center() + vec2(68., 2.),
             w,
-            txt(&self.session["label"]),
+            &format!(
+                "{}  ·  {}",
+                l("本机", "This phone"),
+                txt(&self.session["label"])
+            ),
             14.,
             SUB,
         );
@@ -609,7 +617,7 @@ impl Link {
             let (state, _) = status(en, self.online && d["online"] == true, d["busy"] == true);
             let info = format!("{state}  ·  #{suffix}");
             let row = Row {
-                icon: device_art(d),
+                icon: access::device_art(d),
                 name: txt(&d["label"]),
                 info: &info,
                 label: l("移除", "Revoke"),
@@ -642,6 +650,8 @@ impl Link {
             SUB,
         );
         ui.add_space(12.);
+        self.version(ui, en);
+        ui.add_space(16.);
         let r = space(ui, 50.);
         if action(
             ui,

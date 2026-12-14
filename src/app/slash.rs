@@ -213,7 +213,7 @@ impl App {
             || action.is_empty() && offer.is_some() && self.chat.tier.as_deref() == offer
         {
             self.chat.tier = Some("default".into());
-            self.chat.adjust_live();
+            self.adjust_reasoning();
             self.notice = tr("已切换到标准速度。", "Standard speed enabled.").into();
             return true;
         }
@@ -226,7 +226,7 @@ impl App {
             return false;
         };
         self.chat.tier = Some(offer.into());
-        self.chat.adjust_live();
+        self.adjust_reasoning();
         self.notice = format!(
             "{} · {}",
             if ultra { "Ultrafast" } else { "Fast" },
@@ -520,7 +520,11 @@ impl App {
                 };
                 ui.push_id(id, |ui| {
                     ui.separator();
-                    ui.monospace(item["command"].as_str().unwrap_or_default());
+                    blocks::literal(
+                        ui,
+                        item["command"].as_str().unwrap_or_default(),
+                        BlockKind::Command,
+                    );
                     ui.weak(item["cwd"].as_str().unwrap_or_default());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("ID · {id}"));
@@ -893,18 +897,20 @@ impl App {
                     }
                     for entry in &self.chat.agent_messages {
                         ui.separator();
-                        if !entry.label.is_empty() {
-                            ui.collapsing(short(&entry.label, 45), |ui| {
+                        ui.push_id((&entry.turn_id, &entry.id), |ui| {
+                            if !entry.label.is_empty() {
+                                ui.collapsing(short(&entry.label, 45), |ui| {
+                                    blocks::tool_label(ui, entry);
+                                    blocks::tool_output(ui, entry);
+                                });
+                            } else if entry.user {
+                                ui.strong(tr("任务", "Task"));
                                 ui.label(&entry.body);
-                            });
-                        } else {
-                            ui.strong(if entry.user {
-                                tr("任务", "Task")
                             } else {
-                                tr("回复", "Response")
-                            });
-                            ui.label(&entry.body);
-                        }
+                                ui.strong(tr("回复", "Response"));
+                                blocks::markdown(ui, &mut self.cache, &entry.body);
+                            }
+                        });
                     }
                     return false;
                 }
@@ -1521,6 +1527,9 @@ impl App {
                         .into();
                         return;
                     }
+                    if name == "persistent" {
+                        self.adjust_reasoning();
+                    }
                 }
                 "goal" if self.chat.busy => {
                     if !current
@@ -1716,7 +1725,7 @@ impl App {
                         .into();
                         return;
                     }
-                    self.chat.adjust_live();
+                    self.adjust_reasoning();
                 }
                 "model" if !args.is_empty() => {
                     let available = |pool| {

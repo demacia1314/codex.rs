@@ -1,6 +1,5 @@
 use super::*;
 use crate::chat::{Entry, Phase, TurnEnd};
-use egui_commonmark::CommonMarkViewer;
 
 mod activity;
 mod approval;
@@ -792,26 +791,8 @@ impl App {
                         });
                     }
                     if !self.chat.diff.is_empty() {
-                        ui.label(RichText::new(crate::i18n::text("变更预览")).strong());
-                        ScrollArea::both().show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for line in self.chat.diff.lines() {
-                                let color = if line.starts_with('+') {
-                                    accent(ui)
-                                } else if line.starts_with('-') {
-                                    ui.visuals().error_fg_color
-                                } else if line.starts_with("@@") {
-                                    ui.visuals().hyperlink_color
-                                } else {
-                                    ink(ui)
-                                };
-                                ui.add(
-                                    Label::new(RichText::new(line).monospace().color(color))
-                                        .selectable(true)
-                                        .extend(),
-                                );
-                            }
-                        });
+                        let body = (ui.available_height() - 39.).max(70.);
+                        blocks::limited(ui, &self.chat.diff, BlockKind::Diff, body);
                     }
                 }
             });
@@ -1163,17 +1144,11 @@ fn message(
                     })
                     .id_salt("output")
                     .show(ui, |ui| {
-                        ui.add(
-                            Label::new(RichText::new(&entry.label).monospace())
-                                .wrap()
-                                .selectable(true),
-                        );
+                        blocks::tool_label(ui, entry);
                         for path in &entry.media {
                             super::attachments::inline(ui, media, path);
                         }
-                        ScrollArea::both().max_height(280.0).show(ui, |ui| {
-                            ui.monospace(&entry.body);
-                        });
+                        blocks::tool_output(ui, entry);
                     });
             });
         } else if !entry.body.is_empty() {
@@ -1224,11 +1199,7 @@ fn message(
                 // destinations and code are all searchable at exact offsets.
                 anchor = Some(hit.highlight(ui, entry, raw));
             } else if raw {
-                ui.add(
-                    Label::new(RichText::new(&entry.body).monospace())
-                        .wrap()
-                        .selectable(true),
-                );
+                blocks::literal(ui, &entry.body, BlockKind::Source);
             } else {
                 let mut shown = entry.body.len();
                 if let Some(motion) = &mut entry.stream {
@@ -1241,7 +1212,7 @@ fn message(
                         ui.ctx().request_repaint();
                     }
                 }
-                CommonMarkViewer::new().show(ui, cache, &entry.body[..shown]);
+                blocks::markdown(ui, cache, &entry.body[..shown]);
             }
             ui.add_space(8.);
         }
@@ -1502,10 +1473,7 @@ impl App {
             self.picker.confirm = Some((self.chat.active.id.clone(), pool, model));
             return;
         }
-        self.chat.effort.clear();
-        self.chat.tier = None;
-        self.chat.pool = pool;
-        self.chat.model.clone_from(&model);
+        self.chat.use_model(pool, &model);
         self.chat.adjust_live();
         if self.chat.active.id.is_empty() {
             if self.edit.pool == self.settings.pool {

@@ -13,7 +13,7 @@ use std::{
 
 include!(concat!(env!("OUT_DIR"), "/runtime.rs"));
 
-fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     let root = PathBuf::from(
         env::var_os("LOCALAPPDATA").context(crate::i18n::text("找不到本机应用数据目录"))?,
     );
@@ -79,18 +79,37 @@ fn install_component(dir: &Path, name: &str, digest: &str, compressed: &[u8]) ->
     Ok(())
 }
 
+pub(crate) fn cache_id() -> &'static str {
+    &ID[..24]
+}
+
+pub(crate) fn component_names() -> impl Iterator<Item = &'static str> {
+    COMPONENTS.iter().map(|&(name, _, _)| name)
+}
+
 pub fn prepare() -> Result<PathBuf> {
-    static READY: Mutex<Option<PathBuf>> = Mutex::new(None);
+    // Deny DELETE on this directory while a frontend or session worker
+    // may still need a helper, including the gap before process creation.
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    static READY: Mutex<Option<(PathBuf, fs::File)>> = Mutex::new(None);
     let mut ready = READY.lock().unwrap_or_else(|error| error.into_inner());
-    let dir = root()?.join("runtime").join(&ID[..24]);
+    let dir = root()?.join("runtime").join(cache_id());
     let exe = dir.join("codex-rs-engine.exe");
-    if ready.as_ref() != Some(&exe) || !exe.is_file() {
+    if ready.as_ref().map(|(path, _)| path) != Some(&exe) || !exe.is_file() {
         fs::create_dir_all(&dir)?;
+        let pin = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)?;
         for &(name, digest, compressed) in COMPONENTS {
             install_component(&dir, name, digest, compressed)
                 .with_context(|| format!("{name} · {}", dir.display()))?;
         }
-        *ready = Some(exe.clone());
+        *ready = Some((exe.clone(), pin));
     }
     Ok(exe)
 }

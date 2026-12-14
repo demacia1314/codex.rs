@@ -243,7 +243,10 @@ pub(super) fn history_row(
                 choice = Some(Action::Delete)
             }
         }
-        if res.clicked() && choice.is_none() {
+        // Reserve the trailing delete hit box even when the pointer has
+        // already moved away by the end of this frame.
+        let limit = res.rect.right() - if locked { 0. } else { 30. };
+        if res.navigated_left_of(limit) && choice.is_none() {
             choice = Some(Action::Open)
         }
         res.context_menu(|ui| {
@@ -278,18 +281,25 @@ impl App {
         }
     }
     pub(in crate::app) fn reset_view(&mut self) {
+        self.page = Page::Chat;
+        self.reset_document();
+        self.extensions_ui = Default::default();
+    }
+    pub(in crate::app) fn reset_document(&mut self) {
+        // A read can finish while the user is looking at another page.
+        // Reset only document data. Do not change pages or steal focus.
         self.expanded_draft = false;
-        self.focus_draft = true;
-        self.entered = Instant::now();
+        self.focus_draft = self.page == Page::Chat;
+        if self.focus_draft {
+            self.entered = Instant::now();
+        }
         self.details = false;
         self.find = Default::default();
         self.heights = Default::default();
         self.ctx
             .data_mut(|d| d.remove::<eframe::egui::text_edit::TextEditState>(Id::new("draft")));
-        self.ctx
-            .request_discard("measure switched thread before painting");
-        self.extensions_ui = Default::default();
-        self.page = Page::Chat;
+        // Navigation and replies are applied before the transcript is built.
+        // Its own size checks request a second pass only when necessary.
     }
     pub(super) fn background_rows(&mut self, ui: &mut Ui) {
         // Preserve the row's position when ownership moves to the foreground.
@@ -374,7 +384,7 @@ impl App {
                 } else {
                     CursorIcon::PointingHand
                 })
-                .clicked()
+                .navigated()
                 && !current
             {
                 chosen = index;
@@ -470,7 +480,20 @@ impl App {
         }
         match action {
             Action::Open | Action::Fork => {
-                self.nav.history.push(self.chat.active.clone());
+                if action == Action::Open
+                    && (thread.id == self.chat.active.id
+                        || self
+                            .chat
+                            .loading
+                            .as_ref()
+                            .is_some_and(|(_, t)| t.id == thread.id))
+                {
+                    self.jump(thread);
+                    return;
+                }
+                if self.chat.loading.is_none() {
+                    self.nav.history.push(self.chat.active.clone());
+                }
                 self.nav.forward.clear();
                 if action == Action::Open {
                     self.jump(thread)

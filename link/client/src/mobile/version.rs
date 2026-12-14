@@ -1,0 +1,129 @@
+use super::*;
+use crate::updates::Stage;
+
+impl Link {
+    pub(super) fn version(&mut self, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        ui.add_space(20.);
+        let (status, label, color) = match &self.updater.stage {
+            Stage::Idle => (
+                l("检查 GitHub 稳定版", "GitHub stable releases").into(),
+                l("检查更新", "Check"),
+                SUB,
+            ),
+            Stage::Checking => (l("正在检查更新…", "Checking for updates…").into(), "", SKY),
+            Stage::Available(v) => (
+                format!("{} v{v}", l("发现新版本", "Available")),
+                l("下载更新", "Download"),
+                MINT,
+            ),
+            Stage::Downloading(n) => (
+                format!("{} {n}%", l("正在下载", "Downloading")),
+                l("取消", "Cancel"),
+                SKY,
+            ),
+            Stage::Ready(v) => (
+                format!("v{v} · {}", l("校验通过", "Verified")),
+                l("安装更新", "Install"),
+                MINT,
+            ),
+            Stage::Installing => (
+                l("请在系统窗口中确认安装", "Confirm in the system installer").into(),
+                "",
+                GOLD,
+            ),
+            Stage::Current => (
+                l("已是最新版本", "Up to date").into(),
+                l("再次检查", "Check"),
+                MINT,
+            ),
+            Stage::CheckFailed => (
+                l("暂时无法检查版本", "Cannot check for updates").into(),
+                l("重试", "Retry"),
+                GOLD,
+            ),
+            Stage::Failed => (
+                l("更新未完成，请重试", "Update failed. Try again.").into(),
+                l("重试", "Retry"),
+                ROSE,
+            ),
+            Stage::Cancelled => (
+                l("已取消，缓存已清理", "Cancelled").into(),
+                l("检查更新", "Check"),
+                SUB,
+            ),
+            Stage::Permission => (
+                l("允许安装后请再检查", "Allow installs, then check again").into(),
+                l("检查更新", "Check"),
+                GOLD,
+            ),
+            Stage::Unsupported => (l("模拟器版本", "Emulator build").into(), "", SUB),
+        };
+        let r = space(ui, 68.);
+        let (left, right) = (
+            r.with_max_x(r.right() - 109.),
+            r.with_min_x(r.right() - 102.).shrink2(vec2(0., 9.)),
+        );
+        rule(ui, r.min, r.width());
+        line(
+            ui,
+            left.left_top() + vec2(0., 24.),
+            left.width(),
+            concat!("codex.rs  v", env!("CARGO_PKG_VERSION")),
+            15.,
+            TEXT,
+        );
+        let w = if label.is_empty() {
+            r.width()
+        } else {
+            left.width()
+        };
+        line(ui, r.left_top() + vec2(0., 47.), w, &status, 13., color);
+        if !label.is_empty()
+            && action(
+                ui,
+                right,
+                ("update", std::mem::discriminant(&self.updater.stage)),
+                label,
+                Tone::Subtle,
+                true,
+            )
+        {
+            self.updater.act(ui.ctx());
+        }
+        match &self.updater.stage {
+            Stage::Ready(_) => {
+                body(
+                    ui,
+                    l(
+                        "安装由 Android 确认，完成或取消会自动清理安装包。",
+                        "Android confirms installation. The update file is removed automatically.",
+                    ),
+                    13.,
+                    SUB,
+                );
+                let r = space(ui, 46.);
+                if action(
+                    ui,
+                    r,
+                    "discard-update",
+                    l("删除安装包", "Discard download"),
+                    Tone::Text,
+                    true,
+                ) {
+                    self.updater.discard(ui.ctx());
+                }
+            }
+            Stage::Downloading(n) => {
+                block(
+                    ui.painter(),
+                    r.left_bottom() - vec2(0., 2.),
+                    r.width() * (*n as f32 / 100.),
+                    2.,
+                    SKY,
+                );
+            }
+            _ => {}
+        }
+    }
+}

@@ -52,9 +52,21 @@ fn snapshot(c: &Chat) -> V {
             start += 1;
         }
         let tail = &entry.body[start..];
-        rows.push(json!({"text":tail,"user":entry.user}));
+        if tail.is_empty() {
+            break;
+        }
+        let mut row = json!({"text":tail,"user":entry.user});
+        if start != 0 {
+            row["truncated"] = true.into();
+        }
+        if entry.file_change {
+            row["kind"] = "diff".into();
+        } else if !entry.label.is_empty() {
+            row["kind"] = "output".into();
+        }
+        rows.push(row);
         remaining -= tail.len();
-        if remaining == 0 {
+        if start != 0 || remaining == 0 {
             break;
         }
     }
@@ -69,15 +81,34 @@ fn snapshot(c: &Chat) -> V {
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
  "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.any_busy(),"threads":threads,"approval":approval,"request":request,"model":c.model})
 }
+#[tokio::test]
+async fn snapshot_keeps_a_contiguous_utf8_suffix_without_empty_rows() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    for text in ["old".into(), "中".repeat(5400)] {
+        c.entries.push(crate::chat::Entry {
+            body: text,
+            ..Default::default()
+        });
+    }
+    let view = snapshot(&c);
+    assert_eq!(view["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(view["rows"][0]["truncated"], true);
+    c.entries.push(crate::chat::Entry {
+        body: "a".repeat(15999),
+        ..Default::default()
+    });
+    assert_eq!(snapshot(&c)["rows"].as_array().unwrap().len(), 1);
+}
+
+mod placement;
+
 fn link_id() -> ViewportId {
     ViewportId::from_hash_of("codex-rs-link")
 }
 impl App {
     pub(super) fn open_link(&mut self, ctx: &Context) {
-        if self.link_open {
-            ctx.send_viewport_cmd_to(link_id(), ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd_to(link_id(), ViewportCommand::Focus);
-        }
+        placement::request(ctx, self.link_open, None);
         self.link_open = true;
     }
     pub(super) fn link_window(&mut self, ctx: &Context) {
@@ -89,19 +120,28 @@ impl App {
         } else {
             WindowLevel::Normal
         };
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title("codex.rs · Link")
-            .with_inner_size([426., 684.])
-            .with_min_inner_size([350., 420.])
             .with_window_level(level);
+        let placement = placement::begin(ctx, &mut builder, self.settings.link_window);
         let en = crate::i18n::english();
         ctx.show_viewport_immediate(link_id(), builder, |ctx, class| {
             if class == ViewportClass::Embedded {
-                Window::new("codex.rs · Link")
-                    .default_size([415., 600.])
-                    .open(&mut self.link_open)
+                placement::embedded(ctx, &mut self.link_open)
                     .show(ctx, |ui| self.devices.show(ui, en));
                 return;
+            }
+            // Record the final geometry even if the drag and close arrived
+            // in the same frame. Coalesce resize events with pending saves.
+            if placement.is_none()
+                && let Some(window) = placement::changed(ctx)
+                && self.settings.link_window != Some(window)
+            {
+                self.settings.link_window = Some(window);
+                self.edit.link_window = Some(window);
+                let delay = Duration::from_millis(350);
+                self.save_choice_at = Some(Instant::now() + delay);
+                ctx.request_repaint_after_for(delay, ViewportId::ROOT);
             }
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.link_open = false;
@@ -115,6 +155,9 @@ impl App {
                         .inner_margin(16),
                 )
                 .show(ctx, |ui| self.devices.show(ui, en));
+            if let Some(placement) = placement {
+                placement.apply(ctx);
+            }
         });
     }
     pub(super) fn friend_button(&mut self, ui: &mut Ui, width: f32) {
@@ -171,7 +214,8 @@ impl App {
             .on_hover_text(format!("{tip} · Ctrl+Shift+L\n{label}"))
             .clicked()
         {
-            self.open_link(ui.ctx());
+            placement::request(ui.ctx(), self.link_open, Some(r.right_top()));
+            self.link_open = true;
         }
     }
     fn remote(&mut self, a: &V) -> bool {

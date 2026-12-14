@@ -278,8 +278,8 @@ impl App {
                     if ready {
                         ui.horizontal_wrapped(|ui| {
                             ui.small(tr(
-                                "保留上一版备份",
-                                "Keeps a backup of the previous version",
+                                "新版正常启动后自动清理备份与旧缓存",
+                                "Backups and old caches are cleared after a successful restart",
                             ));
                             if ui.pixel_small_button(text("放弃更新")).clicked() {
                                 cancel = true;

@@ -22,6 +22,54 @@ pub(super) struct Navigation {
     pub git: bool,
 }
 
+// Navigation is idempotent. Commit the latest primary press before rendering
+// the destination. A coalesced PointerMoved event may already be over another
+// row when egui computes its click. Never synthesize actions for other controls.
+pub(super) trait NavigationClick {
+    fn navigated(&self) -> bool {
+        self.navigated_left_of(f32::INFINITY)
+    }
+    fn navigated_left_of(&self, right: f32) -> bool;
+}
+
+impl NavigationClick for Response {
+    fn navigated_left_of(&self, right: f32) -> bool {
+        if !self.enabled() || self.ctx.current_pass_index() != 0 {
+            return false;
+        }
+        if self.clicked() && !self.clicked_by(PointerButton::Primary) {
+            return true; // Keyboard and accessibility activations.
+        }
+        let (touch, press) = self.ctx.input(|i| {
+            let touch =
+                i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. }));
+            let press = i.events.iter().rev().find_map(|e| match e {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (touch, press)
+        });
+        if touch {
+            return self.clicked();
+        }
+        let Some(pos) = press else { return false };
+        let local = self
+            .ctx
+            .layer_transform_from_global(self.layer_id)
+            .map_or(pos, |tx| tx * pos);
+        if local.x >= right || !self.interact_rect.contains(local) || !self.rect.contains(local) {
+            return false;
+        }
+        self.ctx.layer_id_at(pos) == Some(self.layer_id)
+            && self.ctx.memory(|m| m.allows_interaction(self.layer_id))
+    }
+}
+
 pub(super) fn status_badge(ui: &Ui, state: crate::chat::Outcome) -> (&'static str, Color32) {
     use crate::chat::Outcome::*;
     let (label, dark, light) = match state {
@@ -536,7 +584,8 @@ impl App {
                         tr("更新与关于", "Updates & about"),
                     ),
                 ] {
-                    if row(ui, art, label, self.page == page, None).clicked() {
+                    if row(ui, art, label, self.page == page, None).navigated() && self.page != page
+                    {
                         self.page = page;
                         self.notice.clear();
                     }
@@ -550,13 +599,13 @@ impl App {
                     false,
                     None,
                 )
-                .clicked()
+                .navigated()
                 {
                     self.page = Page::Plugins;
                     self.extensions_ui = Default::default();
                     self.extensions();
                 }
-                if row(ui, Art::Chat, crate::i18n::text("返回对话"), false, None).clicked() {
+                if row(ui, Art::Chat, crate::i18n::text("返回对话"), false, None).navigated() {
                     self.page = Page::Chat;
                 }
             });
@@ -632,7 +681,7 @@ impl App {
                     self.page == Page::Routines,
                     None,
                 )
-                .clicked()
+                .navigated()
                 {
                     self.page = Page::Routines;
                 }
@@ -707,6 +756,14 @@ impl App {
                 .iter()
                 .map(|path| (path.clone(), Vec::new()))
                 .collect();
+            let mut by_path: HashMap<&str, usize> = self
+                .settings
+                .projects
+                .iter()
+                .enumerate()
+                .map(|(i, path)| (path.as_str(), i))
+                .collect();
+            let pins: HashSet<_> = self.settings.pinned.iter().map(String::as_str).collect();
             let mut pinned = Vec::new();
             for thread in &self.chat.history {
                 if !query.is_empty()
@@ -715,15 +772,16 @@ impl App {
                 {
                     continue;
                 }
-                if self.settings.pinned.contains(&thread.id) {
+                if pins.contains(thread.id.as_str()) {
                     pinned.push(thread);
                     continue;
                 }
-                if let Some((_, entries)) = groups.iter_mut().find(|group| group.0 == thread.cwd) {
-                    entries.push(thread);
-                } else {
-                    groups.push((thread.cwd.clone(), vec![thread]));
-                }
+                let index = *by_path.entry(thread.cwd.as_str()).or_insert_with(|| {
+                    let index = groups.len();
+                    groups.push((thread.cwd.clone(), Vec::new()));
+                    index
+                });
+                groups[index].1.push(thread);
             }
             if !pinned.is_empty() {
                 let max = panes.space(ui, 2, 1, 0.);
@@ -851,7 +909,18 @@ impl App {
                                     )));
                                 tree.set_clip_rect(ui.clip_rect().intersect(rect));
                                 tree.multiply_opacity(amount);
-                                for thread in threads {
+                                // Keep the group's full extent for scrolling, but create
+                                // widgets only for rows in the viewport (plus one guard row).
+                                let clip = tree.clip_rect();
+                                let first = (((clip.top() - rect.top()) / 33.).floor() as usize)
+                                    .saturating_sub(1)
+                                    .min(threads.len());
+                                let end = (((clip.bottom() - rect.top()) / 33.).ceil() as usize)
+                                    .saturating_add(1)
+                                    .min(threads.len())
+                                    .max(first);
+                                tree.add_space(first as f32 * 33.);
+                                for &thread in &threads[first..end] {
                                     if let Some(choice) =
                                         actions::history_row(&mut tree, &self.chat, thread, false)
                                     {
@@ -1266,6 +1335,75 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_navigation_uses_last_press_and_excludes_delete_and_drag_targets() {
+        let ctx = Context::default();
+        let frame = |events: Vec<Event>| {
+            let mut hits = Vec::new();
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        for i in 0..3 {
+                            let r = ui.interact(
+                                Rect::from_min_size(
+                                    pos2(20., 30. + i as f32 * 40.),
+                                    vec2(150., 32.),
+                                ),
+                                Id::new(i),
+                                Sense::click(),
+                            );
+                            if r.navigated_left_of(r.rect.right() - 30.) {
+                                hits.push(i);
+                            }
+                        }
+                    });
+                },
+            );
+            hits
+        };
+        let click = |x, y, pressed| Event::PointerButton {
+            pos: pos2(x, y),
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(vec![]);
+        for i in 0..100 {
+            let target = (i * 7 + 2) % 3;
+            let y = 44. + target as f32 * 40.;
+            assert_eq!(
+                frame(vec![
+                    click(55., 44., true),
+                    click(55., 44., false),
+                    click(55., y, true),
+                    click(55., y, false),
+                    Event::PointerMoved(pos2(55., 74.))
+                ]),
+                [target]
+            );
+        }
+        assert!(frame(vec![click(150., 44., true), click(150., 44., false)]).is_empty());
+        assert_eq!(frame(vec![click(65., 44., true)]), [0]);
+        assert!(
+            frame(vec![
+                Event::PointerMoved(pos2(75., 125.)),
+                click(75., 125., false)
+            ])
+            .is_empty()
+        );
+        assert!(
+            frame(vec![
+                click(5., 15., true),
+                Event::PointerMoved(pos2(55., 80.))
+            ])
+            .is_empty()
+        );
+    }
 
     #[test]
     fn workspace_menu_deduplicates_current_saved_and_historical_paths() {

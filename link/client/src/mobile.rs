@@ -6,6 +6,7 @@ mod home;
 mod remote;
 #[cfg(test)]
 mod tests;
+mod version;
 use controls::*;
 pub(super) use remote::dismiss as dismiss_threads;
 
@@ -31,7 +32,14 @@ fn brand(ui: &Ui, r: Rect) {
     }
 }
 
-fn navigation(ui: &Ui, r: Rect, en: bool, active: usize, pending: usize) -> usize {
+fn navigation(
+    ui: &Ui,
+    r: Rect,
+    en: bool,
+    active: usize,
+    pending: usize,
+    update_ready: bool,
+) -> usize {
     let row = r.height() < 55.;
     let mut selected = active;
     let seg = r.width() / 3.;
@@ -73,7 +81,7 @@ fn navigation(ui: &Ui, r: Rect, en: bool, active: usize, pending: usize) -> usiz
             rec.with_min_y(rec.bottom() - 25.)
         };
         center(ui, title, label, 13., SUB.lerp_to_gamma(MINT, energy));
-        if i == 0 && pending > 0 {
+        if (i == 0 && pending > 0) || (i == 2 && update_ready) {
             block(p, center_pt + vec2(11., -11.), 7., 7., GOLD);
         }
     }
@@ -152,7 +160,14 @@ impl Link {
             let nav_h = if bounds.height() < 480. { 48. } else { 66. };
             let nav = bounds.with_min_y(bounds.bottom() - nav_h);
             content.max.y = nav.top();
-            let choice = navigation(ui, nav, en, self.tab, self.pending());
+            let choice = navigation(
+                ui,
+                nav,
+                en,
+                self.tab,
+                self.pending(),
+                self.updater.available(),
+            );
             if choice != self.tab {
                 self.tab = choice;
                 self.confirm = None;
@@ -323,6 +338,7 @@ impl Link {
             12.5,
             SUB,
         );
+        self.version(ui, en);
     }
 }
 
@@ -385,7 +401,13 @@ pub(super) fn confirm(
                     .max_height((safe.height() - r.height() - 142.).clamp(35., 280.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        body(ui, explanation, 15., SUB);
+                        if b["op"] == "send"
+                            && matches!(txt(&b["action"]["kind"]), "allow" | "deny")
+                        {
+                            transcript::approval(ui, en, true, explanation);
+                        } else {
+                            body(ui, explanation, 15., SUB);
+                        }
                         if let Some(t) = note {
                             ui.add_space(10.);
                             body(ui, t, 14., GOLD);
