@@ -308,9 +308,7 @@ impl App {
     }
     pub(super) fn open_git(&mut self) {
         if self.chat.active.cwd.is_empty() {
-            self.project();
-        }
-        if self.chat.active.cwd.is_empty() {
+            self.pick(Pick::Git);
             return;
         }
         self.page = Page::Chat;

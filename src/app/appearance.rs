@@ -126,50 +126,45 @@ impl App {
                 crate::i18n::text("自定义"),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(ui, Icon::Download, crate::i18n::text("导出双模式主题")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("theme.json")
-                        .add_filter(crate::i18n::text("主题"), &["json"])
-                        .save_file()
-                {
-                    let builtin = ThemePack::default();
-                    self.notice = match export(
-                        &path,
-                        if self.edit.custom_theme {
-                            &self.edit.theme
-                        } else {
-                            &builtin
+                if tool(ui, Icon::Download, crate::i18n::text("导出双模式主题")).clicked() {
+                    self.file_dialog(
+                        FileAction::Save,
+                        |d| {
+                            d.set_file_name("theme.json")
+                                .add_filter(crate::i18n::text("主题"), &["json"])
                         },
-                    ) {
-                        Ok(()) => crate::i18n::text("主题已导出").into(),
-                        Err(error) => {
-                            if crate::i18n::english() {
-                                format!("Export failed · {error}")
+                        |app, path| {
+                            let builtin = ThemePack::default();
+                            let pack = if app.edit.custom_theme {
+                                &app.edit.theme
                             } else {
-                                format!("导出失败：{error}")
-                            }
-                        }
-                    };
+                                &builtin
+                            };
+                            app.notice = match export(&path, pack) {
+                                Ok(()) => crate::i18n::text("主题已导出").into(),
+                                Err(error) => {
+                                    format!("{} · {error}", tr("导出失败", "Export failed"))
+                                }
+                            };
+                        },
+                    );
                 }
-                if tool(ui, Icon::Upload, crate::i18n::text("导入双模式主题")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(crate::i18n::text("主题"), &["json"])
-                        .pick_file()
-                {
-                    match import(&path) {
-                        Ok(theme) => {
-                            self.edit.theme = theme;
-                            self.edit.custom_theme = true;
-                            self.notice.clear();
-                        }
-                        Err(error) => {
-                            self.notice = if crate::i18n::english() {
-                                format!("Import failed · {error}")
-                            } else {
-                                format!("导入失败：{error}")
+                if tool(ui, Icon::Upload, crate::i18n::text("导入双模式主题")).clicked() {
+                    self.file_dialog(
+                        FileAction::Open,
+                        |d| d.add_filter(crate::i18n::text("主题"), &["json"]),
+                        |app, path| match import(&path) {
+                            Ok(theme) => {
+                                app.edit.theme = theme;
+                                app.edit.custom_theme = true;
+                                app.notice.clear();
                             }
-                        }
-                    }
+                            Err(error) => {
+                                app.notice =
+                                    format!("{} · {error}", tr("导入失败", "Import failed"));
+                            }
+                        },
+                    );
                 }
             });
         });

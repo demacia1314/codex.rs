@@ -575,6 +575,9 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
         actions.push(json!({"from":owner,"action":p.action,"receipt":p.receipt}));
         true
     });
+    // Snapshots are held in memory. A connected client must republish even an
+    // unchanged conversation after a relay restart or an idle eviction.
+    let needs_publish = live.view.is_null();
     let devices = list(
         &h.db,
         "SELECT id,label,owner,coalesce(level,0) FROM devices LEFT JOIN grants ON device=id AND friend=?1 JOIN users ON owner=name WHERE expires>unixepoch() AND disabled=0 AND (owner=?1 OR level>0) ORDER BY owner,label,id LIMIT 256",
@@ -619,7 +622,7 @@ fn sync(h: &mut Hub, me: &Identity, b: &V) -> Result<V> {
             )
         },
     )?;
-    let mut result = json!({"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"revision":view.map(|p|p.rev)});
+    let mut result = json!({"needsPublish":needs_publish,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"revision":view.map(|p|p.rev)});
     if let Some(p) = view
         && b["revision"] != p.rev
     {
@@ -775,6 +778,10 @@ mod tests {
             )
             .unwrap();
         }
+        assert_eq!(
+            sync(&mut h, &alice, &json!({})).unwrap()["needsPublish"],
+            true
+        );
         mutate(
             &mut h,
             &alice,
@@ -782,6 +789,10 @@ mod tests {
             "publish",
         )
         .unwrap();
+        assert_eq!(
+            sync(&mut h, &alice, &json!({})).unwrap()["needsPublish"],
+            false
+        );
         let b = json!({"user":"bob","level":2});
         let a = json!({"user":"alice","device":"pc","action":{"kind":"stop"}});
         assert!(mutate(&mut h, &alice, &b, "grant").is_err());

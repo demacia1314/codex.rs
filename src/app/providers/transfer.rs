@@ -178,9 +178,11 @@ impl Transfer {
             ctx.request_repaint();
         });
     }
+}
 
-    pub(super) fn controls(&mut self, ui: &mut Ui, saved: &[Provider], discovering: bool) {
-        if self.job.is_some() {
+impl App {
+    pub(super) fn provider_transfer_controls(&mut self, ui: &mut Ui) {
+        if self.provider_ui.transfer.job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(tr("正在处理供应商文件…", "Processing providers…"));
@@ -188,24 +190,29 @@ impl Transfer {
             return;
         }
         ui.vertical(|ui| {
-            ui.add_enabled_ui(!discovering, |ui| {
+            ui.add_enabled_ui(self.discovery.is_none(), |ui| {
                 if ui
                     .pixel_button(tr("导入供应商", "Import providers"))
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            tr("供应商模板或加密备份", "Template or encrypted backup"),
-                            &["json", "dpapi"],
-                        )
-                        .pick_file()
                 {
                     ui.close();
-                    self.run(ui.ctx(), move || {
-                        provider_archive::read(&path).map(Complete::Loaded)
-                    });
+                    self.file_dialog(
+                        FileAction::Open,
+                        |d| {
+                            d.add_filter(
+                                tr("供应商模板或加密备份", "Template or encrypted backup"),
+                                &["json", "dpapi"],
+                            )
+                        },
+                        |app, path| {
+                            app.provider_ui.transfer.run(&app.ctx, move || {
+                                provider_archive::read(&path).map(Complete::Loaded)
+                            });
+                        },
+                    );
                 }
             });
-            if !saved.is_empty() {
+            if !self.settings.providers.is_empty() {
                 ui.separator();
                 ui.weak(tr("导出已保存的配置", "Export saved providers"));
                 for (encrypted, label, ext, hint) in [
@@ -228,19 +235,23 @@ impl Transfer {
                         ),
                     ),
                 ] {
-                    if ui.pixel_button(label).on_hover_text(hint).clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_title(hint)
-                            .add_filter(label, &[ext])
-                            .set_file_name(format!("codex-rs-providers.{ext}"))
-                            .save_file()
-                    {
-                        let providers = saved.to_vec();
+                    if ui.pixel_button(label).on_hover_text(hint).clicked() {
                         ui.close();
-                        self.run(ui.ctx(), move || {
-                            provider_archive::write(&path, &providers, encrypted)?;
-                            Ok(Complete::Saved)
-                        });
+                        self.file_dialog(
+                            FileAction::Save,
+                            |d| {
+                                d.set_title(hint)
+                                    .add_filter(label, &[ext])
+                                    .set_file_name(format!("codex-rs-providers.{ext}"))
+                            },
+                            move |app, path| {
+                                let providers = app.settings.providers.clone();
+                                app.provider_ui.transfer.run(&app.ctx, move || {
+                                    provider_archive::write(&path, &providers, encrypted)?;
+                                    Ok(Complete::Saved)
+                                });
+                            },
+                        );
                     }
                 }
             }

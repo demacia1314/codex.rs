@@ -127,6 +127,16 @@ fn launch(
     let text = (!title.is_empty() && room > 74.).then(|| label(ui, title, room - 53.));
     let width = text.as_ref().map_or(32., |galley| galley.size().x + 53.);
     let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
+    #[cfg(test)]
+    {
+        let key = match mark {
+            Mark::Art(Art::Shield) => "access-picker",
+            Mark::Art(Art::Chip) => "model-picker",
+            _ => "effort-picker",
+        };
+        let probe = (r.rect.center(), Popup::default_response_id(&r));
+        ui.data_mut(|d| d.insert_temp(Id::new(key), probe));
+    }
     let opened = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&r));
     let hover = ease(
         ui.ctx()
@@ -256,12 +266,15 @@ fn menu(ui: &Ui, r: &Response, w: f32, scene: &str) -> Popup<'static> {
     {
         Popup::open_id(ui.ctx(), Popup::default_response_id(r));
     }
-    let opening = r.clicked() || Popup::is_id_open(ui.ctx(), Popup::default_response_id(r));
+    // A real pointer release makes Response::clicked read Context input.
+    // Never query it inside data_mut, which holds the same non-reentrant lock.
+    let clicked = r.clicked();
+    let opening = clicked || Popup::is_id_open(ui.ctx(), Popup::default_response_id(r));
     let rise = if opening && ui.style().animation_time > 0. {
         let now = ui.input(|i| i.time);
         let id = r.id.with("popup-rise");
         let start = ui.ctx().data_mut(|d| {
-            if r.clicked() {
+            if clicked {
                 d.insert_temp(id, now);
             }
             *d.get_temp_mut_or_insert_with(id, || now)
@@ -710,6 +723,89 @@ impl App {
 #[cfg(test)]
 mod placement {
     use super::*;
+    // Opening by Popup::open_id bypasses the actual mouse release path.
+    // Use a bounded worker so a regressed Context lock cannot hang the suite.
+    #[test]
+    fn composer_popups_open_on_mouse_release() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = rt.enter();
+            let ctx = Context::default();
+            let settings = Settings::default();
+            let mut app = App::new(&ctx, settings.clone(), Gateway::new(settings).unwrap());
+            for (size, running, animated) in [
+                (vec2(1000., 720.), false, true),
+                (vec2(470., 510.), true, true),
+                (vec2(870., 620.), true, false),
+            ] {
+                ctx.style_mut(|s| s.animation_time = if animated { 0.2 } else { 0. });
+                app.chat.busy = running;
+                if running {
+                    app.chat.active.id = "chat".into();
+                    app.chat.turn = "turn".into();
+                }
+                let mut frame = |events| {
+                    let input = RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| app.conversation(ctx));
+                };
+                for name in [
+                    "access-picker",
+                    "effort-picker",
+                    "model-picker",
+                    "workspace-picker",
+                ] {
+                    for _ in 0..3 {
+                        frame(vec![]);
+                    }
+                    let (pos, popup) =
+                        ctx.data(|d| d.get_temp::<(Pos2, Id)>(Id::new(name)).unwrap());
+                    assert!(
+                        ctx.content_rect().contains(pos),
+                        "{name} {pos:?} @ {size:?}"
+                    );
+                    tx.send(name).unwrap();
+                    let mut click = |pos| {
+                        for pressed in [true, false] {
+                            frame(vec![
+                                Event::PointerMoved(pos),
+                                Event::PointerButton {
+                                    pos,
+                                    button: PointerButton::Primary,
+                                    pressed,
+                                    modifiers: Modifiers::NONE,
+                                },
+                            ]);
+                        }
+                    };
+                    click(pos);
+                    assert!(Popup::is_id_open(&ctx, popup), "{name} @ {size:?}");
+                    click(size.to_pos2() - vec2(2., 2.));
+                    assert!(
+                        !Popup::is_id_open(&ctx, popup),
+                        "{name} didn't dismiss @ {size:?}"
+                    );
+                }
+            }
+        });
+        let mut last = "init";
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(8)) {
+                Ok(name) => last = name,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(_) => panic!("composer stopped responding at {last}"),
+            }
+        }
+        worker.join().unwrap();
+    }
+
     #[test]
     fn providers_align_with_trigger_and_keep_models_onscreen() {
         for (w, x, expected) in [

@@ -25,12 +25,10 @@ impl App {
             return;
         }
         if self.chat.active.cwd.is_empty() {
-            self.project();
-        }
-        let cwd = &self.chat.active.cwd;
-        if cwd.is_empty() {
+            self.pick(Pick::Console);
             return;
         }
+        let cwd = &self.chat.active.cwd;
         self.page = Page::Chat;
         self.focus_draft = false;
         self.console.project = cwd.clone();

@@ -255,16 +255,10 @@ impl App {
         }
     }
     pub(super) fn project(&mut self) {
-        if (!self.chat.busy || !self.chat.turn.is_empty())
-            && let Some(folder) = rfd::FileDialog::new()
-                .set_title(crate::i18n::text("选择工作目录"))
-                .pick_folder()
-        {
-            self.select_workspace(folder.display().to_string());
-        }
+        self.pick(Pick::Workspace);
     }
 
-    fn select_workspace(&mut self, cwd: String) {
+    pub(super) fn select_workspace(&mut self, cwd: String) {
         if self.chat.busy && self.chat.turn.is_empty() {
             return;
         }
@@ -402,6 +396,14 @@ impl App {
         }
         let tip = tr("切换工作区", "Switch workspace");
         let response = response.on_hover_text(format!("{tip}\n{cwd}").trim_end());
+        #[cfg(test)]
+        if !sidebar {
+            let probe = (
+                response.rect.center(),
+                Popup::default_response_id(&response),
+            );
+            ui.data_mut(|d| d.insert_temp(Id::new("workspace-picker"), probe));
+        }
         let mut chosen = None;
         Popup::menu(&response).show(|ui| {
             ui.set_width((ui.ctx().content_rect().width() - 40.0).clamp(160.0, 360.0));

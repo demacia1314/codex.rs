@@ -6,7 +6,8 @@ const ENDPOINT: &str = "https://sub.demacia1314.icu/codex-link/api";
 pub enum Event {
     Account(V),
     State(V),
-    Done(String),
+    Done,
+    MessageResult(bool),
     Error(String),
     Expired,
 }
@@ -16,7 +17,8 @@ pub struct Transport {
 }
 pub fn start(ctx: egui::Context, session: &V) -> Transport {
     let (tx, mut rx) = queue::channel::<V>(24);
-    let (events, read) = mpsc::channel();
+    // Backpressure while Android has suspended the renderer.
+    let (events, read) = mpsc::sync_channel(12);
     let mut token = session["token"].as_str().unwrap_or("").to_owned();
     std::thread::spawn(move || {
         let emit = |e| {
@@ -59,6 +61,8 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
                         if token.is_empty() && !matches!(op, "login" | "register") {
                             continue;
                         }
+                        let message = op == "send"
+                            && matches!(body["action"]["kind"].as_str(), Some("message" | "note"));
                         match post(&client, &token, &body).await {
                             Ok(data) if matches!(op, "login" | "register" | "logout") => {
                                 let account = if op == "logout" { V::Null } else { data };
@@ -66,7 +70,11 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
                                 emit(Event::Account(account));
                             }
                             Ok(_) => {
-                                if op != "publish" { emit(Event::Done(op.into())); }
+                                if message {
+                                    emit(Event::MessageResult(true));
+                                } else if op != "publish" {
+                                    emit(Event::Done);
+                                }
                                 cursor = V::Null;
                                 continue;
                             }
@@ -75,6 +83,13 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
                                 emit(Event::Expired);
                             }
                             Err(e) => {
+                                if message {
+                                    emit(Event::MessageResult(false));
+                                }
+                                // A lost response may invalidate the view in the UI. Force a
+                                // complete snapshot even when the peer did not change.
+                                revision = V::Null;
+                                cursor = V::Null;
                                 emit(e);
                                 continue;
                             }

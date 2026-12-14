@@ -233,21 +233,25 @@ impl App {
                     close = tool(ui, Icon::X, tr("关闭", "Close")).clicked();
                     if self.media_export.is_some() {
                         ui.spinner();
-                    } else if tool(ui, Icon::Download, tr("另存为", "Save as")).clicked()
-                        && let Some(dest) = rfd::FileDialog::new()
-                            .set_file_name(file_name(&path))
-                            .save_file()
-                        && dest != std::path::Path::new(&path)
-                    {
+                    } else if tool(ui, Icon::Download, tr("另存为", "Save as")).clicked() {
                         let src = path.clone();
-                        let ctx = ctx.clone();
-                        let (tx, rx) = mpsc::channel();
-                        self.media_export = Some(rx);
-                        tokio::task::spawn_blocking(move || {
-                            let result = export_image(std::path::Path::new(&src), &dest);
-                            let _ = tx.send(result.map_err(|err| err.to_string()));
-                            ctx.request_repaint();
-                        });
+                        self.file_dialog(
+                            FileAction::Save,
+                            |d| d.set_file_name(file_name(&path)),
+                            move |app, dest| {
+                                if dest == std::path::Path::new(&src) {
+                                    return;
+                                }
+                                let ctx = app.ctx.clone();
+                                let (tx, rx) = mpsc::channel();
+                                app.media_export = Some(rx);
+                                tokio::task::spawn_blocking(move || {
+                                    let result = export_image(std::path::Path::new(&src), &dest);
+                                    let _ = tx.send(result.map_err(|err| err.to_string()));
+                                    ctx.request_repaint();
+                                });
+                            },
+                        );
                     }
                     if tool(ui, Icon::Copy, tr("复制路径", "Copy path")).clicked() {
                         ctx.copy_text(path.clone());

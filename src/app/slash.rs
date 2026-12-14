@@ -1023,11 +1023,10 @@ impl App {
                 }
                 if !self.chat.waiting("feedback/save")
                     && ui.pixel_button(tr("保存 ZIP", "Save ZIP")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("codex-diagnostics.zip")
-                        .save_file()
                 {
-                    self.chat.rpc("feedback/save",json!({"classification":"bug","includeLogs":false,"savePath":path,"threadId":(!self.chat.active.id.is_empty()).then_some(&self.chat.active.id)}));
+                    self.file_dialog(FileAction::Save, |d| d.set_file_name("codex-diagnostics.zip"), |app, path| {
+                        app.chat.rpc("feedback/save",json!({"classification":"bug","includeLogs":false,"savePath":path,"threadId":(!app.chat.active.id.is_empty()).then_some(&app.chat.active.id)}));
+                    });
                 }
             }
             "status" | "usage" | "memories" | "ps" | "stop" => self.report_view(ui, name),
@@ -1291,6 +1290,29 @@ impl App {
         self.slash.dialog = name.to_owned();
         self.slash.stop_process = None;
         self.chat.clear_report_requests();
+    }
+
+    fn change_directory(&mut self, folder: &std::path::Path) -> bool {
+        if !folder.is_absolute() || !folder.is_dir() {
+            self.notice = tr(
+                "请选择有效的绝对目录。",
+                "Choose a valid absolute directory.",
+            )
+            .into();
+            return false;
+        }
+        self.chat.active.cwd = folder.display().to_string();
+        self.chat.access = crate::engine::Access::ReadOnly;
+        self.chat.loaded = false;
+        self.chat.skills.clear();
+        self.chat.catalog = Default::default();
+        self.chat.load_skills(true);
+        self.notice = tr(
+            "已切换目录，下轮从只读权限开始。",
+            "Directory changed. The next turn starts read-only.",
+        )
+        .into();
+        true
     }
 
     pub(super) fn submit_draft(&mut self) {
@@ -1758,13 +1780,19 @@ impl App {
                 "terminal" => self.toggle_console(),
                 "diff" => self.open_git(),
                 "mention" => {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_directory(&self.chat.active.cwd)
-                        .pick_file()
-                    {
-                        self.chat.draft = format!("@\"{}\" {args}", path.display());
-                        self.focus_draft = true;
-                    }
+                    let args = args.to_owned();
+                    let original = self.chat.draft.clone();
+                    let cwd = self.chat.active.cwd.clone();
+                    self.file_dialog(
+                        FileAction::Open,
+                        |d| d.set_directory(cwd),
+                        move |app, path| {
+                            if app.chat.draft == original {
+                                app.chat.draft = format!("@\"{}\" {args}", path.display());
+                                app.focus_draft = true;
+                            }
+                        },
+                    );
                     return;
                 }
                 "copy" => {
@@ -1778,24 +1806,30 @@ impl App {
                     }
                 }
                 "export" => {
-                    if let Some(path) = rfd::FileDialog::new().set_file_name("chat.md").save_file()
-                    {
-                        let mut document = format!("# {}\n", self.chat.active.title);
-                        for entry in &self.chat.entries {
-                            let title = if entry.user {
-                                tr("我", "You")
-                            } else if entry.label.is_empty() {
-                                "Codex"
-                            } else {
-                                &entry.label
-                            };
-                            document.push_str(&format!("\n## {title}\n\n{}\n", entry.body));
-                        }
-                        if let Err(error) = std::fs::write(path, document) {
-                            self.notice = error.to_string();
-                            return;
-                        }
-                    }
+                    let original = self.chat.draft.clone();
+                    self.file_dialog(
+                        FileAction::Save,
+                        |d| d.set_file_name("chat.md"),
+                        move |app, path| {
+                            let mut document = format!("# {}\n", app.chat.active.title);
+                            for entry in &app.chat.entries {
+                                let title = if entry.user {
+                                    tr("我", "You")
+                                } else if entry.label.is_empty() {
+                                    "Codex"
+                                } else {
+                                    &entry.label
+                                };
+                                document.push_str(&format!("\n## {title}\n\n{}\n", entry.body));
+                            }
+                            if let Err(error) = std::fs::write(path, document) {
+                                app.notice = error.to_string();
+                            } else if app.chat.draft == original {
+                                app.chat.draft.clear();
+                            }
+                        },
+                    );
+                    return;
                 }
                 "pwd" | "cwd" => self.notice = self.chat.active.cwd.clone(),
                 "warnings" => self.show_command(name),
@@ -1806,38 +1840,27 @@ impl App {
                     }
                 }
                 "cd" => {
-                    let folder = if args.is_empty() {
-                        rfd::FileDialog::new()
-                            .set_directory(&self.chat.active.cwd)
-                            .pick_folder()
-                    } else {
-                        Some(
-                            std::path::Path::new(&self.chat.active.cwd)
-                                .join(args.trim_matches('"')),
-                        )
-                    };
-                    let Some(folder) = folder else {
-                        return;
-                    };
-                    if !folder.is_absolute() || !folder.is_dir() {
-                        self.notice = tr(
-                            "请选择有效的绝对目录。",
-                            "Choose a valid absolute directory.",
-                        )
-                        .into();
+                    let cwd = self.chat.active.cwd.clone();
+                    if args.is_empty() {
+                        let original = self.chat.draft.clone();
+                        self.file_dialog(
+                            FileAction::Folder,
+                            |d| d.set_directory(cwd),
+                            move |app, folder| {
+                                if app.chat.draft == original
+                                    && !app.chat.busy
+                                    && app.change_directory(&folder)
+                                {
+                                    app.chat.draft.clear();
+                                }
+                            },
+                        );
                         return;
                     }
-                    self.chat.active.cwd = folder.display().to_string();
-                    self.chat.access = crate::engine::Access::ReadOnly;
-                    self.chat.loaded = false;
-                    self.chat.skills.clear();
-                    self.chat.catalog = Default::default();
-                    self.chat.load_skills(true);
-                    self.notice = tr(
-                        "已切换目录，下轮从只读权限开始。",
-                        "Directory changed. The next turn starts read-only.",
-                    )
-                    .into();
+                    let folder = std::path::Path::new(&cwd).join(args.trim_matches('"'));
+                    if !self.change_directory(&folder) {
+                        return;
+                    }
                 }
                 _ if name.starts_with("prompts:") => {
                     let Some(template) = self
@@ -1900,9 +1923,8 @@ impl App {
             return;
         }
         if self.chat.active.cwd.is_empty() {
-            self.project();
-        }
-        if !self.chat.active.cwd.is_empty() {
+            self.pick(Pick::Submit { thread_command });
+        } else {
             self.chat.submit(thread_command);
         }
     }

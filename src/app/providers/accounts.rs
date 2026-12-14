@@ -89,6 +89,7 @@ impl AccountEditor {
 
 impl App {
     pub(in crate::app) fn imported_accounts(&mut self, ui: &mut Ui) {
+        let mut import = false;
         preferences::section(
             ui,
             tr("本机 ChatGPT 账号", "Local ChatGPT accounts"),
@@ -202,20 +203,15 @@ impl App {
                     .into();
                 }
                 ui.horizontal_wrapped(|ui| {
-                if ui.pixel_button(tr("导入 JSON", "Import JSON")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file()
-                {
-                    editor.notice = match session.import(&path) {
-                        Ok(count) => format!("{} · {count}", tr("已加密导入，选择登录以启用", "Imported securely. Choose Sign in to activate")),
-                        Err(_) => tr("导入失败。请检查 JSON 格式、重复账号、AT 和 Account ID。原有账号未更改。", "Import failed. Check the JSON, duplicate accounts, AT and account ID. Existing accounts are unchanged.").into(),
-                    };
-                }
-                if editor.manual.is_none() && ui.pixel_button(tr("手动添加", "Add manually")).clicked() {
-                    editor.manual = Some(Manual::default());
-                    editor.notice.clear();
-                }
-                ui.weak("sub2api · JSON · AT / RT / Account ID");
-            });
+                    import = ui.pixel_button(tr("导入 JSON", "Import JSON")).clicked();
+                    if editor.manual.is_none()
+                        && ui.pixel_button(tr("手动添加", "Add manually")).clicked()
+                    {
+                        editor.manual = Some(Manual::default());
+                        editor.notice.clear();
+                    }
+                    ui.weak("sub2api · JSON · AT / RT / Account ID");
+                });
                 editor.fields(ui, session);
                 if let Some(key) = login {
                     match session.begin(&key) {
@@ -238,5 +234,13 @@ impl App {
                 }
             },
         );
+        if import {
+            self.file_dialog(FileAction::Open, |d| d.add_filter("JSON", &["json"]), |app, path| {
+                app.provider_ui.accounts.notice = match app.chat.external_auth.import(&path) {
+                    Ok(count) => format!("{} · {count}", tr("已加密导入，选择登录以启用", "Imported securely. Choose Sign in to activate")),
+                    Err(_) => tr("导入失败。请检查 JSON 格式、重复账号、AT 和 Account ID。原有账号未更改。", "Import failed. Check the JSON, duplicate accounts, AT and account ID. Existing accounts are unchanged.").into(),
+                };
+            });
+        }
     }
 }

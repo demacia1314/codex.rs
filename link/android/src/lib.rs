@@ -7,11 +7,46 @@ use jni::{
     objects::{JObject, JString, JValue},
 };
 use serde_json::{Value as V, json};
-use std::{sync::Arc, time::Duration};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
+
+// Android's back dispatcher and keyboard dialog run on the platform thread.
+// Notify the native event loop even when an idle egui window is asleep.
+static EVENTS: AtomicU8 = AtomicU8::new(0);
+static REPAINT: Mutex<Option<Context>> = Mutex::new(None);
+const BACK: u8 = 1;
+const RESUME: u8 = 2;
+const EDIT_CLOSED: u8 = 4;
+const INSETS: u8 = 8;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_signal(
+    _: jni::JNIEnv,
+    _: jni::objects::JClass,
+    event: jni::sys::jint,
+) {
+    EVENTS.fetch_or(event as u8, Ordering::Release);
+    let ctx = REPAINT.lock().ok().and_then(|g| g.clone());
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
+impl Drop for Pocket {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = REPAINT.lock() {
+            slot.take();
+        }
+        EVENTS.store(0, Ordering::Release);
+    }
+}
 struct Pocket {
     app: AndroidApp,
     link: Link,
     editing: bool,
+    safe_area: Option<[i32; 4]>,
     en: bool,
 }
 fn call(app: &AndroidApp, op: &str, value: &str) -> Option<String> {
@@ -37,39 +72,47 @@ fn call(app: &AndroidApp, op: &str, value: &str) -> Option<String> {
 }
 impl eframe::App for Pocket {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        if self.editing {
-            if let Some(v) = call(&self.app, "poll", "")
-                && !v.is_empty()
-            {
-                self.link
-                    .commit_edit(v.strip_prefix('+').map(str::to_owned));
-                self.editing = false;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-        }
+        let events = EVENTS.swap(0, Ordering::Acquire);
         self.link.tick(ctx);
+        if self.editing && events & EDIT_CLOSED != 0 {
+            let result = call(&self.app, "poll", "").unwrap_or_default();
+            self.link
+                .commit_edit(result.strip_prefix('+').map(str::to_owned));
+            self.editing = false;
+        }
+        if events & RESUME != 0 {
+            self.link.refresh(ctx);
+        }
+        if events & BACK != 0 && !self.editing && !self.link.back(ctx) {
+            call(&self.app, "background", "");
+        }
         if self.link.needs_save()
             && call(&self.app, "save", &self.link.session.to_string()).as_deref() != Some("ok")
         {
             self.link.error("Android Keystore unavailable");
         }
+        if events & (RESUME | INSETS) != 0 {
+            self.safe_area =
+                call(&self.app, "insets", "").and_then(|data| serde_json::from_str(&data).ok());
+        }
         let scale = ctx.pixels_per_point();
-        let inset = self.app.content_rect();
-        let safe_top = (inset.top as f32 / scale).clamp(32., 80.);
+        let [left, top, right, bottom] = self
+            .safe_area
+            .map(|s| s.map(|px| (px as f32 / scale).ceil().clamp(0., 100.) as i8))
+            .unwrap_or([0, 32, 0, 40]);
+        let portrait = ctx.content_rect().height() >= ctx.content_rect().width();
         CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(Color32::from_rgb(10, 14, 22))
                     .inner_margin(Margin {
-                        left: 18,
-                        right: 18,
-                        top: 12,
-                        bottom: 48,
+                        left: 18 + left,
+                        right: 18 + right,
+                        top: 12 + top.max(if portrait { 32 } else { 0 }),
+                        bottom: 12 + bottom,
                     }),
             )
             .show(ctx, |ui| {
-                ui.add_space(safe_top);
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -83,7 +126,7 @@ impl eframe::App for Pocket {
             self.editing = call(
                 &self.app,
                 "edit",
-                &json!([edit.name, edit.value, edit.secret]).to_string(),
+                &json!([edit.name, edit.value, edit.secret, edit.multiline()]).to_string(),
             )
             .as_deref()
                 == Some("ok");
@@ -91,7 +134,6 @@ impl eframe::App for Pocket {
                 self.link.commit_edit(None);
                 self.link.error("Keyboard unavailable")
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }
@@ -108,6 +150,9 @@ fn android_main(app: AndroidApp) {
         options,
         Box::new(move |cc| {
             let ctx = &cc.egui_ctx;
+            if let Ok(mut slot) = REPAINT.lock() {
+                *slot = Some(ctx.clone());
+            }
             let mut fonts = FontDefinitions::default();
             for path in [
                 "/system/fonts/NotoSansCJK-Regular.ttc",
@@ -150,6 +195,7 @@ fn android_main(app: AndroidApp) {
                 app,
                 link: Link::new(session, true),
                 editing: false,
+                safe_area: None,
                 en,
             }))
         }),

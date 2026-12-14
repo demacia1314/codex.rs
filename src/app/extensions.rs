@@ -119,6 +119,7 @@ impl Browser {
         &mut self,
         ui: &mut Ui,
         sources: &[(String, String)],
+        pick_source: &mut bool,
     ) -> Option<(&'static str, Value)> {
         ui.weak(tr(
             "仅添加可信来源。修改将影响共享当前 Codex 配置的客户端。",
@@ -158,8 +159,8 @@ impl Browser {
                 .desired_width(f32::INFINITY),
         );
         ui.horizontal_wrapped(|ui| {
-            if ui.pixel_button(tr("选择文件夹", "Choose folder")).clicked() && let Some(path) = rfd::FileDialog::new().pick_folder() {
-                self.source = path.display().to_string();
+            if ui.pixel_button(tr("选择文件夹", "Choose folder")).clicked() {
+                *pick_source = true;
             }
             let source = self.source.trim();
             if ui.add_enabled(valid_source(source),crate::widgets::Button::new(tr("添加来源", "Add source"))).clicked() {
@@ -251,6 +252,7 @@ impl App {
         let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
         let details_anchor = ui.separator();
         let mut rpc = None;
+        let mut pick_source = false;
         let mut mention = None;
         let pending = self.chat.waiting("plugin/install")
             || self.chat.waiting("config/value/write")
@@ -355,7 +357,8 @@ impl App {
                 tr("管理市场来源", "Manage marketplace sources"),
                 |ui| {
                     ui.add_enabled_ui(!locked, |ui| {
-                        rpc = browser.source_panel(ui, &self.chat.catalog.sources);
+                        rpc =
+                            browser.source_panel(ui, &self.chat.catalog.sources, &mut pick_source);
                     });
                 },
             );
@@ -838,6 +841,15 @@ impl App {
         }
         if count == 0 && !loading && !searching && !browser.adding {
             ui.weak(tr("没有匹配的项目", "No matching items"));
+        }
+        if pick_source {
+            self.file_dialog(
+                FileAction::Folder,
+                |d| d,
+                |app, path| {
+                    app.extensions_ui.source = path.display().to_string();
+                },
+            );
         }
         if let Some((method, params)) = rpc {
             self.chat.error.clear();

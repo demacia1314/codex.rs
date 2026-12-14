@@ -54,11 +54,23 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         });
     ui.add_space(4.);
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftKey {
+    device: String,
+    thread: String,
+}
+
 pub struct Editor {
     pub name: String,
     pub value: String,
     pub secret: bool,
     id: usize,
+    destination: Option<DraftKey>,
+}
+impl Editor {
+    pub fn multiline(&self) -> bool {
+        self.id == 5
+    }
 }
 pub struct Link {
     net: Option<Transport>,
@@ -72,14 +84,16 @@ pub struct Link {
     busy: bool,
     online: bool,
     error: String,
-    hint: String,
+    queued: bool,
     save: bool,
     pub edit: Option<Editor>,
     last: Instant,
     published: V,
     confirm: Option<(String, V)>,
     note: String,
-    send_pending: Option<String>,
+    destination: Option<DraftKey>,
+    drafts: std::collections::VecDeque<(DraftKey, String)>,
+    send_pending: Option<(DraftKey, String)>,
     pub mobile: bool,
 }
 impl Link {
@@ -102,13 +116,15 @@ impl Link {
             busy: false,
             online: false,
             error: String::new(),
-            hint: String::new(),
+            queued: false,
             save: false,
             edit: None,
             last: Instant::now(),
             published: V::Null,
             confirm: None,
             note: String::new(),
+            destination: None,
+            drafts: Default::default(),
             send_pending: None,
             mobile,
         }
@@ -126,7 +142,17 @@ impl Link {
         if let Some(edit) = self.edit.take()
             && let Some(text) = text
         {
+            if edit.multiline() && edit.destination != self.destination {
+                if let Some(key) = edit.destination {
+                    self.cache_draft(key, text);
+                }
+                return;
+            }
+            if edit.multiline() {
+                self.queued = false;
+            }
             self.inputs[edit.id] = text;
+            self.error.clear();
         }
     }
     pub fn needs_save(&mut self) -> bool {
@@ -145,15 +171,100 @@ impl Link {
         }
         true
     }
+    fn cache_draft(&mut self, key: DraftKey, text: String) {
+        self.drafts.retain(|(k, _)| k != &key);
+        if !text.is_empty() {
+            self.drafts.push_front((key, text));
+            self.drafts.truncate(16);
+        }
+    }
+
+    fn change_view(&mut self, view: V) {
+        let next = view.is_object().then(|| DraftKey {
+            device: self.target.clone(),
+            thread: match txt(&view["thread"]) {
+                "" => txt(&view["scope"]),
+                id => id,
+            }
+            .to_owned(),
+        });
+        if next != self.destination {
+            if let Some(old) = self.destination.take() {
+                let draft = std::mem::take(&mut self.inputs[5]);
+                self.cache_draft(old, draft);
+            }
+            self.inputs[5] = self
+                .drafts
+                .iter()
+                .position(|(k, _)| Some(k) == next.as_ref())
+                .and_then(|i| self.drafts.remove(i))
+                .map(|(_, text)| text)
+                .unwrap_or_default();
+            self.destination = next;
+            self.queued = false;
+            if self
+                .confirm
+                .as_ref()
+                .is_some_and(|(_, b)| b["op"] == "send")
+            {
+                self.confirm = None;
+            }
+        }
+        self.view = view;
+    }
+
     fn watch(&mut self, ctx: &Context, id: &str) {
+        if !self.send(ctx, json!({"op":"watch","device":id})) && !id.is_empty() {
+            return;
+        }
+        self.change_view(V::Null);
         self.target = id.into();
-        self.view = V::Null;
-        self.inputs[5].clear();
-        self.hint.clear();
-        self.send(ctx, json!({"op":"watch","device":id}));
+    }
+
+    pub fn refresh(&mut self, ctx: &Context) {
+        if self.logged_in() {
+            self.published = V::Null;
+            self.send(ctx, json!({"op":"watch","device":self.target}));
+        }
+    }
+
+    fn leave(&mut self, ctx: &Context) {
+        let shared = array(&self.data["devices"])
+            .iter()
+            .any(|d| d["id"] == self.target && d["user"] != self.session["user"]);
+        if shared {
+            self.send(ctx, json!({"op":"leave","device":self.target}));
+        }
+        self.watch(ctx, "");
+    }
+
+    pub fn back(&mut self, ctx: &Context) -> bool {
+        if self.confirm.take().is_some() {
+            return true;
+        }
+        if !self.logged_in() {
+            if !self.register {
+                return false;
+            }
+            self.register = false;
+            self.inputs[2].clear();
+            self.error.clear();
+        } else if self.tab != 0 {
+            self.tab = 0;
+        } else if !self.target.is_empty() {
+            self.leave(ctx);
+        } else {
+            return false;
+        }
+        true
     }
     fn account(&mut self, v: V) {
+        self.edit = None;
+        self.drafts.clear();
+        self.destination = None;
+        self.register = false;
         self.session = v;
+        self.online = self.logged_in();
         self.data = V::Null;
         self.save = true;
         self.busy = false;
@@ -164,7 +275,7 @@ impl Link {
         self.target.clear();
         self.tab = 0;
         self.error.clear();
-        self.hint.clear();
+        self.queued = false;
         self.send_pending = None;
         for i in [1, 2, 4, 5] {
             self.inputs[i].clear();
@@ -177,21 +288,17 @@ impl Link {
         let mut actions = Vec::new();
         while let Some(e) = self.net.as_ref().and_then(|t| t.events.try_recv().ok()) {
             match e {
-                Event::Account(v) => {
-                    self.account(v);
-                    self.online = self.logged_in();
-                }
+                Event::Account(v) => self.account(v),
                 Event::Expired => {
                     self.account(V::Null);
                     self.error = "Session expired".into();
                 }
                 Event::Error(msg) => {
                     self.busy = false;
-                    self.send_pending = None;
                     if msg.starts_with("Connection") {
                         self.online = false;
                         self.published = V::Null;
-                        self.view = V::Null;
+                        self.change_view(V::Null);
                     }
                     self.error = if !self.logged_in() && msg.starts_with("Connection") {
                         "Could not reach Link. Check your connection and try again.".into()
@@ -199,15 +306,22 @@ impl Link {
                         msg
                     };
                 }
-                Event::Done(op) => {
-                    self.busy = false;
-                    self.error.clear();
-                    if op == "send"
-                        && let Some(text) = self.send_pending.take()
-                        && text == self.inputs[5]
+                Event::Done => self.error.clear(),
+                Event::MessageResult(ok) => {
+                    // Other actions also use the "send" endpoint, but only the
+                    // matching message can consume the submitted draft.
+                    if let Some((key, text)) = self.send_pending.take()
+                        && ok
                     {
-                        self.inputs[5].clear();
-                        self.hint = "Sent to device".into();
+                        self.error.clear();
+                        if self.destination.as_ref() == Some(&key) {
+                            if self.inputs[5] == text {
+                                self.inputs[5].clear();
+                            }
+                            self.queued = true;
+                        } else {
+                            self.drafts.retain(|(k, s)| *k != key || *s != text);
+                        }
                     }
                 }
                 Event::State(mut data) => {
@@ -215,14 +329,22 @@ impl Link {
                     if self.error.starts_with("Connection") {
                         self.error.clear();
                     }
-                    if data["device"] == self.target {
-                        if let Some(rev) = data["revision"].as_u64() {
-                            if let Some(view) = data.get_mut("view") {
-                                self.view = view.take();
-                                self.view["revision"] = json!(rev);
-                            }
-                        } else {
-                            self.view = V::Null;
+                    if data["needsPublish"] == true {
+                        self.published = V::Null;
+                    }
+                    if !self.target.is_empty()
+                        && data["device"] == self.target
+                        && !array(&data["devices"]).iter().any(|d| {
+                            d["id"] == self.target && d["online"] == true && d["connected"] == true
+                        })
+                    {
+                        // Invalidate the remote content even on the Account or Friends tab.
+                        self.watch(ctx, "");
+                    } else if data["device"] == self.target {
+                        if data["revision"].as_u64().is_none() {
+                            self.change_view(V::Null);
+                        } else if let Some(view) = data.get_mut("view") {
+                            self.change_view(view.take());
                         }
                     }
                     for action in array(&data["actions"]) {
@@ -296,6 +418,7 @@ impl Link {
                     value: self.inputs[i].clone(),
                     secret,
                     id: i,
+                    destination: self.destination.clone(),
                 });
             }
         } else {
@@ -320,7 +443,8 @@ impl Link {
             return;
         }
         if self.send(ctx, b) && matches!(kind, "message" | "note") {
-            self.send_pending = Some(value.into());
+            self.queued = false;
+            self.send_pending = self.destination.clone().map(|key| (key, value.into()));
         }
     }
     pub fn show(&mut self, ui: &mut Ui, en: bool) {
@@ -461,7 +585,38 @@ impl Link {
                             "invite": self.inputs[2].trim(),
                             "label": self.inputs[3].trim()
                         });
-                        self.busy = self.send(&ctx, body);
+                        let user = self.inputs[0].trim();
+                        let invalid = if !(3..=32).contains(&user.len())
+                            || !user
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        {
+                            Some(l(
+                                "用户名需为 3–32 位字母、数字、短横线或下划线",
+                                "Use 3–32 letters, digits, dashes or underscores",
+                            ))
+                        } else if self.inputs[1].chars().count() < 10 || self.inputs[1].len() > 256
+                        {
+                            Some(l(
+                                "密码至少 10 个字符，最多 256 字节",
+                                "Use at least 10 characters and at most 256 bytes",
+                            ))
+                        } else if self.register && self.inputs[2].trim().is_empty() {
+                            Some(l("请输入邀请码", "Enter an invitation code"))
+                        } else if !(1..=72).contains(&self.inputs[3].trim().len()) {
+                            Some(l(
+                                "设备名不能为空，最多 72 字节",
+                                "Enter a device name of up to 72 bytes",
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(msg) = invalid {
+                            self.error = msg.into();
+                        } else {
+                            self.error.clear();
+                            self.busy = self.send(&ctx, body);
+                        }
                     }
                     let switch = if self.register {
                         l("返回登录", "Back")
@@ -470,6 +625,8 @@ impl Link {
                     };
                     if !self.busy && button(ui, switch, false) {
                         self.register = !self.register;
+                        self.inputs[2].clear();
+                        self.error.clear();
                     }
                 });
             });
@@ -734,10 +891,7 @@ impl Link {
         };
         ui.horizontal_wrapped(|ui| {
             if button(ui, l("‹ 返回", "‹ Back"), false) {
-                if d["user"] != self.session["user"] {
-                    self.send(&ctx, json!({"op":"leave","device":self.target}));
-                }
-                self.watch(&ctx, "");
+                self.leave(&ctx);
             }
             ui.strong(txt(&d["label"]));
         });
@@ -838,11 +992,148 @@ impl Link {
                 .inner
             {
                 let text = self.inputs[5].clone();
-                self.action(&ctx, if phone { "note" } else { "message" }, &text)
+                if phone && text.chars().count() > 1200 {
+                    self.error = l(
+                        "手机留言最多 1200 个字符",
+                        "Use up to 1,200 characters for notes",
+                    )
+                    .into();
+                } else if !phone && text.len() > 16000 {
+                    self.error =
+                        l("消息最多 16000 字节", "Use up to 16,000 bytes per message").into();
+                } else {
+                    self.action(&ctx, if phone { "note" } else { "message" }, &text)
+                }
             }
-            if !self.hint.is_empty() {
-                ui.weak(&self.hint);
+            if self.send_pending.is_some() {
+                ui.weak(l("发送中…", "Sending…"));
+            } else if self.queued {
+                ui.weak(l("已入队，等待设备处理", "Queued for the device"));
+            } else if !phone && self.view["busy"] == true {
+                ui.weak(l(
+                    "电脑任务进行中，完成后可发送",
+                    "Send when the desktop task finishes",
+                ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn fixture() -> (
+        Link,
+        Context,
+        mpsc::SyncSender<Event>,
+        tokio::sync::mpsc::Receiver<V>,
+    ) {
+        let mut l = Link::new(json!({"user":"a","token":"test","id":"phone"}), true);
+        let (tx, rx) = tokio::sync::mpsc::channel(24);
+        let (emit, events) = mpsc::sync_channel(12);
+        l.net = Some(Transport { tx, events });
+        l.target = "pc".into();
+        l.change_view(json!({"thread":"one"}));
+        (l, Context::default(), emit, rx)
+    }
+
+    #[test]
+    fn late_editor_result_belongs_to_the_original_thread() {
+        let (mut l, _, _, _rx) = fixture();
+        l.edit = Some(Editor {
+            id: 5,
+            name: String::new(),
+            value: String::new(),
+            secret: false,
+            destination: l.destination.clone(),
+        });
+        l.change_view(json!({"thread":"two"}));
+        l.inputs[5] = "other".into();
+        l.commit_edit(Some("original".into()));
+        assert_eq!(l.inputs[5], "other");
+        l.change_view(json!({"thread":"one"}));
+        assert_eq!(l.inputs[5], "original");
+        l.change_view(json!({"thread":"two"}));
+        assert_eq!(l.inputs[5], "other");
+    }
+
+    #[test]
+    fn only_the_matching_ack_can_clear_a_submitted_message() {
+        let (mut l, ctx, emit, mut rx) = fixture();
+        l.inputs[5] = "hello".into();
+        l.action(&ctx, "message", "hello");
+        assert_eq!(rx.try_recv().unwrap()["device"], "pc");
+        emit.send(Event::Done).unwrap();
+        l.tick(&ctx);
+        assert!(l.send_pending.is_some());
+        assert_eq!(l.inputs[5], "hello");
+        l.watch(&ctx, "other-pc");
+        l.change_view(json!({"thread":"one"}));
+        l.inputs[5] = "hello".into();
+        emit.send(Event::MessageResult(true)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.inputs[5], "hello");
+        assert!(!l.queued);
+        l.watch(&ctx, "pc");
+        l.change_view(json!({"thread":"one"}));
+        assert!(l.inputs[5].is_empty());
+        l.inputs[5] = "a".into();
+        l.action(&ctx, "message", "a");
+        l.inputs[5].push('b');
+        emit.send(Event::MessageResult(true)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.inputs[5], "ab");
+    }
+
+    #[test]
+    fn failed_message_survives_disconnect_but_not_logout() {
+        let (mut l, ctx, emit, _rx) = fixture();
+        l.inputs[5] = "保持草稿".into();
+        l.action(&ctx, "message", "保持草稿");
+        emit.send(Event::MessageResult(false)).unwrap();
+        emit.send(Event::Error("Connection lost".into())).unwrap();
+        l.tick(&ctx);
+        assert!(l.view.is_null() && l.send_pending.is_none());
+        assert!(!l.online);
+        l.published = json!({"mobile":true});
+        l.last = Instant::now();
+        let state = json!({"device":"pc","devices":[{"id":"pc","connected":true,"online":true}],
+            "view":{"thread":"one"},"revision":9,"needsPublish":true});
+        emit.send(Event::State(state.clone())).unwrap();
+        l.tick(&ctx);
+        assert!(l.online && l.published.is_null());
+        assert_eq!(l.inputs[5], "保持草稿");
+        l.tab = 2;
+        l.action(&ctx, "stop", "");
+        emit.send(Event::State(json!({"device":"pc","devices":[]})))
+            .unwrap();
+        l.tick(&ctx);
+        assert!(l.view.is_null() && l.target.is_empty() && l.confirm.is_none());
+        emit.send(Event::Expired).unwrap();
+        l.tick(&ctx);
+        assert!(!l.logged_in() && !l.online && l.drafts.is_empty());
+        assert!(l.inputs[5].is_empty());
+    }
+
+    #[test]
+    fn back_respects_confirmations_tabs_peer_and_registration() {
+        let (mut l, ctx, _emit, mut rx) = fixture();
+        l.tab = 1;
+        l.data = json!({"devices":[{"id":"pc","user":"friend"}]});
+        l.action(&ctx, "allow", "");
+        assert!(l.back(&ctx) && l.confirm.is_none());
+        assert_eq!(l.tab, 1);
+        assert!(l.back(&ctx) && l.tab == 0);
+        assert!(l.back(&ctx) && l.target.is_empty());
+        assert_eq!(rx.try_recv().unwrap()["op"], "leave");
+        assert_eq!(rx.try_recv().unwrap()["device"], "");
+        assert!(!l.back(&ctx));
+        l.account(V::Null);
+        l.register = true;
+        l.inputs[2] = "code".into();
+        assert!(l.back(&ctx) && !l.register && l.inputs[2].is_empty());
+        assert!(!l.back(&ctx));
     }
 }

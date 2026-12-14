@@ -2,6 +2,8 @@
 
 Sign in under **Settings → Devices & friends** on Windows and in the native Android app. Use one Link account for your own devices. Register with a single-use invitation from the administrator. No QR code or email is required. Keep the Windows app running.
 
+Use the keyboard’s **Done** action for sign-in fields. Messages accept line breaks. Confirm the edit, then tap **Send**. A queued message still needs to be processed by the receiving device. Up to 16 inactive drafts are kept in memory by device and chat until you sign out or the app process exits.
+
 ## Access
 
 - Devices on your account can see and control your online clients. Revoke lost devices under **Account**. Sessions expire after 30 days.

@@ -3,6 +3,8 @@ import android.app.NativeActivity;
 import android.app.AlertDialog;
 import android.widget.EditText;
 import android.view.WindowManager;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -18,6 +20,12 @@ import org.json.JSONArray;
 
 // Platform bridge only. Rust owns the UI, network, state machine and authorization.
 public final class LinkActivity extends NativeActivity {
+    static { System.loadLibrary("codex_pocket"); }
+    private static native void signal(int event);
+    private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8;
+    private volatile String safeArea = "";
+    private AlertDialog editor;
+
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         // NativeActivity surfaces extend behind the status bar on Android 15.
@@ -29,6 +37,51 @@ public final class LinkActivity extends NativeActivity {
                 c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
         }
+        // In landscape the three-button navigation bar moves to a side.
+        // Keep the stable bounds even when the system bars are transient.
+        android.view.View decor = getWindow().getDecorView();
+        decor.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, top, right, bottom;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets stable = insets.getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                left = stable.left; top = stable.top; right = stable.right; bottom = stable.bottom;
+            } else {
+                left = insets.getStableInsetLeft(); top = insets.getStableInsetTop();
+                right = insets.getStableInsetRight(); bottom = insets.getStableInsetBottom();
+            }
+            String next = "[" + left + "," + top + "," + right + "," + bottom + "]";
+            if (!next.equals(safeArea)) {
+                safeArea = next;
+                signal(INSETS);
+            }
+            return v.onApplyWindowInsets(insets);
+        });
+        decor.requestApplyInsets();
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::goBack);
+        }
+    }
+    private void goBack() {
+        if (editor != null) editor.cancel();
+        else signal(BACK);
+    }
+    @Override public void onBackPressed() { goBack(); }
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && android.os.Build.VERSION.SDK_INT < 33) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) goBack();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        signal(RESUME);
+    }
+    @Override protected void onDestroy() {
+        if (editor != null) editor.dismiss();
+        super.onDestroy();
     }
     private static final String ALIAS = "codex.link.1";
     private final AtomicReference<String> result = new AtomicReference<>("");
@@ -43,28 +96,67 @@ public final class LinkActivity extends NativeActivity {
         return g.generateKey();
     }
     private void edit(JSONArray args) {
-        if (isFinishing() || isDestroyed()) { result.set("-"); return; }
+        if (isFinishing() || isDestroyed() || editor != null) {
+            result.set("-");
+            signal(EDIT_CLOSED);
+            return;
+        }
         EditText input = new EditText(this);
         input.setTextColor(0xfff1f6ff);
         input.setHintTextColor(0xff98a4bc);
         input.setHint(args.optString(0));
-        input.setPadding(42,30,42,30);
+        float density = getResources().getDisplayMetrics().density;
+        int pad = Math.round(16 * density);
+        input.setPadding(pad, pad, pad, pad);
         input.setBackgroundColor(0xff0b101a);
         input.setTextSize(18);
-        boolean secret = args.optBoolean(2);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_FLAG_MULTI_LINE));
-        input.setMaxLines(8);
+        boolean secret = args.optBoolean(2), multi = args.optBoolean(3);
+        input.setSingleLine(!multi);
+        int flags = secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD :
+            (multi ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | flags);
+        input.setMaxLines(multi ? 6 : 1);
+        input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI |
+            (multi ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE) |
+            (secret ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
         input.setText(args.optString(1));
         input.setSelection(input.length());
         AlertDialog d = new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert)
             .setTitle(args.optString(0)).setView(input)
             .setPositiveButton(android.R.string.ok,(dialog,which)->result.set("+"+input.getText()))
-            .setNegativeButton(android.R.string.cancel,(dialog,which)->result.set("-"))
-            .setOnCancelListener(dialog->result.set("-")).create();
-        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        if(secret)d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            .setNegativeButton(android.R.string.cancel,null)
+            .create();
+        d.setOnDismissListener(dialog -> {
+            if (editor == d) editor = null;
+            result.compareAndSet("", "-");
+            signal(EDIT_CLOSED);
+        });
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE |
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if (secret) {
+            d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            d.getWindow().setWindowAnimations(0);
+        }
+        if (!multi) {
+            input.setOnEditorActionListener((v, action, key) -> {
+                if (action != EditorInfo.IME_ACTION_DONE &&
+                    (key == null || key.getKeyCode() != KeyEvent.KEYCODE_ENTER)) return false;
+                if (key == null || key.getAction() == KeyEvent.ACTION_DOWN) {
+                    d.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                }
+                return true;
+            });
+        }
         input.requestFocus();
-        d.show();
+        editor = d;
+        try {
+            d.show();
+        } catch (WindowManager.BadTokenException e) {
+            editor = null;
+            result.set("-");
+            signal(EDIT_CLOSED);
+            return;
+        }
         d.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xff141d2b));
         d.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xff55ecb7);
         d.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xffacc0d8);
@@ -72,7 +164,12 @@ public final class LinkActivity extends NativeActivity {
     public String bridge(String op,String data){
         try {
             if(op.equals("locale")) return java.util.Locale.getDefault().getLanguage();
+            if(op.equals("insets")) return safeArea;
             if(op.equals("poll")) return result.getAndSet("");
+            if(op.equals("background")){
+                runOnUiThread(()->moveTaskToBack(true));
+                return "ok";
+            }
             if(op.equals("edit")){
                 JSONArray args=new JSONArray(data);
                 result.set("");

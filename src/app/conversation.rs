@@ -1437,15 +1437,8 @@ impl App {
                         tr("添加附件 · Ctrl+V", "Attach files · Ctrl+V"),
                     )
                     .clicked()
-                        && let Some(files) = rfd::FileDialog::new()
-                            .add_filter(
-                                tr("图片、视频与音频", "Images, video & audio"),
-                                crate::media::TYPES,
-                            )
-                            .add_filter(tr("所有文件", "All files"), &["*"])
-                            .pick_files()
                     {
-                        self.add_files(files);
+                        self.pick(Pick::Attachments);
                     }
                     if tool(
                         ui,

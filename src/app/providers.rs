@@ -517,11 +517,7 @@ impl App {
                     ),
                     |ui| {
                         ui.set_min_width(204.);
-                        self.provider_ui.transfer.controls(
-                            ui,
-                            &self.settings.providers,
-                            self.discovery.is_some(),
-                        );
+                        self.provider_transfer_controls(ui);
                     },
                 );
             });

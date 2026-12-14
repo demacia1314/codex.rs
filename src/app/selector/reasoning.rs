@@ -52,6 +52,11 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
         )
     });
     let r = r.on_hover_cursor(CursorIcon::ResizeHorizontal);
+    if let Some(pos) = r.hover_pos() {
+        let hovered = ((pos.x - from) / stride).round().clamp(0., last as f32) as usize;
+        r.clone()
+            .on_hover_text(slash::effort_name(&levels[hovered]));
+    }
     let tint = color(ui, rank(&levels[index]));
     let active = ease(ui.ctx().animate_bool(
         r.id.with("lit"),
@@ -104,18 +109,24 @@ fn effort_scale(ui: &mut Ui, levels: &[String], current: &str) -> Option<usize> 
             if i <= index { tint } else { col },
         );
         let full = slash::effort_name(name);
-        let galley = p.layout_no_wrap(full.to_string(), font.clone(), col);
-        let pos = stop + vec2(0., 26.);
-        if galley.size().x < stride - 3. || levels.len() <= 2 {
-            p.galley(pos - galley.size() * 0.5, galley, col);
-        } else {
-            let short = if i == 0 {
-                tr("自动", "Auto").to_string()
-            } else {
-                i.to_string()
+        let room = (stride.min(2. * pad) - 3.).max(1.);
+        let mut galley = p.layout_no_wrap(full.to_owned(), font.clone(), col);
+        if galley.size().x > room {
+            // Model-specific names must remain recognizable even on a dense scale.
+            let short = match name.as_str() {
+                "minimal" => tr("最低", "Min"),
+                "medium" => tr("中", "Med"),
+                "xhigh" => tr("极高", "X-high"),
+                "persistent" => tr("持续", "Pers."),
+                _ => full,
             };
-            p.text(pos, Align2::CENTER_CENTER, short, font.clone(), col);
+            let mut job = text::LayoutJob::simple(short.to_owned(), font.clone(), col, room);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            galley = p.layout_job(job);
         }
+        let pos = stop + vec2(0., 26.);
+        p.galley(pos - galley.size() * 0.5, galley, col);
     }
     // A pixel-cut thumb tracks the pointer directly and eases onto the selected stop on release.
     let size = 18. + 4. * active;

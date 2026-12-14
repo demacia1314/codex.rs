@@ -128,7 +128,7 @@ impl Find {
         }
     }
 
-    pub(super) fn after_send(&mut self) {
+    pub(in crate::app) fn after_send(&mut self) {
         *self = Self {
             jump: Jump::Latest(3),
             ..Default::default()

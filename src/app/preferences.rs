@@ -441,12 +441,17 @@ impl App {
                     format!("{} 添加项目", char::from(Icon::FolderPlus))
                 })
                 .clicked()
-                && let Some(folder) = rfd::FileDialog::new().pick_folder()
             {
-                let cwd = folder.display().to_string();
-                if !self.edit.projects.contains(&cwd) {
-                    self.edit.projects.push(cwd);
-                }
+                self.file_dialog(
+                    FileAction::Folder,
+                    |d| d,
+                    |app, folder| {
+                        let cwd = folder.display().to_string();
+                        if !app.edit.projects.contains(&cwd) {
+                            app.edit.projects.push(cwd);
+                        }
+                    },
+                );
             }
         });
     }

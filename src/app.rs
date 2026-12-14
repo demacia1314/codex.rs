@@ -22,6 +22,8 @@ mod files;
 mod instructions;
 mod interactions;
 mod link;
+mod native_picker;
+use native_picker::{FileAction, Pick};
 mod preferences;
 mod prompts;
 mod providers;
@@ -64,6 +66,7 @@ pub struct App {
     transition: Transition,
     updater: crate::update::Updater,
     picker: selector::Picker,
+    native_picker: native_picker::Dialogs,
     edit: Settings,
     gateway: Gateway,
     chat: Chat,
@@ -122,6 +125,7 @@ impl App {
             close_area: None,
             updater: Default::default(),
             picker: Default::default(),
+            native_picker: Default::default(),
             console: Default::default(),
             nav: Default::default(),
             tools: Default::default(),
@@ -238,7 +242,7 @@ fn close_window(ctx: &Context) {
 }
 
 impl App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.updater.poll(ctx, !self.settings.disable_update_checks);
         match self.updater.state {
             crate::update::State::Restarting => {
@@ -291,6 +295,7 @@ impl App {
                 self.extensions();
             }
         }
+        self.poll_native_picker(frame);
         self.link_tick(ctx);
         self.update_tools(ctx);
         let title = if self.settings.show_chat_title {
