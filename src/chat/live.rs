@@ -50,7 +50,7 @@ macro_rules! session_fields {
 }
 session_fields! {
     link_origin:String, link_hold:bool, link_loading:bool, link_read:Option<(u64,Instant)>,
-    echo:Option<(String,usize)>, progress:progress::Progress,rewind_turn:Option<String>,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
+    echo:Option<(String,usize)>, progress:progress::Progress,branch:Option<branch::Branch>,focus_rewind:bool,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
     approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
     child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,
     listing_children:bool,agent_error:String,agent_read:Option<u64>, preview_agent:String, agent_messages:Vec<Entry>,
@@ -58,11 +58,72 @@ session_fields! {
     goal:Value, goal_pending:bool, submitted:String, submitted_command:bool,
     prepared:Vec<String>,submitted_images:Vec<String>, model:String, pool:bool, access:engine::Access,
     engine_access:Option<engine::Access>, retry_status:String, confirm_full_access:bool,
-    plan_mode:bool, effort:String, draft:String, images:Vec<String>, usage:u64, window:u64,
+    plan_mode:bool, effort:String, draft:String, images:Vec<String>, meter:context_meter::Meter, usage:u64, window:u64,
     catalog:catalog::Catalog, skills:Vec<(String,String,String)>, diff:String, diff_stats:(usize,usize,usize),
     plan:Vec<(String,String)>, error:String, search_dirty_from:usize,
 }
 impl Chat {
+    // Idle sometimes precedes turn/completed. Only read history if the
+    // matching terminal notification never arrived, including parked chats.
+    pub(super) fn poll_idle_turns(&mut self, ctx: &Context) {
+        let due = |progress: &mut progress::Progress| {
+            let Some(start) = progress.idle_since else {
+                return false;
+            };
+            let wait = std::time::Duration::from_millis(850).saturating_sub(start.elapsed());
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+                return false;
+            }
+            progress.idle_since = None;
+            progress.probe.is_none()
+        };
+        if due(&mut self.progress) {
+            self.check_idle();
+        }
+        for i in 0..self.background.len() {
+            if due(&mut self.background[i].progress) {
+                let mut doc = self.background.swap_remove(i);
+                doc.exchange(self);
+                self.check_idle();
+                doc.exchange(self);
+                let end = self.background.len();
+                self.background.push(doc);
+                self.background.swap(i, end);
+            }
+        }
+    }
+    fn check_idle(&mut self) {
+        if self.busy && !self.turn.is_empty() && !self.link_loading && self.approvals.is_empty() {
+            self.rpc(
+                "thread/read",
+                json!({"threadId":self.active.id,"includeTurns":true}),
+            );
+            if let Some(method) = self.pending.get_mut(&self.serial) {
+                *method = "thread/check-idle";
+                self.progress.probe = Some((self.serial, self.turn.clone()));
+            }
+        }
+    }
+    pub(super) fn reconcile_idle(&mut self, id: u64, thread: &Value) {
+        if let Some((_, turn)) = self.progress.probe.take_if(|(req, _)| *req == id)
+            && self.busy
+            && self.turn == turn
+            && thread["id"] == self.active.id
+            && let Some(t) = thread["turns"]
+                .as_array()
+                .and_then(|ts| ts.iter().rev().find(|t| t["id"] == turn))
+            && matches!(
+                t["status"].as_str(),
+                Some("completed" | "failed" | "interrupted")
+            )
+        {
+            self.notify(
+                json!({"method":"turn/completed","params":{"threadId":self.active.id,"turn":t}}),
+            );
+        }
+    }
+
     pub fn cancel_navigation(&mut self) {
         // A sent read cannot be cancelled on the wire. Let it drain so a
         // rapid sequence of open / back never queues unbounded full histories.
@@ -187,6 +248,9 @@ impl Chat {
             self.navigate(thread);
             return;
         }
+        // Link joins an already pending desktop read instead of starting
+        // another one. Wake it only once the selected navigation resolves.
+        self.link_ready = true;
         if !message["error"].is_null() || message["result"]["thread"]["id"] != thread.id {
             self.read_failed(thread, message);
             return;
@@ -278,6 +342,70 @@ impl Chat {
                 .iter()
                 .any(|d| working(d.busy, d.link_loading, &d.turn, &d.approvals))
     }
+    // A worker shared with an older window can have an old proxy environment
+    // even after the relay itself has switched. Fail before echo or preparing
+    // media. Stop, reject, and approval replies remain available.
+    pub(crate) fn check_send_route(&mut self) -> bool {
+        if codex_link::network::system_proxy()
+            || self.core_system_proxy == Some(false)
+            || (!self.engine.persistent && self.core_system_proxy.is_none())
+        {
+            return true;
+        }
+        self.error = if crate::i18n::english() {
+            "Not sent. Core is switching to a direct connection. Check General before retrying."
+        } else {
+            "未发送。Core 尚未切到直连，请在「通用」查看切换状态后重试。"
+        }
+        .into();
+        false
+    }
+
+    pub(crate) fn can_restart_network(&self) -> bool {
+        self.engine.persistent
+            && self.ready
+            && (self.core_system_proxy.is_some() || self.needs_worker_update())
+            && !self.temporary
+            && !self.any_busy()
+            && self.approvals.is_empty()
+            && self.queued.is_empty()
+            && self.pending.is_empty()
+            && self.loading.is_none()
+            && self.login.is_none()
+            && self.import_id.is_none()
+            && !self.external_auth.pending()
+            && !self.external_auth.refreshing()
+            && self
+                .background
+                .iter()
+                .all(|s| !s.temporary && s.pending.is_empty() && s.queued.is_empty())
+    }
+
+    pub(crate) fn needs_worker_update(&self) -> bool {
+        matches!(
+            self.worker_update,
+            WorkerUpdate::Pending | WorkerUpdate::Deferred
+        )
+    }
+
+    pub(crate) fn restart_network(&mut self, system: bool) {
+        if self.needs_worker_update() {
+            if self.can_restart_network() && self.engine.send(json!({"worker":"retireIdle"})) {
+                self.worker_update = WorkerUpdate::Renewing;
+                self.ready = false;
+                self.pending.insert(0, "initialize");
+            }
+        } else if self.can_restart_network()
+            && self.core_system_proxy != Some(system)
+            && self
+                .engine
+                .send(json!({"worker":"restartNetwork", "systemProxy":system}))
+        {
+            self.ready = false;
+            self.pending.insert(0, "initialize");
+        }
+    }
+
     pub fn any_busy(&self) -> bool {
         self.busy
             || self
@@ -345,6 +473,7 @@ impl Chat {
             for s in &mut self.background {
                 progress::reject(&mut s.echo, &mut s.entries, &mut s.draft, &mut s.images);
                 s.pending.clear();
+                s.branch = None;
                 s.loaded = false;
                 s.busy = false;
                 s.turn.clear();
@@ -700,4 +829,35 @@ fn relay_diagnostics_keep_status_and_real_upstream_urls() {
         "Chat Completions · HTTP 429"
     );
     assert!(error("https://example.org/v1/responses").ends_with("example.org/v1/responses"));
+}
+
+#[tokio::test]
+async fn delayed_idle_checks_the_exact_parked_turn_and_ignores_late_reads() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.ready = true;
+    c.active.id = "a".into();
+    let ctx = Context::default();
+    c.notify(json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"first"}}}));
+    c.notify(json!({"method":"thread/status/changed","params":{"threadId":"a","status":{"type":"idle"}}}));
+    c.poll_idle_turns(&ctx);
+    assert!(wire.try_recv().is_err());
+    *c.progress.idle_since.as_mut().unwrap() -= std::time::Duration::from_secs(1);
+    c.reset("other".into());
+    c.active.id = "b".into();
+    c.poll_idle_turns(&ctx);
+    let req = std::iter::from_fn(|| wire.try_recv().ok())
+        .find(|r| r["method"] == "thread/read")
+        .unwrap();
+    assert_eq!(req["params"]["threadId"], "a");
+    let reply = json!({"id":req["id"],"result":{"thread":{"id":"a","turns":[{"id":"first","status":"interrupted"}]}}});
+    c.dispatch_packet(&ctx, reply.clone());
+    assert_eq!(c.outcome("a"), Some(Outcome::Stopped));
+    c.dispatch_packet(
+        &ctx,
+        json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"second"}}}),
+    );
+    c.dispatch_packet(&ctx, reply);
+    assert_eq!(c.outcome("a"), Some(Outcome::Running));
+    assert_eq!(c.active.id, "b");
 }

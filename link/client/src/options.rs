@@ -1,7 +1,7 @@
 //! The host advertises model capabilities. Never infer tiers from model names.
 use super::*;
 
-fn effort(en: bool, id: &str) -> &str {
+pub(crate) fn effort(en: bool, id: &str) -> &str {
     match id {
         "" => tr(en, "自动", "Auto"),
         "none" => tr(en, "关闭", "Off"),
@@ -95,20 +95,30 @@ fn chip(
             }),
         ),
     );
-    let arrow = matches!(salt, "model" | "effort") && rect.width() >= 48. && enabled;
+    let arrow = matches!(salt, "model" | "effort") && rect.width() >= 48.;
+    let icon_width = if salt == "model" && rect.width() >= 136. {
+        23.
+    } else {
+        0.
+    };
+    if icon_width > 0. {
+        pixel::paint(ui, Art::Chip, rect.left_center() + vec2(17., 0.), 19., k);
+    }
     let pad = if arrow { 13. } else { 0. };
-    let galley = WidgetText::from(RichText::new(text).size(13.)).into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        (rect.width() - 9. - pad).max(1.),
-        TextStyle::Body,
-    );
-    p.galley(
-        rect.center() - 0.5 * galley.size() - vec2(0.5 * pad, 0.),
-        galley,
-        fg,
-    );
-    if arrow {
+    if !text.is_empty() {
+        let galley = WidgetText::from(RichText::new(text).size(13.)).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            (rect.width() - 9. - pad - icon_width).max(1.),
+            TextStyle::Body,
+        );
+        p.galley(
+            rect.center() - 0.5 * galley.size() - vec2(0.5 * (pad - icon_width), 0.),
+            galley,
+            fg,
+        );
+    }
+    if arrow && enabled {
         let at = (rect.right_center() - vec2(11., 1.)).round();
         for x in -2i32..=2 {
             p.rect_filled(
@@ -127,6 +137,92 @@ fn chip(
     } else {
         res
     }
+}
+
+// Drag locally. Commit just the final detent so a slow connection never
+// queues a series of intermediate settings for the model.
+fn effort_slider<'a>(
+    ui: &mut Ui,
+    en: bool,
+    levels: &'a [V],
+    current: &str,
+    dark: bool,
+) -> Option<&'a str> {
+    let steps = levels.len();
+    let id = |i: usize| if i == 0 { "" } else { txt(&levels[i - 1]) };
+    let selected = (0..=steps).find(|&i| id(i) == current).unwrap_or_default();
+    let (bounds, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 94.), Sense::click_and_drag());
+    let track = bounds.shrink2(vec2(15., 0.));
+    let x = |i: usize| track.left() + track.width() * i as f32 / steps.max(1) as f32;
+    let at = resp
+        .interact_pointer_pos()
+        .filter(|_| resp.is_pointer_button_down_on() || resp.clicked() || resp.drag_stopped())
+        .map_or(selected, |pos| {
+            (((pos.x - track.left()) / track.width()).clamp(0., 1.) * steps as f32).round() as usize
+        });
+    let tone = effort_color(id(at), dark);
+    let p = ui.painter();
+    p.text(
+        bounds.left_top() + vec2(6., 5.),
+        Align2::LEFT_TOP,
+        tr(en, "推理强度", "Reasoning"),
+        FontId::proportional(15.),
+        ui.visuals().text_color(),
+    );
+    p.text(
+        bounds.right_top() + vec2(-6., 5.),
+        Align2::RIGHT_TOP,
+        effort(en, id(at)),
+        FontId::proportional(15.),
+        tone,
+    );
+    let y = bounds.center().y + 3.;
+    p.rect_filled(
+        Rect::from_min_max(pos2(x(0), y - 3.), pos2(x(steps), y + 3.)),
+        0,
+        ui.visuals().weak_text_color().gamma_multiply(0.32),
+    );
+    p.rect_filled(
+        Rect::from_min_max(pos2(x(0), y - 3.), pos2(x(at), y + 3.)),
+        0,
+        tone,
+    );
+    for i in 0..=steps {
+        let dot = pos2(x(i), y);
+        p.rect_filled(
+            Rect::from_center_size(dot, Vec2::splat(9.)),
+            0,
+            effort_color(id(i), dark),
+        );
+        if i == 0 || i == steps || track.width() / steps.max(1) as f32 >= if en { 52. } else { 35. }
+        {
+            p.text(
+                pos2(
+                    x(i).clamp(bounds.left() + 22., bounds.right() - 22.),
+                    y + 26.,
+                ),
+                Align2::CENTER_CENTER,
+                effort(en, id(i)),
+                FontId::proportional(11.),
+                if i == at {
+                    tone
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+            );
+        }
+    }
+    let knob = Rect::from_center_size(pos2(x(at), y), vec2(19., 26.));
+    panel(p, knob, tone, Stroke::new(1_f32, ui.visuals().text_color()));
+    p.rect_filled(knob.shrink2(vec2(7., 6.)), 0, Color32::BLACK);
+    let released =
+        resp.clicked() || (resp.drag_stopped() && ui.input(|i| i.pointer.primary_released()));
+    (released
+        && resp
+            .interact_pointer_pos()
+            .is_some_and(|p| bounds.expand(12.).contains(p)))
+    .then(|| id(at))
 }
 
 fn menu(trigger: &Response, width: f32, edge: Option<Color32>, rows: impl FnOnce(&mut Ui)) {
@@ -260,6 +356,9 @@ impl Link {
             && view["unavailable"] != true
             && view["loading"] != true
         {
+            if self.fork_ack(ctx, &view) {
+                return;
+            }
             if self.pin.is_empty() {
                 let id = id.to_owned();
                 self.change_view(view);
@@ -319,12 +418,17 @@ impl Link {
     }
 
     pub(super) fn remote_preferences(&mut self, ui: &mut Ui, en: bool) {
+        self.preferences(ui, en, true);
+    }
+
+    pub(super) fn preferences(&mut self, ui: &mut Ui, en: bool, connected_to_pc: bool) {
         if !self.view["prefs"].is_object() {
             return;
         }
         let mut prefs = self.view["prefs"].clone();
         let current = choice(&self.view, &prefs);
-        let enabled = self.online
+        let enabled = ui.is_enabled()
+            && self.online
             && !self.binding_pin()
             && !self.pin.is_empty()
             && self.view["adjustable"] != false;
@@ -397,19 +501,32 @@ impl Link {
             Some(color),
         );
         if can_reason {
-            menu(&trigger, 150., Some(color), |ui| {
-                ui.weak(tr(en, "推理强度", "Reasoning"));
-                for id in std::iter::once("").chain(levels.iter().map(txt)) {
-                    if item(
-                        ui,
-                        effort(en, id),
-                        prefs["effort"] == id,
-                        Some(effort_color(id, dark)),
-                    ) {
-                        prefs["effort"] = json!(id);
+            let width = (ui.ctx().content_rect().width() - 66.).clamp(136., 340.);
+            let screen = ui.ctx().content_rect();
+            let x = if screen.width() < 540. {
+                screen.center().x
+            } else {
+                trigger.rect.center().x.clamp(
+                    screen.left() + width / 2. + 12.,
+                    screen.right() - width / 2. - 12.,
+                )
+            };
+            Popup::menu(&trigger)
+                .anchor(Rect::from_center_size(
+                    pos2(x, trigger.rect.center().y),
+                    trigger.rect.size(),
+                ))
+                .align(RectAlign::TOP)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .frame(Frame::popup(ui.style()).stroke(Stroke::new(1_f32, color)))
+                .width(width)
+                .show(|ui| {
+                    ui.set_width(width);
+                    if let Some(next) = effort_slider(ui, en, levels, txt(&prefs["effort"]), dark) {
+                        prefs["effort"] = json!(next);
+                        ui.close();
                     }
-                }
-            });
+                });
         }
         let can_fast = enabled && current.is_some_and(|m| m["fast"] == true || m["ultra"] == true);
         let lit = matches!(txt(&prefs["tier"]), "fast" | "ultra");
@@ -475,7 +592,9 @@ impl Link {
         }
         if enabled && prefs != self.view["prefs"] {
             self.view["prefs"] = prefs;
-            self.action(ui.ctx(), "settings", "");
+            if connected_to_pc {
+                self.action(ui.ctx(), "settings", "");
+            }
         }
     }
     pub(super) fn remote_stats(&self, ui: &mut Ui, en: bool) {
@@ -529,33 +648,51 @@ impl Link {
                     TextStyle::Body,
                 )
             };
-            let title = text(label, if width < 69. { 10.5 } else { 11.5 }, faint);
-            p.galley(mid - vec2(0., 9.) - title.size() * 0.5, title, faint);
-            let color = if value == "—" { faint } else { color };
-            let g = text(value, if width < 69. { 12.5 } else { 14. }, color);
-            let mut origin = mid + vec2(0., 8.) - g.size() * 0.5;
-            if i == 2
-                && let Some(ratio) = m.context
-            {
-                // Only context has a measured upper bound. Quantize its meter
-                // to physical pixels; latency and throughput have no invented scale.
-                let step = (((max - g.size().x - 4.) / 8.).min(5.) * ppp).floor() / ppp;
-                if step >= 2. {
-                    let meter = 8. * step + 4.;
-                    origin.x += meter * 0.5;
-                    for n in 0..8 {
-                        let x = origin.x - meter + n as f32 * step;
-                        let filled = (8. * ratio - n as f64).clamp(0., 1.) as f32;
-                        let fill = if ratio < 0.8 { accent } else { color };
-                        ink(
-                            pos2(x, mid.y + 4.),
-                            vec2(step - 1. / ppp, 8.),
-                            faint.gamma_multiply(0.27).lerp_to_gamma(fill, filled),
-                        );
+            let small = if width < 69. { 10.5 } else { 11.5 };
+            let size = if width < 69. { 12.5 } else { 14. };
+            let mut title = text(label, small, faint);
+            let mut g = text(value, size, if value == "—" { faint } else { color });
+            if i == 2 {
+                if let Some(ratio) = m.context {
+                    let both = text(&format!("{label} {value}"), small, faint);
+                    title = if both.elided {
+                        text(&format!("{} {value}", tr(en, "上下文", "Ctx")), 10., faint)
+                    } else {
+                        both
+                    };
+                    // Underline the count. A meter alongside it would squeeze
+                    // the actual context length out on the smallest phones.
+                    let step = ((max.min(78.) / 12.) * ppp).floor() / ppp;
+                    if step >= 2. {
+                        for n in 0..12 {
+                            let x = mid.x - 6. * step + n as f32 * step;
+                            let filled = (12. * ratio - n as f64).clamp(0., 1.) as f32;
+                            let fill = if ratio < 0.8 { accent } else { color };
+                            ink(
+                                pos2(x, r.bottom() - 2.),
+                                vec2(step - 1. / ppp, 1.5),
+                                faint.gamma_multiply(0.19).lerp_to_gamma(fill, filled),
+                            );
+                        }
+                    }
+                }
+                if m.tokens != Tokens::default() {
+                    for (terse, fs) in [
+                        (false, size),
+                        (true, size.min(13.)),
+                        (true, 11.),
+                        (true, 9.5),
+                    ] {
+                        let pair = text(&m.tokens.pair(terse), fs, color);
+                        if !pair.elided {
+                            g = pair;
+                            break;
+                        }
                     }
                 }
             }
-            p.galley(origin, g, color);
+            p.galley(mid - vec2(0., 9.) - title.size() * 0.5, title, faint);
+            p.galley(mid + vec2(0., 7.5) - g.size() * 0.5, g, color);
         }
         response.on_hover_ui(|ui| {
             ui.set_max_width(260.);
@@ -567,13 +704,8 @@ impl Link {
             if let Some(n) = s["count"].as_u64().filter(|&n| n > 0) {
                 ui.weak(format!("{}  {n}", tr(en, "已统计轮次", "Measured turns")));
             }
-            if m.context.is_some() {
-                ui.weak(format!(
-                    "{}  {} / {}",
-                    tr(en, "已用上下文", "Context used"),
-                    s["usage"],
-                    s["window"],
-                ));
+            if m.tokens != Tokens::default() {
+                ui.weak(format!("{}  {}",tr(en, "已用上下文", "Context used"),m.tokens.exact()));
             }
         });
     }
@@ -600,6 +732,7 @@ fn span(t: u64) -> String {
 struct Metrics {
     fields: [(&'static str, String); 4],
     context: Option<f64>,
+    tokens: Tokens,
 }
 
 fn metrics(s: &V, en: bool, compact: bool, online: bool) -> Metrics {
@@ -629,22 +762,12 @@ fn metrics(s: &V, en: bool, compact: bool, online: bool) -> Metrics {
             }
         },
     );
-    let context = match (s["usage"].as_u64(), s["window"].as_u64()) {
-        (Some(u), Some(w)) if w > 0 => Some(u as f64 / w as f64),
-        _ => None,
+    let tokens = Tokens {
+        used: s["usage"].as_u64().unwrap_or_default(),
+        window: s["window"].as_u64().unwrap_or_default(),
     };
-    let usage = context.map_or_else(
-        || "—".into(),
-        |v| {
-            if v > 1. {
-                ">100%".into()
-            } else if v > 0. && v < 0.01 {
-                "<1%".into()
-            } else {
-                format!("{:.0}%", v * 100.)
-            }
-        },
-    );
+    let context = tokens.ratio();
+    let usage = tokens.percent();
     let status = if !online {
         (l("连接", "Status"), l("离线", "Offline").into())
     } else if let Some(t) = s["elapsed"].as_u64() {
@@ -692,6 +815,7 @@ fn metrics(s: &V, en: bool, compact: bool, online: bool) -> Metrics {
             status,
         ],
         context,
+        tokens,
     }
 }
 

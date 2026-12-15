@@ -7,6 +7,78 @@ mod library;
 mod panes;
 pub(super) use library::Scope;
 
+fn fork_button(ui: &mut Ui, start: Pos2, wide: bool, enabled: bool) -> Response {
+    let size = vec2(if wide { 72. } else { 28. }, 28.);
+    let rect = Rect::from_min_size(start - vec2(0., size.y / 2.), size);
+    let response = ui.interact(
+        rect,
+        ui.id().with("fork-conversation"),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let heat = ui.ctx().animate_bool(
+        response.id.with("fork"),
+        enabled && (response.hovered() || response.has_focus()),
+    );
+    let color = if enabled { accent(ui) } else { muted(ui) };
+    let text = tr("分支", "Fork");
+    if wide || heat > 0. {
+        crate::widgets::panel(
+            ui.painter(),
+            rect.shrink(if response.is_pointer_button_down_on() {
+                1.
+            } else {
+                0.
+            }),
+            color.gamma_multiply(0.07 + heat * 0.09),
+            Stroke::new(1_f32, color.gamma_multiply(0.18 + heat * 0.32)),
+        );
+    }
+    let mut icon_ui = ui.new_child(UiBuilder::new());
+    if !enabled {
+        icon_ui.multiply_opacity(0.44);
+    }
+    pixel::paint(
+        &icon_ui,
+        Art::Fork,
+        rect.left_center() + vec2(if wide { 16. } else { 14. }, 0.),
+        18.,
+        heat,
+    );
+    if wide {
+        ui.painter().text(
+            rect.center() + vec2(10., 0.),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(14.),
+            color,
+        );
+    }
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            enabled,
+            tr("分支对话", "Fork conversation"),
+        )
+    });
+    if enabled {
+        response
+            .on_hover_text(tr(
+                "创建只读分支，保留原对话和草稿",
+                "Fork into a read-only chat. Keep the original and its draft.",
+            ))
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response.on_hover_text(tr(
+            "已保存的对话在任务和队列结束后可以分支",
+            "Available for saved chats after tasks and queued messages finish.",
+        ))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub manage: Option<actions::Manage>,
@@ -15,6 +87,7 @@ pub(super) struct Navigation {
     search_time: Option<Instant>,
     pub searching: bool,
     expanded: HashMap<String, bool>,
+    reveal: Option<(String, Instant)>,
     history: Vec<Thread>,
     forward: Vec<Thread>,
     pub git: bool,
@@ -268,6 +341,25 @@ fn sidebar_toggle(ui: &mut Ui, expanded: bool) -> Response {
         .on_hover_cursor(CursorIcon::PointingHand)
 }
 
+// A display key only. Never use this lossy comparison for sandbox grants
+// or for the actual working directory passed to the engine.
+fn folder_key(raw: &str) -> String {
+    let win = raw.as_bytes().get(1) == Some(&b':') || raw.starts_with(r"\\");
+    if !win {
+        return raw.to_owned();
+    }
+    let path = raw.replace('/', r"\");
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&path)
+        .trim_end_matches('\\');
+    let mut key = path.to_ascii_lowercase();
+    if let Some(unc) = key.strip_prefix(r"unc\") {
+        key = format!(r"\\{unc}");
+    }
+    key
+}
+
 fn workspace_choices<'a>(
     current: &'a str,
     saved: &'a [String],
@@ -277,12 +369,13 @@ fn workspace_choices<'a>(
     std::iter::once(current)
         .chain(saved.iter().map(String::as_str))
         .chain(history.iter().map(|thread| thread.cwd.as_str()))
-        .filter(|path| !path.is_empty() && seen.insert(*path))
+        .filter(|path| !path.is_empty() && seen.insert(folder_key(path)))
         .collect()
 }
 
 fn remember_workspace(projects: &mut Vec<String>, cwd: &str) {
-    projects.retain(|item| item != cwd);
+    let key = folder_key(cwd);
+    projects.retain(|item| folder_key(item) != key);
     projects.insert(0, cwd.to_owned());
 }
 
@@ -770,19 +863,25 @@ impl App {
         if library {
             open = self.history_results(ui, available);
         } else {
-            let mut groups: Vec<(String, Vec<&Thread>)> = self
-                .settings
-                .projects
-                .iter()
-                .map(|path| (path.clone(), Vec::new()))
-                .collect();
-            let mut by_path: HashMap<&str, usize> = self
-                .settings
-                .projects
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (path.as_str(), i))
-                .collect();
+            let mut reveal = self
+                .nav
+                .reveal
+                .take()
+                .filter(|(_, when)| when.elapsed().as_secs_f32() < 1.5);
+            if reveal.is_some() && panes.folded[3] {
+                panes.folded[3] = false;
+                panes.save = true;
+            }
+            let mut groups: Vec<(String, Vec<&Thread>)> = Vec::new();
+            let mut by_path: HashMap<&str, usize> = HashMap::new();
+            let mut aliases: HashMap<String, usize> = HashMap::new();
+            for path in &self.settings.projects {
+                let index = *aliases.entry(folder_key(path)).or_insert_with(|| {
+                    groups.push((path.clone(), Vec::new()));
+                    groups.len() - 1
+                });
+                by_path.insert(path, index);
+            }
             let pins: HashSet<_> = self.settings.pinned.iter().map(String::as_str).collect();
             let mut pinned = Vec::new();
             for thread in &self.chat.history {
@@ -794,13 +893,14 @@ impl App {
                     continue;
                 }
                 if pins.contains(thread.id.as_str()) {
+                    // Pins are shortcuts. Keep the conversation in its project too.
                     pinned.push(thread);
-                    continue;
                 }
                 let index = *by_path.entry(thread.cwd.as_str()).or_insert_with(|| {
-                    let index = groups.len();
-                    groups.push((thread.cwd.clone(), Vec::new()));
-                    index
+                    *aliases.entry(folder_key(&thread.cwd)).or_insert_with(|| {
+                        groups.push((thread.cwd.clone(), Vec::new()));
+                        groups.len() - 1
+                    })
                 });
                 groups[index].1.push(thread);
             }
@@ -849,6 +949,10 @@ impl App {
                     {
                         pick_folder = true;
                     }
+                    let active_group = by_path
+                        .get(self.chat.active.cwd.as_str())
+                        .copied()
+                        .or_else(|| aliases.get(&folder_key(&self.chat.active.cwd)).copied());
                     for (index, (cwd, threads)) in groups.into_iter().enumerate() {
                         if !query.is_empty() && threads.is_empty() {
                             continue;
@@ -857,7 +961,13 @@ impl App {
                             .nav
                             .expanded
                             .entry(cwd.clone())
-                            .or_insert(index == 0 || self.chat.active.cwd == cwd);
+                            .or_insert(index == 0 || Some(index) == active_group);
+                        let locate = reveal
+                            .as_ref()
+                            .and_then(|(id, _)| threads.iter().position(|t| &t.id == id));
+                        if locate.is_some() {
+                            *expanded = true;
+                        }
                         let visible = *expanded || !query.is_empty();
                         let folder = if cwd.is_empty() {
                             crate::i18n::text("本地")
@@ -923,6 +1033,20 @@ impl App {
                                     vec2(ui.available_width(), height * amount),
                                     Sense::hover(),
                                 );
+                                if let Some(i) = locate {
+                                    // Scroll the virtual row even if its widgets are outside the clip.
+                                    let row = Rect::from_min_size(
+                                        rect.min + vec2(0., i as f32 * 33.),
+                                        vec2(rect.width(), 31.),
+                                    );
+                                    ui.scroll_to_rect(row, Some(Align::Center));
+                                    let center = ui.clip_rect().intersect(rect);
+                                    if amount >= 0.999 && center.contains(row.center()) {
+                                        reveal = None;
+                                    } else {
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
                                 let mut tree =
                                     ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
                                         rect.min + vec2(11.0, 0.0),
@@ -942,9 +1066,12 @@ impl App {
                                     .max(first);
                                 tree.add_space(first as f32 * 33.);
                                 for &thread in &threads[first..end] {
-                                    if let Some(choice) =
-                                        actions::history_row(&mut tree, &self.chat, thread, false)
-                                    {
+                                    if let Some(choice) = actions::history_row(
+                                        &mut tree,
+                                        &self.chat,
+                                        thread,
+                                        pins.contains(thread.id.as_str()),
+                                    ) {
                                         action = Some((thread.clone(), choice));
                                     }
                                 }
@@ -958,6 +1085,7 @@ impl App {
                     }
                 },
             );
+            self.nav.reveal = reveal;
             if more {
                 self.chat.list(true);
             }
@@ -1065,6 +1193,28 @@ impl App {
         self.history_action(self.chat.active.clone(), actions::Action::Rename);
     }
 
+    pub(super) fn fork_current(&mut self, after: Option<&str>) {
+        if !self.chat.can_branch() {
+            self.notice = tr(
+                "请等待对话加载、任务和队列完成后再创建分支。",
+                "Wait for the chat, task and queue to finish before forking.",
+            )
+            .into();
+            return;
+        }
+        let source = self.chat.active.clone();
+        let started = if let Some(turn) = after {
+            self.chat.fork_after(turn)
+        } else {
+            self.chat.fork(&source.id, false);
+            self.chat.busy
+        };
+        if started {
+            self.nav.history.push(source);
+            self.nav.forward.clear();
+        }
+    }
+
     pub(super) fn header(&mut self, ctx: &Context) {
         let max = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
         TopBottomPanel::top("titlebar")
@@ -1130,9 +1280,23 @@ impl App {
                         _ => crate::i18n::text("设置"),
                     };
                     let name = file_name(&self.chat.active.cwd);
+                    let show_fork = self.page == Page::Chat
+                        && !self.chat.active.id.is_empty()
+                        && !self.chat.temporary
+                        && opening.is_none();
+                    let fork_width = if !show_fork {
+                        0.
+                    } else if wide {
+                        80.
+                    } else {
+                        34.
+                    };
                     let space =
-                        (ui.available_width() - if wide { 351.0 } else { 274.0 }).clamp(44., 640.);
-                    let (rect, _) = ui.allocate_exact_size(vec2(space, 33.), Sense::hover());
+                        (ui.available_width() - fork_width - if wide { 351.0 } else { 274.0 })
+                            .clamp(44., 640.);
+                    let (lane, _) =
+                        ui.allocate_exact_size(vec2(space + fork_width, 33.), Sense::hover());
+                    let rect = lane.with_max_x(lane.right() - fork_width);
                     let mut start = rect.left();
                     if !name.is_empty()
                         && self.page == Page::Chat
@@ -1203,7 +1367,7 @@ impl App {
                         },
                     );
                     let drag = ui.interact(
-                        Rect::from_min_max(area.right_top(), rect.max),
+                        Rect::from_min_max(area.right_top() + vec2(fork_width, 0.), lane.max),
                         ui.id().with("title-space"),
                         Sense::click_and_drag(),
                     );
@@ -1224,6 +1388,17 @@ impl App {
                             .clicked()
                     {
                         self.history_action(self.chat.active.clone(), actions::Action::Rename);
+                    }
+                    if show_fork
+                        && fork_button(
+                            ui,
+                            area.right_center() + vec2(6., 0.),
+                            wide,
+                            self.chat.can_branch(),
+                        )
+                        .clicked()
+                    {
+                        self.fork_current(None);
                     }
                     if open_project {
                         if self.chat.active.cwd.is_empty() {

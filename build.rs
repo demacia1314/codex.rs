@@ -44,11 +44,15 @@ fn main() {
         assert!(status.success(), "Unable to build the Rust runtime");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Keep the manifest byte-for-byte compatible with existing cache IDs and
+    // deltas. Allocation sizes are build metadata, outside that fingerprint.
     let mut manifest = String::new();
+    let mut sizes = Vec::with_capacity(components.len());
     for name in components {
         let file = directory.join(name);
         println!("cargo:rerun-if-changed={}", file.display());
         let bytes = fs::read(&file).expect("Missing runtime component");
+        sizes.push(bytes.len());
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let mut encoder = GzEncoder::new(
             fs::File::create(out.join(format!("{name}.gz"))).unwrap(),
@@ -65,7 +69,8 @@ fn main() {
         out.join("runtime.rs"),
         format!(
             r#"const ID: &str = "{id}";
-        const COMPONENTS: &[(&str, &str, &[u8])] = &[{manifest}];"#
+        const SIZES: &[u64] = &{sizes:?};
+        static COMPONENTS: &[(&str, &str, &[u8])] = &[{manifest}];"#
         ),
     )
     .unwrap();

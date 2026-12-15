@@ -12,6 +12,11 @@ pub(crate) enum Reply {
 }
 impl Reply {
     pub(super) fn parse(item: &Value) -> Self {
+        // The protocol also stamps asynchronous questions and progress
+        // notifications as final_answer. They do not end an active turn.
+        if item["delivery"] == "async" {
+            return Self::Progress;
+        }
         match item["phase"].as_str() {
             Some("commentary") => Self::Progress,
             Some("final_answer" | "finalAnswer") => Self::Final,
@@ -55,7 +60,13 @@ pub(super) fn seal(
             e.size = None;
         }
         request |= e.user;
-        artifact |= !e.user && !e.failed && !e.media.is_empty();
+        // A viewed file or a screenshot from a tool is intermediate work.
+        // Keep media-only generations valid as final responses.
+        artifact |= !e.user
+            && !e.failed
+            && e.activity.is_none()
+            && e.reply != Reply::Progress
+            && !e.media.is_empty();
         if e.reply == Reply::None || e.body.trim().is_empty() {
             continue;
         }
@@ -237,6 +248,52 @@ mod turn_recovery_tests {
             assert_eq!(last.end, Some(TurnEnd::Interrupted));
             assert_eq!(last.label.contains("Link"), id == "link");
         }
+    }
+
+    #[test]
+    fn tool_previews_and_async_updates_do_not_replace_the_final_answer() {
+        let mut turn = interrupted_turn();
+        turn["status"] = json!("completed");
+        let path = std::env::temp_dir().join("turn-preview.png");
+        let request = Entry::parse(&turn["items"][0], "t").unwrap();
+        let mut rows = vec![request];
+        for item in [
+            json!({"type":"agentMessage","id":"ask","phase":"final_answer",
+                   "delivery":"async","text":"Choose","questions":[{"title":"Choose","options":["A","B"]}]}),
+            json!({"type":"agentMessage","id":"update","delivery":"async","text":"Checking"}),
+            json!({"type":"imageView","id":"view","path":path}),
+            json!({"type":"mcpToolCall","id":"tool","tool":"display","status":"completed"}),
+        ] {
+            let mut row = Entry::parse(&item, "t").unwrap();
+            if item["type"] == "mcpToolCall" {
+                row.media.push("tool-preview.jpg".into());
+            } else if item["type"] == "imageView" {
+                assert_eq!(row.media.len(), 1);
+            }
+            rows.push(row);
+            assert_eq!(
+                seal(&mut rows, &turn, None, ""),
+                Some(TurnEnd::MissingReply),
+                "{item}"
+            );
+            assert_eq!(rows.pop().unwrap().end, Some(TurnEnd::MissingReply));
+            assert!(rows.iter().all(|e| e.elapsed.is_none()));
+        }
+        let picture = json!({"type":"imageGeneration","id":"picture","savedPath":path});
+        rows.push(Entry::parse(&picture, "t").unwrap());
+        assert_eq!(seal(&mut rows, &turn, None, ""), None);
+        rows.pop();
+        rows.push(
+            Entry::parse(
+                &json!({"type":"agentMessage","id":"finished",
+            "phase":"finalAnswer","text":"Done"}),
+                "t",
+            )
+            .unwrap(),
+        );
+        assert_eq!(seal(&mut rows, &turn, None, ""), None);
+        assert_eq!(rows.pop().unwrap().elapsed, Some(19));
+        assert!(rows.iter().all(|e| e.elapsed.is_none()));
     }
 
     #[test]

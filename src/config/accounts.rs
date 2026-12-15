@@ -412,7 +412,7 @@ async fn refresh(path: &Path, key: &str, hash: [u8; 32], expected: &Value) -> Re
         return Ok(account.payload());
     }
     ensure!(!account.refresh.is_empty());
-    let mut response = reqwest::Client::builder()
+    let mut response = codex_link::network::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(7))
         .build()?.post(TOKEN_ENDPOINT)

@@ -52,14 +52,14 @@ public final class CaptureBridge {
     // A killed process can leave a partially written private file. Never
     // re-use it as a draft or let a second Activity delete a live upload.
     private static final AtomicBoolean CLEANED = new AtomicBoolean();
-    private final LinkActivity app;
+    private final Activity app;
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ConcurrentLinkedQueue<String> replies = new ConcurrentLinkedQueue<>();
     private volatile Job active;
     private Job permission, picker;
     private MediaPlayer player;
     private long playing;
-    private boolean foreground, destroyed;
+    private boolean foreground, destroyed, localCore;
 
     private static final class Job {
         final long id;
@@ -71,7 +71,7 @@ public final class CaptureBridge {
         Job(long id, String kind) { this.id = id; this.kind = kind; }
     }
 
-    CaptureBridge(LinkActivity app) { this.app = app; }
+    CaptureBridge(Activity app) { this.app = app; }
 
     private File directory() { return new File(app.getCacheDir(), "link-attachments"); }
 
@@ -87,11 +87,28 @@ public final class CaptureBridge {
         if (destroyed) return;
         JSONArray event = new JSONArray().put(id).put(state);
         for (Object item : details) event.put(item);
+        if (id >= (1L << 48) && "ready".equals(state) && app instanceof CoreHost) {
+            ((CoreHost)app).registerMedia(event);
+        }
         replies.add(event.toString());
         LinkActivity.signal(EVENT);
     }
 
     String poll() { return replies.poll(); }
+
+    // The UI may be suspended at the instant Core exits. Stop any live
+    // capture here, without waiting for a future frame or button release.
+    // Completed private files remain owned by their draft.
+    void localCore(boolean open) {
+        localCore=open;
+        if(open || destroyed)return;
+        if(playing >= (1L << 48))stopPlayback(true);
+        Job job=active;
+        if(job!=null && job.id >= (1L << 48)){
+            cancel(job);
+            reply(job.id,"cancel");
+        }
+    }
 
     void command(JSONArray request) {
         if (destroyed) return;
@@ -109,6 +126,12 @@ public final class CaptureBridge {
         }
         if ("stop".equals(op)) {
             if (id == playing) stopPlayback(true);
+            return;
+        }
+        // Local capture generations start at 2^48. A late queued press must
+        // not start recording after its session has already ended.
+        if (!localCore && id >= (1L << 48) && id < (1L << 61)) {
+            reply(id, "cancel");
             return;
         }
         if ("play".equals(op)) {
@@ -135,6 +158,9 @@ public final class CaptureBridge {
                     intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
                 } else {
+                    if (!app.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                        throw new IOException("No camera");
+                    }
                     boolean video = "video".equals(op);
                     intent = new Intent(video ? MediaStore.ACTION_VIDEO_CAPTURE
                         : MediaStore.ACTION_IMAGE_CAPTURE);
@@ -248,7 +274,7 @@ public final class CaptureBridge {
         }
     }
 
-    private static Bitmap orient(Bitmap image, File file) {
+    static Bitmap orient(Bitmap image, File file) {
         if (image == null) return null;
         try {
             ExifInterface exif = new ExifInterface(file.getPath());
@@ -340,9 +366,12 @@ public final class CaptureBridge {
         if (grants.length == 0 || grants[0] != PackageManager.PERMISSION_GRANTED) {
             cancel(job);
             reply(job.id, "error", "permission");
-        } else if (foreground) record(job);
-        // The permission sheet may deliver the result before onResume().
-        else permission = job;
+        } else {
+            // A permission sheet interrupts the original press. Never start a
+            // microphone after the user has let go of the record button.
+            cancel(job);
+            reply(job.id, "cancel");
+        }
     }
 
     void resume() {
@@ -360,13 +389,7 @@ public final class CaptureBridge {
                 }
             });
         }
-        if (permission != null && permission == active &&
-                app.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                    == PackageManager.PERMISSION_GRANTED) {
-            Job job = permission;
-            permission = null;
-            record(job);
-        }
+
     }
 
     private void record(Job job) {
@@ -395,24 +418,43 @@ public final class CaptureBridge {
                     });
                     out.seek(44);
                     byte[] chunk = new byte[3200];
-                    while (active == job && !job.finish && bytes + chunk.length <= MAX - 44) {
+                    VoiceGain levels=new VoiceGain();
+                    while (active == job && !job.finish && bytes + chunk.length <= 90 * rate * 2) {
                         int n = recorder.read(chunk, 0, chunk.length, AudioRecord.READ_BLOCKING);
-                        if (n <= 0) throw new IOException();
+                        if (n <= 0 || (n & 1) != 0) throw new IOException();
+                        levels.observe(chunk,n);
                         out.write(chunk, 0, n);
                         bytes += n;
                     }
                     recorder.stop();
                     job.recording = false;
                     if (active != job) throw new IOException();
-                    if (bytes < rate / 5) {
+                    if (bytes < 2 * rate / 5) {
                         fail(job, file, "empty");
                         return;
+                    }
+                    int peak=levels.reference();
+                    if (peak < 8) {
+                        fail(job,file,"silent");
+                        return;
+                    }
+                    if (peak < 26000) {
+                        for (int offset = 0; offset < bytes; offset += chunk.length) {
+                            if (active != job) throw new IOException();
+                            int n = Math.min(chunk.length, bytes - offset);
+                            out.seek(44 + offset);
+                            out.readFully(chunk, 0, n);
+                            VoiceGain.apply(chunk,n,peak);
+                            out.seek(44 + offset);
+                            out.write(chunk, 0, n);
+                        }
                     }
                     out.seek(0);
                     out.write(wavHeader(rate, bytes));
                 }
-                complete(job, file, "voice-" + System.currentTimeMillis() + ".wav",
-                    "audio/wav", (bytes + 2 * rate - 1) / (2 * rate));
+                int seconds = (bytes + 2 * rate - 1) / (2 * rate);
+                complete(job, file, "voice-" + seconds + "s-" + System.currentTimeMillis() + ".wav",
+                    "audio/wav", seconds);
             } catch (IOException | RuntimeException e) {
                 fail(job, file, "mic");
             } finally {

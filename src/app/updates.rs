@@ -68,7 +68,7 @@ impl App {
             ui,
             matches!(
                 self.updater.state,
-                State::Checking | State::Downloading(_) | State::Verifying
+                State::Checking | State::Downloading(..) | State::Verifying
             ),
         );
         ui.add_space(8.);
@@ -132,7 +132,7 @@ impl App {
         let status = &self.updater.state;
         let active = matches!(
             status,
-            State::Downloading(_) | State::Installing | State::Verifying | State::Checking
+            State::Downloading(..) | State::Installing | State::Verifying | State::Checking
         );
         let ready = matches!(status, State::Ready(..));
         let locked = matches!(
@@ -140,7 +140,7 @@ impl App {
             State::Verifying | State::Installing | State::Restarting
         );
         let available = matches!(status, State::Available(_));
-        let can_cancel = matches!(status, State::Downloading(_) | State::Checking);
+        let can_cancel = matches!(status, State::Downloading(..) | State::Checking);
         let failure = matches!(status, State::Failed(_));
         let elapsed = self
             .updater
@@ -160,14 +160,24 @@ impl App {
             accent(ui)
         };
         let offer = self.updater.offer.as_ref();
-        let size = offer.map_or(1, |p| p.size.max(1));
+        let size = match status {
+            State::Downloading(_, n) => *n,
+            _ => offer.map_or(1, |p| p.download_size()),
+        }
+        .max(1);
+        let incremental = offer.is_some_and(|p| size < p.size);
         let version = offer.map(|p| format!("v{}", p.version)).unwrap_or_default();
         let detail = match status {
             State::Idle => tr("检查新版本", "Check for a new version"),
             State::Checking => text("正在检查更新…"),
             State::Current => text("当前已是最新版本"),
             State::NoRelease => text("暂时没有可用的稳定版"),
-            State::Downloading(_) => text("正在下载"),
+            State::Downloading(..) if incremental => tr("正在下载增量包", "Downloading delta"),
+            State::Downloading(..) if offer.is_some_and(|p| p.download_size() < p.size) => {
+                tr("已回退到完整包", "Full download fallback")
+            }
+            State::Downloading(..) => text("正在下载"),
+            State::Available(_) if incremental => tr("增量更新", "Incremental update"),
             State::Available(_) => text("发现新版本"),
             State::Verifying => tr("正在校验 SHA-256", "Verifying SHA-256"),
             State::Ready(..) => tr("校验通过", "Verified"),
@@ -190,7 +200,7 @@ impl App {
                 launch_scene(ui, tint, speed);
             }
             let mut label = format!("{detail} {version}");
-            if let State::Downloading(n) = status {
+            if let State::Downloading(n, _) = status {
                 label.push_str(&format!("  {}%", n.min(&size).saturating_mul(100) / size));
             }
             let button_width = if locked {
@@ -266,12 +276,12 @@ impl App {
             if active || ready {
                 ui.add_space(2.);
                 let value = match status {
-                    State::Downloading(n) => Some((*n).min(size) as f32 / size as f32),
+                    State::Downloading(n, _) => Some((*n).min(size) as f32 / size as f32),
                     State::Ready(..) | State::Verifying => Some(1.),
                     _ => None,
                 };
                 meter(ui, value, tint, speed);
-                if let State::Downloading(n) = status {
+                if let State::Downloading(n, _) = status {
                     ui.horizontal_wrapped(|ui| {
                         ui.small(format!(
                             "{:.1} / {:.1} MiB",
@@ -355,7 +365,7 @@ fn signal(ui: &mut Ui, tint: Color32, time: f32, status: &State) {
         State::Verifying => [60, 126, 255, 219, 165, 126, 60, 24],
         _ => [24, 24, 24, 126, 60, 24, 129, 255],
     };
-    let dy = if matches!(status, State::Downloading(_)) {
+    let dy = if matches!(status, State::Downloading(..)) {
         (time * 6.).sin().round()
     } else {
         0.
@@ -550,7 +560,7 @@ mod tests {
                     State::Idle,
                     State::Checking,
                     State::Current,
-                    State::Downloading(0),
+                    State::Downloading(0, 1),
                     State::Verifying,
                     State::NoRelease,
                     State::Failed("Network unavailable".into()),

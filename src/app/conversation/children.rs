@@ -397,7 +397,7 @@ impl App {
                         false,
                         &Find::default(),
                         &mut self.agent_pane.heights,
-                        &mut self.chat.media,
+                        (&mut self.chat.media, &mut Default::default()),
                     );
                 });
             });

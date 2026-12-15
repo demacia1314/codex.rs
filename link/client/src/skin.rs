@@ -54,6 +54,14 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "电脑未确认接收，草稿已保留。请先检查会话，避免重复发送。",
             "No PC receipt. Draft kept. Check the chat before resending.",
         ),
+        "Fork declined" => l(
+            "分支未创建，原对话已保留",
+            "Fork rejected. Original chat kept.",
+        ),
+        "Fork unconfirmed" => l(
+            "分支未确认，请查看对话列表",
+            "Fork unconfirmed. Check history.",
+        ),
         "Message declined" => l(
             "消息未被接收，请检查会话状态再试。草稿已保留。",
             "Message not accepted. Draft kept. Check the chat before retrying.",
@@ -233,6 +241,14 @@ pub(super) fn thread_menu(ui: &mut Ui, en: bool, device: &str, view: &V) -> Opti
             let label = match txt(&item["title"]) {
                 "" => tr(en, "新对话", "New chat"),
                 title => title,
+            };
+            let state = task_label(txt(&item["state"]), en);
+            let named;
+            let label = if state.is_empty() {
+                label
+            } else {
+                named = format!("{state} · {label}");
+                &named
             };
             if thread_row(ui, id.with(("item", key)), label, Art::Files, active, false) {
                 if !active || view["loading"] == true || view["unavailable"] == true {

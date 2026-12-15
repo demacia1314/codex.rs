@@ -1,0 +1,174 @@
+{
+  "aarch64": [
+    {
+      "Filename": "pool/main/c/codex/codex_0.177.4-1_aarch64.deb",
+      "SHA256": "d16cb790993dcdd7989a13d0895625eea2e934bb69e0ac0a8d04bbd50bd4ddec",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/bin/codex",
+          "hash": "af3fedce771a560f8499d4b38c273682fcff86092e3966962aab3e99c2314345",
+          "out": "libcodex_core.so",
+          "cache": "codex__codex"
+        }
+      ],
+      "name": "codex"
+    },
+    {
+      "Filename": "pool/main/o/openssl/openssl_1:4.1.1_aarch64.deb",
+      "SHA256": "7fc9cc8ce4e8212cabb70d782dbfdebffab1a42a5f9aee15b706be19e51a5368",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libcrypto.so.4",
+          "hash": "27a9916ac89b8dc5c1971d77a79675089571c3376db468f99c031b55d0293c69",
+          "out": "libpocketcrypto.so",
+          "cache": "openssl__libcrypto.so.4"
+        },
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libssl.so.4",
+          "hash": "a0ec81f7b318a2713c9fc6ea90e23e58e1d18c79423a6a9f70cfc0f1eacb2c7a",
+          "out": "libpocketssl.so",
+          "cache": "openssl__libssl.so.4"
+        }
+      ],
+      "name": "openssl"
+    },
+    {
+      "Filename": "pool/main/g/git/git_2.56.1-2_aarch64.deb",
+      "SHA256": "56ffa6bdaefded94efe076bfa3957c3bc188f812e11a6738546f4a0114a1236f",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/bin/git",
+          "hash": "42f4c76439fb1ab24bd533d9c795e46ec6fe9c546dc160807835209d8a76715a",
+          "out": "libpocketgit.so",
+          "cache": "git__git"
+        }
+      ],
+      "name": "git"
+    },
+    {
+      "Filename": "pool/main/libi/libiconv/libiconv_1.19.1_aarch64.deb",
+      "SHA256": "a1c6323eff4f660e16ae6f5832356444b3269c19a4f61146355a49e7c4be5ed1",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libiconv.so",
+          "hash": "540df15e445f9117ce757dedf54fefd93c4db34ecf2caf06ef1cb397ac6fc940",
+          "out": "libiconv.so",
+          "cache": "libiconv__libiconv.so"
+        }
+      ],
+      "name": "libiconv"
+    },
+    {
+      "Filename": "pool/main/p/pcre2/pcre2_10.49_aarch64.deb",
+      "SHA256": "c27995e5f52b8ecc9b8b3e662eb08e49f82a18bfd3f34343936acc7b23964724",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libpcre2-8.so",
+          "hash": "52c7ab426f4f274f630d05ef04c852153f4bb7e78ae178ce61cb17e258569bdf",
+          "out": "libpcre2-8.so",
+          "cache": "pcre2__libpcre2-8.so"
+        }
+      ],
+      "name": "pcre2"
+    },
+    {
+      "Filename": "pool/main/z/zlib/zlib_1.4_aarch64.deb",
+      "SHA256": "e3027565ae50bcd8ba5113c988b589754ae192c9cc3e6afbe3e4ed7c06b2598e",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libz.so.1.4",
+          "hash": "df5e95e3ea1ffb8f2e0dcebfc43a6c0824b6aebec11752ad8f8764123e24f8a6",
+          "out": "libpocketz.so",
+          "cache": "zlib__libz.so.1.4"
+        }
+      ],
+      "name": "zlib"
+    }
+  ],
+  "x86_64": [
+    {
+      "Filename": "pool/main/c/codex/codex_0.177.4-1_x86_64.deb",
+      "SHA256": "7db5be92f332b2bff3958657b0eb271370fc4dd19f97e3fe98532e311281c42f",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/bin/codex",
+          "hash": "5848cf691a7c978ecca191a35f46e1b24c2536c3ea32406090703264ef328e14",
+          "out": "libcodex_core.so",
+          "cache": "codex__codex"
+        }
+      ],
+      "name": "codex"
+    },
+    {
+      "Filename": "pool/main/o/openssl/openssl_1:4.1.1_x86_64.deb",
+      "SHA256": "df37942cf8c626a925392607e920c1ba4e2afd6ff7a38c9b601bbce30c4e240c",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libcrypto.so.4",
+          "hash": "4fb3d724a5dcf06757fdc9e5e97dc29e305aae78d904d0aada80fcdcea81d250",
+          "out": "libpocketcrypto.so",
+          "cache": "openssl__libcrypto.so.4"
+        },
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libssl.so.4",
+          "hash": "094f9673f8770790d6e4dc95354943b2556d79e5a7a7f325fd7efdbfe4fedefa",
+          "out": "libpocketssl.so",
+          "cache": "openssl__libssl.so.4"
+        }
+      ],
+      "name": "openssl"
+    },
+    {
+      "Filename": "pool/main/g/git/git_2.56.1-2_x86_64.deb",
+      "SHA256": "d68384afe1fd0213a555365c7ea0d989db10a84fda15de8dcc2c37a9f1b5ed42",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/bin/git",
+          "hash": "20ba7697b9847b0fdcdbf63dc82e2ab907cd7af22d2c02b20debdf713af7a537",
+          "out": "libpocketgit.so",
+          "cache": "git__git"
+        }
+      ],
+      "name": "git"
+    },
+    {
+      "Filename": "pool/main/libi/libiconv/libiconv_1.19.1_x86_64.deb",
+      "SHA256": "3eb0c454676ad24d26c79601721b2eb3f9485c611ad0179fb86b17229344f46d",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libiconv.so",
+          "hash": "f0249ad6370e86b8f0917613b3cca9e8deae3444921b782a8e3b229b870c2509",
+          "out": "libiconv.so",
+          "cache": "libiconv__libiconv.so"
+        }
+      ],
+      "name": "libiconv"
+    },
+    {
+      "Filename": "pool/main/p/pcre2/pcre2_10.49_x86_64.deb",
+      "SHA256": "4a6f66ac12565342897ce9b5cd11ba8ce6fce1fd1a91ae679c3468d7fc2ee541",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libpcre2-8.so",
+          "hash": "1538a936aac406631b60aed67f3e089ad4d7f7254df0d391393704398c4f9fe1",
+          "out": "libpcre2-8.so",
+          "cache": "pcre2__libpcre2-8.so"
+        }
+      ],
+      "name": "pcre2"
+    },
+    {
+      "Filename": "pool/main/z/zlib/zlib_1.4_x86_64.deb",
+      "SHA256": "55ab8f16e492d6ed03c2e2bf701af52cf54a313442dd7adedd3d6f3e3eba2e4f",
+      "files": [
+        {
+          "src": "./data/data/com.termux/files/usr/lib/libz.so.1.4",
+          "hash": "9ac487f65c341194dd285b5cdb5464190552813800d78379953a45023d5b2a34",
+          "out": "libpocketz.so",
+          "cache": "zlib__libz.so.1.4"
+        }
+      ],
+      "name": "zlib"
+    }
+  ]
+}

@@ -8,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -17,13 +16,15 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+mod endpoints;
 pub(crate) mod stats;
 
 #[derive(Clone)]
 pub struct Gateway {
     inner: Arc<Mutex<RouterState>>,
     stats: Arc<Mutex<stats::Book>>,
-    client: Client,
+    clients: codex_link::network::Clients,
+    paths: Arc<endpoints::Paths>,
     pub token: String,
     pub remote: Arc<Mutex<Option<serde_json::Value>>>,
 }
@@ -58,37 +59,6 @@ impl Route {
             "Responses"
         }
     }
-}
-
-// A root-only Chat Completions base can expose /chat/completions (some
-// native APIs) or /v1/chat/completions (OpenAI-compatible gateways).
-// Only a missing endpoint may trigger a second, same-origin attempt. Never
-// replay on timeout, authentication, rate limit or an ambiguous server error.
-async fn send_upstream(
-    client: &Client,
-    request: reqwest::RequestBuilder,
-    chat: bool,
-) -> reqwest::Result<reqwest::Response> {
-    let request = request.build()?;
-    let alternative = if chat && matches!(request.url().path(), "/chat/completions" | "/models") {
-        request.try_clone().map(|mut alt| {
-            let path = format!("/v1{}", alt.url().path());
-            alt.url_mut().set_path(&path);
-            alt
-        })
-    } else {
-        None
-    };
-    let original = client.execute(request).await?;
-    if matches!(
-        original.status(),
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-    ) && let Some(alt) = alternative
-    {
-        drop(original);
-        return client.execute(alt).await;
-    }
-    Ok(original)
 }
 
 impl RouterState {
@@ -254,11 +224,12 @@ impl Gateway {
                 ..Default::default()
             })),
             stats: Arc::default(),
-            client: Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(8))
-                .read_timeout(Duration::from_secs(120))
-                .build()?,
+            paths: Arc::default(),
+            clients: codex_link::network::Clients::new(|b| {
+                b.redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(8))
+                    .read_timeout(Duration::from_secs(120))
+            })?,
             remote: Default::default(),
             token: uuid::Uuid::new_v4().simple().to_string(),
         })
@@ -307,14 +278,17 @@ impl Gateway {
     }
 
     pub async fn discover(&self, provider: Provider) -> Result<Vec<String>> {
-        let mut request = self
-            .client
-            .get(provider.endpoint("models")?)
-            .timeout(Duration::from_secs(15));
+        let url = provider.endpoint("models")?;
+        let client = self.clients.for_url(&url)?;
+        let bare_chat =
+            provider.chat_api && reqwest::Url::parse(&url).is_ok_and(|u| u.path() == "/models");
+        let mut request = client.get(url).timeout(Duration::from_secs(15));
         if let Some(key) = provider.keys.first().filter(|key| !key.is_empty()) {
             request = request.bearer_auth(key);
         }
-        let mut response = send_upstream(&self.client, request, provider.chat_api)
+        let mut response = self
+            .paths
+            .send(&provider.id, &client, request, provider.chat_api)
             .await?
             .error_for_status()?;
         let mut body = Vec::new();
@@ -348,6 +322,9 @@ impl Gateway {
         } else {
             ensure!(!models.is_empty(), "未返回模型 ID，可手动填写")
         };
+        if bare_chat {
+            self.paths.models(&provider.id, response.url());
+        }
         Ok(models)
     }
 }
@@ -433,7 +410,11 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
         for route in group {
             last_protocol = route.protocol();
             body["model"] = json!(route.model);
-            let mut request = gateway.client.post(&route.url);
+            let Ok(client) = gateway.clients.for_url(&route.url) else {
+                last_status = StatusCode::BAD_GATEWAY;
+                break;
+            };
+            let mut request = client.post(&route.url);
             let mut tool_names = None;
             if route.chat_api {
                 let Ok((payload, names)) = crate::compat::request(&body) else {
@@ -456,7 +437,9 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             let started = Instant::now();
             let upstream = tokio::time::timeout(
                 Duration::from_secs(45),
-                send_upstream(&gateway.client, request, route.chat_api),
+                gateway
+                    .paths
+                    .send(&route.id, &client, request, route.chat_api),
             )
             .await;
             let response = match upstream {

@@ -59,15 +59,92 @@ fn text_suffix(text: &str, raw: usize, mut wire: usize) -> (&str, usize) {
     (&text[start..], wire)
 }
 
+const THREAD_LIMIT: usize = 24;
+
+fn visible_history(c: &Chat) -> impl Iterator<Item = &Thread> {
+    c.history.iter().take(THREAD_LIMIT).filter(|t| {
+        !t.id.is_empty()
+            && !(c.temporary && t.id == c.active.id)
+            && !c
+                .background
+                .iter()
+                .any(|d| d.temporary && d.active.id == t.id)
+    })
+}
+
+fn title_row(t: &Thread) -> V {
+    json!({"id":t.id,"title":t.title.chars().take(70).collect::<String>()})
+}
+
 fn thread_list(c: &Chat) -> Vec<V> {
-    c.history
-        .iter()
-        .take(24)
-        .map(|t| json!({"id":t.id,"title":t.title.chars().take(70).collect::<String>()}))
-        .collect()
+    visible_history(c).map(title_row).collect()
+}
+
+// Compute once before borrowing any background document. A document swap
+// temporarily parks the foreground thread outside the collection. Only a
+// controller gets task badges and already-open work beyond the recent list.
+fn controlled_threads(c: &Chat) -> V {
+    use crate::chat::Outcome::*;
+    let mut rows = Vec::with_capacity(THREAD_LIMIT);
+    let mut ids = std::collections::HashSet::with_capacity(THREAD_LIMIT);
+    let open = std::iter::once((&c.active, c.temporary, c.link_loading, true)).chain(
+        c.background
+            .iter()
+            .map(|d| (&d.active, d.temporary, d.link_loading, d.link_hold)),
+    );
+    let mut tasks: Vec<_> = open
+        .filter_map(|(t, private, loading, held)| {
+            if private || loading || t.id.is_empty() || c.managing(&t.id) {
+                return None;
+            }
+            let priority = match c.outcome(&t.id) {
+                _ if t.id == c.active.id => 0,
+                Some(Review) => 1,
+                Some(Running) => 2,
+                Some(Queued) => 3,
+                _ if held => 4,
+                _ => return None,
+            };
+            Some((priority, std::cmp::Reverse(t.updated), &t.id, t))
+        })
+        .collect();
+    // Background documents move as they receive events. Keep the menu stable
+    // across those moves and avoid publishing a fresh snapshot just for order.
+    tasks.sort_unstable_by_key(|&(priority, updated, id, _)| (priority, updated, id));
+    for t in tasks
+        .into_iter()
+        .map(|(_, _, _, t)| t)
+        .chain(visible_history(c))
+    {
+        if !ids.insert(&t.id) {
+            continue;
+        }
+        let mut row = title_row(t);
+        if let Some(state) = c.outcome(&t.id) {
+            row["state"] = match state {
+                Running => "running",
+                Review => "review",
+                Queued => "queued",
+                Finished => "finished",
+                Error => "failed",
+                Stopped => "stopped",
+            }
+            .into();
+        }
+        rows.push(row);
+        if rows.len() == THREAD_LIMIT {
+            break;
+        }
+    }
+    V::Array(rows)
 }
 
 fn snapshot(c: &Chat) -> V {
+    let mut view = transcript(c);
+    view["threads"] = V::Array(thread_list(c));
+    view
+}
+fn transcript(c: &Chat) -> V {
     let mut remaining = 16000;
     let mut encoded = 35000usize;
     let mut rows = Vec::new();
@@ -78,13 +155,25 @@ fn snapshot(c: &Chat) -> V {
         .filter(|r| {
             r.activity.is_none()
                 && !r.summary
-                && (!r.body.trim().is_empty() || (r.user && !r.media.is_empty()))
+                && (r.end.is_some() || !r.body.trim().is_empty() || (r.user && !r.media.is_empty()))
         })
         .take(36)
     {
         // A child activity otherwise contains just raw model and thread IDs.
         let named;
-        let body = if entry.agent_slot.is_some() {
+        let terminal = entry.end.map(|end| {
+            let kind = match end {
+                crate::chat::TurnEnd::Interrupted => "interrupted",
+                crate::chat::TurnEnd::Failed => "failed",
+                crate::chat::TurnEnd::MissingReply => "missing",
+            };
+            (kind, conversation::turn_title(end))
+        });
+        // Keep failure details and local paths on the host. Older clients
+        // display the fallback text and newer ones localize the status.
+        let body = if let Some((_, title)) = terminal {
+            title
+        } else if entry.agent_slot.is_some() {
             named = format!("{}\n{}", entry.label, entry.body);
             &named
         } else {
@@ -120,10 +209,35 @@ fn snapshot(c: &Chat) -> V {
                 .collect();
             row["files"] = json!(files);
         }
-        if entry.file_change {
+        if terminal.is_none()
+            && !entry.turn_id.is_empty()
+            && entry.turn_id.len() <= 128
+            && entry.label.is_empty()
+            && entry.agent_slot.is_none()
+        {
+            row["turnId"] = json!(entry.turn_id);
+        }
+        if let Some((kind, _)) = terminal {
+            row["kind"] = kind.into();
+        } else if entry.file_change {
             row["kind"] = "diff".into();
         } else if !entry.label.is_empty() {
             row["kind"] = "output".into();
+        }
+        // Questions are optional. A large prompt must never evict the
+        // message itself or create an actionable fragment of an option.
+        if let Some(questions) = &entry.questions
+            && body.len() <= remaining
+        {
+            // Stable across a sliding window of rows. Never send the raw call ID.
+            let digest = Sha256::digest(entry.id.as_bytes());
+            let mut with_options = row.clone();
+            with_options["questionId"] = json!(format!("{digest:x}"));
+            with_options["questions"] = (**questions).clone();
+            let room = encoded.saturating_sub(with_options.to_string().len() + 1);
+            if text_suffix(body, remaining, room).0.len() == body.len() {
+                row = with_options;
+            }
         }
         let Some(space) = encoded.checked_sub(row.to_string().len() + 1) else {
             break;
@@ -153,11 +267,56 @@ fn snapshot(c: &Chat) -> V {
         }
     }
     rows.reverse();
-    let threads = thread_list(c);
     let (approval, request) = approval(c).unzip();
     json!({"rows":rows,"title":c.active.title.chars().take(120).collect::<String>(),"scope":scope(c),
- "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.link_working(),"threads":threads,"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
+ "thread":c.active.id,"turn":c.turn,"busy":c.busy,"working":c.link_working(),"approval":approval,"request":request,"model":c.effective_model(),"independent":true,"stats":options::metrics(c)})
 }
+#[tokio::test]
+async fn remote_turn_status_never_forwards_diagnostics_or_an_actionable_turn_id() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    for (end, kind) in [
+        (crate::chat::TurnEnd::Interrupted, "interrupted"),
+        (crate::chat::TurnEnd::Failed, "failed"),
+        (crate::chat::TurnEnd::MissingReply, "missing"),
+    ] {
+        c.entries = vec![crate::chat::Entry {
+            turn_id: "sensitive".into(),
+            label: "private path".into(),
+            end: Some(end),
+            ..Default::default()
+        }];
+        let state = snapshot(&c);
+        let row = &state["rows"][0];
+        assert_eq!(row["kind"], kind);
+        assert!(row["turnId"].is_null());
+        assert!(!row["text"].as_str().unwrap().is_empty());
+        assert!(!state.to_string().contains("private"));
+        assert!(!state.to_string().contains("sensitive"));
+    }
+}
+
+#[tokio::test]
+async fn questions_survive_budgeted_history_without_forwarding_private_fields() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.active.id = "demo".into();
+    let mut item = json!({"type":"agentMessage","id":"ask","delivery":"async","phase":"final_answer",
+        "text":"View?\n- Compact\n- Wide","questions":[{"title":"View?","options":["Compact","Wide"],"unrelated":"private"}]});
+    c.entries = vec![c.parse_entry(&item, "turn").unwrap()];
+    let s = snapshot(&c);
+    let row = &s["rows"][0];
+    assert_eq!(row["questions"][0]["options"][1], "Wide");
+    assert!(!s.to_string().contains("private"));
+    assert_eq!(row["text"], item["text"]);
+    item["text"] = json!("你".repeat(6000));
+    c.entries = vec![crate::chat::Entry::parse(&item, "turn").unwrap()];
+    let s = snapshot(&c);
+    assert!(s["rows"][0]["questions"].is_null());
+    assert_eq!(s["rows"][0]["truncated"], true);
+    assert!(!s["rows"][0]["text"].as_str().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn linked_thread_titles_match_the_host_without_sending_search_excerpts() {
     let (engine, _rx) = crate::engine::Engine::test_channel();
@@ -365,7 +524,8 @@ impl App {
         let source = envelope["source"].as_str().unwrap_or_default();
         let settings = &self.settings;
         if pin.is_empty() {
-            return file.is_none()
+            return a["kind"] != "fork"
+                && file.is_none()
                 && a["preferences"].is_null()
                 && a["steer"].is_null()
                 && a["queue"].is_null()
@@ -378,8 +538,16 @@ impl App {
         {
             return false;
         }
+        if !self.chat.can_link_command(source, pin, a) {
+            return false;
+        }
         self.chat
-            .with_link_document(source, pin, false, |c| apply_link(c, settings, a, file))
+            .with_link_document(source, pin, false, |c| {
+                if a["kind"] == "fork" {
+                    return file.is_none() && apply_fork(c, source, pin, a);
+                }
+                apply_link(c, settings, a, file)
+            })
             .unwrap_or(false)
     }
     pub(super) fn link_tick(&mut self, ctx: &Context) {
@@ -443,6 +611,7 @@ impl App {
                 .into();
                 continue;
             };
+            self.devices.prioritize_publish();
             let accepted = self.remote(&watchers, &action, Some(file.path()));
             self.chat.record_link_result(&action, accepted);
             if accepted {
@@ -457,6 +626,9 @@ impl App {
             }
         }
         let chat = &mut self.chat;
+        if std::mem::take(&mut chat.link_ready) && !watchers.is_empty() {
+            self.devices.prioritize_publish();
+        }
         let settings = &self.settings;
         self.devices.publish(ctx, || {
             build_snapshot(chat, settings, &watchers, &self.cache_models)
@@ -485,6 +657,11 @@ fn build_snapshot(
     // Keep receipts out of the reusable projection, even for two devices
     // reading the same thread. Draft ids are local to each device.
     let mut private = V::Null;
+    let controllers = if watchers.is_empty() {
+        V::Null
+    } else {
+        controlled_threads(chat)
+    };
     for w in watchers.iter().take(4) {
         let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
             continue;
@@ -497,8 +674,14 @@ fn build_snapshot(
                 let mut v = if !pin.starts_with("draft-") && main["thread"] == pin {
                     main.clone()
                 } else {
-                    snapshot(c)
+                    transcript(c)
                 };
+                if !pin.starts_with("draft-") && pin == c.active.id && c.can_branch() {
+                    v["forkSupported"] = true.into();
+                    if let Some(turn) = rewind_target(c, &v).map(str::to_owned) {
+                        v["rewindTurnId"] = turn.into();
+                    }
+                }
                 options::advertise(c, settings, &mut v, pool_models);
                 v
             })
@@ -509,9 +692,7 @@ fn build_snapshot(
                     json!({"independent":true,"unavailable":true})
                 }
             });
-        if !view["threads"].is_array() {
-            view["threads"] = main["threads"].clone();
-        }
+        view["threads"] = controllers.clone();
         chat.attach_link_receipt(source, pin, &mut view);
         private[source] = json!({"pin":pin,"view":view});
         if let Some(id) = w["refreshId"].as_u64() {
@@ -536,6 +717,82 @@ fn prepare_link_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(path.into())
 }
 
+// A remote rewind is a private fork before the latest user turn. Only
+// offer it for a complete, unambiguous text already visible to this device.
+// Never transmit a local draft or media path in a receipt.
+fn rewind_target<'a>(c: &Chat, view: &'a V) -> Option<&'a str> {
+    let rows = view["rows"].as_array()?;
+    let row = rows.iter().rev().find(|r| r["user"] == true)?;
+    let turn = row["turnId"].as_str()?;
+    let text = row["text"].as_str()?;
+    let mut users = c.entries.iter().rev().filter(|e| e.user);
+    let entry = users.next()?;
+    if turn.is_empty()
+        || turn != entry.turn_id
+        || row["truncated"] == true
+        || text.trim().is_empty()
+        || text.len() > 16000
+        || text != entry.body
+        || users.any(|e| e.turn_id == turn)
+    {
+        return None;
+    }
+    Some(turn)
+}
+
+fn apply_fork(c: &mut Chat, source: &str, pin: &str, a: &V) -> bool {
+    if pin.is_empty()
+        || pin.starts_with("draft-")
+        || pin != c.active.id
+        || a["thread"] != pin
+        || a["scope"] != scope(c)
+        || a["turn"] != c.turn
+        || a["kind"] != "fork"
+        || !c.can_branch()
+        || a.as_object().is_none_or(|m| {
+            m.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "kind"
+                        | "scope"
+                        | "thread"
+                        | "turn"
+                        | "afterTurnId"
+                        | "beforeTurnId"
+                        | "forkId"
+                )
+            })
+        })
+    {
+        return false;
+    }
+    let Some(id) = a["forkId"].as_str() else {
+        return false;
+    };
+    let after = match a.get("afterTurnId") {
+        None => None,
+        Some(V::String(turn))
+            if !turn.is_empty()
+                && snapshot(c)["rows"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["turnId"] == *turn)) =>
+        {
+            Some(turn.as_str())
+        }
+        _ => return false,
+    };
+    let before = match a.get("beforeTurnId") {
+        None => None,
+        Some(V::String(turn))
+            if after.is_none() && rewind_target(c, &snapshot(c)) == Some(turn.as_str()) =>
+        {
+            Some(turn.as_str())
+        }
+        _ => return false,
+    };
+    c.start_link_fork(source, id, after, before)
+}
+
 fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
     if a["scope"] != scope(c)
         || a["thread"] != c.active.id
@@ -545,6 +802,9 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
         || !c.ready
         || c.managing(&c.active.id)
     {
+        return false;
+    }
+    if a["kind"] == "message" && !c.check_send_route() {
         return false;
     }
     let text = a["text"].as_str().unwrap_or_default();
@@ -562,8 +822,7 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
         }
         "message"
             if !c.busy
-                && c.draft.is_empty()
-                && c.images.is_empty()
+                && (file.is_some() || c.draft.is_empty() && c.images.is_empty())
                 && (!text.trim().is_empty() || file.is_some())
                 && text.len() <= 16000
                 && a["attachment"].is_object() == file.is_some() =>
@@ -571,14 +830,15 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
             if !options::apply(c, s, &a["preferences"]) {
                 return false;
             }
-            c.draft = text.into();
-            if let Some(file) = file {
-                c.images.push(file.into());
-            }
+            // A pinned file submission must never collect or overwrite the
+            // desktop user's draft. submit() takes ownership of just this input.
+            let draft = std::mem::replace(&mut c.draft, text.into());
+            let images =
+                std::mem::replace(&mut c.images, file.into_iter().map(str::to_owned).collect());
             c.send();
+            c.draft = draft;
+            c.images = images;
             if !c.busy {
-                c.draft.clear();
-                c.images.clear();
                 return false;
             }
         }
@@ -597,6 +857,182 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn remote_rewind_uses_latest_visible_turn_and_never_archives_or_shares_pc_draft() {
+        for count in [1, 2] {
+            let (engine, mut wire) = crate::engine::Engine::test_channel();
+            let dir = tempfile::tempdir().unwrap();
+            let s = Settings::default();
+            let mut c = Chat::with_engine(engine, &s);
+            c.ready = true;
+            c.active.id = "base".into();
+            c.active.cwd = dir.path().display().to_string();
+            c.access = crate::engine::Access::Full;
+            c.draft = "private local input".into();
+            for id in ["one", "two"].into_iter().take(count) {
+                c.entries.push(crate::chat::Entry {
+                    user: true,
+                    turn_id: id.into(),
+                    body: format!("ask {id}"),
+                    ..Default::default()
+                });
+            }
+            let last = if count == 1 { "one" } else { "two" };
+            let device = [json!({"id":"phone","pin":"base"})];
+            let state = shared_snapshot(&mut c, &s, &device);
+            assert!(state["rewindTurnId"].is_null());
+            assert_eq!(state["private"]["phone"]["view"]["rewindTurnId"], last);
+            let mut invalid = state["private"]["phone"]["view"].clone();
+            invalid["rows"][count - 1]["truncated"] = true.into();
+            assert!(rewind_target(&c, &invalid).is_none());
+            let a = json!({"kind":"fork","thread":"base","scope":scope(&c),"turn":"","beforeTurnId":last,"forkId":"rewind-request"});
+            let mut bad = a.clone();
+            bad["afterTurnId"] = "one".into();
+            assert!(!apply_fork(&mut c, "phone", "base", &bad));
+            bad = a.clone();
+            bad["beforeTurnId"] = if count == 1 { "two" } else { "one" }.into();
+            assert!(!apply_fork(&mut c, "phone", "base", &bad));
+            assert!(apply_fork(&mut c, "phone", "base", &a));
+            c.record_link_result(&json!({"source":"phone","pin":"base","action":a}), true);
+            let req = wire.try_recv().unwrap();
+            assert_eq!(req["params"]["beforeTurnId"], last);
+            assert_eq!(req["params"]["sandbox"], "read-only");
+            let turns = if count == 1 {
+                json!([])
+            } else {
+                json!([{"id":"one","items":[{"type":"userMessage","content":[{"type":"text","text":"ask one"}]}]}])
+            };
+            c.dispatch_packet(&Context::default(),json!({"id":req["id"],"result":{"thread":{"id":"new","cwd":c.active.cwd,"turns":turns,"forkedFromId":"base"}}}));
+            let reply = shared_snapshot(&mut c, &s, &device);
+            assert_eq!(
+                reply["private"]["phone"]["view"]["forkAck"]["thread"],
+                "new"
+            );
+            assert!(!reply.to_string().contains("private local input"));
+            assert_eq!(c.active.id, "base");
+            assert_eq!(c.draft, "private local input");
+            assert_eq!(c.access, crate::engine::Access::Full);
+            assert_eq!(c.entries.iter().filter(|e| e.user).count(), count);
+            assert!(
+                !std::iter::from_fn(|| wire.try_recv().ok())
+                    .any(|v| matches!(v["method"].as_str(), Some("thread/archive" | "turn/start")))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn link_fork_uses_one_private_receipt_and_never_moves_or_edits_local_chats() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let root = tempfile::tempdir().unwrap();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "base".into();
+        c.active.cwd = root.path().display().to_string();
+        c.draft = "local draft".into();
+        c.access = crate::engine::Access::Full;
+        for turn in ["one", "two"] {
+            c.entries.push(crate::chat::Entry {
+                user: true,
+                body: turn.into(),
+                turn_id: turn.into(),
+                ..Default::default()
+            });
+        }
+        let watchers = [
+            json!({"id":"phone","pin":"base"}),
+            json!({"id":"tablet","pin":"base"}),
+        ];
+        let view = shared_snapshot(&mut c, &s, &watchers);
+        assert!(view["forkSupported"].is_null());
+        assert_eq!(view["private"]["phone"]["view"]["forkSupported"], true);
+        let a = json!({"kind":"fork","thread":"base","turn":"","scope":scope(&c),
+            "afterTurnId":"one","forkId":"request-1"});
+        let packet = json!({"source":"phone","pin":"base","action":a});
+        for (k, v) in [
+            ("thread", "other"),
+            ("scope", "old"),
+            ("afterTurnId", "unknown"),
+            ("preferences", "inject"),
+            ("forkId", "bad/id"),
+        ] {
+            let mut bad = a.clone();
+            bad[k] = json!(v);
+            assert!(!apply_fork(&mut c, "phone", "base", &bad));
+        }
+        assert!(!apply_fork(&mut c, "phone", "draft-1", &a));
+        assert!(!apply_link(&mut c, &s, &a, None));
+        assert!(apply_fork(&mut c, "phone", "base", &a));
+        c.record_link_result(&packet, true);
+        let req = wire.try_recv().unwrap();
+        assert_eq!(req["params"]["beforeTurnId"], "two");
+        assert_eq!(req["params"]["sandbox"], "read-only");
+        assert!(!c.can_link_command("phone", "base", &a));
+        c.record_link_result(&packet, false);
+        assert!(!c.busy && wire.try_recv().is_err());
+        let before = shared_snapshot(&mut c, &s, &watchers);
+        assert!(before["private"]["phone"]["view"]["forkAck"].is_null());
+        c.dispatch_packet(&Context::default(),json!({"id":req["id"],"result":{"thread":{"id":"forked","cwd":c.active.cwd,"turns":[{"id":"one","items":[{"type":"userMessage","content":[{"type":"text","text":"one"}]}]}]}}}));
+        assert!(!apply_fork(&mut c, "phone", "base", &a));
+        c.record_link_result(&packet, false);
+        let done = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(
+            done["private"]["phone"]["view"]["forkAck"],
+            json!({"id":"request-1","accepted":true,"thread":"forked"})
+        );
+        assert!(
+            done["private"]["tablet"]["view"]["forkAck"].is_null() && done["forkAck"].is_null()
+        );
+        let new = shared_snapshot(&mut c, &s, &[json!({"id":"phone","pin":"forked"})]);
+        let private = &new["private"]["phone"]["view"];
+        assert_eq!(private["thread"], "forked");
+        assert_eq!(private["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(private["rows"][0]["turnId"], "one");
+        assert!(private["forkAck"].is_null());
+        assert_eq!(c.active.id, "base");
+        assert_eq!(c.access, crate::engine::Access::Full);
+        assert_eq!(c.draft, "local draft");
+        assert_eq!(c.entries.len(), 2);
+        assert!(
+            !std::iter::from_fn(|| wire.try_recv().ok()).any(|p| matches!(
+                p["method"].as_str(),
+                Some("thread/archive" | "turn/start" | "thread/fork")
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_file_only_turn_keeps_the_desktop_draft_private() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "a".into();
+        c.active.cwd = "C:/project".into();
+        c.draft = "my private draft".into();
+        c.images.push("secret.pdf".into());
+        let action = json!({"kind":"message","thread":"a","turn":"","scope":scope(&c),"text":"","attachment":{"id":"one"}});
+        assert!(apply_link(&mut c, &s, &action, Some("C:/media/phone.pdf")));
+        assert_eq!(c.draft, "my private draft");
+        assert_eq!(c.images, ["secret.pdf"]);
+        let first = wire.try_recv().unwrap();
+        let mut input = first.clone();
+        if first["method"] == "thread/resume" {
+            c.dispatch_packet(
+                &Context::default(),
+                json!({"id":first["id"],"result":{"thread":{"id":"a","cwd":"C:/project"}}}),
+            );
+            input = std::iter::from_fn(|| wire.try_recv().ok())
+                .find(|m| m["method"] == "turn/start")
+                .unwrap();
+        }
+        assert_eq!(input["method"], "turn/start");
+        let wire = input.to_string();
+        assert!(
+            wire.contains("phone.pdf") && !wire.contains("private") && !wire.contains("secret.pdf")
+        );
+    }
+
     #[tokio::test]
     async fn phone_waits_on_the_desktop_read_without_a_second_request_or_wrong_chat() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();
@@ -618,9 +1054,93 @@ mod tests {
         assert!(view["unavailable"].is_null() && view["rows"].is_null());
         assert!(wire.try_recv().is_err());
         c.dispatch_packet(&Context::default(),json!({"id":first["id"],"result":{"thread":{"id":"target","cwd":"C:/test","turns":[]}}}));
+        assert!(std::mem::take(&mut c.link_ready));
         let after = shared_snapshot(&mut c, &s, &watchers);
         assert_eq!(after["private"]["phone"]["view"]["thread"], "target");
         assert!(std::iter::from_fn(|| wire.try_recv().ok()).all(|q| q["method"] != "thread/read"));
+    }
+
+    #[tokio::test]
+    async fn controllers_can_find_long_running_work_beyond_recent_history() {
+        let (engine, _wire) = crate::engine::Engine::test_channel();
+        let settings = Settings::default();
+        let mut c = Chat::with_engine(engine, &settings);
+        c.ready = true;
+        c.history = (0..50)
+            .map(|i| Thread {
+                id: format!("chat-{i}"),
+                title: format!("Title {i}"),
+                ..Default::default()
+            })
+            .collect();
+        for id in [47, 3, 42] {
+            c.active = c.history[id].clone();
+            c.temporary = id == 3;
+            c.busy = true;
+            c.turn = "turn".into();
+            c.reset("test".into());
+        }
+        c.temporary = false;
+        c.active = c.history[0].clone();
+        c.busy = true;
+        c.turn = "second".into();
+        let watchers = [
+            json!({"id":"phone","pin":"chat-47"}),
+            json!({"id":"tablet","pin":"chat-0"}),
+        ];
+        c.pin_link_documents(&watchers);
+        let shared = shared_snapshot(&mut c, &settings, &watchers);
+        assert!(
+            shared["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["id"] != "chat-3")
+        );
+        assert!(
+            shared["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["state"].is_null() && t["id"] != "chat-47")
+        );
+        let phone = &shared["private"]["phone"]["view"];
+        assert_eq!(phone["thread"], "chat-47");
+        assert_eq!(
+            phone["threads"],
+            shared["private"]["tablet"]["view"]["threads"]
+        );
+        let list = phone["threads"].as_array().unwrap();
+        assert_eq!(list.len(), 24);
+        assert_eq!(list.iter().filter(|r| r["state"] == "running").count(), 3);
+        let mut order: Vec<_> = list
+            .iter()
+            .take(3)
+            .map(|t| t["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(order.remove(0), "chat-0");
+        assert_eq!(order, ["chat-42", "chat-47"]);
+        c.background.reverse();
+        assert_eq!(controlled_threads(&c), phone["threads"]);
+        assert_eq!(list.iter().filter(|r| r["id"] == "chat-0").count(), 1);
+        assert!(list.iter().all(|r| r["id"] != "chat-3"));
+        c.dispatch_packet(
+            &Context::default(),
+            json!({"method":"turn/completed","params":{
+            "threadId":"chat-47","turn":{"id":"turn","status":"completed"}}}),
+        );
+        let next = shared_snapshot(&mut c, &settings, &watchers);
+        let list = next["private"]["phone"]["view"]["threads"]
+            .as_array()
+            .unwrap();
+        assert!(
+            list.iter()
+                .any(|r| r["id"] == "chat-47" && r["state"] != "running")
+        );
+        assert!(
+            list.iter()
+                .any(|r| r["id"] == "chat-0" && r["state"] == "running")
+        );
     }
 
     #[tokio::test]
@@ -695,6 +1215,7 @@ mod tests {
         let request = wire.try_recv().unwrap();
         assert_eq!(request["params"]["threadId"], "b");
         chat.dispatch_packet(&Context::default(),json!({"id":request["id"],"result":{"thread":{"id":"b","cwd":"C:/projectB","turns":[]}}}));
+        assert!(std::mem::take(&mut chat.link_ready));
         let local =
             chat.with_link_document("laptop", "draft-abc_b", true, |c| c.active.cwd.clone());
         assert_eq!(local.as_deref(), Some("C:/projectB"));

@@ -3,8 +3,13 @@
 use super::*;
 pub(super) mod capture;
 mod controls;
+mod device;
+pub use device::OnDevice;
 mod home;
+mod recreation;
+pub use recreation::RetainedDrafts;
 mod remote;
+pub(super) mod rows;
 #[cfg(test)]
 mod tests;
 mod version;
@@ -13,6 +18,13 @@ pub(super) use remote::dismiss as dismiss_threads;
 
 pub(super) use controls::input as field;
 
+pub(super) struct LocalEcho {
+    row: V,
+    file: Option<String>,
+    previous: usize,
+    started: Instant,
+}
+
 fn inset(r: Rect) -> Rect {
     let pad = if r.width() < 330. { 12. } else { 18. };
     r.shrink2(vec2(pad, 0.))
@@ -20,9 +32,17 @@ fn inset(r: Rect) -> Rect {
 fn brand(ui: &Ui, r: Rect) {
     let mut p = r.left_center();
     for (title, sz, c) in [
-        ("codex", 20., TEXT),
-        (".rs", 20., Color32::from_rgb(255, 139, 94)),
-        ("  LINK", 14., MINT),
+        ("codex", 20., palette(ui).text),
+        (
+            ".rs",
+            20.,
+            if ui.visuals().dark_mode {
+                Color32::from_rgb(255, 139, 94)
+            } else {
+                Color32::from_rgb(180, 61, 14)
+            },
+        ),
+        ("  LINK", 14., palette(ui).mint),
     ] {
         let g = ui
             .painter()
@@ -45,7 +65,7 @@ fn navigation(
     let mut selected = active;
     let seg = r.width() / 3.;
     let p = ui.painter();
-    p.rect_filled(r, 0, FACE);
+    p.rect_filled(r, 0, palette(ui).face);
     rule(ui, r.min, r.width());
     let x = ui.ctx().animate_value_with_time(
         ui.id().with("nav-x"),
@@ -57,7 +77,7 @@ fn navigation(
         pos2(r.left() + seg * (x + 0.5) - 20., r.top()),
         40.,
         3.,
-        MINT,
+        palette(ui).mint,
     );
     let l = |a, b| tr(en, a, b);
     for (i, (art, label)) in [
@@ -81,9 +101,15 @@ fn navigation(
         } else {
             rec.with_min_y(rec.bottom() - 25.)
         };
-        center(ui, title, label, 13., SUB.lerp_to_gamma(MINT, energy));
+        center(
+            ui,
+            title,
+            label,
+            13.,
+            palette(ui).sub.lerp_to_gamma(palette(ui).mint, energy),
+        );
         if (i == 0 && pending > 0) || (i == 2 && update_ready) {
-            block(p, center_pt + vec2(11., -11.), 7., 7., GOLD);
+            block(p, center_pt + vec2(11., -11.), 7., 7., palette(ui).gold);
         }
     }
     selected
@@ -98,7 +124,7 @@ fn skyline(ui: &mut Ui, h: f32, busy: bool) {
     }
     let mid = r.center();
     let p = ui.painter();
-    let dim = Color32::from_rgb(26, 48, 52);
+    let dim = palette(ui).edge;
     let w = (r.width() / 15.).floor() as i32;
     for i in -w / 2..=w / 2 {
         for j in -2..=2 {
@@ -130,14 +156,14 @@ fn skyline(ui: &mut Ui, h: f32, busy: bool) {
             mid + vec2((2. * a - 1.) * (gap - 31.) - 2., -2.),
             5.,
             5.,
-            dim.lerp_to_gamma(MINT, 0.25 + 0.75 * u * u),
+            dim.lerp_to_gamma(palette(ui).mint, 0.25 + 0.75 * u * u),
         );
     }
     for (x, y, col) in [
-        (-1.35, -0.23, GOLD),
-        (-0.65, 0.24, SKY),
-        (0.66, -0.27, MINT),
-        (1.4, 0.19, GOLD),
+        (-1.35, -0.23, palette(ui).gold),
+        (-0.65, 0.24, palette(ui).sky),
+        (0.66, -0.27, palette(ui).mint),
+        (1.4, 0.19, palette(ui).gold),
     ] {
         let pt = mid + vec2(x * gap, y * h);
         block(p, pt - vec2(3., 1.), 8., 2., col);
@@ -237,6 +263,39 @@ impl Link {
                 .id_salt(page)
                 .auto_shrink([false, false])
                 .show(&mut body, |ui| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let [tools, theme] = split(space(ui, 44.), 68.);
+                        let [r, font] = split(tools, 48.);
+                        if action(ui, font, "ui-font", "Aa", Tone::Subtle, true) {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(Id::new("font-selector"), true));
+                        }
+                        let light = ui.visuals().dark_mode;
+                        let target = if light {
+                            tr(en, "浅色", "Light")
+                        } else {
+                            tr(en, "深色", "Dark")
+                        };
+                        if action(ui, theme, "switch-theme", target, Tone::Subtle, true) {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(Id::new("light-mode"), light));
+                        }
+                        let label = if r.width() < 190. {
+                            tr(en, "本机对话", "Codex Core")
+                        } else {
+                            tr(
+                                en,
+                                "本机对话   ·   Codex Core",
+                                "On device   ·   Codex Core",
+                            )
+                        };
+                        if action(ui, r, "local-core", label, Tone::Subtle, true) {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(Id::new("open-core"), true));
+                        }
+                        ui.add_space(8.);
+                    }
                     if signed {
                         self.home(ui, en);
                     } else {
@@ -255,7 +314,7 @@ impl Link {
         let r = space(ui, 52.);
         brand(ui, r);
         let tag = r.with_min_x(r.right() - 78.).shrink2(vec2(0., 13.));
-        chip(ui, tag, "ANDROID", MINT);
+        chip(ui, tag, "ANDROID", palette(ui).mint);
         if height > if register { 642. } else { 570. } {
             skyline(
                 ui,
@@ -276,7 +335,7 @@ impl Link {
             } else {
                 26.
             },
-            TEXT,
+            palette(ui).text,
         );
         ui.add_space(6.);
         body(
@@ -293,7 +352,7 @@ impl Link {
                 )
             },
             14.,
-            SUB,
+            palette(ui).sub,
         );
         ui.add_space(18.);
         ui.add_enabled_ui(!self.busy, |ui| {
@@ -349,7 +408,7 @@ impl Link {
             self.authenticate(ui.ctx(), en);
         }
         if self.busy {
-            dots(ui, r.right_center() - vec2(24., 0.), MINT);
+            dots(ui, r.right_center() - vec2(24., 0.), palette(ui).mint);
         }
         let r = space(ui, 48.);
         if action(
@@ -375,9 +434,72 @@ impl Link {
                 "Use a Link account only. Never enter an OpenAI password or key. The relay can read shared data.",
             ),
             12.5,
-            SUB,
+            palette(ui).sub,
         );
+        ui.add_space(8.);
+        section(ui, l("通用", "General"));
+        proxy_row(ui, en, "");
         self.version(ui, en);
+    }
+}
+
+fn proxy_row(ui: &mut Ui, en: bool, status: &str) {
+    let r = space(ui, 64.).shrink2(vec2(0., 3.));
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let on = network::system_proxy();
+    let label = tr(en, "使用系统代理", "Use system proxy");
+    let description = if !status.is_empty() {
+        status
+    } else if on {
+        tr(en, "跟随系统网络设置", "System default")
+    } else {
+        tr(en, "已关闭 · 直接连接", "Off · Direct connection")
+    };
+    let c = palette(ui);
+    let (tap, press) = hit(ui, r, "network-route", label, true);
+    let p = ui.painter();
+    panel(
+        p,
+        r.shrink(press),
+        c.face.lerp_to_gamma(c.mint, 0.09 * press),
+        Stroke::NONE,
+    );
+    paint(ui, Art::Globe, r.left_center() + vec2(24., 0.), 25., press);
+    let base = r.left_center() + vec2(47., 0.);
+    line(
+        ui,
+        base - vec2(0., 10.),
+        r.width() - 111.,
+        label,
+        15.5,
+        c.text,
+    );
+    line(
+        ui,
+        base + vec2(0., 11.),
+        r.width() - 111.,
+        description,
+        12.5,
+        c.sub,
+    );
+    let t = ui.ctx().animate_bool_with_time(
+        ui.id().with("system-proxy"),
+        on,
+        ui.style().animation_time,
+    );
+    let track = Rect::from_center_size(r.right_center() - vec2(33., 0.), vec2(42., 22.));
+    panel(p, track, c.edge.lerp_to_gamma(c.mint, t), Stroke::NONE);
+    let knob = Rect::from_center_size(
+        track.left_center() + vec2(11. + 20. * t, 0.),
+        vec2(14., 14.),
+    );
+    panel(p, knob, c.text.lerp_to_gamma(c.ink, t), Stroke::NONE);
+    if tap {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("system-proxy"), !on));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -396,7 +518,7 @@ fn notice(ui: &mut Ui, en: bool, message: &str) {
         _ => message,
     };
     Frame::NONE
-        .fill(FACE.lerp_to_gamma(ROSE, 0.08))
+        .fill(palette(ui).face.lerp_to_gamma(palette(ui).rose, 0.08))
         .inner_margin(10)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -437,7 +559,7 @@ pub(super) fn confirm(
                 let title = ui.painter().layout(
                     heading.to_owned(),
                     FontId::proportional(17.),
-                    TEXT,
+                    palette(ui).text,
                     (ui.available_width() - 40.).max(1.),
                 );
                 let r = space(ui, (title.size().y + 14.).max(42.));
@@ -445,7 +567,7 @@ pub(super) fn confirm(
                 ui.painter().galley(
                     r.left_center() + vec2(39., -title.size().y * 0.5),
                     title,
-                    TEXT,
+                    palette(ui).text,
                 );
                 rule(ui, r.left_bottom(), r.width());
                 ui.add_space(11.);
@@ -459,11 +581,11 @@ pub(super) fn confirm(
                         {
                             transcript::approval(ui, en, true, explanation);
                         } else {
-                            body(ui, explanation, 15., SUB);
+                            body(ui, explanation, 15., palette(ui).sub);
                         }
                         if let Some(t) = note {
                             ui.add_space(10.);
-                            body(ui, t, 14., GOLD);
+                            body(ui, t, 14., palette(ui).gold);
                         }
                     });
                 ui.add_space(14.);
@@ -498,5 +620,43 @@ pub(super) fn confirm(
         Some(false)
     } else {
         answer
+    }
+}
+
+impl Link {
+    pub fn typeface_dialog(ctx: &Context, safe: Rect, en: bool) {
+        let id = Id::new("font-selector");
+        if !ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or_default() {
+            return;
+        }
+        let l = |a, b| tr(en, a, b);
+        let mut done = false;
+        let response=Modal::new(id)
+            .backdrop_color(Color32::from_black_alpha(185)).frame(Frame::NONE)
+            .show(ctx,|ui|{
+                ui.set_width((safe.width()-32.).clamp(190.,390.));
+                ui.spacing_mut().item_spacing=Vec2::ZERO;
+                panel_group(ui,|ui|{
+                    ScrollArea::vertical().max_height((safe.height()-64.).max(90.)).show(ui,|ui|{
+                        section(ui,l("界面字体","Typeface"));
+                        body(ui,l("使用本机的微软雅黑（msyh.ttc）。仅在本机保存。","Select a local copy of Microsoft YaHei (msyh.ttc). It stays on this device."),14.,palette(ui).sub);
+                        ui.add_space(10.);
+                        let pick=space(ui,46.);
+                        if action(ui,pick,"load-face",l("导入字体","Import typeface"),Tone::Solid,true){
+                            ui.ctx().data_mut(|d|d.insert_temp(Id::new("font-action"),true));done=true;
+                        }
+                        ui.add_space(6.);
+                        let [reset,back]=pair(space(ui,46.));
+                        if action(ui,reset,"reset-face",l("恢复默认","Use default"),Tone::Subtle,true) {
+                            ui.ctx().data_mut(|d|d.insert_temp(Id::new("font-action"),false));done=true;
+                        }
+                        done |= action(ui,back,"cancel-face",l("取消","Cancel"),Tone::Subtle,true);
+                    });
+                });
+            });
+        if done || response.should_close() {
+            ctx.data_mut(|d| d.remove::<bool>(id));
+            ctx.request_repaint();
+        }
     }
 }

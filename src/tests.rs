@@ -96,6 +96,7 @@ fn compatible_route_keeps_tool_and_reasoning_controls() {
     assert_eq!(converted["tool_choice"]["function"]["name"], "lookup");
     assert_eq!(converted["tools"][0]["function"]["strict"], true);
     assert_eq!(converted["parallel_tool_calls"], false);
+    assert_eq!(converted["stream_options"]["include_usage"], true);
     assert_eq!(converted["reasoning_effort"], "ultra");
     assert_eq!(converted["max_completion_tokens"], 512);
     assert_eq!(
@@ -141,6 +142,26 @@ async fn mock(headers: HeaderMap, Json(body): Json<Value>) -> Response {
             json!({"type":"response.created","response":{"id":"resp_image","status":"in_progress"}}),
             json!({"type":"response.output_item.done","output_index":0,"item":item}),
             json!({"type":"response.completed","response":{"id":"resp_image","status":"completed","output":[item]}}),
+        ]);
+    }
+    if user_text.contains("hold-background-process-091")
+        && !input.iter().any(|v| v["call_id"] == "held_terminal")
+    {
+        let tools = body["tools"].as_array().unwrap();
+        let mut call = json!({"type":"function_call","id":"fc_hold","call_id":"held_terminal",
+            "name":"exec_command","arguments":json!({"cmd":"Start-Sleep -Seconds 19","yield_time_ms":10000}).to_string()});
+        if let Some(ns) = tools.iter().find(|v| {
+            v["tools"]
+                .as_array()
+                .is_some_and(|group| group.iter().any(|t| t["name"] == "exec_command"))
+        }) {
+            call["namespace"] = ns["name"].clone();
+        }
+        return mock_sse(&[
+            json!({"type":"response.created","response":{"id":"resp_hold","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":call}),
+            json!({"type":"response.output_item.done","output_index":0,"item":call}),
+            json!({"type":"response.completed","response":{"id":"resp_hold","status":"completed","output":[call]}}),
         ]);
     }
     if user_text.contains("spawn-fixture-worker")
@@ -625,7 +646,10 @@ async fn settle(chat: &mut crate::chat::Chat, condition: impl Fn(&crate::chat::C
         }
     })
     .await
-    .expect("chat state did not settle");
+    .unwrap_or_else(|_|panic!(
+        "chat state did not settle (ready={}, busy={}, opening={}, history={}, entries={}, turn={}, error={})",
+        chat.ready,chat.busy,chat.loading.is_some(),chat.history.len(),chat.entries.len(),!chat.turn.is_empty(),!chat.error.is_empty()
+    ));
 }
 
 #[tokio::test]
@@ -1402,6 +1426,8 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
     settings.projects.push(home.path().display().to_string());
     settings.model = "native-test".into();
     settings.pool = true;
+    let began = std::time::Instant::now();
+    let mark = |stage: &str| eprintln!("restart {stage} {} ms", began.elapsed().as_millis());
     let open = || {
         Chat::with_engine(
             Engine::launch(
@@ -1414,15 +1440,18 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
     };
     let mut chat = open();
     settle(&mut chat, |c| c.ready).await;
+    mark("first-ready");
     chat.draft = "queue-delay-fixture interrupt".into();
     chat.send();
     settle(&mut chat, |c| {
         !c.turn.is_empty() && c.entries.iter().any(|e| e.user)
     })
     .await;
+    mark("submitted");
     let thread = chat.active.id.clone();
     chat.stop();
     settle(&mut chat, |c| !c.busy).await;
+    mark("interrupted");
     let last = chat.entries.last().unwrap();
     assert_eq!(last.end, Some(TurnEnd::Interrupted));
     assert!(!last.label.is_empty());
@@ -1432,6 +1461,7 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
         c.ready && c.history.iter().any(|t| t.id == thread)
     })
     .await;
+    mark("reopened-history");
     let old = chat
         .history
         .iter()
@@ -1443,6 +1473,7 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
         !c.busy && c.loading.is_none() && !c.entries.is_empty()
     })
     .await;
+    mark("read");
     assert_eq!(chat.entries.last().unwrap().end, Some(TurnEnd::Interrupted));
     let before = gateway.events().len();
     chat.prepare_continuation();
@@ -1450,6 +1481,7 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
     assert_eq!(gateway.events().len(), before);
     chat.send();
     settle(&mut chat, |c| !c.busy).await;
+    mark("resumed");
     assert_eq!(chat.entries.last().unwrap().body, "Hello native");
     assert_eq!(chat.entries.iter().filter(|e| e.end.is_some()).count(), 1);
 }
@@ -1506,6 +1538,11 @@ async fn two_turns_and_reload() {
     let average = chat.average().expect("completed replies were timed");
     assert_eq!(average.count, 2);
     assert!(average.speed().is_some_and(|speed| speed > 0.));
+    let measured = (chat.usage, chat.window);
+    assert_eq!(
+        measured.0, 12,
+        "the model reported the last turn, not a running sum"
+    );
     let thread_id = chat.active.id.clone();
     assert!(!thread_id.is_empty());
     drop(chat);
@@ -1519,6 +1556,8 @@ async fn two_turns_and_reload() {
         .clone();
     chat.open(thread);
     settle(&mut chat, |chat| !chat.busy && !chat.goal_pending).await;
+    settle(&mut chat, |c| c.usage != 0).await;
+    assert_eq!((chat.usage, chat.window), measured, "cold context read");
     assert!(chat.pool);
     assert_eq!(chat.entries.iter().filter(|entry| entry.user).count(), 2);
     assert_eq!(
@@ -1532,6 +1571,28 @@ async fn two_turns_and_reload() {
     settle(&mut chat, |chat| !chat.waiting("thread/list")).await;
     assert!(chat.agents.is_empty());
     assert!(chat.history.iter().any(|item| item.id == thread_id));
+    let source_thread = chat.active.clone();
+    let point = chat
+        .entries
+        .iter()
+        .find(|e| e.user)
+        .unwrap()
+        .turn_id
+        .clone();
+    chat.draft = "unsent original".into();
+    chat.access = crate::engine::Access::Full;
+    assert!(chat.fork_after(&point));
+    settle(&mut chat, |c| !c.busy && !c.goal_pending).await;
+    assert_ne!(chat.active.id, thread_id);
+    assert_eq!(chat.entries.iter().filter(|e| e.user).count(), 1);
+    assert!(chat.entries.iter().all(|e| e.body != "follow up"));
+    assert_eq!(chat.access, crate::engine::Access::ReadOnly);
+    assert!(chat.draft.is_empty());
+    chat.open(source_thread);
+    settle(&mut chat, |c| !c.busy && !c.goal_pending).await;
+    assert_eq!(chat.draft, "unsent original");
+    chat.draft.clear();
+    assert_eq!(chat.entries.iter().filter(|e| e.user).count(), 2);
     chat.fork(&thread_id, false);
     settle(&mut chat, |chat| !chat.busy && !chat.goal_pending).await;
     assert_ne!(chat.active.id, thread_id);
@@ -1563,11 +1624,15 @@ async fn two_turns_and_reload() {
         .unwrap()
         .turn_id
         .clone();
+    chat.access = crate::engine::Access::Full;
     chat.draft = "keep draft".into();
     chat.rewind(&turn);
     settle(&mut chat, |c| !c.busy && !c.history_pending()).await;
     assert_ne!(chat.active.id, source);
-    assert_eq!(chat.draft, "keep draft");
+    assert_eq!(chat.access, crate::engine::Access::Full);
+    assert_eq!(chat.draft, "keep draft\nfollow up");
+    assert!(std::mem::take(&mut chat.focus_rewind));
+    chat.draft.clear();
     assert_eq!(chat.entries.iter().filter(|e| e.user).count(), 1);
     assert!(chat.entries.iter().all(|e| e.body != "follow up"));
     assert!(!chat.history.iter().any(|t| t.id == source));
@@ -1578,10 +1643,15 @@ async fn two_turns_and_reload() {
         .unwrap()
         .turn_id
         .clone();
+    let original = chat.entries.iter().find(|e| e.user).unwrap().body.clone();
     chat.rewind(&first);
     settle(&mut chat, |c| !c.busy && !c.history_pending()).await;
     assert!(chat.entries.iter().all(|e| !e.user));
-    chat.access = crate::engine::Access::Full;
+    assert_eq!(chat.draft, original);
+    assert_eq!(chat.access, crate::engine::Access::Full);
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert_eq!(chat.engine_access, Some(crate::engine::Access::Full));
     chat.plan_mode = true;
     chat.reset(home.path().display().to_string());
     assert_eq!(chat.access, crate::engine::Access::ReadOnly);
@@ -1826,4 +1896,295 @@ async fn live_worker_reconnect_without_replay() {
             .count(),
         2
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a freshly built worker executable and an isolated LOCALAPPDATA directory"]
+async fn live_worker_proxy_switch_preserves_draft_access_and_exactly_one_turn() {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(
+        local
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("isolated-worker")
+    );
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    settings.save().unwrap();
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::transport(Default::default(), gateway.clone(), None, true),
+        &settings,
+    );
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(chat.core_system_proxy, Some(true));
+    chat.draft = "queue-delay-fixture proxy".into();
+    chat.send();
+    settle(&mut chat, |c| !c.turn.is_empty()).await;
+    let thread = chat.active.id.clone();
+    settings.disable_proxy = true;
+    settings.save().unwrap();
+    codex_link::network::set_system_proxy(false);
+    chat.worker_request("network");
+    assert!(!chat.can_restart_network());
+    chat.restart_network(false);
+    assert!(chat.ready && chat.busy && !chat.turn.is_empty());
+    // Even if the UI closes right after changing the setting, reconnecting
+    // to the old worker must not submit another message with the old route.
+    drop(chat);
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::transport(Default::default(), gateway.clone(), None, true),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready && !c.waiting("thread/read")).await;
+    assert_eq!(chat.core_system_proxy, Some(true));
+    assert!(chat.proxy_restart_pending);
+    assert!(!chat.check_send_route());
+    chat.error.clear();
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        1
+    );
+    chat.access = crate::engine::Access::Full;
+    chat.draft = "preserve unsent draft".into();
+    chat.temporary = true;
+    assert!(!chat.can_restart_network());
+    chat.temporary = false;
+    for system in [false, true] {
+        if system {
+            codex_link::network::set_system_proxy(true);
+            settings.disable_proxy = false;
+            settings.save().unwrap();
+            chat.worker_request("network");
+        }
+        chat.restart_network(system);
+        assert!(!chat.ready);
+        settle(&mut chat, |c| c.can_restart_network()).await;
+        assert_eq!(chat.core_system_proxy, Some(system));
+        assert!(!chat.proxy_restart_pending && chat.check_send_route());
+        assert_eq!(chat.draft, "preserve unsent draft");
+        assert_eq!(chat.active.id, thread);
+        assert_eq!(chat.access, crate::engine::Access::Full);
+        assert_eq!(
+            chat.entries
+                .iter()
+                .filter(|e| e.body == "Hello native")
+                .count(),
+            1
+        );
+        assert!(!chat.loaded);
+    }
+    chat.worker_request("stats");
+    settle(&mut chat, |_| gateway.remote.lock().unwrap().is_some()).await;
+    assert_eq!(gateway.route_stats().unwrap().total.requests, 1);
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert_eq!(chat.active.id, thread);
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires old and current worker binaries and a fresh isolated LOCALAPPDATA"]
+async fn live_worker_upgrade_waits_for_old_turn_and_preserves_draft() {
+    use crate::chat::{Chat, WorkerUpdate};
+    use crate::config::continuity;
+    use std::process::Stdio;
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(
+        local
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("isolated-worker")
+    );
+    assert_eq!(std::env::var_os("APPDATA").unwrap(), local.as_os_str());
+    assert!(!local.join("codex.rs").exists());
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    settings.projects.push(home.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    settings.save().unwrap();
+    let mut old = tokio::process::Command::new(std::env::var_os("CODEX_RS_LEGACY_WORKER").unwrap())
+        .arg("--session-worker")
+        .env("NO_PROXY", "*")
+        .creation_flags(0x0800_0000)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = old.id().unwrap();
+    let owner = || {
+        continuity::read("engine-v1.dpapi").unwrap_or_default()["pid"]
+            .as_u64()
+            .unwrap_or_default() as u32
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while owner() != pid {
+            assert!(old.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let create = |s: &Settings| {
+        Chat::with_engine(
+            Engine::transport(Default::default(), gateway.clone(), None, true),
+            s,
+        )
+    };
+    let mut chat = create(&settings);
+    settle(&mut chat, |c| c.ready).await;
+    assert_eq!(chat.worker_update, WorkerUpdate::Pending);
+    chat.draft = "queue-delay-fixture migrating".into();
+    chat.send();
+    settle(&mut chat, |c| !c.turn.is_empty()).await;
+    let id = chat.active.id.clone();
+    let turn = chat.turn.clone();
+    drop(chat);
+    settings.disable_proxy = true;
+    settings.save().unwrap();
+    codex_link::network::set_system_proxy(false);
+    let mut chat = create(&settings);
+    settle(&mut chat, |c| c.ready && !c.waiting("thread/read")).await;
+    assert!(!chat.check_send_route());
+    chat.error.clear();
+    assert!(chat.busy && chat.turn == turn);
+    chat.restart_network(false);
+    assert!(chat.ready && chat.busy && owner() == pid);
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        1
+    );
+    chat.draft = "next draft pending".into();
+    chat.send();
+    assert!(!chat.busy && !chat.error.is_empty());
+    assert_eq!(chat.draft, "next draft pending");
+    chat.error.clear();
+    chat.access = crate::engine::Access::Full;
+    chat.restart_network(false);
+    assert_eq!(chat.worker_update, WorkerUpdate::Renewing);
+    assert!(!chat.ready);
+    let start = std::time::Instant::now();
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(chat.worker_update, WorkerUpdate::Current);
+    assert!(owner() != pid && owner() != 0);
+    assert!(old.try_wait().unwrap().is_some());
+    println!("Worker replaced after {:?}", start.elapsed());
+    assert_eq!(chat.active.id, id);
+    assert_eq!(chat.access, crate::engine::Access::Full);
+    assert_eq!(chat.draft, "next draft pending");
+    assert_eq!(chat.core_system_proxy, Some(false));
+    assert!(!chat.loaded);
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        1
+    );
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert_eq!(chat.active.id, id);
+    assert_eq!(
+        chat.entries
+            .iter()
+            .filter(|e| e.body == "Hello native")
+            .count(),
+        2
+    );
+    chat.worker_request("stats");
+    settle(&mut chat, |_| gateway.remote.lock().unwrap().is_some()).await;
+    assert_eq!(gateway.route_stats().unwrap().total.requests, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated session worker and an actual background terminal"]
+async fn live_worker_checks_background_processes_before_switching() {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(
+        local
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("isolated-worker")
+    );
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let project = tempfile::tempdir().unwrap();
+    settings.projects.push(project.path().display().to_string());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    settings.save().unwrap();
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::transport(Default::default(), gateway.clone(), None, true),
+        &settings,
+    );
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    chat.access = crate::engine::Access::Full;
+    chat.draft = "hold-background-process-091".into();
+    chat.send();
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    chat.list_processes();
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(
+        chat.report["data"].as_array().unwrap().len(),
+        1,
+        "{:?}",
+        chat.entries
+            .iter()
+            .map(|v| v.body.clone())
+            .collect::<Vec<_>>()
+    );
+    let id = chat.report["data"][0]["processId"].clone();
+    let thread = chat.active.clone();
+    chat.reset(thread.cwd.clone());
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    settings.disable_proxy = true;
+    settings.save().unwrap();
+    codex_link::network::set_system_proxy(false);
+    chat.worker_request("network");
+    chat.restart_network(false);
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert!(chat.check_terminals);
+    assert_eq!(chat.core_system_proxy, Some(true));
+    chat.open(thread);
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    chat.list_processes();
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert_eq!(chat.report["data"][0]["processId"], id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            chat.list_processes();
+            settle(&mut chat, |c| c.can_restart_network()).await;
+            if chat.report["data"].as_array().unwrap().is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    chat.restart_network(false);
+    settle(&mut chat, |c| c.can_restart_network()).await;
+    assert!(!chat.check_terminals);
+    assert_eq!(chat.core_system_proxy, Some(false));
 }

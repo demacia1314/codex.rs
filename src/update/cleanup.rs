@@ -1,134 +1,20 @@
 //! Only remove files we can prove came from this installation. In particular,
 //! never glob for executables, installer names or tempfile prefixes.
-use super::{MAX_SIZE, Package, VERSION, verify};
+use super::{Package, VERSION, verify};
 use crate::runtime;
 use anyhow::{Result, ensure};
+use codex_update::files::{
+    self, Receipt, check_ancestors, digest, directory, exclusive, identity, scope,
+};
+pub(super) use codex_update::files::{disposition, move_new, new_download};
 use semver::Version;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::Path,
     time::Duration,
 };
-use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE},
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, SetFileInformationByHandle,
-    },
-};
-
-fn check(ok: i32) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-pub(super) fn new_download(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-        .share_mode(FILE_SHARE_DELETE)
-        .open(path)
-}
-
-pub(super) fn disposition(file: &File, delete: bool) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
-    // SAFETY: The handle and the correctly sized buffer outlive this call.
-    check(unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    })
-}
-
-// Unlike fs::rename on Windows, neither a swap nor a rollback may overwrite
-// a different file created at the destination between checks.
-pub(super) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    let (from, to) = (wide(from), wide(to));
-    // SAFETY: Both paths are NUL-terminated UTF-16 and remain valid here.
-    check(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) })
-}
-
-fn identity(file: &File) -> Result<[u32; 5]> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: The handle is borrowed and info is a writable Win32 structure.
-    check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
-    ensure!(
-        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "reparse point"
-    );
-    ensure!(
-        info.nNumberOfLinks == 1 || file.metadata()?.is_dir(),
-        "hard link"
-    );
-    Ok([
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-        info.ftCreationTime.dwHighDateTime,
-        info.ftCreationTime.dwLowDateTime,
-    ])
-}
-
-// OPEN_REPARSE_POINT only applies to the final component. Skip cleanup even
-// through an ancestor junction (for example a redirected cache directory).
-fn check_ancestors(path: &Path) -> Result<()> {
-    ensure!(path.is_absolute());
-    for parent in path.ancestors().filter(|p| p.has_root()) {
-        ensure!(
-            fs::symlink_metadata(parent)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        );
-    }
-    Ok(())
-}
-
-// Keep directory handles open without DELETE sharing while accessing children.
-fn directory(path: &Path, delete: bool) -> Result<File> {
-    let file = OpenOptions::new()
-        .access_mode(GENERIC_READ | if delete { DELETE } else { 0 })
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    identity(&file)?;
-    ensure!(file.metadata()?.is_dir());
-    Ok(file)
-}
-
-fn exclusive(path: &Path) -> Result<File> {
-    // WRITE rejects running executable images as well as active downloads.
-    // Holding this handle through deletion closes the pathname-swap race.
-    let file = OpenOptions::new()
-        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .share_mode(0)
-        .open(path)?;
-    identity(&file)?;
-    let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.len() <= MAX_SIZE);
-    Ok(file)
-}
 
 pub(super) fn rollback(backup: &Path, path: &Path, package: &Package) -> Result<()> {
     if path.try_exists()? {
@@ -140,45 +26,15 @@ pub(super) fn rollback(backup: &Path, path: &Path, package: &Package) -> Result<
     Ok(())
 }
 
-fn digest(mut file: &File) -> Result<String> {
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    from: String,
-    to: String,
-    installed: String,
-    previous: String,
-    identity: [u32; 5],
-}
-
-fn scope(exe: &Path) -> String {
-    format!("{:x}", Sha256::digest(exe.as_os_str().as_encoded_bytes()))
-}
-
 pub(super) fn record(exe: &Path, original: File, package: &Package) -> Result<()> {
-    let receipt = Receipt {
-        from: VERSION.into(),
-        to: package.version.to_string(),
-        installed: package.digest.clone(),
-        identity: identity(&original)?,
-        previous: digest(&original)?,
-    };
-    let app = runtime::root()?;
-    check_ancestors(&app)?;
-    let _app = directory(&app, false)?;
-    let updates = app.join("updates");
-    fs::create_dir_all(&updates)?;
-    let _updates = directory(&updates, false)?;
-    let temp = tempfile::NamedTempFile::new_in(&updates)?;
-    serde_json::to_writer(temp.as_file(), &receipt)?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(updates.join(format!("{}-{VERSION}.json", scope(exe))))?;
-    Ok(())
+    files::record(
+        &runtime::root()?,
+        exe,
+        &original,
+        VERSION,
+        &package.version,
+        &package.digest,
+    )
 }
 
 fn consume(exe: &Path, marker: &Path, version: &str) -> Result<()> {
@@ -191,10 +47,10 @@ fn consume(exe: &Path, marker: &Path, version: &str) -> Result<()> {
         Version::parse(VERSION)?,
     );
     ensure!(version == old.to_string() && receipt.from == version && old < new && new <= running);
+    let backup = exclusive(&exe.with_extension(format!("previous-{old}.exe")))?;
     if new == running {
         ensure!(digest(&File::open(exe)?)? == receipt.installed);
     }
-    let backup = exclusive(&exe.with_extension(format!("previous-{old}.exe")))?;
     ensure!(identity(&backup)? == receipt.identity && digest(&backup)? == receipt.previous);
     disposition(&backup, true)?;
     drop(backup);
@@ -250,10 +106,17 @@ fn backups(exe: &Path, updates: &Path) -> Result<()> {
     };
     check_ancestors(parent)?;
     let _install = directory(parent, false)?;
+    // Prefer a matching receipt even for a pre-receipt release installed
+    // through the offline upgrader. Consume both the marker and backup.
+    let _ = receipts(exe, updates);
     for &(version, size, hash) in LEGACY {
         let path = exe.with_extension(format!("previous-{version}.exe"));
         let _ = legacy(&path, size, hash);
     }
+    Ok(())
+}
+
+fn receipts(exe: &Path, updates: &Path) -> Result<()> {
     check_ancestors(updates)?;
     let _updates = directory(updates, false)?;
     let prefix = format!("{}-", scope(exe));
@@ -280,15 +143,16 @@ fn prune(dir: &Path, id: &str) -> Result<()> {
         .collect::<io::Result<Vec<_>>>()?;
     ensure!(entries.len() == names.len());
     let mut files = Vec::with_capacity(names.len());
+    for name in &names {
+        ensure!(entries.iter().any(|e| e.file_name() == *name));
+        files.push(exclusive(&dir.join(name))?);
+    }
     let mut manifest = String::new();
-    for name in names {
-        ensure!(entries.iter().any(|e| e.file_name() == name));
-        let file = exclusive(&dir.join(name))?;
-        let hash = digest(&file)?;
+    for (name, file) in names.into_iter().zip(&files) {
+        let hash = digest(file)?;
         manifest.push_str(&format!(
             r#"("{name}", "{hash}", include_bytes!("{name}.gz")),"#
         ));
-        files.push(file);
     }
     ensure!(format!("{:x}", Sha256::digest(&manifest)).starts_with(id));
     for (i, file) in files.iter().enumerate() {
@@ -335,8 +199,9 @@ fn collect() -> Result<()> {
 }
 
 pub(super) async fn after_startup() {
-    // The old frontend or its session worker may still be exiting at first.
-    for seconds in [3, 20] {
+    // A session worker can keep the previous executable mapped for hours.
+    // Retry without interrupting that worker or hashing the running EXE while locked.
+    for seconds in [3, 20, 120].into_iter().chain(std::iter::repeat(600)) {
         tokio::time::sleep(Duration::from_secs(seconds)).await;
         let _ = tokio::task::spawn_blocking(collect).await;
     }
@@ -346,6 +211,55 @@ pub(super) async fn after_startup() {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "copies verified pre-receipt releases into a new disposable installation"]
+    fn upgrade_chain_waits_for_running_files_then_removes_only_owned_backups() -> Result<()> {
+        let bases = std::env::var_os("CODEX_RS_HISTORY").expect("Source release folders");
+        let sandbox = tempfile::tempdir()?;
+        let app = sandbox.path().join("private");
+        fs::create_dir(&app)?;
+        let exe = sandbox.path().join("codex.rs 测试.exe");
+        fs::write(&exe, b"MZverified")?;
+        let digest = digest(&File::open(&exe)?)?;
+        let current = Version::parse(VERSION)?;
+        let mut installed = Vec::new();
+        let mut busy = Vec::new();
+        let mut total = 0;
+        for id in [1, 3, 4, 5, 8, 9, 11] {
+            let old = format!("0.8.{id}");
+            let source = std::env::split_paths(&bases)
+                .find(|p| p.ends_with(format!("codex.rs-v{old}-published")))
+                .expect("Missing historical build")
+                .join("codex-rs-windows-x64.exe");
+            let backup = exe.with_extension(format!("previous-{old}.exe"));
+            total += fs::copy(source, &backup)?;
+            if id >= 4 {
+                files::record(&app, &exe, &File::open(&backup)?, &old, &current, &digest)?;
+            }
+            if id != 3 {
+                busy.push(File::open(&backup)?);
+            }
+            installed.push(backup);
+        }
+        let unrelated = exe.with_extension("previous-0.8.2.exe");
+        fs::write(&unrelated, b"notes")?;
+        let updates = app.join("updates");
+        backups(&exe, &updates)?;
+        assert!(!installed[1].exists());
+        assert_eq!(installed.iter().filter(|p| p.exists()).count(), 6);
+        drop(busy);
+        backups(&exe, &updates)?;
+        assert!(installed.iter().all(|p| !p.exists()));
+        assert_eq!(fs::read(&unrelated)?, b"notes");
+        assert_eq!(fs::read(&exe)?, b"MZverified");
+        assert_eq!(fs::read_dir(&updates)?.count(), 0);
+        println!(
+            "Retired {} verified images, {total} bytes; kept current and unrelated files",
+            installed.len()
+        );
+        Ok(())
+    }
 
     #[test]
     fn download_lifetime_follows_last_handle_not_a_filename_pattern() -> Result<()> {

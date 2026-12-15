@@ -100,7 +100,7 @@ pub(super) fn manage(
                   let id:String=r.get(0)?;
                   let live=h.live.get(&id).filter(|p|p.seen>t-40);
                   Ok(json!({"id":id,"user":r.get::<_,String>(1)?,"label":r.get::<_,String>(2)?,
-                     "expires":r.get::<_,i64>(3)?,"grants":r.get::<_,i64>(4)?,"online":live.is_some(),
+                     "expires":Some(r.get::<_,i64>(3)?).filter(|&expiry|expiry!=i64::MAX),"grants":r.get::<_,i64>(4)?,"online":live.is_some(),
                      "working":live.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}))
                 })?;
             let connections = list(
@@ -197,7 +197,7 @@ pub(super) fn manage(
                 .map_err(sql)?;
             audit(&tx, &me.user, op, id)?;
             tx.commit().map_err(sql)?;
-            h.live.remove(id);
+            pocket_auth::forget(h, id);
         }
         "disable" | "enable" | "kick" | "resetPassword" => {
             let u = username(b)?;
@@ -233,7 +233,7 @@ pub(super) fn manage(
             audit(&tx, &me.user, op, &u)?;
             tx.commit().map_err(sql)?;
             for id in revoked.iter().filter_map(V::as_str) {
-                h.live.remove(id);
+                pocket_auth::forget(h, id);
             }
         }
         _ => return Err(DENY),

@@ -1,13 +1,13 @@
 use super::*;
 use egui::collapsing_header::CollapsingState;
 
-fn status(en: bool, online: bool, working: bool) -> (&'static str, Color32) {
+fn status(ui: &Ui, en: bool, online: bool, working: bool) -> (&'static str, Color32) {
     if !online {
-        (tr(en, "离线", "Offline"), SUB)
+        (tr(en, "离线", "Offline"), palette(ui).sub)
     } else if working {
-        (tr(en, "工作中", "Working"), GOLD)
+        (tr(en, "工作中", "Working"), palette(ui).gold)
     } else {
-        (tr(en, "在线", "Online"), MINT)
+        (tr(en, "在线", "Online"), palette(ui).mint)
     }
 }
 
@@ -53,7 +53,7 @@ impl Row<'_> {
             panel(
                 p,
                 r.shrink(1.),
-                MINT.gamma_multiply(down * 0.1),
+                palette(ui).mint.gamma_multiply(down * 0.1),
                 Stroke::NONE,
             );
         }
@@ -61,7 +61,7 @@ impl Row<'_> {
         panel(
             p,
             Rect::from_center_size(at, vec2(44., 44.)),
-            RAISED,
+            palette(ui).raised,
             Stroke::NONE,
         );
         paint(ui, self.icon, at, 32., down);
@@ -72,9 +72,16 @@ impl Row<'_> {
             w,
             self.name,
             16.5,
-            TEXT,
+            palette(ui).text,
         );
-        line(ui, r.left_center() + vec2(56., 12.), w, self.info, 13., SUB);
+        line(
+            ui,
+            r.left_center() + vec2(56., 12.),
+            w,
+            self.info,
+            13.,
+            palette(ui).sub,
+        );
         if !self.label.is_empty() {
             let tag = Rect::from_min_max(
                 r.right_center() - vec2(side, 12.),
@@ -106,11 +113,11 @@ impl Link {
         let top = space(ui, 51.);
         brand(ui, top);
         let (state, c) = if self.online {
-            (l("已连接", "Connected"), MINT)
+            (l("已连接", "Connected"), palette(ui).mint)
         } else if self.error.is_empty() && self.data.is_null() {
-            (l("正在连接", "Connecting"), GOLD)
+            (l("正在连接", "Connecting"), palette(ui).gold)
         } else {
-            (l("正在重连", "Reconnecting"), GOLD)
+            (l("正在重连", "Reconnecting"), palette(ui).gold)
         };
         let tag = top.with_min_x(top.right() - if en { 110. } else { 88. });
         center(ui, tag.with_min_x(tag.left() + 19.), state, 13., c);
@@ -121,7 +128,11 @@ impl Link {
                 tag.left_center() + vec2(i as f32 * 5., 6. - h),
                 3.,
                 h,
-                if self.online || i == 0 { c } else { EDGE },
+                if self.online || i == 0 {
+                    c
+                } else {
+                    palette(ui).edge
+                },
             );
         }
         rule(ui, top.left_bottom(), top.width());
@@ -143,7 +154,7 @@ impl Link {
         if !self.note.is_empty() {
             panel_group(ui, |ui| {
                 section(ui, l("新留言", "New note"));
-                body(ui, &self.note, 15., TEXT);
+                body(ui, &self.note, 15., palette(ui).text);
                 let r = space(ui, 48.);
                 if action(
                     ui,
@@ -173,8 +184,8 @@ impl Link {
                         l("连接申请", "Connection request")
                     },
                 );
-                body(ui, &name, 16., TEXT);
-                body(ui, scope, 14., GOLD);
+                body(ui, &name, 16., palette(ui).text);
+                body(ui, scope, 14., palette(ui).gold);
                 ui.add_space(10.);
                 let r = space(ui, 48.);
                 let [refuse, permit] = pair(r);
@@ -231,7 +242,7 @@ impl Link {
             r.width() - 72.,
             l("设备", "Devices"),
             26.,
-            TEXT,
+            palette(ui).text,
         );
         line(
             ui,
@@ -243,15 +254,21 @@ impl Link {
                 l("台工作中", "working")
             ),
             14.,
-            SUB,
+            palette(ui).sub,
         );
         paint(ui, Art::Network, r.right_center() - vec2(32., 0.), 49., 0.);
         if peers.is_empty() {
             let r = space(ui, 58.);
-            dots(ui, r.center(), MINT);
+            dots(ui, r.center(), palette(ui).mint);
             if self.online {
                 let r = space(ui, 35.);
-                center(ui, r, l("正在同步设备", "Syncing devices"), 15., SUB);
+                center(
+                    ui,
+                    r,
+                    l("正在同步设备", "Syncing devices"),
+                    15.,
+                    palette(ui).sub,
+                );
             }
             return;
         }
@@ -279,7 +296,7 @@ impl Link {
                             "Each connection needs approval and lasts up to 30 minutes.",
                         ),
                         13.,
-                        SUB,
+                        palette(ui).sub,
                     );
                 }
                 known = Some(own);
@@ -287,7 +304,7 @@ impl Link {
             let id = txt(&d["id"]);
             let me = d["id"] == self.session["id"];
             let online = self.online && d["online"] == true;
-            let (state, color) = status(en, online, d["busy"] == true);
+            let (state, color) = status(ui, en, online, d["busy"] == true);
             let phone = d["mobile"] == true;
             let connected = d["connected"] == true;
             let waiting = d["waiting"] == true;
@@ -300,11 +317,11 @@ impl Link {
                     (false, true) => l("远程对话", "Chat"),
                     (false, false) => l("看对话", "View chat"),
                 };
-                ("watch", label, MINT)
+                ("watch", label, palette(ui).mint)
             } else if waiting {
-                ("leave", l("取消申请", "Cancel"), GOLD)
+                ("leave", l("取消申请", "Cancel"), palette(ui).gold)
             } else {
-                ("connect", l("申请连接", "Request"), SKY)
+                ("connect", l("申请连接", "Request"), palette(ui).sky)
             };
             let user = txt(&d["user"]);
             let info = if me {
@@ -371,7 +388,7 @@ impl Link {
             r.width() - 130.,
             l("好友", "Friends"),
             26.,
-            TEXT,
+            palette(ui).text,
         );
         let [all, live] = pair(r.with_min_x(r.right() - 135.));
         for (rec, mode, name) in [
@@ -382,9 +399,9 @@ impl Link {
                 self.online_only = mode;
             }
             if self.online_only == mode {
-                chip(ui, rec.shrink2(vec2(0., 11.)), name, MINT);
+                chip(ui, rec.shrink2(vec2(0., 11.)), name, palette(ui).mint);
             } else {
-                center(ui, rec, name, 13., SUB);
+                center(ui, rec, name, 13., palette(ui).sub);
             }
         }
         ui.add_space(7.);
@@ -442,9 +459,9 @@ impl Link {
                 l("等待对方接受", "Request sent").into()
             };
             let (label, c) = if accepted {
-                status(en, live, f["working"] == true)
+                status(ui, en, live, f["working"] == true)
             } else {
-                (l("待处理", "Pending"), GOLD)
+                (l("待处理", "Pending"), palette(ui).gold)
             };
             let key = ui.make_persistent_id(("friend", txt(&self.session["id"]), id));
             let mut open =
@@ -464,12 +481,12 @@ impl Link {
                 panel_group(ui, |ui| {
                     if ui
                         .painter()
-                        .layout_no_wrap(name.clone(), FontId::proportional(16.5), TEXT)
+                        .layout_no_wrap(name.clone(), FontId::proportional(16.5), palette(ui).text)
                         .size()
                         .x
                         > ui.available_width() - 124.
                     {
-                        body(ui, &name, 14., TEXT);
+                        body(ui, &name, 14., palette(ui).text);
                         ui.add_space(8.);
                     }
                     if accepted {
@@ -501,9 +518,14 @@ impl Link {
                             }
                         }
                         ui.add_space(8.);
-                        body(ui, access::explain(en, true, &f["level"]), 14., TEXT);
+                        body(
+                            ui,
+                            access::explain(en, true, &f["level"]),
+                            14.,
+                            palette(ui).text,
+                        );
                         ui.add_space(6.);
-                        body(ui, access::grant_note(en), 13., SUB);
+                        body(ui, access::grant_note(en), 13., palette(ui).sub);
                         ui.add_space(12.);
                     } else if incoming {
                         body(
@@ -513,7 +535,7 @@ impl Link {
                                 "Friends see your presence. Your devices stay private by default.",
                             ),
                             13.5,
-                            SUB,
+                            palette(ui).sub,
                         );
                         ui.add_space(8.);
                     }
@@ -575,12 +597,19 @@ impl Link {
         panel(
             ui.painter(),
             r.shrink(press),
-            FACE.lerp_to_gamma(MINT, 0.055),
-            Stroke::new(1_f32, EDGE),
+            palette(ui).face.lerp_to_gamma(palette(ui).mint, 0.055),
+            Stroke::new(1_f32, palette(ui).edge),
         );
         paint(ui, Art::Avatar, r.left_center() + vec2(35., 0.), 46., press);
         let w = r.width() - 84.;
-        line(ui, r.left_center() + vec2(68., -21.), w, &name, 19., TEXT);
+        line(
+            ui,
+            r.left_center() + vec2(68., -21.),
+            w,
+            &name,
+            19.,
+            palette(ui).text,
+        );
         line(
             ui,
             r.left_center() + vec2(68., 2.),
@@ -591,7 +620,7 @@ impl Link {
                 txt(&self.session["label"])
             ),
             14.,
-            SUB,
+            palette(ui).sub,
         );
         line(
             ui,
@@ -599,11 +628,13 @@ impl Link {
             w,
             l("复制账号", "Copy username"),
             13.5,
-            MINT,
+            palette(ui).mint,
         );
         if tap {
             self.copy_requested = true;
         }
+        section(ui, l("通用", "General"));
+        proxy_row(ui, en, "");
         self.version(ui, en);
         ui.add_space(18.);
         section(ui, l("其他已登录设备", "Other signed-in devices"));
@@ -615,14 +646,19 @@ impl Link {
             count += 1;
             let id = txt(&d["id"]);
             let suffix = id.get(id.len().saturating_sub(6)..).unwrap_or_default();
-            let (state, _) = status(en, self.online && d["online"] == true, d["busy"] == true);
+            let (state, _) = status(
+                ui,
+                en,
+                self.online && d["online"] == true,
+                d["busy"] == true,
+            );
             let info = format!("{state}  ·  #{suffix}");
             let row = Row {
                 icon: access::device_art(d),
                 name: txt(&d["label"]),
                 info: &info,
                 label: l("移除", "Revoke"),
-                color: ROSE,
+                color: palette(ui).rose,
                 disclosure: self.online.then_some(Vec2::X),
             };
             if row.show(ui, ("revoke", id)) {
@@ -648,7 +684,7 @@ impl Link {
                 "Signing out or revoking a device ends sharing on that device.",
             ),
             13.5,
-            SUB,
+            palette(ui).sub,
         );
         ui.add_space(16.);
         let r = space(ui, 50.);

@@ -33,7 +33,7 @@ pub(super) fn inline(ui: &mut Ui, media: &mut Media, path: &str) {
             texture, source, ..
         } => {
             if image(ui, texture, bounds)
-                .on_hover_text(file_name(path))
+                .on_hover_text(display_name(path))
                 .clicked()
             {
                 media.expanded = Some(source.clone());
@@ -41,13 +41,28 @@ pub(super) fn inline(ui: &mut Ui, media: &mut Media, path: &str) {
         }
         Preview::Failed(error) => {
             ui.weak(tr("图片无法预览", "Image unavailable"))
-                .on_hover_text(format!("{}\n{error}", file_name(path)));
+                .on_hover_text(format!("{}\n{error}", display_name(path)));
         }
     });
     ui.data_mut(|data| data.insert_temp(id, row.response.rect.height()));
 }
 
+fn display_name(path: &str) -> &str {
+    let name = file_name(path);
+    if std::path::Path::new(path)
+        .parent()
+        .is_some_and(|dir| dir.ends_with("media/link"))
+    {
+        codex_link::attachment_label(name)
+    } else {
+        name
+    }
+}
+
 pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: bool) -> bool {
+    if let Some(seconds) = codex_link::voice_note(display_name(path)) {
+        return voice::note(ui, path, seconds, removable);
+    }
     if file(path) || audio(path) {
         return file_card(ui, path, removable);
     }
@@ -65,7 +80,7 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
     let mapped = (original != path).then(|| original.to_owned());
     let key = mapped.as_deref().unwrap_or(path);
     let movie = video(key);
-    let name = file_name(key);
+    let name = display_name(key);
     let hover = ui.rect_contains_pointer(r) || response.has_focus();
     #[cfg(feature = "ui-smoke")]
     if movie && removable {
@@ -309,7 +324,7 @@ fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
     let edge = fill.lerp_to_gamma(tint, 0.25 + 0.37 * hot);
     crate::widgets::panel(p, r, fill, Stroke::new(1_f32, edge));
     file_icon(p, r.left_center() + vec2(24., 0.), tint, fill, mark);
-    let name = file_name(path);
+    let name = display_name(path);
     let label = if ext.is_empty() {
         kind.to_string()
     } else {
@@ -328,20 +343,7 @@ fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
             color,
         );
     };
-    let voice = matches!(mark, Mark::Wave)
-        && name.starts_with("voice-")
-        && ext == "wav"
-        && uuid::Uuid::parse_str(&name[6..name.len() - 4]).is_ok();
-    line(
-        if voice {
-            tr("语音消息", "Voice message")
-        } else {
-            name
-        },
-        -10.,
-        14.5,
-        ink(ui),
-    );
+    line(name, -10., 14.5, ink(ui));
     line(&label, 11., 12.5, tint);
     if removable {
         let rect = Rect::from_center_size(r.right_center() - vec2(19., 0.), Vec2::splat(28.));
@@ -456,7 +458,7 @@ impl App {
                         let src = path.clone();
                         self.file_dialog(
                             FileAction::Save,
-                            |d| d.set_file_name(file_name(&path)),
+                            |d| d.set_file_name(display_name(&path)),
                             move |app, dest| {
                                 if dest == std::path::Path::new(&src) {
                                     return;
@@ -478,7 +480,7 @@ impl App {
                 });
             });
             ui.separator();
-            let name = file_name(self.chat.media.original(&path)).to_owned();
+            let name = display_name(self.chat.media.original(&path)).to_owned();
             match self.chat.media.zoom(ctx, &path) {
                 Preview::Loading(_) => {
                     ui.spinner();

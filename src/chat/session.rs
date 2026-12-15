@@ -143,7 +143,7 @@ impl Chat {
     }
 }
 
-fn project_key(cwd: &str) -> Option<String> {
+pub(super) fn project_key(cwd: &str) -> Option<String> {
     let path = Path::new(cwd);
     if !path.is_absolute() || !path.is_dir() {
         return None;

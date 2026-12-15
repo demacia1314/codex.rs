@@ -32,6 +32,9 @@ impl Drop for Reservation {
 }
 
 impl Budget {
+    pub(super) fn usage(&self) -> (u64, usize) {
+        (self.reserved.load(Relaxed), GLOBAL)
+    }
     fn reserve(&mut self, source: &str, id: &str, total: usize) -> Result<Reservation> {
         let key = (source.to_owned(), id.to_owned());
         if self.recent.contains_key(&key) {

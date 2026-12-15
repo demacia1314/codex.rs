@@ -509,7 +509,7 @@ mod tests {
                                 false,
                                 find,
                                 &mut heights,
-                                &mut Default::default(),
+                                (&mut Default::default(), &mut Default::default()),
                             );
                             find.finish_scroll(ui, start);
                         });

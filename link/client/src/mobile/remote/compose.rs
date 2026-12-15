@@ -11,11 +11,11 @@ fn height_id() -> Id {
 }
 
 impl Link {
-    pub(super) fn composing(&self) -> bool {
+    pub(in crate::mobile) fn composing(&self) -> bool {
         self.edit.as_ref().is_some_and(Editor::multiline)
     }
 
-    pub(super) fn composer_height(&self, ui: &Ui, width: f32, max: f32) -> f32 {
+    pub(in crate::mobile) fn composer_height(&self, ui: &Ui, width: f32, max: f32) -> f32 {
         let height = if self.composing() {
             ui.ctx()
                 .data(|d| d.get_temp::<i32>(height_id()))
@@ -27,16 +27,8 @@ impl Link {
         height.clamp(50., max.clamp(50., 150.))
     }
 
-    pub(super) fn composer(&mut self, ui: &mut Ui, rect: Rect, hint: &str) {
-        if self.composing() {
-            // The platform field covers the exact same bounds as this surface.
-            panel(
-                ui.painter(),
-                rect,
-                FACE,
-                Stroke::new(1_f32, self.composer_color(true).unwrap_or(MINT)),
-            );
-        } else {
+    pub(in crate::mobile) fn composer(&mut self, ui: &mut Ui, rect: Rect, hint: &str) {
+        if !self.composing() {
             self.field(&mut area(ui, rect, "compose"), 5, hint);
         }
         if self.composing() {

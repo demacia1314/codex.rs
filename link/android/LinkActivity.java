@@ -2,7 +2,6 @@ package icu.demacia1314.codex;
 
 import android.animation.ValueAnimator;
 import android.app.Dialog;
-import android.app.NativeActivity;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -14,6 +13,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -55,21 +57,30 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 // Platform bridge only. Rust owns the screen, network, state machine and authorization.
-public final class LinkActivity extends NativeActivity {
+public final class LinkActivity extends CoreHost {
     static { System.loadLibrary("codex_pocket"); }
     static native void signal(int event);
-    private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8, INLINE_CHANGED = 32;
-    private static final int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
+    private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8, INLINE_CHANGED = 32, NETWORK_READY = 256, LANGUAGE = 512;
+    private int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
         MINT = 0xff32e7a1, FOCUS = 0xff28a87d, TEXT = 0xffedf5f4, MUTED = 0xff9eafaf;
     private volatile String safeArea = "";
     private EditorDialog editor;
     private final Rect systemArea = new Rect();
     private int keyboardInset;
     private InlineEdit inline;
-    private final CaptureBridge capture = new CaptureBridge(this);
+    private final LocalTypeface font=new LocalTypeface(this);
+    android.graphics.Typeface appFont(){ return font.current(); }
     private final AtomicReference<String> inlineResult = new AtomicReference<>("");
 
-    private static void styleBars(Window window, boolean isDialog) {
+    private boolean light;
+    private void palette() {
+        light="light".equals(getSharedPreferences("pocket",MODE_PRIVATE).getString("theme","dark"));
+        BASE=light?0xfff2f5f8:0xff090c10; PANEL=light?0xfff9fbfc:0xff11171d;
+        EDGE=light?0xffbccdd4:0xff2a393f; MINT=light?0xff007050:0xff32e7a1;
+        FOCUS=light?0xff00785a:0xff28a87d; TEXT=light?0xff172228:0xffedf5f4;
+        MUTED=light?0xff495e69:0xff9eafaf;
+    }
+    private void styleBars(Window window, boolean isDialog) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
         boolean edgeToEdge = !isDialog || Build.VERSION.SDK_INT >= 30;
@@ -83,13 +94,13 @@ public final class LinkActivity extends NativeActivity {
             window.setDecorFitsSystemWindows(false);
             WindowInsetsController c = window.getInsetsController();
             if (c != null) {
-                c.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                c.setSystemBarsAppearance(light ? (WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS) : 0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
             }
         } else if (!isDialog) {
             // Before API 30 let Android resize the dialog itself for the IME.
             window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | (light ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0));
         }
     }
 
@@ -111,14 +122,51 @@ public final class LinkActivity extends NativeActivity {
         return stable;
     }
 
+    // The platform normally releases its splash when the native surface is
+    // created, before EGL has put its first buffer on screen. Delay that draw
+    // signal, never the Activity thread, and fail open if rendering is stalled.
+    private boolean presented;
+    private void awaitFirstFrame(View decor) {
+        long limit = android.os.SystemClock.uptimeMillis() + 2500;
+        decor.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (!presented && android.os.SystemClock.uptimeMillis() < limit) return false;
+                decor.getViewTreeObserver().removeOnPreDrawListener(this);
+                return true;
+            }
+        });
+    }
+    private void firstPresentation() {
+        if (presented || isDestroyed()) return;
+        presented = true;
+        getWindow().getDecorView().invalidate();
+        reportFullyDrawn();
+    }
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
-        // Rust keeps the conversation above the IME. Letting Android also pan
-        // or resize the native surface would apply the same insets twice.
+        // Android 12 needs a ViewRoot that can draw the transferred splash.
+        // Giving its window directly to EGL stalls the transfer for 2s.
+        // Keep NativeActivity's input queue and supply a separate GL surface.
+        if (Build.VERSION.SDK_INT == 31 || Build.VERSION.SDK_INT == 32) {
+            getWindow().takeSurface(null);
+            android.view.SurfaceView surface = new android.view.SurfaceView(this);
+            surface.getHolder().addCallback(this);
+            addContentView(surface, new android.view.ViewGroup.LayoutParams(-1,-1));
+        }
+        if(Build.VERSION.SDK_INT>=31)
+            getSplashScreen().setOnExitAnimationListener(splash -> splash.remove());
+        NetworkRoute.preference(this,"");
+        palette();
+        // Keep the native surface edge-to-edge. Before API 30, resize mode
+        // makes the system report IME occlusion to the stable decor. A small
+        // attached editor cannot see the unobscured bounds of its parent.
         Window window = getWindow();
         styleBars(window, false);
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        window.setSoftInputMode(Build.VERSION.SDK_INT >= 30
+            ? WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            : WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         View decor = window.getDecorView();
+        awaitFirstFrame(decor);
         decor.setOnApplyWindowInsetsListener((v, insets) -> {
             systemArea.set(safeBounds(insets));
             if (inline != null) inline.readKeyboard();
@@ -161,7 +209,7 @@ public final class LinkActivity extends NativeActivity {
     }
     @Override protected void onActivityResult(int code, int resultCode, android.content.Intent data) {
         super.onActivityResult(code, resultCode, data);
-        if (capture.result(code, resultCode, data)) return;
+        if (font.result(code,resultCode,data) || capture.result(code, resultCode, data)) return;
         if (code != INSTALL_ACCESS || requestedVersion == null) return;
         String version = requestedVersion;
         requestedVersion = null;
@@ -172,8 +220,75 @@ public final class LinkActivity extends NativeActivity {
         super.onRequestPermissionsResult(code, permissions, results);
         capture.permission(code, results);
     }
+    // Wake one read when the default network changes or a captive portal
+    // clears. A capabilities update never grants control or resends a turn.
+    private ConnectivityManager.NetworkCallback networkWatch;
+    // Changing the system language must not close Core, discard a draft,
+    // restart a pending upload or submit any operation a second time.
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        boolean next = config.getLocales().isEmpty() ? chinese()
+            : "zh".equals(config.getLocales().get(0).getLanguage());
+        if (zh != next) {
+            zh = next;
+            signal(LANGUAGE);
+        }
+    }
+    @Override protected void onStart() {
+        super.onStart();
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm == null || networkWatch != null) return;
+        networkWatch = new ConnectivityManager.NetworkCallback() {
+            private Network ready;
+            private boolean validated;
+            private Network proxyNetwork;
+            private android.net.ProxyInfo proxy;
+
+            @Override public void onLinkPropertiesChanged(Network network, android.net.LinkProperties properties) {
+                if (this != networkWatch) return;
+                android.net.ProxyInfo next = properties.getHttpProxy();
+                if (!network.equals(proxyNetwork) || !java.util.Objects.equals(next, proxy)) {
+                    refreshCoreRoute();
+                    if (network.equals(proxyNetwork)) signal(NETWORK_READY);
+                }
+                proxyNetwork = network;
+                proxy = next;
+            }
+
+            @Override public void onLost(Network network) {
+                if (network.equals(ready)) ready = null;
+            }
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (this != networkWatch) return;
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    onLost(network);
+                    return;
+                }
+                boolean valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (!network.equals(ready) || (valid && !validated)) signal(NETWORK_READY);
+                ready = network;
+                validated = valid;
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(networkWatch, new android.os.Handler(getMainLooper()));
+        } catch (RuntimeException unavailable) {
+            // Resume and the transport's own timer still refresh on these devices.
+            networkWatch = null;
+        }
+    }
+    @Override protected void onStop() {
+        ConnectivityManager.NetworkCallback previous = networkWatch;
+        networkWatch = null;
+        if (previous != null) {
+            try { getSystemService(ConnectivityManager.class).unregisterNetworkCallback(previous); }
+            catch (RuntimeException unavailable) { /* already detached */ }
+        }
+        super.onStop();
+    }
     @Override protected void onResume() {
         super.onResume();
+        palette(); styleBars(getWindow(),false);
         capture.resume();
         signal(RESUME);
     }
@@ -241,6 +356,77 @@ public final class LinkActivity extends NativeActivity {
             new Surface(fill, border), new Surface(Color.WHITE, Color.WHITE));
     }
 
+    // Use the same pixel surfaces and local typeface for the system IME
+    // forms, permission prompts and the Rust workspace. Inflate before
+    // attaching so the platform's default theme never flashes underneath.
+    @Override void styleDialog(android.app.AlertDialog d) {
+        Window w = d.getWindow();
+        w.setBackgroundDrawable(new android.graphics.drawable.InsetDrawable(new Surface(PANEL,EDGE),dp(10)));
+        w.setDimAmount(.58f);
+        d.create();
+        TextView message=d.findViewById(android.R.id.message);
+        if(message!=null) {
+            message.setTypeface(font.current());
+            message.setTextColor(TEXT);
+            message.setTextSize(15);
+            message.setLineSpacing(dp(2),1);
+        }
+        int titleId=getResources().getIdentifier("alertTitle","id","android");
+        TextView title=titleId==0?null:d.findViewById(titleId);
+        if(title!=null) {
+            title.setTextColor(TEXT);
+            title.setTextSize(17);
+            title.setTypeface(font.current(),Typeface.BOLD);
+            Drawable icon=new Glyph(5,MINT);
+            icon.setBounds(0,0,dp(18),dp(18));
+            title.setCompoundDrawablesRelative(icon,null,null,null);
+            title.setCompoundDrawablePadding(dp(10));
+        }
+        for(int which:new int[]{android.content.DialogInterface.BUTTON_POSITIVE,android.content.DialogInterface.BUTTON_NEGATIVE,android.content.DialogInterface.BUTTON_NEUTRAL}) {
+            Button b=d.getButton(which);
+            if(b==null || b.getVisibility()==View.GONE)continue;
+            boolean main=which==android.content.DialogInterface.BUTTON_POSITIVE;
+            b.setAllCaps(false);
+            b.setTypeface(font.current(),main?Typeface.BOLD:Typeface.NORMAL);
+            b.setLetterSpacing(0);
+            b.setTextSize(14);
+            b.setMinHeight(dp(46));
+            b.setTextColor(main?(light?Color.WHITE:0xff061f17):which==android.content.DialogInterface.BUTTON_NEGATIVE?TEXT:MINT);
+            b.setBackground(new android.graphics.drawable.InsetDrawable(
+                main?pressable(MINT,MINT):pressable(PANEL,PANEL),dp(3),dp(3),dp(3),dp(3)));
+            b.setPadding(dp(16),dp(8),dp(16),dp(8));
+        }
+    }
+    @Override void styleSegment(android.widget.RadioButton button,boolean checked){
+        button.setTypeface(font.current(),checked?Typeface.BOLD:Typeface.NORMAL);
+        button.setTextColor(checked?MINT:MUTED);
+        button.setTextSize(13);
+        button.setAllCaps(false);
+        button.setLetterSpacing(0);
+        button.setPadding(dp(4),dp(3),dp(4),dp(3));
+        button.setBackground(new android.graphics.drawable.InsetDrawable(
+            pressable(checked?BASE:PANEL,checked?MINT:EDGE),dp(2)));
+    }
+    @Override void styleField(EditText e) {
+        android.graphics.drawable.StateListDrawable field=new android.graphics.drawable.StateListDrawable();
+        field.addState(new int[]{android.R.attr.state_focused},new Surface(BASE,FOCUS));
+        field.addState(android.util.StateSet.WILD_CARD,new Surface(BASE,EDGE));
+        e.setBackground(field);
+        e.setTextColor(TEXT);
+        e.setHintTextColor(MUTED);
+        e.setTextSize(16);
+        e.setMinHeight(dp(48));
+        e.setPadding(dp(12),dp(10),dp(12),dp(10));
+        e.setTypeface(font.current());
+        e.setSaveEnabled(false);
+        if(Build.VERSION.SDK_INT>=29) {
+            android.graphics.drawable.GradientDrawable cursor=new android.graphics.drawable.GradientDrawable();
+            cursor.setColor(MINT);
+            cursor.setSize(dp(2),dp(20));
+            e.setTextCursorDrawable(cursor);
+        }
+    }
+
     // Ten-column sprites for the platform controls. Field order matches Link::field.
     private static final int[][] ICONS = {
         {120,132,132,132,120,0,252,258,513,513},       // profile
@@ -285,6 +471,7 @@ public final class LinkActivity extends NativeActivity {
             + "," + systemArea.bottom + "," + keyboardInset + "]";
         if (!next.equals(safeArea)) {
             safeArea = next;
+            PhoneUse.insets(this, keyboardInset);
             signal(INSETS);
         }
     }
@@ -323,6 +510,7 @@ public final class LinkActivity extends NativeActivity {
             }
             move(bounds);
             setPadding(dp(12), dp(9), dp(12), dp(9));
+            setTypeface(font.current());
             setTextSize(16);
             setTextColor(TEXT);
             setHintTextColor(MUTED);
@@ -353,7 +541,7 @@ public final class LinkActivity extends NativeActivity {
             if (color == 0) color = FOCUS;
             if (color != outline) {
                 outline = color;
-                setBackground(new Surface(PANEL, color));
+                setBackgroundColor(light ? 0xffffffff : 0xff181818);
                 setHighlightColor(0x60000000 | (color & 0x00ffffff));
             }
             frame.x = bounds.optInt(0);
@@ -406,7 +594,11 @@ public final class LinkActivity extends NativeActivity {
                     .getInsets(WindowInsets.Type.ime()).bottom;
             } else {
                 Rect frame = new Rect();
-                getWindowVisibleDisplayFrame(frame);
+                getWindow().getDecorView().getWindowVisibleDisplayFrame(frame);
+                // On older window managers the first traversal of a new
+                // panel can report an empty frame. It is not a full-height
+                // keyboard followed by an IME dismissal.
+                if (frame.isEmpty()) return;
                 int bottom = getWindow().getDecorView().getHeight() - frame.bottom;
                 height = bottom > systemArea.bottom + dp(56) ? bottom : 0;
             }
@@ -475,6 +667,7 @@ public final class LinkActivity extends NativeActivity {
         private final FrameLayout backdrop;
         private final LinearLayout heading, field, actions;
         private final Sheet panel;
+        private final KeyboardDismiss closing;
 
         EditorDialog(JSONArray args) {
             super(LinkActivity.this, android.R.style.Theme_Material_NoActionBar);
@@ -505,7 +698,7 @@ public final class LinkActivity extends NativeActivity {
             TextView caption = new TextView(getContext());
             caption.setTextColor(TEXT);
             caption.setTextSize(17);
-            caption.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            caption.setTypeface(font.current());
             caption.setSingleLine(true);
             caption.setEllipsize(TextUtils.TruncateAt.END);
             caption.setPadding(dp(10), 0, dp(8), 0);
@@ -538,7 +731,7 @@ public final class LinkActivity extends NativeActivity {
             int flags = secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD :
                 (multi ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             input.setInputType(InputType.TYPE_CLASS_TEXT | flags);
-            input.setTypeface(Typeface.DEFAULT);
+            input.setTypeface(font.current());
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN |
                 (multi ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE) |
                 (secret ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
@@ -580,7 +773,7 @@ public final class LinkActivity extends NativeActivity {
             actions = new LinearLayout(getContext());
             Button cancel = action(zh ? "取消" : "Cancel", false);
             Button done = action(zh ? "完成" : "Done", true);
-            cancel.setOnClickListener(v -> cancel());
+            cancel.setOnClickListener(v -> cancelInput());
             done.setOnClickListener(v -> accept());
             actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(48), 1));
             LinearLayout.LayoutParams primary = new LinearLayout.LayoutParams(0, dp(48), 1);
@@ -596,7 +789,7 @@ public final class LinkActivity extends NativeActivity {
             backdrop.addView(panel, new FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
             backdrop.setOnClickListener(v -> {
-                if (TextUtils.equals(input.getText(), initial)) cancel();
+                if (TextUtils.equals(input.getText(), initial)) cancelInput();
                 else getSystemService(InputMethodManager.class).hideSoftInputFromWindow(input.getWindowToken(), 0);
             });
             setContentView(backdrop);
@@ -623,6 +816,7 @@ public final class LinkActivity extends NativeActivity {
                 accept();
                 return true;
             });
+            closing=new KeyboardDismiss(LinkActivity.this,this);
             input.requestFocus();
         }
 
@@ -634,10 +828,10 @@ public final class LinkActivity extends NativeActivity {
             button.setSingleLine(true);
             button.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
             button.setTextColor(primary ? BASE : TEXT);
-            button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            button.setTypeface(font.current());
             button.setStateListAnimator(null);
             button.setPadding(dp(4), 0, dp(4), 0);
-            button.setBackground(primary ? pressable(MINT, MINT) : pressable(0xff192229, EDGE));
+            button.setBackground(primary ? pressable(MINT, MINT) : pressable(light ? 0xffe7edf0 : 0xff192229, EDGE));
             return button;
         }
 
@@ -687,10 +881,19 @@ public final class LinkActivity extends NativeActivity {
             if (revealed) reveal(false);
         }
 
+        private void cancelInput() {
+            if(secret) {hideSecret(); closing.close(null);}
+            else cancel();
+        }
         private void accept() {
-            if (!isShowing()) return;
-            result.compareAndSet("", "+" + input.getText());
-            dismiss();
+            if (!isShowing() || closing.closing()) return;
+            if (secret) hideSecret();
+            String value="+" + input.getText();
+            if (secret) closing.close(()->result.compareAndSet("",value));
+            else {
+                result.compareAndSet("",value);
+                dismiss();
+            }
         }
 
         // Layout once at the IME's final bounds and translate during the transition.
@@ -759,8 +962,34 @@ public final class LinkActivity extends NativeActivity {
         signal(EDIT_CLOSED);
     }
 
+    public static String proxyFor(String origin) { return NetworkRoute.select(origin); }
+
     public String bridge(String op,String data){
+        if ("draftKey".equals(op)) return draftKey("save".equals(data));
+        if ("proxy".equals(op)) {
+            String choice=NetworkRoute.preference(this,data);
+            if (!data.isEmpty()) refreshCoreRoute();
+            return choice;
+        }
+        if ("theme".equals(op)) {
+            if ("light".equals(data) || "dark".equals(data)) {
+                getSharedPreferences("pocket",MODE_PRIVATE).edit().putString("theme",data).apply();
+                runOnUiThread(()->{palette();styleBars(getWindow(),false);PhoneUse.theme(this);});
+            }
+            return getSharedPreferences("pocket",MODE_PRIVATE).getString("theme","dark");
+        }
         try {
+            if ("fontPath".equals(op))return font.path();
+            if ("font".equals(op)){
+                runOnUiThread(()->font.choose("import".equals(data)));return "ok";
+            }
+            if ("corePoll".equals(op)) return corePoll();
+            if ("core".equals(op)) {
+                org.json.JSONObject request = new org.json.JSONObject(data);
+                runOnUiThread(() -> coreCommand(request));
+                return "ok";
+            }
+            if (op.equals("installedApk")) return getApplicationInfo().sourceDir;
             if (op.equals("updateCache")) return getCacheDir().getAbsolutePath();
             if (op.equals("capturePoll")) return capture.poll();
             if (op.equals("capture")) {
@@ -771,8 +1000,9 @@ public final class LinkActivity extends NativeActivity {
             if (op.equals("checkNow")) return UpdateInstaller.checkNow(this) ? "yes" : "no";
             if (op.equals("installUpdate")) return UpdateInstaller.start(this, data);
             if (op.equals("installResult")) return UpdateInstaller.status.getAndSet("");
+            if(op.equals("presented")){runOnUiThread(this::firstPresentation);return "ok";}
             if(op.equals("motion")) return android.animation.ValueAnimator.areAnimatorsEnabled()?"on":"off";
-            if(op.equals("locale")) return java.util.Locale.getDefault().getLanguage();
+            if(op.equals("locale")) return zh ? "zh" : "en";
             if (op.equals("copyUser") || op.equals("copyText")) {
                 boolean account = op.equals("copyUser");
                 android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);

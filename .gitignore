@@ -11,3 +11,4 @@
 *.apk
 *.sqlite3*
 invite.key
+__pycache__/

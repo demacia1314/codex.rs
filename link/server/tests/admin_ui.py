@@ -22,7 +22,9 @@ Object.defineProperty(navigator, 'clipboard', { value: {
 window.fetch = async (url, options) => {
     const endpoint = new URL(url,location);
     const headers = new Headers(options.headers);
-    if (endpoint.href !== location.href+'/api' || options.method !== 'POST'
+    const expected = location.pathname==='/' ? location.origin+'/admin/api' :
+        location.href.replace(/\/$/,'')+'/api';
+    if (endpoint.href !== expected || options.method !== 'POST'
         || options.credentials !== 'same-origin' || headers.has('authorization')
         || headers.get('X-Codex-Admin') !== '1' || headers.get('Content-Type') !== 'application/json') {
         protocolErrors.push(endpoint.href);
@@ -110,18 +112,18 @@ window.fetch = async (url, options) => {
 """
 
 
-def checks(page):
+def checks(page, url=URL):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.route(
         "**/*",
         lambda r: r.fulfill(body=HTML, content_type="text/html; charset=utf-8")
-        if r.request.url == URL
+        if r.request.url == url
         else r.abort(),
     )
     page.add_init_script(FIXTURE)
     page.clock.install()
-    page.goto(URL)
+    page.goto(url)
     find = page.locator
 
     def ready():
@@ -458,6 +460,10 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
-            checks(browser.new_page(reduced_motion="reduce", has_touch=True))
+            for url in (URL, 'https://console.invalid/', URL + '/'):
+                page = browser.new_page(reduced_motion="reduce", has_touch=True)
+                checks(page, url)
+                print("passed", url)
+                page.context.close()
         finally:
             browser.close()

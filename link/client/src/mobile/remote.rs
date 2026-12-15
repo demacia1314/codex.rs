@@ -9,7 +9,13 @@ pub(crate) fn dismiss(ctx: &Context) -> bool {
     capture::dismiss(ctx) || ctx.data_mut(|d| d.remove_temp::<String>(picker_id()).is_some())
 }
 
-fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
+enum PickerAction {
+    Open(String),
+    Rewind,
+}
+fn picker(ui: &Ui, en: bool, link: &Link) -> Option<PickerAction> {
+    let view = &link.view;
+    let rewind = link.rewind_text().is_some();
     let mut choice = None;
     let r = ui.available_rect_before_wrap();
     let response = Modal::new(Id::new("mobile-threads"))
@@ -24,15 +30,38 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
                     .max_height((r.height() - 158.).clamp(58., 466.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if rewind {
+                            let row = space(ui, 44.);
+                            if action(
+                                ui,
+                                row,
+                                ("rewind", txt(&view["rewindTurnId"])),
+                                tr(
+                                    en,
+                                    "撤回上一轮 · 在分支中编辑文字",
+                                    "Edit last prompt in a fork",
+                                ),
+                                Tone::Subtle,
+                                true,
+                            ) {
+                                choice = Some(PickerAction::Rewind);
+                                dismiss(ui.ctx());
+                            }
+                            ui.add_space(6.);
+                        }
                         let threads = array(&view["threads"]);
                         if threads.is_empty() {
                             body(
                                 ui,
                                 tr(en, "暂无其他会话", "No other conversations"),
                                 14.,
-                                SUB,
+                                palette(ui).sub,
                             );
                             ui.add_space(8.);
+                        }
+                        let mut titles = std::collections::HashMap::new();
+                        for thread in threads {
+                            *titles.entry(txt(&thread["title"])).or_insert(0usize) += 1;
                         }
                         for thread in threads {
                             let id = txt(&thread["id"]);
@@ -44,7 +73,52 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
                                 text => text,
                             };
                             let active = thread["id"] == view["thread"];
+                            let drafted = if active {
+                                !link.inputs[5].is_empty() || link.capture.ready()
+                            } else {
+                                link.drafts
+                                    .iter()
+                                    .any(|(k, _)| k.device == link.target && k.thread == id)
+                                    || link.capture.parked(&link.target, id)
+                            };
+                            let mut detail = String::new();
+                            if titles.get(txt(&thread["title"])).copied().unwrap_or(0) > 1 {
+                                let at = id.char_indices().rev().nth(5).map_or(0, |(i, _)| i);
+                                detail = format!("#{}", &id[at..]);
+                            }
+                            if drafted {
+                                if !detail.is_empty() {
+                                    detail.push_str(" · ");
+                                }
+                                detail.push_str(tr(en, "草稿", "Draft"));
+                            }
+                            let task = txt(&thread["state"]);
+                            let state = task_label(task, en);
+                            if !state.is_empty() {
+                                if detail.is_empty() {
+                                    detail = state.into();
+                                } else {
+                                    detail = format!("{state} · {detail}");
+                                }
+                            }
                             let row = space(ui, 54.);
+                            if !detail.is_empty() {
+                                line(
+                                    ui,
+                                    row.left_center() + vec2(34., 11.),
+                                    row.width() - 53.,
+                                    &detail,
+                                    11.5,
+                                    match task {
+                                        "running" | "review" => palette(ui).gold,
+                                        "failed" => palette(ui).rose,
+                                        "queued" => palette(ui).sky,
+                                        "finished" => palette(ui).mint,
+                                        _ if drafted => palette(ui).mint,
+                                        _ => palette(ui).sub,
+                                    },
+                                );
+                            }
                             let (tapped, pressed) = hit(ui, row, ("open", id), text, true);
                             paint(
                                 ui,
@@ -55,11 +129,16 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
                             );
                             line(
                                 ui,
-                                row.left_center() + vec2(34., 0.),
+                                row.left_center()
+                                    + vec2(34., if detail.is_empty() { 0. } else { -9. }),
                                 row.width() - 53.,
                                 text,
                                 15.,
-                                if active { MINT } else { TEXT },
+                                if active {
+                                    palette(ui).mint
+                                } else {
+                                    palette(ui).text
+                                },
                             );
                             if active {
                                 block(
@@ -67,14 +146,14 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
                                     row.right_center() - vec2(12., 3.),
                                     6.,
                                     6.,
-                                    MINT,
+                                    palette(ui).mint,
                                 );
                             }
                             rule(ui, row.left_bottom() - vec2(0., 1.), row.width());
                             if tapped {
                                 if !active || view["loading"] == true || view["unavailable"] == true
                                 {
-                                    choice = Some(id.to_owned());
+                                    choice = Some(PickerAction::Open(id.to_owned()));
                                 }
                                 dismiss(ui.ctx());
                             }
@@ -100,14 +179,37 @@ fn picker(ui: &Ui, en: bool, view: &V) -> Option<String> {
     choice
 }
 
-fn message(ui: &mut Ui, en: bool, item: &V) {
+pub(super) fn message(
+    ui: &mut Ui,
+    en: bool,
+    item: &V,
+    fork: bool,
+    reply: &mut ReplyDraft<'_>,
+    player: Option<(&mut capture::Capture, &DraftKey)>,
+) -> bool {
+    if transcript::notice(ui, item, en) {
+        return false;
+    }
+    let mut tapped = false;
     let user = item["user"] == true;
     let text = txt(&item["text"]);
     if user {
-        transcript::files(ui, item);
+        if let Some((capture, key)) = player {
+            if let Some(name) =
+                transcript::files_with_player(ui, item, en, |name| capture.replay_state(key, name))
+            {
+                capture.replay(key, &name);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            transcript::files(ui, item, en);
+        }
+        if !array(&item["files"]).is_empty() {
+            ui.add_space(7.);
+        }
     }
     if text.is_empty() {
-        return;
+        return false;
     }
     if user {
         if item["truncated"] == true {
@@ -117,7 +219,7 @@ fn message(ui: &mut Ui, en: bool, item: &V) {
         let galley = ui.painter().layout(
             text.to_owned(),
             FontId::proportional(16.),
-            TEXT,
+            palette(ui).text,
             w * 0.85 - 25.,
         );
         let r = space(ui, galley.size().y + 22.);
@@ -126,14 +228,39 @@ fn message(ui: &mut Ui, en: bool, item: &V) {
             panel(
                 ui.painter(),
                 bubble,
-                FACE.lerp_to_gamma(MINT, 0.14),
-                Stroke::new(1_f32, FACE.lerp_to_gamma(MINT, 0.36)),
+                if ui.visuals().dark_mode {
+                    Color32::from_rgb(39, 52, 46)
+                } else {
+                    Color32::from_rgb(213, 243, 228)
+                },
+                Stroke::new(
+                    1_f32,
+                    palette(ui).face.lerp_to_gamma(palette(ui).mint, 0.44),
+                ),
             );
             ui.painter()
-                .galley(bubble.left_top() + vec2(12., 11.), galley, TEXT);
+                .galley(bubble.left_top() + vec2(12., 11.), galley, palette(ui).text);
         }
     } else {
         let header = space(ui, 28.);
+        if fork {
+            let action =
+                Rect::from_center_size(header.right_center() - vec2(22., 0.), vec2(44., 40.));
+            let (tap, press) = hit(
+                ui,
+                action,
+                "fork-turn",
+                tr(en, "从本轮结束处分支", "Fork after this turn"),
+                true,
+            );
+            tapped = tap;
+            paint(ui, Art::Fork, action.center(), 19., press);
+        }
+        rule(
+            ui,
+            header.left_center() + vec2(105., 0.),
+            (header.width() - if fork { 151. } else { 109. }).max(0.),
+        );
         paint(
             ui,
             Art::Prompt,
@@ -145,14 +272,31 @@ fn message(ui: &mut Ui, en: bool, item: &V) {
             ui,
             header.left_center() + vec2(28., 0.),
             header.width() - 30.,
-            "Codex",
+            "codex.rs",
             14.,
-            MINT,
+            palette(ui).text,
         );
         ui.add_space(5.);
-        transcript::reply(ui, item, en, true);
+        if item["truncated"] == true
+            || !item["kind"].is_null()
+            || !reply.show(
+                ui,
+                (
+                    txt(&item["questionId"]),
+                    txt(&item["turnId"]),
+                    item["questionId"].is_null().then(|| ui.id()),
+                ),
+                text,
+                &item["questions"],
+                en,
+                true,
+            )
+        {
+            transcript::reply(ui, item, en, true);
+        }
     }
     ui.add_space(if en { 19. } else { 17. });
+    tapped
 }
 
 impl Link {
@@ -161,15 +305,23 @@ impl Link {
         let ctx = ui.ctx().clone();
         let r = ui.available_rect_before_wrap();
         let short = r.height() < 400.;
+        // A replacement window starts with an empty roster and a read-only
+        // subscription. The first actual roster, including an empty device
+        // list, must still invalidate any revoked destination immediately.
+        let validating = self.data.is_null() && self.view.is_null() && self.sync_wait.is_some();
         let Some(peer) = array(&self.data["devices"])
             .iter()
             .find(|d| d["id"] == self.target && d["connected"] == true && d["online"] == true)
+            .or_else(|| validating.then_some(&V::Null))
         else {
             dismiss(&ctx);
             self.watch(&ctx, "");
             ctx.request_repaint();
             return;
         };
+        if !self.pending_here() {
+            self.mobile_echo = None;
+        }
         let loaded = self.view.is_object();
         let phone = self.view["mobile"] == true;
         let can_control = self.online && loaded && peer["level"] == 2;
@@ -179,22 +331,42 @@ impl Link {
         let busy = self.online && self.view["busy"] == true;
         let independent = self.view["independent"] == true;
         let uploading = self.upload_percent();
-        let waiting = self.delivery_id().is_some() || self.text_receipt.is_some();
+        let waiting =
+            self.delivery_id().is_some() || self.text_receipt.is_some() || self.branch.is_some();
         let binding = self.binding_pin();
         let awaiting = l("等待电脑接收", "Waiting for PC");
-        let switch = can_control && !phone && independent && uploading.is_none();
+        // Preserve navigation and composer geometry while a single request
+        // is in flight. Disable the controls without shifting the transcript.
+        let navigation = can_control && !phone && independent;
+        let switch = navigation && uploading.is_none() && self.branch.is_none();
+        let show_fork = switch
+            && self.can_fork()
+            && !waiting
+            && (!self.capture.active() || self.capture.ready());
+        let fork_slot = show_fork || navigation && self.view["forkSupported"] == true;
         let uploads = control && !phone && self.view["uploads"] == true;
         // A permission change must never leave the microphone running behind
         // a read-only, loading or disconnected screen.
-        if !uploads && self.capture.active() && (self.online || !self.capture.ready()) {
+        let pending_sync = (!self.online || loading)
+            && peer["level"] == 2
+            && !phone
+            && !unavailable
+            && self
+                .destination
+                .as_ref()
+                .is_some_and(|key| key.device == self.target && key.thread == self.pin)
+            && self.capture.can_wait_for_sync();
+        if !uploads && self.capture.active() && !pending_sync {
             self.capture.clear();
         }
-        let card_h = if uploads && self.capture.active() && r.height() >= 142. {
+        let voice = uploads && self.capture.voice && !binding && !waiting && uploading.is_none();
+        let card_h = if uploads && !voice && self.capture.active() && r.height() >= 142. {
             64.
         } else {
             0.
         };
-        let attach_w = if uploads { 52. } else { 0. };
+        let toggle = uploads && !binding && (!self.capture.active() || voice);
+        let attach_w = if uploads { 46. } else { 0. } + if toggle { 46. } else { 0. };
         let compact = (self.composing() || card_h > 0.) && r.height() < 155. + card_h;
         let head = r.with_max_y(
             r.top()
@@ -206,9 +378,29 @@ impl Link {
                     70.
                 },
         );
+        let progress_id = ui.id().with(("queued", txt(&self.view["thread"])));
+        let mut receipt = palette(ui).sub;
+        if self.queued {
+            let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(progress_id, Instant::now));
+            if let Some(left) = Duration::from_millis(2500).checked_sub(start.elapsed()) {
+                let fade = Duration::from_secs_f32(ui.style().animation_time);
+                if left > fade || fade.is_zero() {
+                    ctx.request_repaint_after(left.saturating_sub(fade));
+                } else {
+                    receipt = palette(ui)
+                        .sub
+                        .gamma_multiply(left.as_secs_f32() / fade.as_secs_f32());
+                    ctx.request_repaint();
+                }
+            } else {
+                self.queued = false;
+            }
+        } else {
+            ctx.data_mut(|d| d.remove::<Instant>(progress_id));
+        }
         if !compact {
             let back = head.with_max_x(head.left() + 44.);
-            let shared = peer["user"] != self.session["user"];
+            let shared = !validating && peer["user"] != self.session["user"];
             let back_label = if uploading.is_some() {
                 l("取消", "Cancel")
             } else if shared {
@@ -222,9 +414,16 @@ impl Link {
                 ctx.request_repaint();
                 return;
             }
-            arrow(ui, back.center() - vec2(3., 9.), -Vec2::X, MINT);
-            center(ui, back.translate(vec2(-3., 11.)), back_label, 11.5, MINT);
+            arrow(ui, back.center() - vec2(3., 9.), -Vec2::X, palette(ui).mint);
+            center(
+                ui,
+                back.translate(vec2(-3., 11.)),
+                back_label,
+                11.5,
+                palette(ui).mint,
+            );
             let title = match txt(&self.view["title"]) {
+                _ if validating => l("会话", "Conversation"),
                 _ if !loaded || phone => txt(&peer["label"]),
                 "" if loading || unavailable => array(&self.view["threads"])
                     .iter()
@@ -235,7 +434,9 @@ impl Link {
                 "" => l("新对话", "New chat"),
                 title => title,
             };
-            let label = if binding {
+            let label = if self.branch.is_some() {
+                l("创建分支…", "Forking…").to_owned()
+            } else if binding && self.online {
                 self.wait_title(en).to_owned()
             } else if let Some(pending) = &self.text_receipt {
                 pending.label(en).to_owned()
@@ -243,6 +444,10 @@ impl Link {
                 awaiting.to_owned()
             } else if uploading.is_some() {
                 l("上传中 · 取消后可切换会话", "Cancel upload to switch chats").to_owned()
+            } else if self.pending_here() {
+                l("发送中…", "Sending…").to_owned()
+            } else if self.queued {
+                l("已提交至设备队列", "Added to device queue").to_owned()
             } else if !loaded {
                 if peer["mobile"] == true {
                     "Android".to_owned()
@@ -273,16 +478,47 @@ impl Link {
                     }
                 )
             };
-            let title_rect = head
-                .with_min_x(back.right())
-                .with_max_x(head.right() - if switch { 49. } else { 0. });
+            let short = r.height() - head.height() - card_h
+                < options::STATS_HEIGHT
+                    + if busy || self.view["approval"].is_string() {
+                        180.
+                    } else {
+                        141.
+                    };
+            let label = if short
+                && loaded
+                && !phone
+                && !loading
+                && !unavailable
+                && !waiting
+                && !binding
+                && self.view["stats"]["usage"].as_u64().is_some_and(|n| n > 0)
+            {
+                let count = Tokens {
+                    used: self.view["stats"]["usage"].as_u64().unwrap_or_default(),
+                    window: self.view["stats"]["window"].as_u64().unwrap_or_default(),
+                };
+                format!("{} · {label}", count.pair(true))
+            } else {
+                label
+            };
+            let title_rect = head.with_min_x(back.right()).with_max_x(
+                head.right()
+                    - if fork_slot {
+                        97.
+                    } else if navigation {
+                        49.
+                    } else {
+                        0.
+                    },
+            );
             line(
                 ui,
                 title_rect.left_center() - vec2(0., 10.),
-                title_rect.width() - if switch { 20. } else { 1. },
+                title_rect.width() - if navigation { 20. } else { 1. },
                 title,
                 17.,
-                TEXT,
+                palette(ui).text,
             );
             line(
                 ui,
@@ -290,30 +526,66 @@ impl Link {
                 title_rect.width() - 4.,
                 &label,
                 12.5,
-                SUB,
+                if waiting { palette(ui).gold } else { receipt },
             );
-            if switch {
-                arrow(ui, title_rect.right_center() - vec2(13., 9.), Vec2::Y, MINT);
+            if navigation {
+                arrow(
+                    ui,
+                    title_rect.right_center() - vec2(13., 9.),
+                    Vec2::Y,
+                    palette(ui).mint,
+                );
                 if hit(
                     ui,
                     title_rect,
                     "threads",
                     l("切换对话", "Switch conversation"),
-                    true,
+                    switch,
                 )
                 .0
                 {
                     ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
                 }
+                if fork_slot {
+                    let rect = head
+                        .with_min_x(head.right() - 96.)
+                        .with_max_x(head.right() - 48.);
+                    let (tap, press) = hit(
+                        ui,
+                        rect,
+                        "fork",
+                        l("分支对话", "Fork conversation"),
+                        show_fork,
+                    );
+                    if self.branch.is_some() {
+                        dots(ui, rect.center() - vec2(0., 8.), palette(ui).gold);
+                    } else {
+                        paint(ui, Art::Fork, rect.center() - vec2(0., 8.), 21., press);
+                    }
+                    center(
+                        ui,
+                        rect.translate(vec2(0., 14.)),
+                        l("分支", "Fork"),
+                        11.5,
+                        if show_fork {
+                            palette(ui).mint
+                        } else {
+                            palette(ui).sub
+                        },
+                    );
+                    if tap {
+                        self.request_fork(&ctx, None);
+                    }
+                }
                 let new = head.with_min_x(head.right() - 48.);
-                let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), true);
+                let (tap, press) = hit(ui, new, "new", l("新对话", "New conversation"), switch);
                 paint(ui, Art::Write, new.center() - vec2(0., 8.), 21., press);
                 center(
                     ui,
                     new.translate(vec2(0., 14.)),
                     l("新建", "New"),
                     11.5,
-                    MINT,
+                    palette(ui).mint,
                 );
                 if tap {
                     if self.composing() {
@@ -324,31 +596,12 @@ impl Link {
             }
             rule(ui, head.left_bottom(), head.width());
         }
-        let progress_id = ui.id().with(("queued", txt(&self.view["thread"])));
-        let mut receipt = SUB;
-        if self.queued {
-            let start = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(progress_id, Instant::now));
-            if let Some(left) = Duration::from_millis(2500).checked_sub(start.elapsed()) {
-                let fade = Duration::from_secs_f32(ui.style().animation_time);
-                if left > fade || fade.is_zero() {
-                    ctx.request_repaint_after(left.saturating_sub(fade));
-                } else {
-                    receipt = SUB.gamma_multiply(left.as_secs_f32() / fade.as_secs_f32());
-                    ctx.request_repaint();
-                }
-            } else {
-                self.queued = false;
-            }
-        } else {
-            ctx.data_mut(|d| d.remove::<Instant>(progress_id));
-        }
         let available = r.height() - head.height() - card_h;
         let approval = control && !binding && !phone && self.view["approval"].is_string();
         let progress =
             (approval || busy) && !loading && !unavailable && !phone && available >= 134.;
         let tools = control
-            && switch
-            && !waiting
+            && navigation
             && self.view["prefs"].is_object()
             && available >= if progress { 166. } else { 134. };
         let stats = self.view["stats"].is_object()
@@ -356,17 +609,21 @@ impl Link {
             && !loading
             && !unavailable
             && available >= options::STATS_HEIGHT + if progress { 180. } else { 141. };
-        let settings_h = if tools { 44. } else { 0. };
+        let settings_h = if tools { 46. } else { 0. };
         let stats_h = if stats { options::STATS_HEIGHT } else { 0. };
-        let extra = (self.pending_here() || self.queued) && available >= 246.;
         let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
-        let padding = if extra { 36. } else { 13. };
+        let padding = 13.;
         let primary = self.primary_send();
         let both = primary == SendMode::Steer && self.supports_send(SendMode::Queue);
-        let queue_above = both && progress && !approval && r.width() < 350.;
+        let queue_above = both && progress && !approval && r.width() < 420.;
         let send_width = if primary == SendMode::Steer { 82. } else { 62. };
-        let buttons_width = send_width + if both && !queue_above { 72. } else { 0. };
+        let buttons_width = if voice {
+            0.
+        } else {
+            send_width + if both && !queue_above { 72. } else { 0. }
+        };
         let can_send = control
+            && !waiting
             && !binding
             && self.supports_send(primary)
             && self.send_pending.is_none()
@@ -376,24 +633,79 @@ impl Link {
                 !self.inputs[5].trim().is_empty()
             };
         let mut enqueue = false;
-        let draft = if control {
+        let echo = self.pending_here();
+        let hide_sent = echo
+            && self
+                .send_pending
+                .as_ref()
+                .is_some_and(|(_, text)| *text == self.inputs[5])
+            && !self.composing();
+        let draft = if control && (voice || hide_sent) {
+            50.
+        } else if control {
             self.composer_height(
                 ui,
-                (split(r, buttons_width)[0].width() - attach_w).max(1.),
+                (split(r, buttons_width)[0].width()
+                    - attach_w
+                    - if r.width() >= 295. { 12. } else { 6. })
+                .max(1.),
                 available - reserved - padding - 20.,
             )
         } else {
             0.
         };
-        let foot = if control { draft + padding } else { 33. };
-        let bottom = r.with_min_y(r.bottom() - foot);
-        let card = r.with_min_y(bottom.top() - card_h).with_max_y(bottom.top());
-        let toolbar = r
-            .with_min_y(card.top() - settings_h - stats_h)
-            .with_max_y(card.top() - stats_h);
-        let mut middle = r
-            .with_min_y(head.bottom() + 1.)
-            .with_max_y(toolbar.top() - 1.);
+        let foot = if control {
+            draft + padding
+        } else if !self.online {
+            48.
+        } else {
+            33.
+        };
+        let stats_rect = r.with_min_y(r.bottom() - stats_h);
+        // Keep the cut corners inside the page clip, including on narrow phones.
+        let inner = r.shrink2(vec2(if r.width() >= 295. { 6. } else { 3. }, 0.));
+        let toolbar = inner
+            .with_min_y(stats_rect.top() - settings_h)
+            .with_max_y(stats_rect.top());
+        let bottom = inner
+            .with_min_y(toolbar.top() - foot)
+            .with_max_y(toolbar.top());
+        let card = inner
+            .with_min_y(bottom.top() - card_h)
+            .with_max_y(bottom.top());
+        let mut middle = r.with_min_y(head.bottom() + 1.).with_max_y(card.top() - 5.);
+        if control {
+            let tone = self
+                .composer_color(ui.visuals().dark_mode)
+                .unwrap_or(palette(ui).mint);
+            let frame = r
+                .with_min_y(card.top())
+                .with_max_y(toolbar.bottom())
+                .shrink2(vec2(0.75, 0.75));
+            panel(
+                ui.painter(),
+                frame,
+                if ui.visuals().dark_mode {
+                    Color32::from_rgb(24, 24, 24)
+                } else {
+                    Color32::from_rgb(255, 255, 255)
+                },
+                Stroke::new(1_f32, tone.gamma_multiply(0.9)),
+            );
+            if tools {
+                ui.painter().rect_filled(
+                    toolbar.expand2(vec2(1., 0.)).shrink2(vec2(0., 2.)),
+                    0,
+                    (if ui.visuals().dark_mode {
+                        Color32::from_rgb(34, 33, 34)
+                    } else {
+                        Color32::from_rgb(235, 239, 245)
+                    })
+                    .lerp_to_gamma(tone, 0.04),
+                );
+                rule(ui, toolbar.min, toolbar.width());
+            }
+        }
         if !loaded {
             dismiss(&ctx);
         }
@@ -459,14 +771,14 @@ impl Link {
                 } else {
                     l("正在工作", "Working").to_owned()
                 };
-                dots(ui, info.left_center() + vec2(15., 1.), GOLD);
+                dots(ui, info.left_center() + vec2(15., 1.), palette(ui).gold);
                 line(
                     ui,
                     info.left_center() + vec2(34., 0.),
                     (end - info.left() - 39.).max(1.),
                     &status,
                     14.,
-                    GOLD,
+                    palette(ui).gold,
                 );
                 if control
                     && action(
@@ -484,7 +796,9 @@ impl Link {
         }
         let key = (&self.target, txt(&self.view["thread"]));
         let mut list = area(ui, middle, ("history", key));
-        ScrollArea::vertical()
+        let mut from_turn = None;
+        let mut picked = None;
+        let transcript = ScrollArea::vertical()
             .id_salt("messages")
             .stick_to_bottom(true)
             .auto_shrink([false, false])
@@ -497,17 +811,21 @@ impl Link {
                         dots(
                             ui,
                             row.center() - vec2(0., 12.),
-                            if self.online { MINT } else { GOLD },
+                            if self.online {
+                                palette(ui).mint
+                            } else {
+                                palette(ui).gold
+                            },
                         );
                         center(
                             ui,
                             row.translate(vec2(0., 11.)),
                             self.wait_title(en),
                             15.,
-                            TEXT,
+                            palette(ui).text,
                         );
                     } else {
-                        body(ui, self.wait_title(en), 16., TEXT);
+                        body(ui, self.wait_title(en), 16., palette(ui).text);
                         ui.add_space(14.);
                         let row = space(ui, 48.);
                         let [retry, other] = pair(row);
@@ -554,7 +872,7 @@ impl Link {
                     return;
                 }
                 let rows = array(&self.view["rows"]);
-                if rows.is_empty() && !approval {
+                if rows.is_empty() && !approval && !echo {
                     empty(
                         ui,
                         Art::Terminal,
@@ -568,10 +886,66 @@ impl Link {
                         },
                     );
                 }
-                for (index, item) in rows.iter().enumerate() {
-                    ui.push_id(("link-message", index, txt(&item["text"])), |ui| {
-                        message(ui, en, item)
-                    });
+                let mut reply =
+                    if control && !waiting && !binding && !voice && self.send_pending.is_none() {
+                        ReplyDraft::new(
+                            (
+                                "link-mobile",
+                                &self.target,
+                                &self.pin,
+                                txt(&self.view["thread"]),
+                            ),
+                            &self.inputs[5],
+                        )
+                    } else {
+                        ReplyDraft::default()
+                    };
+                from_turn = self.messages.paint(
+                    ui,
+                    rows,
+                    en,
+                    (show_fork, &mut reply),
+                    self.destination
+                        .as_ref()
+                        .filter(|_| control)
+                        .map(|key| (&mut self.capture, key)),
+                    None,
+                );
+                picked = reply.picked;
+                if echo
+                    && let Some((_, text)) = self.send_pending.as_ref()
+                    && let Some(local) = &self.mobile_echo
+                {
+                    let matches = |row: &&V| {
+                        row["user"] == true
+                            && row["text"] == text.as_str()
+                            && (local.file.is_none() || row["files"].is_array())
+                    };
+                    if rows.iter().filter(matches).count() <= local.previous {
+                        let t = if ui.style().animation_time > 0. {
+                            (local.started.elapsed().as_secs_f32() / 0.18).min(1.)
+                        } else {
+                            1.
+                        };
+                        let fade = 1. - (1. - t).powi(3);
+                        if t < 1. {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(0.45 + 0.55 * fade);
+                            ui.add_space((1. - fade) * 10.);
+                            message(ui, en, &local.row, false, &mut ReplyDraft::default(), None);
+                            ui.add_space((1. - fade) * 6.);
+                            let line = space(ui, 17.);
+                            center(
+                                ui,
+                                line.with_min_x(line.right() - 122.),
+                                l("正在发送…", "Sending…"),
+                                12.,
+                                palette(ui).sub,
+                            );
+                        });
+                    }
                 }
                 if approval {
                     section(ui, l("需要审批", "Approval required"));
@@ -579,15 +953,60 @@ impl Link {
                     ui.add_space(10.);
                 }
             });
+        latest::show(
+            &list,
+            &transcript,
+            tr(en, "回到底部", "Jump to latest"),
+            palette(ui).mint,
+            true,
+            0.,
+        );
+        if let Some(text) = picked {
+            self.commit_edit(None);
+            self.queued = false;
+            self.inputs[5] = text;
+        }
+        if let Some(turn) = from_turn {
+            self.request_fork(&ctx, Some(&turn));
+        }
+        if !self.online {
+            let retry = bottom.with_min_x(bottom.right() - if en { 92. } else { 80. });
+            if loaded && !loading && !unavailable {
+                center(
+                    ui,
+                    bottom.with_max_x(retry.left() - 4.),
+                    l("重连中 · 只读", "Reconnecting · Read only"),
+                    13.,
+                    palette(ui).gold,
+                );
+            }
+            if action(
+                ui,
+                if loaded && !loading && !unavailable {
+                    retry
+                } else {
+                    bottom
+                },
+                "wake-sync",
+                l("立即重试", "Retry now"),
+                Tone::Subtle,
+                true,
+            ) {
+                self.refresh(&ctx);
+            }
+        }
         if !loaded {
             return;
         }
-        rule(ui, toolbar.min, toolbar.width());
         if tools {
-            self.remote_preferences(&mut area(ui, toolbar, "preferences"), en);
+            let mut preferences = area(ui, toolbar, "preferences");
+            if !switch || waiting {
+                preferences.disable();
+            }
+            self.remote_preferences(&mut preferences, en);
         }
         if stats {
-            let stats = r.with_min_y(toolbar.bottom()).with_max_y(card.top());
+            let stats = stats_rect;
             self.remote_stats(&mut area(ui, stats, "stats"), en);
         }
         if control {
@@ -600,25 +1019,40 @@ impl Link {
                     .with_max_y(bottom.bottom() - 6.),
                 buttons_width,
             );
+            if toggle {
+                let toggle_rect = edit
+                    .with_max_x(edit.left() + 43.)
+                    .with_min_y(edit.bottom() - 50.);
+                self.voice_toggle(ui, toggle_rect, en);
+                edit.min.x += 46.;
+            }
             if uploads {
                 let attach = edit
-                    .with_max_x(edit.left() + 44.)
+                    .with_min_x(edit.right() - 43.)
                     .with_min_y(edit.bottom() - 50.);
                 if waiting || binding {
-                    dots(ui, attach.center(), GOLD);
+                    dots(ui, attach.center(), palette(ui).gold);
                 } else if let Some(percent) = uploading {
-                    center(ui, attach, &format!("{percent}%"), 13., MINT);
+                    center(ui, attach, &format!("{percent}%"), 13., palette(ui).mint);
                 } else {
                     self.attachment_button(ui, attach, en);
                 }
-                edit.min.x += attach_w;
+                edit.max.x -= 46.;
             }
             let hint = if phone {
                 l("给手机留言", "Send a note")
             } else {
                 l("给 Codex 发消息", "Message Codex")
             };
-            if self.capture.active() && !self.capture.ready() {
+            if voice {
+                self.hold_voice(ui, edit, en);
+            } else if hide_sent {
+                let old = std::mem::take(&mut self.inputs[5]);
+                self.composer(ui, edit, hint);
+                if !self.composing() {
+                    self.inputs[5] = old;
+                }
+            } else if self.capture.active() && !self.capture.ready() {
                 // Keep Done and Cancel above the keyboard even on a very short
                 // landscape display. Editing resumes as soon as the file is ready.
                 let mut field = area(ui, edit, "preparing");
@@ -627,122 +1061,118 @@ impl Link {
             } else {
                 self.composer(ui, edit, hint);
             }
-            let send = send.with_min_y(send.bottom() - 50.);
-            let send = if both && !queue_above && uploading.is_none() && !waiting {
-                let [queue, primary] = split(send, send_width);
-                enqueue = action(
-                    ui,
-                    queue,
-                    (
-                        "queue",
-                        &self.pin,
-                        txt(&self.view["turn"]),
-                        self.capture.generation(),
-                    ),
-                    SendMode::Queue.label(en),
-                    Tone::Subtle,
-                    can_send,
-                );
-                primary
-            } else {
-                send
-            };
-            if binding {
-                let retry = self.can_retry_view();
-                if action(
-                    ui,
-                    send,
-                    ("retry-pin", &self.pin),
-                    if retry {
-                        l("重试", "Retry")
-                    } else {
-                        l("请稍候", "Wait")
-                    },
-                    Tone::Solid,
-                    retry,
-                ) {
-                    self.retry_view(&ctx);
-                }
-            } else if uploading.is_some() {
-                if action(
-                    ui,
-                    send,
-                    ("cancel-upload", self.capture.generation()),
-                    l("取消", "Cancel"),
-                    Tone::Danger,
-                    true,
-                ) {
-                    self.cancel_upload();
-                    ctx.request_repaint();
-                }
-            } else if enqueue
-                || action(
-                    ui,
-                    send,
-                    (
-                        "send",
-                        primary,
-                        &self.target,
-                        &self.pin,
-                        txt(&self.view["turn"]),
-                        self.capture.generation(),
-                    ),
-                    if waiting || self.send_pending.is_some() && !self.pending_here() {
-                        l("请稍候", "Wait")
-                    } else {
-                        primary.label(en)
-                    },
-                    Tone::Solid,
-                    can_send,
-                )
-            {
-                let mode = if enqueue { SendMode::Queue } else { primary };
-                if self.capture.ready() {
-                    self.send_file(&ctx, en, mode);
+            if !voice {
+                let send = send.with_min_y(send.bottom() - 50.);
+                let send = if both && !queue_above && uploading.is_none() && !waiting {
+                    let [queue, primary] = split(send, send_width);
+                    enqueue = action(
+                        ui,
+                        queue,
+                        (
+                            "queue",
+                            &self.pin,
+                            txt(&self.view["turn"]),
+                            self.capture.generation(),
+                        ),
+                        SendMode::Queue.label(en),
+                        Tone::Subtle,
+                        can_send,
+                    );
+                    primary
                 } else {
-                    self.send_message(&ctx, en, mode);
-                }
-                if self.send_pending.is_some() && self.composing() {
-                    self.commit_edit(None);
-                    ctx.request_repaint();
-                }
-            }
-            if extra {
-                line(
-                    ui,
-                    bottom.left_top() + vec2(1., 16.),
-                    bottom.width(),
-                    if let Some(pending) = &self.text_receipt {
-                        pending.label(en)
-                    } else if waiting {
-                        l(
-                            "已上传 · 等待电脑确认接收",
-                            "Uploaded · Waiting for PC receipt",
-                        )
-                    } else if uploading.is_some() {
-                        l(
-                            "上传中 · 取消会保留附件",
-                            "Uploading · Cancel to keep a draft",
-                        )
-                    } else if self.pending_here() {
-                        l("发送中…", "Sending…")
+                    send
+                };
+                if binding {
+                    let retry = self.can_retry_view();
+                    if action(
+                        ui,
+                        send,
+                        ("retry-pin", &self.pin),
+                        if retry {
+                            l("重试", "Retry")
+                        } else {
+                            l("请稍候", "Wait")
+                        },
+                        Tone::Solid,
+                        retry,
+                    ) {
+                        self.retry_view(&ctx);
+                    }
+                } else if uploading.is_some() {
+                    if action(
+                        ui,
+                        send,
+                        ("cancel-upload", self.capture.generation()),
+                        l("取消", "Cancel"),
+                        Tone::Danger,
+                        true,
+                    ) {
+                        self.cancel_upload();
+                        ctx.request_repaint();
+                    }
+                } else if enqueue
+                    || action(
+                        ui,
+                        send,
+                        (
+                            "send",
+                            primary,
+                            &self.target,
+                            &self.pin,
+                            txt(&self.view["turn"]),
+                            self.capture.generation(),
+                        ),
+                        if waiting || self.send_pending.is_some() && !self.pending_here() {
+                            l("请稍候", "Wait")
+                        } else {
+                            primary.label(en)
+                        },
+                        Tone::Solid,
+                        can_send,
+                    )
+                {
+                    let mode = if enqueue { SendMode::Queue } else { primary };
+                    let name = self.capture.display_name().map(str::to_owned);
+                    if self.capture.ready() {
+                        self.send_file(&ctx, en, mode);
                     } else {
-                        l("已提交至设备队列", "Added to device queue")
-                    },
-                    13.,
-                    receipt,
-                );
+                        self.send_message(&ctx, en, mode);
+                    }
+                    if let Some((_, text)) = self.send_pending.as_ref()
+                        && self.pending_here()
+                    {
+                        let mut row = json!({"user":true,"text":text});
+                        if let Some(file) = &name {
+                            row["files"] = json!([file]);
+                        }
+                        let previous = array(&self.view["rows"])
+                            .iter()
+                            .filter(|r| {
+                                r["user"] == true
+                                    && r["text"] == *text
+                                    && (name.is_none() || r["files"].is_array())
+                            })
+                            .count();
+                        latest::follow(&ctx, &transcript);
+                        self.mobile_echo = Some(super::LocalEcho {
+                            row,
+                            file: name,
+                            previous,
+                            started: Instant::now(),
+                        });
+                        ctx.request_repaint();
+                    }
+                    if self.send_pending.is_some() && self.composing() {
+                        self.commit_edit(None);
+                        ctx.request_repaint();
+                    }
+                }
             }
-        } else if !loading && !unavailable {
+        } else if self.online && !loading && !unavailable {
             center(
                 ui,
                 bottom,
-                if !self.online {
-                    l(
-                        "正在重连 · 上次同步内容只读",
-                        "Reconnecting · Read-only snapshot",
-                    )
-                } else if phone {
+                if phone {
                     l("只看状态，不能留言", "Status only · Notes disabled")
                 } else {
                     l(
@@ -751,15 +1181,21 @@ impl Link {
                     )
                 },
                 13.,
-                if self.online { SUB } else { GOLD },
+                palette(ui).sub,
             );
         }
-        self.attachment_picker(ui, en, uploads && !binding && self.send_pending.is_none());
+        self.attachment_picker(
+            ui,
+            en,
+            uploads && !binding && !waiting && self.send_pending.is_none(),
+        );
         let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
         if let Some(id) = picking {
             if switch && self.target == id {
-                if let Some(choice) = picker(ui, en, &self.view) {
-                    self.action(&ctx, "open", &choice);
+                match picker(ui, en, self) {
+                    Some(PickerAction::Open(id)) => self.action(&ctx, "open", &id),
+                    Some(PickerAction::Rewind) => self.request_rewind(&ctx),
+                    None => {}
                 }
             } else {
                 dismiss(&ctx);

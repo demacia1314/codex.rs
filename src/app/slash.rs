@@ -1640,7 +1640,7 @@ impl App {
                     self.edit.pinned.clone_from(&self.settings.pinned);
                     self.persist();
                 }
-                "fork" => self.chat.fork(&id, false),
+                "fork" => self.fork_current(None),
                 "side" | "btw" | "recap" => {
                     if self.side.is_some() {
                         self.notice = tr(

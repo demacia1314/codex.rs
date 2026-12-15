@@ -312,6 +312,7 @@ pub struct Settings {
     pub sidebar_folded: [bool; 4],
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
+    pub disable_proxy: bool,
     pub providers: Vec<Provider>,
     pub strategy: Strategy,
     pub dark: bool,
@@ -1254,10 +1255,11 @@ mod tests {
     }
 
     #[test]
-    fn language_and_update_preference_survive_encrypted_roundtrip() {
+    fn language_update_and_proxy_preferences_survive_encrypted_roundtrip() {
         let settings = Settings {
             language: crate::i18n::Language::English,
             disable_update_checks: true,
+            disable_proxy: true,
             ..Default::default()
         };
         settings.validate().unwrap();
@@ -1266,6 +1268,12 @@ mod tests {
             serde_json::from_slice(&crypt(&encrypted, false).unwrap()).unwrap();
         assert!(restored.language == settings.language);
         assert!(restored.disable_update_checks);
+        assert!(restored.disable_proxy);
+        assert!(
+            !serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .disable_proxy
+        );
         assert!(!Settings::default().disable_update_checks);
         assert!(Settings::default().language == crate::i18n::Language::System);
     }

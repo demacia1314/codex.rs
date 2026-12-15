@@ -9,55 +9,63 @@ impl Link {
             Stage::Idle => (
                 l("检查 GitHub 稳定版", "GitHub stable releases").into(),
                 l("检查更新", "Check"),
-                SUB,
+                palette(ui).sub,
             ),
-            Stage::Checking => (l("正在检查更新…", "Checking for updates…").into(), "", SKY),
+            Stage::Checking => (
+                l("正在检查更新…", "Checking for updates…").into(),
+                "",
+                palette(ui).sky,
+            ),
             Stage::Available(v) => (
                 format!("{} v{v}", l("发现新版本", "Available")),
                 l("下载更新", "Download"),
-                MINT,
+                palette(ui).mint,
             ),
             Stage::Downloading(n) => (
                 format!("{} {n}%", l("正在下载", "Downloading")),
                 l("取消", "Cancel"),
-                SKY,
+                palette(ui).sky,
             ),
             Stage::Ready(v) => (
                 format!("v{v} · {}", l("校验通过", "Verified")),
                 l("安装更新", "Install"),
-                MINT,
+                palette(ui).mint,
             ),
             Stage::Installing => (
                 l("请在系统窗口中确认安装", "Confirm in the system installer").into(),
                 "",
-                GOLD,
+                palette(ui).gold,
             ),
             Stage::Current => (
                 l("已是最新版本", "Up to date").into(),
                 l("再次检查", "Check"),
-                MINT,
+                palette(ui).mint,
             ),
             Stage::CheckFailed => (
                 l("暂时无法检查版本", "Cannot check for updates").into(),
                 l("重试", "Retry"),
-                GOLD,
+                palette(ui).gold,
             ),
             Stage::Failed => (
                 l("更新未完成，请重试", "Update failed. Try again.").into(),
                 l("重试", "Retry"),
-                ROSE,
+                palette(ui).rose,
             ),
             Stage::Cancelled => (
                 l("已取消，缓存已清理", "Cancelled").into(),
                 l("检查更新", "Check"),
-                SUB,
+                palette(ui).sub,
             ),
             Stage::Permission => (
                 l("允许安装后请再检查", "Allow installs, then check again").into(),
                 l("检查更新", "Check"),
-                GOLD,
+                palette(ui).gold,
             ),
-            Stage::Unsupported => (l("模拟器版本", "Emulator build").into(), "", SUB),
+            Stage::Unsupported => (
+                l("模拟器版本", "Emulator build").into(),
+                "",
+                palette(ui).sub,
+            ),
         };
         let r = space(ui, 68.);
         let (left, right) = (
@@ -71,7 +79,7 @@ impl Link {
             left.width(),
             concat!("codex.rs  v", env!("CARGO_PKG_VERSION")),
             15.,
-            TEXT,
+            palette(ui).text,
         );
         let w = if label.is_empty() {
             r.width()
@@ -100,7 +108,7 @@ impl Link {
                         "Android confirms installation. The update file is removed automatically.",
                     ),
                     13.,
-                    SUB,
+                    palette(ui).sub,
                 );
                 let r = space(ui, 46.);
                 if action(
@@ -120,7 +128,7 @@ impl Link {
                     r.left_bottom() - vec2(0., 2.),
                     r.width() * (*n as f32 / 100.),
                     2.,
-                    SKY,
+                    palette(ui).sky,
                 );
             }
             _ => {}

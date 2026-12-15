@@ -20,6 +20,7 @@ enum Action {
 enum Issue {
     Device,
     Short,
+    Silent,
     Playback,
     Save,
 }
@@ -33,6 +34,10 @@ impl Issue {
             Self::Short => tr(
                 "录音太短，请重试。",
                 "The recording was too short. Try again.",
+            ),
+            Self::Silent => tr(
+                "没有检测到声音，请检查麦克风后重录。",
+                "No sound detected. Check your microphone and record again.",
             ),
             Self::Playback => tr(
                 "无法试听，请检查音频输出。",
@@ -90,6 +95,45 @@ fn finalize(mut bytes: Vec<u8>, length: usize) -> Result<Vec<u8>, Issue> {
         return Err(Issue::Device);
     }
     bytes.truncate(HEADER + n);
+    // Use the whole clip to set one fixed gain. No pumping between syllables.
+    let samples = bytes[HEADER..].as_chunks_mut::<2>().0;
+    // A cable pop or a tap on the microphone must not set the level
+    // for the entire recording. Ignore isolated outliers only if there
+    // is sustained signal across at least ten 20 ms windows.
+    let mut levels: Vec<_> = samples
+        .chunks(RATE as usize / 50)
+        .filter_map(|frame| {
+            frame
+                .iter()
+                .map(|s| i32::from(i16::from_le_bytes(*s)).abs())
+                .max()
+        })
+        .filter(|&v| v >= 8)
+        .collect();
+    levels.sort_unstable();
+    let peak = levels.last().copied().unwrap_or_default();
+    let peak = if levels.len() >= 10 {
+        let sustained = levels[levels.len() - 1 - (levels.len() / 20).max(1)];
+        if sustained >= 16 && peak > 5 * sustained {
+            sustained
+        } else {
+            peak
+        }
+    } else {
+        peak
+    };
+    if (8..26000).contains(&peak) {
+        let target = (512 * peak).min(26000);
+        for sample in samples {
+            let value = i32::from(i16::from_le_bytes(*sample)) * target / peak;
+            let limited = if value.abs() > 26000 {
+                value.signum() * (32000 - 36_000_000 / (value.abs() - 20_000))
+            } else {
+                value
+            };
+            *sample = (limited as i16).to_le_bytes();
+        }
+    }
     let fmt = format();
     bytes[..4].copy_from_slice(b"RIFF");
     bytes[4..8].copy_from_slice(&(36 + n as u32).to_le_bytes());
@@ -146,13 +190,28 @@ fn capture(rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) -> Result<Vec<u8>
             return Err(Issue::Device);
         }
     }
-    finalize(bytes, hdr.dwBytesRecorded as usize)
+    let clip = finalize(bytes, hdr.dwBytesRecorded as usize)?;
+    audible(&clip).then_some(clip).ok_or(Issue::Silent)
+}
+
+fn audible(clip: &[u8]) -> bool {
+    clip.get(HEADER..).is_some_and(|raw| {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() >= 8)
+    })
 }
 
 fn save(dir: &Path, clip: &[u8]) -> std::io::Result<tempfile::TempPath> {
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::Builder::new()
-        .prefix("Voice-")
+        .prefix(&format!(
+            "Voice-{}s-",
+            clip.len()
+                .saturating_sub(HEADER)
+                .div_ceil(BYTES_PER_SEC as usize)
+        ))
         .suffix(".wav")
         .tempfile_in(dir)?;
     file.write_all(clip)?;
@@ -226,6 +285,191 @@ fn review(clip: &[u8], rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) {
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct Playing {
+    path: String,
+    stop: mpsc::Sender<()>,
+    started: Instant,
+}
+fn play_note(path: &str, stop: mpsc::Receiver<()>) -> Option<()> {
+    use std::io::Read;
+    let path = Path::new(path);
+    let dir = crate::runtime::home().ok()?.join("media");
+    if !(path.parent() == Some(&dir) || path.parent() == Some(&dir.join("link"))) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take((CAP + HEADER + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let header = bytes.get(..HEADER)?.to_vec();
+    let n = bytes.len() - HEADER;
+    if n > CAP || !n.is_multiple_of(2) {
+        return None;
+    }
+    let clip = finalize(bytes, n).ok()?;
+    if header != clip[..HEADER] || !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+        return None;
+    }
+    // SAFETY: verified mono PCM remains alive until WinMM stops using it.
+    unsafe {
+        if PlaySoundW(
+            clip.as_ptr().cast(),
+            null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP,
+        ) == 0
+        {
+            return None;
+        }
+        let _ = stop.recv_timeout(Duration::from_secs_f64(n as f64 / BYTES_PER_SEC as f64));
+        PlaySoundW(std::ptr::null(), null_mut(), 0);
+    }
+    Some(())
+}
+
+pub(super) fn note(ui: &mut Ui, path: &str, seconds: u32, removable: bool) -> bool {
+    let key = Id::new("playing-note");
+    let active = ui.ctx().data(|d| d.get_temp::<Playing>(key));
+    let playing = active.as_ref().filter(|a| a.path == path);
+    let width = (158. + (seconds.min(20) * 3) as f32 + if removable { 28. } else { 0. })
+        .min(ui.max_rect().width().max(94.));
+    let (r, response) = ui.allocate_exact_size(
+        vec2(width, if removable { 64. } else { 46. }),
+        Sense::hover(),
+    );
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
+    let play = ui.interact(
+        r.with_max_x(r.right() - if removable { 34. } else { 0. }),
+        response.id.with("play"),
+        Sense::click(),
+    );
+    let color = accent(ui);
+    let p = ui.painter_at(r);
+    let fill = ui.visuals().panel_fill.lerp_to_gamma(
+        color,
+        if playing.is_some() || play.hovered() {
+            0.23
+        } else {
+            0.14
+        },
+    );
+    crate::widgets::panel(
+        &p,
+        r,
+        fill,
+        Stroke::new(1_f32, fill.lerp_to_gamma(color, 0.44)),
+    );
+    let c = r.left_center() + vec2(19., 0.);
+    if playing.is_some() {
+        p.rect_filled(Rect::from_center_size(c, Vec2::splat(11.)), 1., color);
+    } else {
+        p.add(Shape::convex_polygon(
+            vec![c + vec2(-4., -7.), c + vec2(7., 0.), c + vec2(-4., 7.)],
+            color,
+            Stroke::NONE,
+        ));
+    }
+    let name = if seconds > 0 {
+        format!("{seconds}″")
+    } else {
+        tr("语音", "Voice").into()
+    };
+    let text = p.text(
+        play.rect.right_center() - vec2(12., 0.),
+        Align2::RIGHT_CENTER,
+        name,
+        FontId::proportional(15.),
+        ink(ui),
+    );
+    let bars = ((text.left() - c.x - 25.) / 5.).max(0.) as usize;
+    let motion = playing.is_some() && ui.style().animation_time > 0.;
+    if motion {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    for i in 0..bars {
+        let t = playing.map_or(0., |a| a.started.elapsed().as_secs_f32());
+        let h = 3.
+            + 8. * (i as f32 * 1.36 + if motion { t * 6. } else { 0. })
+                .sin()
+                .abs();
+        p.vline(
+            c.x + 17. + 5. * i as f32,
+            c.y - h..=c.y + h,
+            Stroke::new(2.5_f32, color),
+        );
+    }
+    let mut remove = false;
+    if removable {
+        let button = Rect::from_center_size(r.right_center() - vec2(17., 0.), Vec2::splat(30.));
+        p.text(
+            button.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(22.),
+            color,
+        );
+        remove = ui
+            .interact(button, response.id.with("remove"), Sense::click())
+            .on_hover_text(tr("移除语音", "Remove voice note"))
+            .clicked();
+    }
+    let hint = if playing.is_some() {
+        tr("停止播放", "Stop")
+    } else {
+        tr("播放语音", "Play voice note")
+    };
+    if play
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+        || (remove && playing.is_some())
+    {
+        if let Some(prev) = active.as_ref() {
+            let _ = prev.stop.send(());
+        }
+        let ctx = ui.ctx().clone();
+        ctx.data_mut(|d| d.remove::<Playing>(key));
+        if playing.is_none() && !remove {
+            let (stop, rx) = mpsc::channel();
+            let started = Instant::now();
+            let path = path.to_owned();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    Playing {
+                        path: path.clone(),
+                        stop,
+                        started,
+                    },
+                )
+            });
+            tokio::task::spawn_blocking(move || {
+                let ok = play_note(&path, rx).is_some();
+                ctx.data_mut(|d| {
+                    if d.get_temp::<Playing>(key)
+                        .is_some_and(|a| a.started == started)
+                    {
+                        d.remove::<Playing>(key);
+                        d.insert_temp(key.with(&path), !ok);
+                    }
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+    if playing.is_none() && ui.data(|d| d.get_temp::<bool>(key.with(path)) == Some(true)) {
+        response.on_hover_text(tr(
+            "无法播放，请检查本地录音文件。",
+            "Could not play the local recording.",
+        ));
+    }
+    remove
 }
 
 impl App {
@@ -346,7 +590,7 @@ impl Session {
             Phase::Opening => tr("正在开启麦克风", "Opening microphone"),
             Phase::Recording(_) => tr("正在录音", "Recording"),
             Phase::Stopping => tr("正在处理", "Processing"),
-            Phase::Saving | Phase::Saved(_) => tr("正在加入附件", "Attaching"),
+            Phase::Saving | Phase::Saved(_) => tr("正在保存语音", "Saving voice note"),
             Phase::Review {
                 playing: Some(_), ..
             } => tr("正在试听", "Playing"),
@@ -443,8 +687,8 @@ impl Session {
         }
         ui.label(
             RichText::new(tr(
-                "仅加入草稿，不会自动发送。模型需支持音频输入。",
-                "Added to your draft only. Requires a model with audio input.",
+                "按 Esc 随时取消。确认后再发送语音。",
+                "Esc to cancel. Review before sending.",
             ))
             .size(13.)
             .color(muted(ui)),
@@ -465,7 +709,7 @@ impl Session {
                     } else if ui.pixel_button(tr("试听", "Play")).clicked() {
                         next = Some(Action::Listen);
                     }
-                    if primary(ui, tr("加入附件", "Attach")).clicked() {
+                    if primary(ui, tr("加入草稿", "Add to draft")).clicked() {
                         next = Some(Action::Attach);
                     }
                 }
@@ -482,6 +726,59 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_rejects_silence_but_accepts_quiet_notes() {
+        let mut bytes = vec![0; HEADER + 4096];
+        assert!(!audible(&bytes));
+        bytes[HEADER..HEADER + 2].copy_from_slice(&(-22_i16).to_le_bytes());
+        assert!(audible(&bytes));
+    }
+    #[test]
+    fn voice_gain_preserves_silence_and_hot_samples() {
+        for (sample, expected) in [
+            (0i16, 0i16),
+            (4, 4),
+            (57, 26000),
+            (-57, -26000),
+            (8, 4096),
+            (31000, 31000),
+            (i16::MIN, i16::MIN),
+        ] {
+            let n = BYTES_PER_SEC as usize;
+            let mut bytes = vec![0; HEADER + n];
+            bytes[HEADER..HEADER + 2].copy_from_slice(&sample.to_le_bytes());
+            let result = finalize(bytes, n).unwrap();
+            assert_eq!(&result[HEADER..HEADER + 2], &expected.to_le_bytes());
+            assert!(result[HEADER + 2..].iter().all(|v| *v == 0));
+        }
+    }
+
+    #[test]
+    fn one_loud_click_does_not_mute_a_quiet_note_or_wrap_signed_samples() {
+        let n = BYTES_PER_SEC as usize;
+        let mut bytes = vec![0; HEADER + n];
+        for (i, sample) in bytes[HEADER..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let x = match i {
+                0 => i16::MAX,
+                1 => i16::MIN,
+                i if i % 2 == 0 => 57,
+                _ => -57,
+            };
+            *sample = x.to_le_bytes();
+        }
+        let wav = finalize(bytes, n).unwrap();
+        let samples = wav[HEADER..].as_chunks::<2>().0;
+        assert_eq!(i16::from_le_bytes(samples[2]), 26000);
+        assert_eq!(i16::from_le_bytes(samples[3]), -26000);
+        assert!((26000..=32000).contains(&i16::from_le_bytes(samples[0])));
+        assert!((-32000..=-26000).contains(&i16::from_le_bytes(samples[1])));
+    }
 
     #[test]
     fn pcm_header_matches_input_rate_and_limits() {
@@ -566,7 +863,7 @@ mod tests {
         click(tr("停止试听", "Stop"));
         assert!(matches!(actions.try_recv(), Ok(Action::Stop)));
         assert!(actions.try_recv().is_err());
-        click(tr("加入附件", "Attach"));
+        click(tr("加入草稿", "Add to draft"));
         assert!(matches!(actions.try_recv(), Ok(Action::Attach)));
         assert!(actions.try_recv().is_err());
     }

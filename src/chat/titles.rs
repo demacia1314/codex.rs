@@ -170,6 +170,15 @@ fn source(prompt: &str) -> &str {
         .map_or(head, |(_, body)| body);
     let mut fallback = "";
     for line in request.lines().map(str::trim) {
+        let mut line = line;
+        while let Some((_, tail)) = super::thread_reference(line) {
+            fallback = "[thread]";
+            line = tail.trim_start_matches([' ', '，', ',', '。']);
+        }
+        if line.eq_ignore_ascii_case("[audio]") || line.eq_ignore_ascii_case("audio]") {
+            fallback = "audio";
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
@@ -223,6 +232,7 @@ fn fallback(prompt: &str, media: Option<&str>) -> String {
         "/resume" => localized("恢复对话", "Resume chat"),
         "/diff" => localized("查看改动", "Review changes"),
         "/skills" => localized("管理技能", "Manage skills"),
+        "[thread]" => localized("关联对话", "Linked chat"),
         "audio" | "音频" => localized("音频分析", "Audio review"),
         "video" | "视频" => localized("视频分析", "Video review"),
         _ if media.is_some_and(crate::media::video) => localized("视频分析", "Video review"),
@@ -280,6 +290,7 @@ fn topic(prompt: &str) -> Option<String> {
             "image"
                 | "[image]"
                 | "[file]"
+                | "[thread]"
                 | "audio"
                 | "video"
                 | "图片"

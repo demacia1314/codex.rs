@@ -1,0 +1,6 @@
+{
+  "name": "pocket-kit",
+  "version": "1.0.0",
+  "description": "Review mobile layouts and proposed changes using evidence you share. Two local skills, no hooks or outside services.",
+  "skills": "./skills/"
+}

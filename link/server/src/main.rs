@@ -5,6 +5,8 @@ mod invite;
 mod monitor;
 #[path = "../../password.rs"]
 mod password;
+mod pocket;
+mod pocket_auth;
 mod subscriptions;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -90,6 +92,7 @@ fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS grants(device TEXT REFERENCES devices(id) ON DELETE CASCADE, friend TEXT REFERENCES users(name), level INTEGER, PRIMARY KEY(device,friend));
  CREATE TEMP TABLE connections(src TEXT,dst TEXT,allowed INTEGER,until INTEGER,request TEXT NOT NULL, PRIMARY KEY(src,dst));
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, event TEXT, target TEXT);").map_err(sql)?;
+    pocket_auth::migrate(db)?;
     invite::init(db)
 }
 #[derive(Default)]
@@ -258,7 +261,7 @@ fn identity(db: &Connection, token: &str) -> Result<Identity> {
     if token.len() != 64 {
         return Err(AUTH);
     }
-    db.query_row("SELECT d.id,d.owner,u.admin FROM devices d JOIN users u ON d.owner=u.name WHERE token=? AND expires>unixepoch() AND u.disabled=0",[hash(token)],|r|Ok(Identity{id:r.get(0)?, user:r.get(1)?,admin:r.get(2)?})).map_err(|_|AUTH)
+    db.query_row("SELECT d.id,d.owner,u.admin FROM devices d JOIN users u ON d.owner=u.name WHERE token=? AND expires>unixepoch() AND u.disabled=0",[hash(token)],|r|Ok(Identity{id:r.get(0)?, user:r.get(1)?,admin:r.get(2)?})).optional().map_err(sql)?.ok_or(AUTH)
 }
 fn level(db: &Connection, user: &str, id: &str) -> i64 {
     db.query_row("SELECT CASE WHEN owner=?1 THEN 2 ELSE coalesce((SELECT level FROM grants WHERE friend=?1 AND device=?2),0) END FROM devices JOIN users ON owner=name WHERE id=?2 AND expires>unixepoch() AND disabled=0",params![user,id],|r|r.get(0)).unwrap_or(0)
@@ -280,10 +283,18 @@ impl Hub {
     }
 }
 fn login(app: &App, b: &V, ip: &str) -> Result<V> {
-    issue_session(app, b, ip, None)
+    issue_session(app, b, ip, SessionKind::Client)
 }
 
-fn issue_session(app: &App, b: &V, ip: &str, console: Option<&str>) -> Result<V> {
+#[derive(Clone, Copy)]
+enum SessionKind<'a> {
+    Client,
+    Console(&'a str),
+    Pocket(&'a str),
+    LegacyPocket(&'a str),
+}
+
+fn issue_session(app: &App, b: &V, ip: &str, kind: SessionKind<'_>) -> Result<V> {
     let _slot = app.slots.try_acquire().map_err(|_| BUSY)?;
     let user = username(b)?;
     let pass = field(b, "password", password::MAX_BYTES)?;
@@ -355,12 +366,26 @@ fn issue_session(app: &App, b: &V, ip: &str, console: Option<&str>) -> Result<V>
             |r| r.get(0),
         )
         .map_err(|_| DENY)?;
-    if admin != (b["admin"] == true) || (console.is_some() && !admin) {
+    if admin != (b["admin"] == true)
+        || (matches!(kind, SessionKind::Console(_)) && !admin)
+        || (matches!(kind, SessionKind::Pocket(_) | SessionKind::LegacyPocket(_)) && admin)
+    {
         return Err(DENY);
     }
     db.execute("DELETE FROM devices WHERE expires<=unixepoch()", [])
         .map_err(sql)?;
-    if let Some(previous) = console {
+    // Match an installation only after re-verifying this account's password.
+    // Do this before the slot check so a full roster can still rotate a key.
+    let binding = match kind {
+        SessionKind::Pocket(install) => Some(pocket_auth::binding(&user, install)),
+        _ => None,
+    };
+    let previous_token = match kind {
+        SessionKind::LegacyPocket(token) => Some(hash(token)),
+        _ => None,
+    };
+    let replaced = pocket_auth::replace(&db, &user, binding.as_deref(), previous_token.as_deref())?;
+    if let SessionKind::Console(previous) = kind {
         db.execute(
             "DELETE FROM devices WHERE owner=? AND token=?",
             params![user, hash(previous)],
@@ -384,18 +409,22 @@ fn issue_session(app: &App, b: &V, ip: &str, console: Option<&str>) -> Result<V>
             user,
             label,
             hash(&token),
-            // Persistent browser sessions are revoked explicitly. Bearer clients
-            // use the original lifetime and never receive a console cookie.
-            if console.is_some() {
-                i64::MAX
-            } else if admin {
+            // Only operator API tokens have a time-based device deadline.
+            if admin && matches!(kind, SessionKind::Client) {
                 now() + 3600
             } else {
-                now() + 2592000
+                i64::MAX
             }
         ],
     )
     .map_err(sql)?;
+    if !admin {
+        db.execute(
+            "INSERT INTO device_profiles(device,linked,binding) VALUES(?,unixepoch(),?)",
+            params![id, binding],
+        )
+        .map_err(sql)?;
+    }
     audit(
         &db,
         &user,
@@ -403,6 +432,10 @@ fn issue_session(app: &App, b: &V, ip: &str, console: Option<&str>) -> Result<V>
         label,
     )?;
     db.commit().map_err(sql)?;
+    if let Some(old) = replaced {
+        pocket_auth::forget(&mut hub, &old);
+        attachments::collect(&mut hub);
+    }
     app.wake(&hub.db, &user, None)?;
     Ok(json!({"token":token,"user":user,"id":id,"label":label}))
 }
@@ -440,12 +473,35 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         {
             return Err(DENY);
         }
-        h.live.remove(target);
+        pocket_auth::forget(h, target);
         h.db.execute("DELETE FROM connections WHERE src=?1 OR dst=?1", [target])
             .map_err(sql)?;
         audit(&h.db, user, op, target)?;
     } else if me.admin {
         return manage(h, me, b, op);
+    } else if op == "revoke_offline" {
+        pocket_auth::revoke_offline(h, me, b)?;
+    } else if op == "rename_device" {
+        let label = field(b, "label", 72)?.trim();
+        if label.is_empty()
+            || label
+                .chars()
+                .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            return Err(BAD);
+        }
+        let id = field(b, "device", 32)?;
+        if h.db
+            .execute(
+                "UPDATE devices SET label=? WHERE id=? AND owner=? AND expires>unixepoch()",
+                params![label, id, user],
+            )
+            .map_err(sql)?
+            != 1
+        {
+            return Err(DENY);
+        }
+        audit(&h.db, user, op, id)?;
     } else if matches!(op, "connect" | "permit" | "disconnect" | "leave") {
         let device = field(b, "device", 32)?;
         let (src, dst) = if matches!(op, "connect" | "leave") {
@@ -491,9 +547,14 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
                 }
             }
             _ => {
+                let expected = if b.get("request").is_some() {
+                    Some(field(b, "request", 64)?)
+                } else {
+                    None
+                };
                 h.db.execute(
-                    "DELETE FROM connections WHERE src=? AND dst=?",
-                    params![src, dst],
+                    "DELETE FROM connections WHERE src=?1 AND dst=?2 AND (?3 IS NULL OR request=?3)",
+                    params![src, dst, expected],
                 )
                 .map_err(sql)?;
             }
@@ -528,17 +589,67 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         let kind = field(action, "kind", 24)?;
         if !matches!(
             kind,
-            "message" | "stop" | "allow" | "deny" | "new" | "open" | "note" | "settings"
+            "message" | "stop" | "allow" | "deny" | "new" | "open" | "note" | "settings" | "fork"
         ) || action.to_string().len() > 20000
         {
             return Err(BAD);
         }
         let pin = subscriptions::action_pin(h, me, device, b, &consent)?;
+        if kind == "fork" {
+            let id = field(action, "forkId", 64)?;
+            if pin.is_empty()
+                || pin.starts_with("draft-")
+                || b["pin"] != pin
+                || action["thread"] != pin
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || action.get("afterTurnId").is_some() && action.get("beforeTurnId").is_some()
+                || ["afterTurnId", "beforeTurnId"].iter().any(|&field| {
+                    action
+                        .get(field)
+                        .is_some_and(|t| t.as_str().is_none_or(|s| s.is_empty() || s.len() > 128))
+                })
+                || action.as_object().is_none_or(|m| {
+                    m.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "kind"
+                                | "scope"
+                                | "thread"
+                                | "turn"
+                                | "afterTurnId"
+                                | "beforeTurnId"
+                                | "forkId"
+                        )
+                    })
+                })
+            {
+                return Err(BAD);
+            }
+        }
         let peer = h
             .live
             .get_mut(device)
             .filter(|p| p.seen > now() - 40)
             .ok_or((StatusCode::CONFLICT, "Device offline"))?;
+        if peer.view["mobile"] == true
+            && (kind != "note"
+                || action.get("attachment").is_some()
+                || action["text"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 1200))
+        {
+            return Err(BAD);
+        }
+        if kind == "fork"
+            && peer
+                .pending
+                .iter()
+                .any(|p| p.source == me.id && p.action["kind"] == "fork")
+        {
+            return Err(BUSY);
+        }
         if peer.pending.len() >= 16 {
             return Err(BUSY);
         }
@@ -642,8 +753,10 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     let previous = live.watching.clone();
     let devices = list(
         &h.db,
-        "SELECT d.id,d.label,d.owner,coalesce(g.level,0),c.allowed
+        "SELECT d.id,d.label,d.owner,coalesce(g.level,0),c.allowed,
+                 CASE WHEN d.owner=?1 THEN p.linked END,p.binding IS NOT NULL
          FROM devices d JOIN users u ON d.owner=u.name
+         LEFT JOIN device_profiles p ON p.device=d.id
          LEFT JOIN grants g ON g.device=d.id AND g.friend=?1
          LEFT JOIN connections c ON c.src=?2 AND c.dst=d.id AND c.until>unixepoch()
          WHERE d.expires>unixepoch() AND u.disabled=0 AND (d.owner=?1 OR g.level>0)
@@ -655,9 +768,11 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
             let active = h.live.get(&id).filter(|p| p.seen > t - 40);
             let consent: Option<bool> = r.get(4)?;
             let ok = &u == user || consent == Some(true);
+            let mobile = active.is_some_and(|p| p.view["mobile"] == true)
+                || (&u == user && r.get::<_, bool>(6)?);
             let waiting = consent == Some(false);
             Ok(
-                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"mobile":ok&&active.is_some_and(|p|p.view["mobile"]==true),"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
+                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"linkedAt":r.get::<_,Option<i64>>(5)?,"mobile":ok&&mobile,"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
             )
         },
     )?;
@@ -742,19 +857,25 @@ fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Re
         return login(app, body, ip);
     }
     if op == "metrics" {
-        let pending = {
+        let (pending, viewers, (reserved, capacity)) = {
             let mut h = app.lock()?;
             let me = identity(&h.db, token)?;
             if !me.admin {
                 return Err(DENY);
             }
             h.limit(format!("metrics:{}", me.id), 60)?;
-            h.live.values().map(|p| p.pending.len()).sum()
+            (
+                h.live.values().map(|p| p.pending.len()).sum(),
+                h.live.values().map(|p| p.watchers.len()).sum::<usize>(),
+                h.files.usage(),
+            )
         };
         // Read a cached snapshot outside the relay lock. Never enumerate
         // processes in response to a HTTP request or wake device long polls.
         let mut result = monitor::snapshot();
         result["relay"] = app.traffic.snapshot(pending);
+        result["relay"]["viewers"] = json!(viewers);
+        result["relay"]["attachments"] = json!({"used":reserved,"total":capacity});
         result["version"] = json!(env!("CARGO_PKG_VERSION"));
         return Ok(result);
     }
@@ -844,6 +965,7 @@ fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Re
         op,
         "logout"
             | "revoke"
+            | "revoke_offline"
             | "disconnect"
             | "leave"
             | "remove"
@@ -894,14 +1016,25 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
         .unwrap_or("")
         .to_owned();
     let ip = header("x-real-ip").to_owned();
+    let web = body["web"] == true;
     let mut cursor = 0;
     let mut poll = None;
     if body["op"] == "sync" {
+        let mut max_wait = Duration::from_secs(14);
         let mut rx = {
             let mut h = app.lock()?;
             let me = identity(&h.db, &token)?;
             if me.admin {
                 return Err(DENY);
+            }
+            // A cached, pre-cookie page can start polling before the newly
+            // downloaded worker takes control. Let it make another request
+            // promptly during handoff only. Modern clients keep long polls.
+            if web && !headers.contains_key("x-codex-pocket") && h.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM device_profiles WHERE device=? AND binding IS NULL AND linked>unixepoch()-20)",
+                [&me.id], |row|row.get::<_,bool>(0),
+            ).map_err(sql)? {
+                max_wait = Duration::from_millis(750);
             }
             // HTTP cancellation can leave an earlier long poll alive. It
             // must never restore an old pin after the next poll has started.
@@ -916,8 +1049,8 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
                 .subscribe()
         };
         let refresh = body["refresh"] == true && !subscriptions::pin(&body)?.is_empty();
-        if !refresh && body["cursor"].as_u64() == Some(*rx.borrow_and_update()) {
-            let _ = tokio::time::timeout(Duration::from_secs(14), rx.changed()).await;
+        if !refresh && pocket::cursor(&body["cursor"]) == Some(*rx.borrow_and_update()) {
+            let _ = tokio::time::timeout(max_wait, rx.changed()).await;
         }
         cursor = *rx.borrow();
     }
@@ -925,7 +1058,11 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
     let mut result = tokio::task::spawn_blocking(move || dispatch(&app, &body, &token, &ip, poll))
         .await
         .map_err(|_| DB)??;
-    result["cursor"] = json!(cursor);
+    result["cursor"] = if web {
+        json!(cursor.to_string())
+    } else {
+        json!(cursor)
+    };
     Ok(Json(result))
 }
 #[tokio::main(worker_threads = 2)]
@@ -962,7 +1099,13 @@ async fn main() {
         }
     });
     let router = Router::new()
-        .route("/api", post(api))
+        .route("/api", post(pocket_auth::route))
+        .route(
+            "/app",
+            get(|| async { axum::response::Redirect::temporary("app/") }),
+        )
+        .route("/app/", get(pocket::index))
+        .route("/app/{name}", get(pocket::asset))
         .route("/admin/api", post(console::api))
         .route(
             "/admin",
@@ -1051,6 +1194,27 @@ mod tests {
         assert_eq!(
             sync(&mut h, &alice, &json!({})).unwrap()["needsPublish"],
             false
+        );
+        let change_label = json!({"device":"tab","label":"  Office PC  "});
+        assert!(mutate(&mut h, &bob, &change_label, "rename_device").is_err());
+        for bad in [" ", "Line\nbreak", "test\u{202e}abc", &"a".repeat(73)] {
+            assert!(
+                mutate(
+                    &mut h,
+                    &alice,
+                    &json!({"device":"tab","label":bad}),
+                    "rename_device"
+                )
+                .is_err()
+            );
+        }
+        mutate(&mut h, &alice, &change_label, "rename_device").unwrap();
+        assert!(
+            sync(&mut h, &tablet, &json!({})).unwrap()["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == "tab" && d["label"] == "Office PC")
         );
         let b = json!({"user":"bob","level":2});
         let a = json!({"user":"alice","device":"pc","action":{"kind":"stop"}});
@@ -1273,6 +1437,8 @@ mod tests {
         let metrics = admin(json!({"op":"metrics"})).unwrap();
         assert_eq!(metrics["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(metrics["relay"]["inflight"], 0);
+        assert_eq!(metrics["relay"]["attachments"]["used"], 0);
+        assert_eq!(metrics["relay"]["viewers"], 0);
         assert!(metrics.get("users").is_none());
         assert!(metrics.get("devices").is_none());
         let dashboard = admin(json!({"op":"admin"})).unwrap();

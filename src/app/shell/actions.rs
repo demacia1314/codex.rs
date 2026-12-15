@@ -321,12 +321,16 @@ impl App {
         let c = &self.chat;
         let mut rows = Vec::new();
         let mut push = |index, since, id: &str, review: bool, busy: bool| {
-            let state = if review {
+            // Use the same outcome as the project tree. A fresh local draft
+            // may be running before the engine has assigned a thread ID.
+            let state = if !id.is_empty() {
+                c.outcome(id)
+            } else if review {
                 Some(Outcome::Review)
             } else if busy {
                 Some(Outcome::Running)
             } else {
-                c.outcome(id)
+                None
             };
             if let Some(state) = state {
                 rows.push(Task {
@@ -408,24 +412,44 @@ impl App {
                 galley,
                 ink(ui),
             );
-            if r.on_hover_text(format!("{title}\n{status} · {}", thread.cwd))
-                .on_hover_cursor(if current {
-                    CursorIcon::Default
-                } else {
-                    CursorIcon::PointingHand
-                })
+            let locate = tr("打开并在项目中定位", "Open and reveal in project");
+            if r.on_hover_text(format!("{title}\n{status} · {}\n{locate}", thread.cwd))
+                .on_hover_cursor(CursorIcon::PointingHand)
                 .navigated()
-                && !current
             {
-                chosen = index;
+                chosen = Some(index);
             }
         }
-        if let Some(i) = chosen {
+        if let Some(index) = chosen {
+            self.reveal_task(index);
+        }
+    }
+    fn reveal_task(&mut self, index: Option<usize>) {
+        if let Some(i) = index {
+            if i >= self.chat.background.len()
+                || self.chat.managing(&self.chat.background[i].active.id)
+            {
+                return;
+            }
             self.nav.history.push(self.chat.active.clone());
             self.nav.forward.clear();
             self.chat.activate(i);
             self.reset_view();
+        } else {
+            self.chat.cancel_navigation();
+            self.page = Page::Chat;
         }
+        if self.nav.searching {
+            self.nav.searching = false;
+            self.focus_search = false;
+            self.search.clear();
+            self.chat.invalidate_search();
+        }
+        if !self.chat.active.id.is_empty() && !self.chat.temporary && !self.chat.link_loading {
+            self.chat.index_current();
+            self.nav.reveal = Some((self.chat.active.id.clone(), Instant::now()));
+        }
+        self.ctx.request_repaint();
     }
     pub(super) fn avatar(&mut self, ui: &mut Ui) {
         let logged = !self.chat.account.is_empty() || self.chat.external_auth.active().is_some();
@@ -506,6 +530,7 @@ impl App {
             return;
         }
         match action {
+            Action::Fork if thread.id == self.chat.active.id => self.fork_current(None),
             Action::Open | Action::Fork => {
                 if action == Action::Open
                     && (thread.id == self.chat.active.id
@@ -762,4 +787,83 @@ async fn task_rows_ignore_mobile_prefetch_and_read_results_but_keep_turns_and_ap
     assert!(app.task_rows().is_empty());
     app.chat.background[0].tracked = false;
     assert!(app.task_rows().is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn task_reveals_a_live_project_without_reloading_its_document() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut settings = Settings::default();
+    let target = r"E:\Games\sandbox";
+    settings.projects = (0..22)
+        .map(|i| format!("E:\\repo\\{i}"))
+        .chain([target.into()])
+        .collect();
+    settings.sidebar_folded[3] = true;
+    settings.pinned.push("selected".into());
+    let mut app = App::new(
+        &ctx,
+        settings.clone(),
+        Gateway::new(settings.clone()).unwrap(),
+    );
+    let (engine, mut wire) = crate::engine::Engine::test_channel();
+    app.chat = Chat::with_engine(engine, &settings);
+    app.chat.ready = true;
+    app.chat.active = Thread {
+        id: "selected".into(),
+        title: "live task".into(),
+        cwd: r"\\?\e:\Games\sandbox".into(),
+        ..Default::default()
+    };
+    app.chat.turn = "turn1".into();
+    app.chat.busy = true;
+    app.chat.tracked = true;
+    app.chat.draft = "kept".into();
+    app.chat.reset("another project".into());
+    app.nav.expanded.insert(target.into(), false);
+    app.nav.searching = true;
+    app.search = "no results".into();
+    while wire.try_recv().is_ok() {} // Drain initialization and reset before measuring navigation.
+    app.reveal_task(Some(0));
+    assert_eq!(app.chat.active.id, "selected");
+    assert_eq!(app.chat.draft, "kept");
+    assert!(!app.nav.searching && app.search.is_empty());
+    assert_eq!(app.chat.turn, "turn1");
+    assert!(wire.try_recv().is_err());
+    let mut labels = Vec::new();
+    for frame in 0..16 {
+        let input = RawInput {
+            time: Some(0.05 * f64::from(frame)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 810.))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.sidebar_inner(ui));
+        });
+        labels = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                if let Shape::Text(t) = s.shape {
+                    s.clip_rect
+                        .contains(t.visual_bounding_rect().center())
+                        .then(|| t.galley.text().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    assert_eq!(app.nav.expanded.get(target), Some(&true));
+    assert!(app.nav.reveal.is_none(), "{labels:?}");
+    assert_eq!(
+        labels.iter().filter(|v| v.as_str() == "live task").count(),
+        3,
+        "{labels:?}"
+    );
+    assert!(!app.settings.sidebar_folded[3]);
+    app.reveal_task(None);
+    assert!(app.nav.reveal.is_some());
+    assert_eq!(app.chat.history.len(), 1);
 }

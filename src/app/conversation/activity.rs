@@ -15,6 +15,77 @@ pub(super) fn preview(entry: &Entry) -> &str {
         .unwrap_or_else(|| tr("命令", "Command"))
 }
 
+fn line_summary(lines: usize) -> String {
+    match (lines, crate::i18n::english()) {
+        (0, _) => tr("无文本输出", "No text").to_owned(),
+        (1, true) => "1 line".to_owned(),
+        (_, true) => format!("{lines} lines"),
+        (_, false) => format!("{lines} 行输出"),
+    }
+}
+
+fn status(entry: &Entry) -> Option<(crate::chat::Outcome, String)> {
+    use crate::chat::Outcome::*;
+    if entry.running {
+        return Some((Running, tr("运行中", "Running").into()));
+    }
+    if entry.command.is_some_and(|c| c.declined) {
+        return Some((Stopped, tr("已拒绝", "Declined").into()));
+    }
+    if entry.failed && entry.activity.is_some() {
+        let mut text = tr("失败", "Failed").to_owned();
+        if let Some(code) = entry.command.and_then(|c| c.exit) {
+            text.push_str(&format!(" ({code})"));
+        }
+        if let Some(c) = entry.command {
+            text.push_str(&format!(" · {}", line_summary(c.lines)));
+        }
+        return Some((Error, text));
+    }
+    entry.command.map(|result| {
+        (
+            Finished,
+            format!("{} · {}", tr("完成", "Done"), line_summary(result.lines)),
+        )
+    })
+}
+
+pub(super) fn caption(ui: &Ui, entry: &Entry) -> std::sync::Arc<eframe::egui::Galley> {
+    let mut job = eframe::egui::text::LayoutJob::default();
+    let decoration = ui.spacing().indent + ui.spacing().button_padding.x * 2. + 6.;
+    job.wrap.max_width = (ui.available_width() - decoration).max(36.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let mut gap = 0.;
+    if let Some((state, label)) = status(entry) {
+        let color = super::super::shell::status_badge(ui, state).1;
+        job.append(
+            &label,
+            0.,
+            TextFormat::simple(TextStyle::Small.resolve(ui.style()), color),
+        );
+        gap = 10.;
+    }
+    // Cap work even for an entire shell script on a single line.
+    let text = short(
+        preview(entry),
+        (job.wrap.max_width / 4.).clamp(8., 640.) as usize,
+    );
+    job.append(
+        &text,
+        gap,
+        TextFormat::simple(
+            TextStyle::Monospace.resolve(ui.style()),
+            if entry.failed {
+                ui.visuals().error_fg_color
+            } else {
+                muted(ui)
+            },
+        ),
+    );
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
 pub(super) fn art(entry: &Entry) -> Art {
     match entry.activity {
         Some(Activity::Mcp) => Art::Plugin,
@@ -92,6 +163,18 @@ fn title(rows: &[Entry]) -> (String, &Entry, bool) {
             text.push_str(&format!(" · {failures} 次失败"));
         }
     }
+    if failures == 0
+        && running.is_none()
+        && let Some(total) = rows.iter().try_fold(0usize, |sum, r| {
+            r.command.map(|c| sum.saturating_add(c.lines))
+        })
+    {
+        text.push_str(&format!(
+            " · {} · {}",
+            tr("完成", "Done"),
+            line_summary(total)
+        ));
+    }
     (
         text,
         running.or(failed).unwrap_or(&rows[n - 1]),
@@ -128,23 +211,30 @@ pub(super) fn header(ui: &mut Ui, rows: &[Entry]) -> bool {
             .to_vec(),
         Stroke::new(1.7_f32, muted(ui)),
     ));
-    let label = painter.text(
-        left + vec2(52., 0.),
-        Align2::LEFT_CENTER,
-        &status,
-        font.clone(),
-        tone,
-    );
-    if !first.expanded && rect.right() - label.right() > 68. {
-        let limit = ((rect.right() - label.right() - 24.) / (font.size * 0.63)).max(4.) as usize;
-        painter.text(
-            label.right_center() + vec2(16., 0.),
-            Align2::LEFT_CENTER,
-            short(preview(detail).trim_start_matches("MCP · "), limit),
-            FontId::monospace(font.size.min(14.)),
-            muted(ui),
+    let max_width = (rect.width() - 54.).max(1.);
+    let mut job = eframe::egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.append(&status, 0., TextFormat::simple(font.clone(), tone));
+    if !first.expanded {
+        let excerpt = short(
+            preview(detail).trim_start_matches("MCP · "),
+            (max_width / 4.).clamp(8., 640.) as usize,
+        );
+        job.append(
+            &excerpt,
+            14.,
+            TextFormat::simple(FontId::monospace(font.size.min(14.)), muted(ui)),
         );
     }
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let res = if galley.elided {
+        res.on_hover_text(&status)
+    } else {
+        res
+    };
+    painter.galley(left + vec2(52., -galley.size().y * 0.5), galley, tone);
     res.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::CollapsingHeader,
@@ -180,6 +270,45 @@ mod tests {
         ] {
             assert_eq!(unwrap_shell(cmd), expected);
         }
+    }
+    #[test]
+    fn output_is_separate_from_status_and_setup_is_only_hidden_in_preview() {
+        let setup = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $OutputEncoding = [Text.UTF8Encoding]::new(); ";
+        let raw = format!("powershell.exe -Command \"{setup}rg choice\"");
+        let item = |out: &str, code: i32| {
+            Entry::parse(
+                &serde_json::json!({
+                    "type":"commandExecution", "command":raw, "status":"completed",
+                    "aggregatedOutput":out, "exitCode":code
+                }),
+                "turn",
+            )
+            .unwrap()
+        };
+        let a = item("", 0);
+        assert_eq!(preview(&a), "rg choice");
+        assert_eq!(a.label, raw);
+        assert_eq!(unwrap_shell(setup), setup);
+        assert!(a.body.is_empty());
+        assert!(status(&a).unwrap().1.contains(&line_summary(0)));
+        let b = item("good\r\nnext\n", 0);
+        assert_eq!(b.body, "good\r\nnext\n");
+        assert!(status(&b).unwrap().1.contains(&line_summary(2)));
+        assert!(title(&[a, b]).0.contains(&line_summary(2)));
+        let c = item("invalid option", -1);
+        assert!(status(&c).unwrap().1.contains("(-1)"));
+        assert!(c.failed);
+        assert_eq!(c.body, "invalid option");
+        let mut in_progress = Entry {
+            running: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            status(&in_progress),
+            Some((crate::chat::Outcome::Running, _))
+        ));
+        in_progress.running = false;
+        assert!(status(&in_progress).is_none());
     }
     #[test]
     fn failure_cannot_be_masked_by_a_later_success() {

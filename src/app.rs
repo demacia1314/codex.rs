@@ -26,6 +26,8 @@ mod instructions;
 mod interactions;
 mod link;
 mod native_picker;
+#[cfg(feature = "ui-smoke")]
+mod scroll_probe;
 use native_picker::{FileAction, Pick};
 mod preferences;
 mod prompts;
@@ -119,6 +121,8 @@ pub struct App {
     entered: Instant,
     #[cfg(feature = "ui-smoke")]
     capture_frame: Option<u64>,
+    #[cfg(feature = "ui-smoke")]
+    scroll_probe: Option<scroll_probe::Probe>,
 }
 
 impl App {
@@ -150,6 +154,8 @@ impl App {
             entered: Instant::now(),
             #[cfg(feature = "ui-smoke")]
             capture_frame: None,
+            #[cfg(feature = "ui-smoke")]
+            scroll_probe: None,
             edit: settings.clone(),
             save_choice_at: None,
             transition,
@@ -314,6 +320,8 @@ fn close_window(ctx: &Context) {
 
 impl App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        #[cfg(feature = "ui-smoke")]
+        let began = Instant::now();
         self.prompt_refresh.poll(&mut self.prompts);
         if let Some(deadline) = self.save_choice_at {
             if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
@@ -358,6 +366,7 @@ impl App {
             let starting = self.chat.waiting("initialize");
             let target = self.chat.loading.as_ref().map(|(_, t)| t.id.clone());
             self.chat.poll(ctx);
+            self.apply_pending_proxy();
             if self.chat.ready {
                 self.updater.cleanup_after_startup();
             }
@@ -589,7 +598,12 @@ impl App {
         self.route_dialog(ctx);
         self.link_window(ctx);
         #[cfg(feature = "ui-smoke")]
-        self.capture(ctx);
+        {
+            if let Some(probe) = &mut self.scroll_probe {
+                probe.update_cost(began, frame.info().cpu_usage);
+            }
+            self.capture(ctx);
+        }
     }
 }
 
@@ -1050,9 +1064,20 @@ impl App {
                 }
                 Ok(
                     view @ ("settings" | "theme" | "settings-narrow" | "fonts" | "fonts-small"
-                    | "fonts-light" | "fonts-max" | "shortcuts"),
+                    | "fonts-light" | "fonts-max" | "shortcuts" | "proxy-on" | "proxy-off"),
                 ) => {
-                    if view == "fonts-light" {
+                    if view == "proxy-on" {
+                        self.chat.core_system_proxy = Some(true);
+                        self.settings.dark = true;
+                        self.edit.dark = true;
+                    }
+                    if view == "proxy-off" {
+                        self.chat.core_system_proxy = Some(true);
+                        self.settings.disable_proxy = true;
+                        self.edit.disable_proxy = true;
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 550.)));
+                    }
+                    if view == "fonts-light" || view == "proxy-off" {
                         self.settings.dark = false;
                         self.edit.dark = false;
                     }
@@ -1086,21 +1111,29 @@ impl App {
                     "thread" | "terminal" | "narrow" | "light" | "summary" | "access" | "agents"
                     | "find" | "files" | "files-narrow" | "git" | "git-narrow" | "archive"
                     | "drafts" | "queue" | "media" | "media-hover" | "history-menu" | "background"
-                    | "commands-closed" | "commands-open" | "commands-find" | "mcp-log"
-                    | "instructions" | "activity" | "effort-picker" | "welcome" | "access-picker"
-                    | "selector-small" | "effort-small" | "link-preview" | "approval"
-                    | "agent-table" | "agent-table-light" | "agent-table-small" | "approval-small"
-                    | "short-titles" | "agent-strip" | "agent-cards" | "baseline" | "current"
-                    | "skill-create" | "mcp-create" | "rewind" | "split" | "rename-title"
-                    | "interrupted" | "effort-light" | "snippets" | "snippets-light"
-                    | "snippets-small" | "snippets-long",
+                    | "commands-closed" | "commands-open" | "commands-find" | "commands-small"
+                    | "output" | "output-small" | "output-light" | "mcp-log" | "instructions"
+                    | "activity" | "effort-picker" | "welcome" | "access-picker" | "selector-small"
+                    | "effort-small" | "link-preview" | "approval" | "agent-table"
+                    | "agent-table-light" | "agent-table-small" | "approval-small" | "short-titles"
+                    | "agent-strip" | "agent-cards" | "baseline" | "current" | "skill-create"
+                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
+                    | "missing-reply" | "effort-light" | "snippets" | "snippets-light"
+                    | "snippets-small" | "snippets-long" | "references" | "fork" | "fork-small"
+                    | "questions" | "questions-light" | "questions-small" | "fork-light"
+                    | "frame-scroll" | "latest" | "latest-light",
                 ) => {
-                    if matches!(
+                    self.settings.dark = !matches!(
                         std::env::var("VIEW").as_deref(),
-                        Ok("light" | "effort-light" | "snippets-light" | "agent-table-light")
-                    ) {
-                        self.settings.dark = false;
-                    }
+                        Ok("light"
+                            | "effort-light"
+                            | "snippets-light"
+                            | "agent-table-light"
+                            | "fork-light"
+                            | "questions-light"
+                            | "output-light"
+                            | "latest-light")
+                    );
                     if matches!(
                         std::env::var("VIEW").as_deref(),
                         Ok("narrow"
@@ -1109,6 +1142,10 @@ impl App {
                             | "selector-small"
                             | "effort-small"
                             | "snippets-small"
+                            | "fork-small"
+                            | "questions-small"
+                            | "commands-small"
+                            | "output-small"
                             | "agent-table-small"
                             | "approval-small")
                     ) {
@@ -1203,6 +1240,53 @@ impl App {
                     }
                     if let Ok(view) = std::env::var("VIEW") {
                         match view.as_str() {
+                            "frame-scroll" | "latest" | "latest-light" => {
+                                self.settings.dark = view != "latest-light";
+                                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
+                                    1190., 780.,
+                                )));
+                                self.chat.ready = true;
+                                self.chat.entries=(0..320).flat_map(|n|{
+                                    let mut group=Vec::new();
+                                    for (i,text) in [
+                                        format!("第 {} 轮 · 请检查移动端的附件与网络恢复。",n+1),
+                                        format!("已完成第 {} 组文件校验，耗时 {} 毫秒。\n\n**验证结果**  \n- 照片、视频及音频的摘要匹配\n- 断线恢复后仅收到了一个回执",n+1,46+n%30),
+                                    ].into_iter().enumerate(){
+                                        group.push(crate::chat::Entry{id:format!("s{n}-{i}"),turn_id:format!("t{n}"),user:i==0,body:text,..Default::default()});
+                                    }
+                                    group
+                                }).collect();
+                                if view == "frame-scroll" {
+                                    self.scroll_probe = scroll_probe::Probe::new();
+                                } else {
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(Id::new("preview-scroll"), true)
+                                    });
+                                }
+                            }
+                            "fork" | "fork-small" | "fork-light" => {
+                                self.chat.ready = true;
+                                self.chat.access = crate::engine::Access::Full;
+                                self.chat.draft = tr(
+                                    "这里保留着原对话的草稿。",
+                                    "An unsent draft in the original conversation.",
+                                )
+                                .into();
+                            }
+                            "references" => {
+                                self.chat.draft="codex://threads/01234567-89ab-4cde-8fed-123456789abc 接管这个对话，再试一下语音和图片。".into();
+                                self.chat.history[1].id =
+                                    "01234567-89ab-4cde-8fed-123456789abc".into();
+                                self.chat.entries.truncate(2);
+                                self.chat.entries[0].body="手机端那个对话框那里可以学一下微信，点小键盘快捷转语音，附件只需要拍照或者文件，UI也重构一下。拍照进去可以录视频。注意一定要高性能，没bug".into();
+                                self.chat.entries[1].body = "已经保留了你的草稿。".into();
+                                self.chat.entries.push(crate::chat::Entry {
+                                    user: true,
+                                    id: "voice".into(),
+                                    media: vec![r"C:\demo\Voice-3s-demo.wav".into()],
+                                    ..Default::default()
+                                });
+                            }
                             "snippets" | "snippets-light" | "snippets-small" | "snippets-long" => {
                                 self.chat.entries.truncate(2);
                                 self.chat.entries[0].body = tr(
@@ -1246,13 +1330,17 @@ impl App {
                                     .to_vec(),
                                 );
                             }
-                            "interrupted" => {
+                            "interrupted" | "missing-reply" => {
                                 self.chat.ready = true;
                                 self.chat.entries.pop();
                                 self.chat.entries.push(crate::chat::Entry {
                                     id: "turn-end".into(),
                                     turn_id: "two".into(),
-                                    end: Some(crate::chat::TurnEnd::Interrupted),
+                                    end: Some(if view == "missing-reply" {
+                                        crate::chat::TurnEnd::MissingReply
+                                    } else {
+                                        crate::chat::TurnEnd::Interrupted
+                                    }),
                                     elapsed: Some(20),
                                     ..Default::default()
                                 });
@@ -1324,7 +1412,39 @@ impl App {
                                         .to_string(),
                                 ]);
                             }
-                            "commands-closed" | "commands-open" | "commands-find" => {
+                            "questions" | "questions-light" | "questions-small" => {
+                                let title = tr(
+                                    "这次检查完成后，想先看哪一项？",
+                                    "What would you like to review first?",
+                                );
+                                let first = tr("先看运行结果", "Show the results first");
+                                let second = tr(
+                                    "先对比改动，再看每一步的检查记录",
+                                    "Compare the changes, then show the individual checks",
+                                );
+                                self.chat.entries.clear();
+                                self.chat.draft.clear();
+                                for item in [
+                                    serde_json::json!({"id":"do","type":"userMessage","content":[{"type":"text","text":tr("检查新版本的启动速度","Check startup time for the new build")}]}),
+                                    serde_json::json!({"id":"c1","type":"commandExecution","command":r#"powershell -Command "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $OutputEncoding = [Text.UTF8Encoding]::new(); cargo test --release""#,"aggregatedOutput":"startup ... ok\nwarm_start ... ok\n","exitCode":0,"status":"completed"}),
+                                    serde_json::json!({"id":"ask","type":"agentMessage","phase":"final_answer","delivery":"async","text":format!("{title}\n- {first}\n- {second}"),"questions":[{"title":title,"options":[first,second]}]}),
+                                ] {
+                                    self.chat.entries.push(
+                                        crate::chat::Entry::parse(&item, "view-question").unwrap(),
+                                    );
+                                }
+                            }
+                            "output" | "output-light" | "output-small" => {
+                                self.chat.entries.truncate(3);
+                                self.chat.entries.push(crate::chat::Entry::parse(&serde_json::json!({
+                                    "id":"preview-cli","type":"commandExecution","status":"completed",
+                                    "command":"cargo test --locked --release --workspace --quiet",
+                                    "exitCode":0,
+                                    "aggregatedOutput":"running 3 tests\n...\ntest result: ok. 3 passed; 0 failed"
+                                }),"batch").unwrap());
+                            }
+                            "commands-closed" | "commands-open" | "commands-find"
+                            | "commands-small" => {
                                 let cmds = [
                                     "git status --short",
                                     "rg paint src",
@@ -1332,10 +1452,15 @@ impl App {
                                     "cargo fmt --check",
                                     "git diff --stat",
                                 ];
-                                self.chat.entries.splice(3..4,cmds.into_iter().enumerate().map(|(i,c)|crate::chat::Entry{
-                                    id:format!("cmd-{i}"),turn_id:"batch".into(),activity:Some(crate::chat::Activity::Command),
-                                    label: format!(r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "{c}""#),
-                                    expanded:i==0&&view=="commands-open",body: if i==2 {"test paint_switch ... ok"} else {"Exit code 0"}.into(),..Default::default()
+                                self.chat.entries.splice(3..4,cmds.into_iter().enumerate().map(|(i,c)| {
+                                    let mut row = crate::chat::Entry::parse(&serde_json::json!({
+                                        "id":format!("cmd-{i}"),"type":"commandExecution","status":"completed",
+                                        "command":format!(r#""C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $OutputEncoding = [Text.UTF8Encoding]::new(); {c}""#),
+                                        "exitCode":if i==3 {1} else {0},
+                                        "aggregatedOutput":match i {1=>"src/paint.rs\nsrc/render.rs",2=>"test paint_switch ... ok",3=>"Diff in src/lib.rs",_=>""}
+                                    }),"batch").unwrap();
+                                    row.expanded=i==0 && matches!(view.as_str(),"commands-open" | "commands-small");
+                                    row
                                 }));
                                 if view == "commands-find" {
                                     self.find.open("paint_switch");
@@ -1599,6 +1724,10 @@ impl App {
             self.menu_preview(ctx);
         }
         if std::env::var_os("CODEX_RS_CLOSE_TRACE").is_some() {
+            return;
+        }
+        if let Some(probe) = &mut self.scroll_probe {
+            probe.sample(ctx);
             return;
         }
         // Record only this smoke fixture's GPU frames, never the desktop.

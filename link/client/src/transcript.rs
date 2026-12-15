@@ -55,12 +55,56 @@ fn split(source: &str) -> Vec<Part<'_>> {
 
 // File summaries in a shared transcript are inert, even if a name looks
 // like a URL. Keep the extension legible when the name is clipped.
-pub(super) fn files(ui: &mut Ui, item: &V) {
+/// Strip only the relay's collision-resistant filename prefix. This is
+/// display text only, never a replacement path or an upload identifier.
+pub fn attachment_label(name: &str) -> &str {
+    name.split_once('-')
+        .filter(|(id, rest)| {
+            !rest.is_empty() && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+        .map_or(name, |(_, rest)| rest)
+}
+/// A zero duration denotes a note from a client before duration tagging.
+pub fn voice_note(name: &str) -> Option<u32> {
+    let name = name.rsplit(['/', '\\']).next()?;
+    let stem = attachment_label(name).strip_suffix(".wav")?;
+    let body = stem
+        .strip_prefix("voice-")
+        .or_else(|| stem.strip_prefix("Voice-"))?;
+    if body.is_empty()
+        || !body
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return None;
+    }
+    Some(
+        body.split_once("s-")
+            .and_then(|(n, _)| n.parse::<u32>().ok())
+            .filter(|n| *n <= 90)
+            .unwrap_or_default(),
+    )
+}
+pub(super) fn files(ui: &mut Ui, item: &V, en: bool) {
+    files_with_player(ui, item, en, |_| None);
+}
+pub(super) fn files_with_player(
+    ui: &mut Ui,
+    item: &V,
+    en: bool,
+    playback: impl Fn(&str) -> Option<bool>,
+) -> Option<String> {
+    let mut clicked = None;
     for name in array(&item["files"]).iter().take(16).filter_map(V::as_str) {
-        let name: String = name.chars().take(96).filter(|c| !c.is_control()).collect();
+        let name: String = attachment_label(name)
+            .chars()
+            .take(96)
+            .filter(|c| !c.is_control())
+            .collect();
         if name.is_empty() {
             continue;
         }
+        let voice = voice_note(&name);
         let ext = name
             .rsplit_once('.')
             .map(|(_, ext)| ext)
@@ -69,11 +113,15 @@ pub(super) fn files(ui: &mut Ui, item: &V) {
             })
             .map(str::to_ascii_uppercase)
             .unwrap_or_default();
-        let w = ui.available_width().min(336.);
+        let w = ui
+            .available_width()
+            .min(if voice.is_some() { 196. } else { 336. });
         if w < 60. {
             continue;
         }
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+        let playing = voice.and_then(|_| playback(&name));
+        let h = if playing.is_some() { 44. } else { 36. };
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
         if !ui.is_rect_visible(r) {
             continue;
         }
@@ -90,6 +138,54 @@ pub(super) fn files(ui: &mut Ui, item: &V) {
             ui.visuals().faint_bg_color,
             Stroke::new(1_f32, accent.gamma_multiply(0.33)),
         );
+        if let Some(sec) = voice {
+            if let Some(active) = playing {
+                let response = ui.interact(r, resp.id.with("listen"), Sense::click());
+                let hint = if active {
+                    tr(en, "停止播放", "Stop playback")
+                } else {
+                    tr(en, "播放录音", "Play recording")
+                };
+                response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
+                if response.clicked() {
+                    clicked = Some(name.clone());
+                }
+                if r.width() >= 145. {
+                    let c = r.right_center() - vec2(21., 0.);
+                    if active {
+                        p.rect_filled(Rect::from_center_size(c, Vec2::splat(11.)), 1., accent);
+                    } else {
+                        p.add(Shape::convex_polygon(
+                            vec![c + vec2(-4., -7.), c + vec2(6., 0.), c + vec2(-4., 7.)],
+                            accent,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            }
+            let center = r.left_center() + vec2(10., 0.);
+            for (i, h) in [3., 6., 9., 4., 7., 3.].iter().enumerate() {
+                p.vline(
+                    center.x + 4. * i as f32,
+                    center.y - h..=center.y + h,
+                    Stroke::new(2_f32, accent),
+                );
+            }
+            let label = if en { "Voice" } else { "语音" };
+            let label = if sec > 0 {
+                format!("{label}   {sec}″")
+            } else {
+                label.into()
+            };
+            p.with_clip_rect(r).text(
+                center + vec2(32., 0.),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(15.),
+                accent,
+            );
+            continue;
+        }
         paint(ui, Art::Files, r.left_center() + vec2(18., 0.), 21., 0.);
         let mut text = r.shrink2(vec2(10., 0.)).with_min_x(r.left() + 35.);
         if !ext.is_empty() && w > 170. {
@@ -114,7 +210,141 @@ pub(super) fn files(ui: &mut Ui, item: &V) {
         );
         resp.on_hover_text(name);
     }
+    clicked
 }
+// Never render provider bodies, credentials or unrecognized diagnostics.
+fn failure_title(en: bool, reason: &str) -> &'static str {
+    match reason {
+        "AUTH" => tr(
+            en,
+            "服务未授权，请检查登录状态或密钥",
+            "Check your sign-in or API key.",
+        ),
+        "ACCESS" => tr(
+            en,
+            "没有使用此服务或模型的权限",
+            "This service or model is not available to this account.",
+        ),
+        "LIMIT" => tr(
+            en,
+            "已达到用量限制，请检查服务额度",
+            "Usage limit reached. Check your service allowance.",
+        ),
+        "RATE" => tr(
+            en,
+            "请求过于频繁，请稍后重试",
+            "Rate limited. Try again later.",
+        ),
+        "BUSY" => tr(en, "服务繁忙，请稍后重试", "Service busy. Try again later."),
+        "MODEL" => tr(
+            en,
+            "找不到所选模型，请检查模型 ID",
+            "Model unavailable. Check the model ID.",
+        ),
+        "ENDPOINT" => tr(
+            en,
+            "找不到服务地址，请检查基础地址和协议",
+            "Service unavailable. Check the base URL and API type.",
+        ),
+        "INPUT" => tr(
+            en,
+            "服务未接受本次输入，请检查模型和协议",
+            "Request rejected. Check the model and API type.",
+        ),
+        "LENGTH" => tr(
+            en,
+            "已超出上下文窗口，请精简输入或新建对话",
+            "Context full. Shorten the input or start a new chat.",
+        ),
+        "PARTIAL" => tr(
+            en,
+            "回复未完成，已保留收到的内容",
+            "Reply incomplete. Received content was kept.",
+        ),
+        "LINK" => tr(
+            en,
+            "未能连接模型服务，请检查网络和代理",
+            "Could not connect. Check the network and proxy.",
+        ),
+        "UNKNOWN" => tr(
+            en,
+            "本轮未完成，请核对服务设置后重试",
+            "This turn did not finish. Check your provider and retry.",
+        ),
+        _ => tr(en, "本轮执行失败", "Turn failed"),
+    }
+}
+
+/// Turn-level status has no sender, file access, tool output or fork action.
+/// Never interpret text from a remote error as markup.
+pub(super) fn notice(ui: &mut Ui, row: &V, en: bool) -> bool {
+    if row["user"] == true {
+        return false;
+    }
+    let kind = txt(&row["kind"]);
+    let title = match kind {
+        "missing" => tr(
+            en,
+            "本轮已结束，未收到最终回复",
+            "Turn ended without a final reply",
+        ),
+        "failed" => failure_title(en, txt(&row["reason"])),
+        "interrupted" => tr(en, "本轮已中断", "Turn interrupted"),
+        _ => return false,
+    };
+    let color = if kind == "failed" {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().warn_fg_color
+    };
+    let painter = ui.painter().clone();
+    let under = painter.add(Shape::Noop);
+    let bounds = Frame::new()
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let (r, _) = ui.allocate_exact_size(vec2(14., 18.), Sense::hover());
+                let p = ui.painter();
+                let center = r.center().round();
+                let bar = |x, y, w, h| {
+                    p.rect_filled(
+                        Rect::from_center_size(center + vec2(x, y), vec2(w, h)),
+                        0,
+                        color,
+                    );
+                };
+                match kind {
+                    "interrupted" => {
+                        bar(-3., 0., 3., 12.);
+                        bar(3., 0., 3., 12.);
+                    }
+                    "failed" => {
+                        for i in -2..=2 {
+                            let y = i as f32 * 2.5;
+                            bar(y, y, 3., 3.);
+                            bar(-y, y, 3., 3.);
+                        }
+                    }
+                    _ => {
+                        bar(0., -2., 3., 8.);
+                        bar(0., 5., 3., 3.);
+                    }
+                }
+                ui.add(Label::new(RichText::new(title).size(14.).color(color)).wrap());
+            })
+        })
+        .response
+        .rect;
+    if ui.is_rect_visible(bounds) {
+        painter.set(
+            under,
+            pixel::panel_shape(&painter, bounds, color.gamma_multiply(0.085), Stroke::NONE),
+        );
+    }
+    true
+}
+
 pub(super) fn partial(ui: &mut Ui, en: bool) {
     let warning = tr(
         en,
@@ -195,6 +425,9 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
             }
             Part::Block(info, code) => {
                 flush(ui, &mut job, &mut targets);
+                if i > 0 {
+                    ui.add_space(6.);
+                }
                 let language = info.as_deref().and_then(|s| s.split_whitespace().next());
                 ui.push_id(("block", i), |ui| {
                     snippet::show(ui, &code, Kind::Code(language), en, touch)

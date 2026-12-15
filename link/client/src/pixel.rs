@@ -2,8 +2,9 @@
 use egui::emath::GuiRounding;
 use egui::*;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Art {
+    Fork,
     Write,
     Search,
     Plugin,
@@ -53,6 +54,10 @@ impl Art {
             Folder => (
                 ".44444..........\n4333334.........\n43333334444444..\n432222233333332.\n42wwwwwwwwwwww2.\n4444444444444444\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n4333333333333332\n.22222222222221.",
                 gold,
+            ),
+            Fork => (
+                "..4444....4444..\n.433332..433332.\n.431132..431132.\n.431132..431132.\n.233332..233332.\n..2332....2332..\n...32......32...\n...32.....332...\n...333333332....\n...32222222.....\n..4444..........\n.433332.........\n.431132.........\n.431132.........\n.233332.........\n..2222..........",
+                [0x085644, 0x14ac78, 0x44f7ac, 0xc2ffdd],
             ),
             Write => (
                 "..wwwwwwww...pp.\n.wgggggggg..prrp\n.wggggggg..wwrrp\n.wgddddd..4ggwr.\n.wggggg..4334g..\n.wgggg..43332...\n.wgdd..43332....\n.wgg..43332..g..\n.wg..43332..wg..\n.wg..ww32..wwg..\n.wg..kww..wwwg..\n.wg..kk..wwwwg..\n.wggggggggggwg..\n.wwwwwwwwwwwwg..\n..ggggggggggg...",
@@ -253,6 +258,7 @@ pub fn paint(ui: &Ui, art: Art, center: Pos2, size: f32, energy: f32) {
 fn sprites_have_theme_ink_and_never_rescale_during_hover() {
     use Art::*;
     for art in [
+        Fork,
         Write,
         Search,
         Plugin,
@@ -379,4 +385,67 @@ pub fn panel_shape(painter: &Painter, rect: Rect, fill: Color32, stroke: Stroke)
     }
     strip(edge, 2. * unit, w - 2. * edge, h - 4. * unit, fill);
     mesh.into()
+}
+
+#[cfg(test)]
+#[test]
+fn ios_atlas_matches_native_pixel_art() {
+    // Keep the public web assets independent of the APK while sharing this
+    // exact 18x18 raster. CSS offsets correspond to this row, in order.
+    use Art::*;
+    use std::fmt::Write;
+    let arts = [
+        Prompt, Write, Fork, Chip, Keyboard, Monitor, Avatar, Shield, Star, Phone, Chat, Files,
+        Terminal, Network, Clock, Folder, Plugin, Search,
+    ];
+    let w = GRID * arts.len();
+    let h = 2 * GRID;
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" shape-rendering="crispEdges">"#
+    );
+    for (row, dark) in [true, false].into_iter().enumerate() {
+        for (col, art) in arts.iter().enumerate() {
+            let image = raster(*art, dark);
+            let mut paths = std::collections::BTreeMap::<u32, String>::new();
+            for y in 0..GRID {
+                let mut x = 0;
+                while x < GRID {
+                    let c = image[(x, y)];
+                    let a = x;
+                    x += 1;
+                    while x < GRID && image[(x, y)] == c {
+                        x += 1;
+                    }
+                    if c == Color32::TRANSPARENT {
+                        continue;
+                    }
+                    let key = u32::from_be_bytes([0, c.r(), c.g(), c.b()]);
+                    let n = x - a;
+                    write!(paths.entry(key).or_default(), "M{a} {y}h{n}v1h-{n}z").unwrap();
+                }
+            }
+            write!(
+                svg,
+                "\n<g id=\"{art:?}-{row}\" transform=\"translate({} {})\">",
+                col * GRID,
+                row * GRID
+            )
+            .unwrap();
+            for (color, path) in paths {
+                write!(svg, "<path fill=\"#{color:06x}\" d=\"{path}\"/>").unwrap();
+            }
+            svg.push_str("</g>");
+        }
+    }
+    svg.push_str("\n</svg>\n");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pocket/pixels.svg");
+    if std::env::var("CODEX_REBUILD_IOS_ICONS").as_deref() == Ok("1") {
+        std::fs::write(&path, &svg).unwrap();
+    }
+    assert!(
+        std::fs::read_to_string(&path)
+            .as_deref()
+            .is_ok_and(|s| s.replace("\r\n", "\n") == svg),
+        "Refresh pixels.svg using CODEX_REBUILD_IOS_ICONS=1 and this test"
+    );
 }

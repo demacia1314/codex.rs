@@ -43,7 +43,7 @@ fn dispatch(app: &App, b: &V, headers: &HeaderMap) -> Result<(HeaderMap, Json<V>
             .get("x-real-ip")
             .and_then(|s| s.to_str().ok())
             .unwrap_or_default();
-        let session = issue_session(app, b, ip, Some(token))?;
+        let session = issue_session(app, b, ip, SessionKind::Console(token))?;
         reply.insert(
             header::SET_COOKIE,
             cookie(session["token"].as_str().ok_or(DB)?)?,

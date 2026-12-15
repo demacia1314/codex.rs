@@ -2,16 +2,45 @@
 use super::*;
 use egui::emath::GuiRounding;
 
-pub(super) const FACE: Color32 = Color32::from_rgb(17, 23, 29);
-pub(super) const RAISED: Color32 = Color32::from_rgb(24, 33, 42);
-pub(super) const EDGE: Color32 = Color32::from_rgb(42, 55, 65);
-pub(super) const TEXT: Color32 = Color32::from_rgb(237, 245, 244);
-pub(super) const SUB: Color32 = Color32::from_rgb(158, 175, 175);
-pub(super) const MINT: Color32 = Color32::from_rgb(50, 231, 161);
-pub(super) const GOLD: Color32 = Color32::from_rgb(255, 202, 97);
-pub(super) const ROSE: Color32 = Color32::from_rgb(255, 125, 147);
-pub(super) const SKY: Color32 = Color32::from_rgb(106, 198, 255);
-const INK: Color32 = Color32::from_rgb(6, 29, 24);
+pub(super) struct Palette {
+    pub(super) face: Color32,
+    pub(super) raised: Color32,
+    pub(super) edge: Color32,
+    pub(super) text: Color32,
+    pub(super) sub: Color32,
+    pub(super) mint: Color32,
+    pub(super) gold: Color32,
+    pub(super) rose: Color32,
+    pub(super) sky: Color32,
+    pub(super) ink: Color32,
+}
+pub(super) const NIGHT: Palette = Palette {
+    face: Color32::from_rgb(17, 23, 29),
+    raised: Color32::from_rgb(24, 33, 42),
+    edge: Color32::from_rgb(42, 55, 65),
+    text: Color32::from_rgb(237, 245, 244),
+    sub: Color32::from_rgb(158, 175, 175),
+    mint: Color32::from_rgb(50, 231, 161),
+    gold: Color32::from_rgb(255, 202, 97),
+    rose: Color32::from_rgb(255, 125, 147),
+    sky: Color32::from_rgb(106, 198, 255),
+    ink: Color32::from_rgb(6, 29, 24),
+};
+const DAY: Palette = Palette {
+    face: Color32::from_rgb(249, 251, 252),
+    raised: Color32::from_rgb(230, 237, 241),
+    edge: Color32::from_rgb(188, 205, 212),
+    text: Color32::from_rgb(23, 34, 40),
+    sub: Color32::from_rgb(73, 94, 105),
+    mint: Color32::from_rgb(0, 112, 80),
+    gold: Color32::from_rgb(143, 82, 0),
+    rose: Color32::from_rgb(181, 38, 72),
+    sky: Color32::from_rgb(19, 90, 163),
+    ink: Color32::from_rgb(255, 255, 255),
+};
+pub(super) fn palette(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode { &NIGHT } else { &DAY }
+}
 
 pub(super) fn space(ui: &mut Ui, h: f32) -> Rect {
     ui.allocate_space(vec2(ui.available_width(), h)).1
@@ -31,10 +60,10 @@ pub(super) fn block(p: &Painter, at: Pos2, w: f32, h: f32, color: Color32) {
     p.rect_filled(rect, 0, color);
 }
 pub(super) fn rule(ui: &Ui, at: Pos2, len: f32) {
-    block(ui.painter(), at, len, 1., EDGE);
+    block(ui.painter(), at, len, 1., palette(ui).edge);
 }
 pub(super) fn line(ui: &Ui, at: Pos2, width: f32, text: &str, size: f32, color: Color32) {
-    if width <= 0. {
+    if width <= 0. || text.is_empty() {
         return;
     }
     let mut job =
@@ -45,12 +74,23 @@ pub(super) fn line(ui: &Ui, at: Pos2, width: f32, text: &str, size: f32, color: 
         .galley(at - vec2(0., g.size().y * 0.5), g, color);
 }
 pub(super) fn center(ui: &Ui, r: Rect, label: &str, size: f32, color: Color32) {
-    let g = WidgetText::from(RichText::new(label).size(size).color(color)).into_galley(
-        ui,
-        Some(TextWrapMode::Truncate),
-        r.width().max(1.),
-        TextStyle::Body,
-    );
+    if label.is_empty() {
+        return;
+    }
+    let layout = |points| {
+        WidgetText::from(RichText::new(label).size(points).color(color)).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            r.width().max(1.),
+            TextStyle::Body,
+        )
+    };
+    let mut g = layout(size);
+    // A local typeface may be wider. Try a smaller single line for short
+    // controls only. Never shrink message text or long filenames to fit.
+    if g.elided && size > 12.5 && label.len() <= 32 {
+        g = layout((size - 2.).max(12.5));
+    }
     ui.painter().galley(r.center() - g.size() * 0.5, g, color);
 }
 pub(super) fn body(ui: &mut Ui, text: &str, size: f32, color: Color32) {
@@ -118,7 +158,12 @@ pub(super) fn arrow(ui: &Ui, center: Pos2, dir: Vec2, c: Color32) {
     }
 }
 pub(super) fn chip(ui: &Ui, r: Rect, title: &str, c: Color32) {
-    panel(ui.painter(), r, FACE.lerp_to_gamma(c, 0.09), Stroke::NONE);
+    panel(
+        ui.painter(),
+        r,
+        palette(ui).face.lerp_to_gamma(c, 0.09),
+        Stroke::NONE,
+    );
     center(ui, r.shrink(2.), title, 12.5, c);
 }
 #[derive(Clone, Copy)]
@@ -138,16 +183,19 @@ pub(super) fn action(
 ) -> bool {
     let (clicked, press) = hit(ui, r, key, label, enabled);
     let (bg, fg) = match tone {
-        Tone::Solid => (MINT, INK),
-        Tone::Danger => (FACE.lerp_to_gamma(ROSE, 0.10), ROSE),
-        Tone::Subtle => (RAISED, TEXT),
-        Tone::Text => (Color32::TRANSPARENT, MINT),
+        Tone::Solid => (palette(ui).mint, palette(ui).ink),
+        Tone::Danger => (
+            palette(ui).face.lerp_to_gamma(palette(ui).rose, 0.10),
+            palette(ui).rose,
+        ),
+        Tone::Subtle => (palette(ui).raised, palette(ui).text),
+        Tone::Text => (Color32::TRANSPARENT, palette(ui).mint),
     };
     let rect = r.shrink2(vec2(press, 1. + press));
     let (bg, fg) = if enabled {
         (bg.lerp_to_gamma(fg, press * 0.15), fg)
     } else {
-        (FACE, SUB)
+        (palette(ui).face, palette(ui).sub)
     };
     panel(ui.painter(), rect, bg, Stroke::NONE);
     if matches!(tone, Tone::Solid) && enabled {
@@ -156,7 +204,7 @@ pub(super) fn action(
             rect.left_bottom() + vec2(5., -2.),
             rect.width() - 10.,
             2.,
-            INK.gamma_multiply(0.34),
+            palette(ui).ink.gamma_multiply(0.34),
         );
     }
     center(ui, r.shrink2(vec2(4., 0.)), label, 15.5, fg);
@@ -181,8 +229,8 @@ fn preview(ui: &Ui, text: &str, w: f32) -> std::sync::Arc<Galley> {
     let mut job = text::LayoutJob::simple(
         text.to_owned(),
         FontId::proportional(16.),
-        TEXT,
-        (w - if w < 169. { 24. } else { 56. }).max(1.),
+        palette(ui).text,
+        (w - 24.).max(1.),
     );
     job.wrap.max_rows = if ui.ctx().content_rect().height() < 410. {
         1
@@ -210,45 +258,54 @@ pub(crate) fn input(
 ) -> bool {
     let h = match id {
         0..=3 => 58.,
-        5 if !empty => draft_height(ui, val, ui.available_width()),
+        5 => ui.available_height().clamp(50., 150.),
         _ => 50.,
     };
     let r = space(ui, h);
     let (clicked, press) = hit(ui, r, ("input", id), hint, ui.is_enabled());
     let rect = r.shrink2(vec2(press, 1. + press));
-    panel(
-        ui.painter(),
-        rect,
-        FACE.lerp_to_gamma(MINT, press * 0.07),
-        Stroke::new(
-            1_f32,
-            if let Some(tone) = accent {
-                EDGE.lerp_to_gamma(tone, 0.64 + 0.36 * press)
-            } else {
-                EDGE.lerp_to_gamma(MINT, press)
-            },
-        ),
-    );
+    if id != 5 {
+        panel(
+            ui.painter(),
+            rect,
+            palette(ui)
+                .face
+                .lerp_to_gamma(palette(ui).mint, press * 0.07),
+            Stroke::new(
+                1_f32,
+                if let Some(tone) = accent {
+                    palette(ui).edge.lerp_to_gamma(tone, 0.64 + 0.36 * press)
+                } else {
+                    palette(ui).edge.lerp_to_gamma(palette(ui).mint, press)
+                },
+            ),
+        );
+    } else if press > 0. {
+        panel(
+            ui.painter(),
+            rect,
+            accent
+                .unwrap_or(palette(ui).mint)
+                .gamma_multiply(0.065 * press),
+            Stroke::NONE,
+        );
+    }
     if id == 5 {
-        let left = if r.width() < 169. {
-            12.
-        } else {
-            paint(
-                ui,
-                Art::Keyboard,
-                r.left_center() + vec2(23., 0.),
-                24.,
-                press,
-            );
-            46.
-        };
+        let left = 12.;
         let start = r.left_center() + vec2(left, 0.);
         if empty {
-            line(ui, start, r.width() - left - 10., hint, 14., SUB);
+            line(
+                ui,
+                start,
+                r.width() - left - 10.,
+                hint,
+                14.,
+                palette(ui).sub,
+            );
         } else {
             let g = preview(ui, val, r.width());
             ui.painter()
-                .galley(start - vec2(0., g.size().y * 0.5), g, TEXT);
+                .galley(start - vec2(0., g.size().y * 0.5), g, palette(ui).text);
         }
         return clicked;
     }
@@ -264,9 +321,18 @@ pub(crate) fn input(
             w,
             caption,
             12.5,
-            if empty { SUB } else { MINT },
+            if empty {
+                palette(ui).sub
+            } else {
+                palette(ui).mint
+            },
         );
-        arrow(ui, r.right_center() - vec2(16., 0.), Vec2::X, SUB);
+        arrow(
+            ui,
+            r.right_center() - vec2(16., 0.),
+            Vec2::X,
+            palette(ui).sub,
+        );
         at.y += 9.;
     }
     let value = if rich && empty {
@@ -280,20 +346,30 @@ pub(crate) fn input(
         w,
         value,
         if empty { 14. } else { 16. },
-        if empty { SUB } else { TEXT },
+        if empty {
+            palette(ui).sub
+        } else {
+            palette(ui).text
+        },
     );
     clicked
 }
 pub(super) fn section(ui: &mut Ui, title: &str) {
     let r = space(ui, 36.);
-    block(ui.painter(), r.left_center() - vec2(0., 7.), 3., 14., MINT);
+    block(
+        ui.painter(),
+        r.left_center() - vec2(0., 7.),
+        3.,
+        14.,
+        palette(ui).mint,
+    );
     line(
         ui,
         r.left_center() + vec2(11., 0.),
         r.width() - 11.,
         title,
         14.,
-        SUB,
+        palette(ui).sub,
     );
 }
 pub(super) fn empty(ui: &mut Ui, art: Art, title: &str, detail: &str) {
@@ -304,9 +380,15 @@ pub(super) fn empty(ui: &mut Ui, art: Art, title: &str, detail: &str) {
         r.with_min_y(r.top() + 50.).with_max_y(r.top() + 73.),
         title,
         17.,
-        TEXT,
+        palette(ui).text,
     );
-    center(ui, r.with_min_y(r.top() + 76.), detail, 13., SUB);
+    center(
+        ui,
+        r.with_min_y(r.top() + 76.),
+        detail,
+        13.,
+        palette(ui).sub,
+    );
 }
 pub(super) fn panel_group(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
     let slot = ui.painter().add(Shape::Noop);
@@ -320,6 +402,11 @@ pub(super) fn panel_group(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
         .rect;
     ui.painter().set(
         slot,
-        pixel::panel_shape(ui.painter(), r, FACE, Stroke::new(1_f32, EDGE)),
+        pixel::panel_shape(
+            ui.painter(),
+            r,
+            palette(ui).face,
+            Stroke::new(1_f32, palette(ui).edge),
+        ),
     );
 }

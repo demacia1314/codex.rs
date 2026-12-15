@@ -1,4 +1,5 @@
-use reqwest::{Client, StatusCode};
+use crate::network::Clients;
+use reqwest::StatusCode;
 use serde_json::{Value as V, json};
 use std::{sync::mpsc, time::Duration};
 use tokio::sync::mpsc::{self as queue, Sender};
@@ -12,6 +13,7 @@ pub enum Event {
     Done,
     MessageResult(bool),
     TextRejected(String),
+    ForkRejected(String),
     // Relay acceptance is not a desktop receipt. Include the upload id so a
     // late network failure can never consume a subsequently submitted draft.
     #[cfg(any(target_os = "android", test))]
@@ -46,15 +48,14 @@ pub fn start(ctx: egui::Context, session: &V) -> Transport {
             return emit(Event::Error("Network unavailable".into()));
         };
         rt.block_on(async move {
-            let Ok(client) = Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                // A lost reply is not proof that a remote action did not run.
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(6))
-                .timeout(Duration::from_secs(23))
-                .build()
-            else {
+            let Ok(client) = Clients::new(|b| {
+                b.https_only(true)
+                    .redirect(reqwest::redirect::Policy::none())
+                    // A lost reply is not proof that a remote action did not run.
+                    .retry(reqwest::retry::never())
+                    .connect_timeout(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(23))
+            }) else {
                 return emit(Event::Error("TLS unavailable".into()));
             };
             run(token, rx, emit, async |token, body| {
@@ -106,6 +107,9 @@ async fn run(
     let mut sync = Retry::default();
     let mut publish = Retry::default();
     let mut resume = tokio::time::Instant::now();
+    let mut next_wake = resume;
+    let mut transient = false;
+    let mut recheck = false;
     loop {
         let mut req = json!({"op":"sync","ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
         if refresh {
@@ -122,6 +126,15 @@ async fn run(
                 if op == "watch" {
                     let device = body["device"].as_str().unwrap_or_default();
                     let chat = body["pin"].as_str().unwrap_or_default();
+                    if body["wake"] == true {
+                        // Interrupt an obsolete long poll or a network failure.
+                        // Never shorten Retry-After or clear the offline guard.
+                        if transient {
+                            resume = resume.min(next_wake);
+                            next_wake = tokio::time::Instant::now() + Duration::from_millis(800);
+                        }
+                        recheck = true;
+                    }
                     // A resume/watch can preempt a forced read. Preserve its
                     // intent only for the exact same pending subscription.
                     refresh = !chat.is_empty()
@@ -142,7 +155,8 @@ async fn run(
                 let message_id = body["action"]["messageId"].as_str().filter(|id| message && !id.is_empty());
                 // Also block commands already queued between the first failed
                 // poll and the UI learning that its last snapshot is stale.
-                let result = if sync.0 > 0 && matches!(op, "send" | "permit" | "publish") {
+                let result = if (sync.0 > 0 && matches!(op, "send" | "permit" | "publish"))
+                    || (recheck && matches!(op, "send" | "permit")) {
                     Err(Failure::Temporary)
                 } else {
                     request(&token, &body).await
@@ -200,6 +214,10 @@ async fn run(
                             });
                             continue;
                         }
+                        if op=="send" && body["action"]["kind"]=="fork" && let Some(id)=body["action"]["forkId"].as_str() {
+                            emit(Event::ForkRejected(id.into()));
+                            continue;
+                        }
                         if let Some(id) = message_id {
                             emit(Event::TextRejected(id.to_owned()));
                             continue;
@@ -221,6 +239,8 @@ async fn run(
                 refresh = false;
                 ack.clear();
                 sync = Retry::default();
+                transient = false;
+                recheck = false;
                 publish = Retry::default();
                 revision = V::Null;
                 cursor = V::Null;
@@ -230,6 +250,7 @@ async fn run(
         match reply {
             Ok(mut data) => {
                 sync = Retry::default();
+                transient = false;
                 cursor = data["cursor"].take();
                 // Never cache a revision for content that the UI must discard.
                 // Retain the cursor to avoid a hot poll while the host is loading.
@@ -242,6 +263,7 @@ async fn run(
                     && !pin.starts_with("draft-")
                     && view["thread"] != pin;
                 if matches {
+                    recheck = false;
                     refresh = false;
                 }
                 // A heartbeat may omit an unchanged view. It cannot attest
@@ -271,6 +293,8 @@ async fn run(
                 refresh = false;
                 ack.clear();
                 sync = Retry::default();
+                transient = false;
+                recheck = false;
                 publish = Retry::default();
                 revision = V::Null;
                 cursor = V::Null;
@@ -280,7 +304,15 @@ async fn run(
                 // A fresh snapshot also bypasses the 14 s long poll.
                 revision = V::Null;
                 cursor = V::Null;
-                resume = tokio::time::Instant::now() + sync.delay(&e);
+                transient = matches!(e, Failure::Temporary);
+                let mut delay = sync.delay(&e);
+                // A brief relay interruption need not imply a change in the
+                // default network. Keep a selected chat responsive for the
+                // first half minute, then let the normal battery-saving cap win.
+                if transient && !target.is_empty() && sync.0 <= 10 {
+                    delay = delay.min(Duration::from_secs(4));
+                }
+                resume = tokio::time::Instant::now() + delay;
                 if sync.0 > 1 || !matches!(e, Failure::Temporary) {
                     emit(Event::SyncLost);
                 }
@@ -292,7 +324,8 @@ async fn run(
     }
 }
 
-pub(super) async fn post(client: &Client, token: &str, body: &V) -> Result<V, Failure> {
+pub(super) async fn post(clients: &Clients, token: &str, body: &V) -> Result<V, Failure> {
+    let client = clients.for_url(ENDPOINT).map_err(|_| Failure::Temporary)?;
     let mut req = client.post(ENDPOINT).bearer_auth(token).json(body);
     if body["op"] == "publish" || (body["op"] == "sync" && body["cursor"].is_null()) {
         req = req.timeout(Duration::from_secs(8));
@@ -321,6 +354,9 @@ pub(super) async fn post(client: &Client, token: &str, body: &V) -> Result<V, Fa
 }
 
 #[cfg(test)]
+mod latency;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
@@ -343,6 +379,73 @@ mod tests {
             Retry::default().delay(&Failure::Limited(0)),
             Duration::from_secs(3)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_preempts_temporary_backoff_but_cannot_release_writes_or_skip_a_limit() {
+        let (tx, rx) = queue::channel(8);
+        let (state, mut read) = queue::unbounded_channel();
+        let (sent, mut outbound) = queue::unbounded_channel();
+        let count = Cell::new(0);
+        let worker = run(
+            "fixture".into(),
+            rx,
+            |e| state.send(e).unwrap(),
+            async |_, body| {
+                assert_eq!(body["op"], "sync", "only sync may reach the wire");
+                assert!(body.get("wake").is_none());
+                if body["device"] != "pc" {
+                    return std::future::pending().await;
+                }
+                assert_eq!(body["pin"], "chat");
+                sent.send(tokio::time::Instant::now()).unwrap();
+                match count.replace(count.get() + 1) {
+                    0..=4 => Err(Failure::Temporary),
+                    5 => Err(Failure::Limited(37)),
+                    6 => Ok(
+                        json!({"device":"pc","pin":"chat","view":{"thread":"chat"},"revision":2}),
+                    ),
+                    _ => std::future::pending().await,
+                }
+            },
+        );
+        let scenario = async {
+            let wake = json!({"op":"watch","device":"pc","pin":"chat","wake":true});
+            tx.send(wake.clone()).await.unwrap();
+            let mut last = outbound.recv().await.unwrap();
+            for _ in 1..5 {
+                last = outbound.recv().await.unwrap();
+            }
+            tx.send(wake.clone()).await.unwrap();
+            tx.send(json!({"op":"send","action":{"kind":"message"}}))
+                .await
+                .unwrap();
+            let early = outbound.recv().await.unwrap();
+            assert!(
+                early - last < Duration::from_millis(500),
+                "foreground recheck took {:?}",
+                early - last
+            );
+            tx.send(wake).await.unwrap();
+            let after_limit = outbound.recv().await.unwrap();
+            assert!(after_limit - early >= Duration::from_secs(37));
+            let mut rejected = false;
+            loop {
+                match read.recv().await.unwrap() {
+                    Event::State(v) => {
+                        assert_eq!(v["view"]["thread"], "chat");
+                        assert!(rejected);
+                        break;
+                    }
+                    Event::MessageResult(false) => rejected = true,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = worker => panic!("worker stopped"),
+            result = tokio::time::timeout(Duration::from_secs(160),scenario) => result.unwrap(),
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -424,6 +424,81 @@ pub(super) fn show(ui: &mut Ui, sample: Option<Sample>, q: Option<&Quota>) -> (f
     (friend, false)
 }
 
+/// Right-aligned readout shared by working and idle conversations. Try the
+/// actual font at the user's scale before dropping the label or percentage.
+pub(super) fn context_length(ui: &mut Ui, used: u64, window: u64) {
+    let counts = codex_link::Tokens { used, window };
+    let name = tr("上下文", "Context");
+    let pair = counts.pair(false);
+    let terse = counts.pair(true);
+    let pct = counts.percent();
+    let width = ui.available_width().max(1.);
+    let color = match counts.ratio() {
+        Some(n) if n >= 0.95 => ui.visuals().error_fg_color,
+        Some(n) if n >= 0.8 => ui.visuals().warn_fg_color,
+        _ => muted(ui),
+    };
+    let suffix = if window > 0 {
+        format!("  {pct}")
+    } else {
+        String::new()
+    };
+    let mut choices = [
+        (format!("{name}  {pair}{suffix}"), 14.),
+        (format!("{pair}{suffix}"), 13.5),
+        (terse.clone(), 13.),
+        (terse, 11.5),
+        (if window > 0 { pct } else { pair }, 11.5),
+    ]
+    .into_iter();
+    let g = choices.find_map(|(label, size)| {
+        let g = ui
+            .painter()
+            .layout_no_wrap(label, FontId::proportional(size), color);
+        (g.size().x <= width).then_some(g)
+    });
+    let show_bar = window > 0 && g.as_ref().is_none_or(|g| g.size().x + 47. <= width);
+    let gap = if show_bar { 47. } else { 0. };
+    let h = g.as_ref().map_or(19., |g| g.size().y.max(19.));
+    let (r, resp) = ui.allocate_exact_size(
+        vec2((gap + g.as_ref().map_or(0., |g| g.size().x)).min(width), h),
+        Sense::hover(),
+    );
+    if show_bar {
+        let color = if counts.ratio().unwrap_or_default() < 0.8 {
+            accent(ui)
+        } else {
+            color
+        };
+        if r.width() >= 26. {
+            meter(
+                ui.painter(),
+                Rect::from_center_size(
+                    pos2(r.left() + 20., r.center().y),
+                    vec2((r.width() - 5.).min(40.), 8.),
+                )
+                .intersect(r),
+                color,
+                (counts.ratio().unwrap_or_default() * 100.) as f32,
+            );
+        }
+    }
+    if let Some(g) = g {
+        ui.painter().galley(
+            r.right_center() - vec2(g.size().x, g.size().y * 0.5),
+            g,
+            color,
+        );
+    }
+    let detail = if used == 0 && window == 0 {
+        tr("等待模型报告上下文用量", "Waiting for model context usage").to_owned()
+    } else {
+        format!("{name} · {}", counts.exact())
+    };
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &detail));
+    resp.on_hover_text(detail);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

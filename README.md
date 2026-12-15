@@ -3,15 +3,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/demacia1314/codex.rs/releases/latest/download/codex-rs-windows-x64.exe"><img src="assets/download.svg" height="52" alt="Download for Windows x64"></a>
+  <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.1/codex-rs-windows-x64.exe"><img src="assets/download.svg" height="52" alt="Download for Windows x64"></a>
   &nbsp;
   <a href="https://github.com/demacia1314/codex.rs/tree/main/src"><img src="assets/source.svg" height="52" alt="View source"></a>
 </p>
 
 <p align="center">
   Native Rust. Pixel sharp. <br>
-  <a href="https://github.com/demacia1314/codex.rs/releases/latest/download/codex-rs-android-arm64.apk">Android APK</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.8.0/codex-rs-4k.mp4">4K trailer</a> · <a href="link/README.md">Link</a><br>
-  <sub>Unofficial Codex client · <a href="GUIDE.md">Guide</a> · <a href="COMMANDS.md">Commands</a> · <a href="https://github.com/demacia1314/codex.rs/releases/latest">Releases</a></sub>
+  <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.1/codex-rs-windows-x64-upgrade.exe">Windows upgrade (9.34 MiB)</a> ·
+  <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.1/codex-rs-android-arm64.apk">Android APK</a> · <a href="https://ios.codex.rs.demacia1314.icu/">iOS PWA</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.8.0/codex-rs-4k.mp4">4K trailer</a> · <a href="link/README.md">Link</a><br>
+  <sub>Unofficial Codex client · <a href="GUIDE.md">Guide</a> · <a href="COMMANDS.md">Commands</a> · <a href="https://github.com/demacia1314/codex.rs/releases/tag/v0.9.1">Release 0.9.1</a></sub>
 </p>
 
 <p align="center">

@@ -11,8 +11,10 @@ use std::{
 };
 
 mod agents;
+mod branch;
 mod catalog;
 mod commands;
+mod context_meter;
 mod ending;
 pub(crate) use ending::{Reply, TurnEnd};
 mod form;
@@ -88,6 +90,28 @@ pub enum Outcome {
     Stopped,
 }
 
+/// Only a complete, canonical local thread URI is a reference. Do not
+/// consume adjacent prose or treat other Codex routes as file names.
+pub(crate) fn thread_reference(text: &str) -> Option<(&str, &str)> {
+    const PREFIX: &str = "codex://threads/";
+    let uri = if text.starts_with('[') {
+        let (_, link) = text.split_once("](")?;
+        link
+    } else {
+        text
+    };
+    let rest = uri.strip_prefix(PREFIX)?;
+    let id = rest.get(..36)?;
+    uuid::Uuid::parse_str(id).ok()?;
+    let mut tail = &rest[36..];
+    if text.starts_with('[') {
+        tail = tail.strip_prefix(')')?;
+    } else if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_/?#".contains(c)) {
+        return None;
+    }
+    Some((id, tail))
+}
+
 #[derive(Clone, Default)]
 pub struct Thread {
     pub id: String,
@@ -153,8 +177,27 @@ pub enum Activity {
     Search,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CommandResult {
+    pub exit: Option<i32>,
+    pub declined: bool,
+    pub lines: usize,
+}
+
+impl CommandResult {
+    fn count(body: &str) -> usize {
+        if body.trim().is_empty() {
+            0
+        } else {
+            body.lines().count()
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Entry {
+    pub(crate) command: Option<CommandResult>,
+    pub(crate) questions: Option<Box<Value>>,
     pub(crate) reply: Reply,
     pub(crate) end: Option<TurnEnd>,
     pub activity: Option<Activity>,
@@ -287,6 +330,7 @@ impl Entry {
             }
             "agentMessage" | "plan" => {
                 entry.reply = Reply::parse(item);
+                entry.questions = codex_link::questions::from_core(item);
                 entry.body = text(&item["text"]);
             }
             "reasoning" => {
@@ -319,12 +363,16 @@ impl Entry {
                 entry.activity = Some(kind);
                 entry.caption = title;
                 entry.body = text(&item["aggregatedOutput"]);
-                if let Some(code) = item["exitCode"].as_i64() {
-                    entry.failed |= code != 0;
-                    entry.body.push_str(&if crate::i18n::english() {
-                        format!("\nExit code {code}")
-                    } else {
-                        format!("\n退出码 {code}")
+                // The status belongs to the row, not to copied tool output.
+                let exit = item["exitCode"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok());
+                if exit.is_some() || entry.failed || item["status"] == "completed" {
+                    entry.failed |= exit.is_some_and(|n| n != 0);
+                    entry.command = Some(CommandResult {
+                        exit,
+                        declined: item["status"] == "declined",
+                        lines: CommandResult::count(&entry.body),
                     });
                 }
             }
@@ -433,6 +481,9 @@ impl Entry {
                     .unwrap_or_else(|| item["output"].to_string());
             }
             "imageGeneration" | "imageView" | "image_generation_call" => {
+                if item["type"] == "imageView" {
+                    entry.reply = Reply::Progress;
+                }
                 entry.label = crate::i18n::text("图片").into();
                 if let Some(path) = crate::media::image_source(item) {
                     entry.media.push(path);
@@ -455,13 +506,30 @@ impl Entry {
     }
 }
 
+#[derive(PartialEq, Eq, Clone, Copy, Default, Debug)]
+pub(crate) enum WorkerUpdate {
+    #[default]
+    Current,
+    Pending,
+    Renewing,
+    Deferred,
+}
+
 pub struct Chat {
     engine: Engine,
     serial: u64,
+    // Shared by the active and parked documents. Coalesce important Link
+    // changes until the next UI pass, never queue individual text deltas.
+    pub(crate) link_ready: bool,
     link_receipts: HashMap<String, live::LinkReceipt>,
+    link_forks: VecDeque<(String, String)>,
     link_refreshes: HashMap<String, (String, u64)>,
     pending: HashMap<u64, &'static str>,
     pub ready: bool,
+    pub(crate) core_system_proxy: Option<bool>,
+    pub(crate) proxy_restart_pending: bool,
+    pub(crate) check_terminals: bool,
+    pub(crate) worker_update: WorkerUpdate,
     pub account: String,
     pub quota: quota::Quota,
     pub login: Option<Login>,
@@ -500,7 +568,8 @@ pub struct Chat {
     pub tuning: session::Tuning,
     progress: progress::Progress,
     echo: Option<(String, usize)>,
-    rewind_turn: Option<String>,
+    branch: Option<branch::Branch>,
+    pub focus_rewind: bool,
     pub actual_effort: String,
     pub actual_tier: String,
     restore: Value,
@@ -548,6 +617,8 @@ pub struct Chat {
     pub images: Vec<String>,
     pub media: crate::media::Media,
     prepared: Vec<String>,
+    meter: context_meter::Meter,
+    recent_usage: VecDeque<(String, String, codex_link::Tokens)>,
     pub usage: u64,
     pub window: u64,
     // Computer Use is tied to the engine, not to the document being viewed.
@@ -581,12 +652,18 @@ impl Chat {
 
     pub fn with_engine(engine: Engine, settings: &Settings) -> Self {
         let mut chat = Self {
+            core_system_proxy: engine.local_system_proxy,
             engine,
             serial: 0,
+            link_ready: false,
             link_receipts: Default::default(),
+            link_forks: VecDeque::new(),
             link_refreshes: Default::default(),
             pending: HashMap::from([(0, "initialize")]),
             ready: false,
+            proxy_restart_pending: false,
+            check_terminals: false,
+            worker_update: WorkerUpdate::Current,
             account: String::new(),
             quota: Default::default(),
             login: None,
@@ -624,7 +701,8 @@ impl Chat {
             tuning: Default::default(),
             progress: Default::default(),
             echo: None,
-            rewind_turn: None,
+            branch: None,
+            focus_rewind: false,
             actual_effort: String::new(),
             actual_tier: String::new(),
             restore: Value::Null,
@@ -672,6 +750,8 @@ impl Chat {
             images: Vec::new(),
             media: Default::default(),
             prepared: Vec::new(),
+            recent_usage: Default::default(),
+            meter: Default::default(),
             usage: 0,
             window: 0,
             control: Default::default(),
@@ -720,7 +800,7 @@ impl Chat {
         self.link_hold = false;
         self.link_loading = false;
         self.link_read = None;
-        self.rewind_turn = None;
+        self.branch = None;
         self.progress = Default::default();
         self.tuning = Default::default();
         self.stash_input();
@@ -775,6 +855,7 @@ impl Chat {
         self.search_dirty_from = 0;
         self.diff.clear();
         self.plan.clear();
+        self.meter = Default::default();
         self.usage = 0;
         self.window = 0;
         self.draft.clear();
@@ -950,6 +1031,10 @@ impl Chat {
         {
             return;
         }
+        let manages_process = command && matches!(self.draft.trim(), "/ps" | "/stop");
+        if !manages_process && !self.check_send_route() {
+            return;
+        }
         if self.active.accepts_input == Some(false) {
             self.error = if crate::i18n::english() {
                 "Send instructions from the parent thread."
@@ -1021,8 +1106,11 @@ impl Chat {
             return None;
         }
         let (busy, review, queued, failed) = if self.active.id == id {
+            if self.link_loading && self.turn.is_empty() && self.approvals.is_empty() {
+                return self.outcomes.get(id).copied();
+            }
             (
-                self.busy,
+                self.busy || !self.turn.is_empty(),
                 !self.approvals.is_empty(),
                 !self.queued.is_empty(),
                 !self.error.is_empty(),
@@ -1032,7 +1120,7 @@ impl Chat {
                 return self.outcomes.get(id).copied();
             }
             (
-                other.busy,
+                other.busy || !other.turn.is_empty(),
                 !other.approvals.is_empty(),
                 !other.queued.is_empty(),
                 !other.error.is_empty(),
@@ -1122,7 +1210,7 @@ impl Chat {
 
     fn finish(&mut self) {
         self.reject_echo();
-        self.rewind_turn = None;
+        self.branch = None;
         self.progress = Default::default();
         self.tuning = Default::default();
         self.delegates.clear();
@@ -1156,6 +1244,9 @@ impl Chat {
         self.loaded = false;
         self.instructions = None;
         self.ready = false;
+        self.core_system_proxy = None;
+        self.proxy_restart_pending = false;
+        self.worker_update = WorkerUpdate::Current;
         self.control = Default::default();
         self.error = message;
         self.finish();
@@ -1277,6 +1368,8 @@ impl Chat {
             }
         }
         self.poll_reads(ctx);
+        self.poll_idle_turns(ctx);
+        self.poll_context(ctx);
         self.trim_finished();
         if self.engine.persistent && self.worker_focus != self.active.id {
             self.worker_focus.clone_from(&self.active.id);
@@ -1286,6 +1379,15 @@ impl Chat {
     }
 
     fn receive_packet(&mut self, ctx: &Context, mut message: Value) {
+        if message["worker"] == "networkDeferred" {
+            self.check_terminals = message["checkTerminals"] == true;
+            if self.worker_update == WorkerUpdate::Renewing {
+                self.worker_update = WorkerUpdate::Deferred;
+            }
+            self.ready = true;
+            self.pending.remove(&0);
+            return;
+        }
         if message["method"] == "account/chatgptAuthTokens/refresh" && message.get("id").is_some() {
             if self.external_auth.request_refresh(ctx, &message).is_err() {
                 self.engine
@@ -1300,8 +1402,43 @@ impl Chat {
                     return;
                 }
                 if message["workerState"].is_object() {
+                    let renewing = self.worker_update == WorkerUpdate::Renewing;
+                    if self.core_system_proxy.is_some() || renewing {
+                        self.worker_focus.clear();
+                        self.control = Default::default();
+                        // A fresh Core has no loaded threads. Keep the transcript,
+                        // inputs and access policy. Resume by id on the next send.
+                        self.loaded = false;
+                        self.engine_access = None;
+                        for doc in &mut self.background {
+                            doc.loaded = false;
+                            doc.engine_access = None;
+                        }
+                    }
+                    self.check_terminals = false;
+                    self.core_system_proxy = message["workerState"]["systemProxy"].as_bool();
+                    // A client may close between saving a new policy and retiring
+                    // an active Core. Reconcile the actual route on reattachment.
+                    self.proxy_restart_pending = self
+                        .core_system_proxy
+                        .is_some_and(|s| s != codex_link::network::system_proxy());
                     self.restore = message["workerState"].clone();
-                    self.serial = self.restore["serial"].as_u64().unwrap_or_default();
+                    let outdated = self.restore["version"]
+                        .as_str()
+                        .and_then(|s| semver::Version::parse(s).ok())
+                        .map_or(self.core_system_proxy.is_none(), |v| {
+                            v < semver::Version::parse(crate::update::VERSION).unwrap()
+                        });
+                    self.worker_update = if !outdated {
+                        WorkerUpdate::Current
+                    } else if renewing {
+                        WorkerUpdate::Deferred
+                    } else {
+                        WorkerUpdate::Pending
+                    };
+                    self.serial = self
+                        .serial
+                        .max(self.restore["serial"].as_u64().unwrap_or_default());
                     if self.restore["returning"] == true {
                         // A session may outlive a client upgrade. Synchronize
                         // the saved relay routes before resuming any work.
@@ -1326,7 +1463,12 @@ impl Chat {
                     }
                 }
             } else if let Some(method) = self.pending.remove(&id) {
+                if method == "thread/check-idle" {
+                    self.reconcile_idle(id, &message["result"]["thread"]);
+                    return;
+                }
                 if self.link_read.is_some_and(|(request, _)| request == id) {
+                    self.link_ready = true;
                     self.link_read = None;
                 }
                 if self.control.write == Some(id) {
@@ -1675,6 +1817,7 @@ impl Chat {
                         }
                         row
                     }));
+                self.merge_live_history();
                 self.cursor = result["nextCursor"].as_str().map(str::to_owned);
             }
 
@@ -1726,6 +1869,7 @@ impl Chat {
             }
             "thread/queue/start" => {
                 self.turn = text(&result["turn"]["id"]);
+                self.meter.started(&self.turn);
                 self.refresh_queue();
             }
             "thread/read" | "thread/fork" => {
@@ -1734,40 +1878,25 @@ impl Chat {
                 } else {
                     None
                 };
-                let rewind = if method == "thread/fork" {
-                    self.rewind_turn.take()
-                } else {
-                    None
-                };
-                let mut archive = None;
-                if let Some(boundary) = rewind {
-                    let target = &result["thread"];
-                    if target["id"]
-                        .as_str()
-                        .is_none_or(|s| s.is_empty() || s == self.active.id)
-                        || target["turns"]
-                            .as_array()
-                            .is_none_or(|turns| turns.iter().any(|t| t["id"] == boundary))
-                        || self
-                            .entries
-                            .iter()
-                            .position(|e| e.turn_id == boundary)
-                            .is_none_or(|i| {
-                                self.entries[..i].iter().any(|e| e.user)
-                                    && target["turns"].as_array().is_none_or(Vec::is_empty)
-                            })
-                    {
-                        self.error = if crate::i18n::english() {
-                            "Could not verify the rewind. Original chat kept."
-                        } else {
-                            "无法验证撤回范围，原对话已保留。"
-                        }
-                        .into();
-                        self.finish();
-                        return;
+                let branch = (method == "thread/fork")
+                    .then(|| self.branch.take())
+                    .flatten();
+                if let Some(spec) = &branch
+                    && !self.accept_branch(spec, &result["thread"])
+                {
+                    self.error = if crate::i18n::english() {
+                        "Could not verify the new branch. Original chat kept."
+                    } else {
+                        "无法验证新分支，原对话已保留。"
                     }
-                    archive = Some(self.active.id.clone());
+                    .into();
+                    self.finish();
+                    return;
                 }
+                let archive = branch
+                    .as_ref()
+                    .filter(|b| b.rewind)
+                    .map(|b| b.source.clone());
                 if method == "thread/fork"
                     && !self.temporary
                     && changed.is_none()
@@ -1785,7 +1914,11 @@ impl Chat {
                 self.loaded = method == "thread/fork";
                 let thread = &result["thread"];
                 self.active = self.titles.thread(thread);
-                self.access = self.access_for(&self.active.cwd);
+                if method == "thread/read" {
+                    self.access = self.access_for(&self.active.cwd);
+                } else if archive.is_none() {
+                    self.access = engine::Access::ReadOnly;
+                }
                 self.pool = self.active.provider == POOL;
                 self.temporary = thread["ephemeral"] == true;
                 self.effort = thread["reasoningEffort"]
@@ -1812,10 +1945,10 @@ impl Chat {
                     self.queued.clear();
                     self.diff.clear();
                     self.plan.clear();
+                    self.meter = Default::default();
                     self.window = 0;
                     self.usage = 0;
                     self.goal = Value::Null;
-                    self.access = engine::Access::ReadOnly;
                     self.engine_access = None;
                     self.confirm_full_access = false;
                     self.list(false);
@@ -1825,6 +1958,9 @@ impl Chat {
                     .or_else(|| result["model"].as_str())
                     .unwrap_or_default()
                     .into();
+                if changed.is_none() {
+                    self.restore_context(thread, branch.as_ref().map(|spec| spec.source.as_str()));
+                }
                 if let Some((pool, model)) = changed {
                     self.pool = pool;
                     self.active.provider = text(&result["modelProvider"]);
@@ -1864,9 +2000,26 @@ impl Chat {
                     })
                     .collect();
                 self.refine_title();
+                if branch.as_ref().is_some_and(|b| !b.rewind) {
+                    self.name_branch();
+                }
                 // Snapshots contain historical turns, not new completion notifications.
                 let rejoining = std::mem::take(&mut self.restoring);
-                if rejoining && !self.turn.is_empty() {
+                let terminal = rejoining
+                    .then(|| {
+                        thread["turns"].as_array()?.iter().rev().find(|t| {
+                            t["id"] == self.turn
+                                && matches!(
+                                    t["status"].as_str(),
+                                    Some("completed" | "failed" | "interrupted")
+                                )
+                        })
+                    })
+                    .flatten();
+                if let Some(turn) = terminal {
+                    self.completed_status(&turn["status"], self.entries.last().and_then(|e| e.end));
+                    self.finish();
+                } else if rejoining && !self.turn.is_empty() {
                     self.busy = true;
                     self.loaded = true;
                     self.refresh_queue();
@@ -1874,6 +2027,9 @@ impl Chat {
                     self.finish();
                 }
                 if !self.temporary {
+                    if method == "thread/fork" || !self.turn.is_empty() {
+                        self.index_current();
+                    }
                     self.goal_action("status");
                 }
                 if let Some(id) = archive {
@@ -1909,6 +2065,10 @@ impl Chat {
                     return;
                 }
                 self.loaded = true;
+                if method == "thread/start" {
+                    self.temporary |= thread["ephemeral"] == true;
+                    self.index_current();
+                }
                 if self.model.is_empty() {
                     self.model = text(&result["model"]);
                 }
@@ -1930,6 +2090,7 @@ impl Chat {
                 // If turn/started arrived first, the listener is already ready.
                 if self.busy && self.turn.is_empty() {
                     self.turn = text(&result["turn"]["id"]);
+                    self.meter.started(&self.turn);
                     self.progress.awaiting_start = method == "turn/start" && !self.turn.is_empty();
                 }
                 self.consume_submission();
@@ -1990,6 +2151,7 @@ impl Chat {
                 .front()
                 .is_some_and(|r| r["id"] == params["requestId"]);
             self.approvals.retain(|r| r["id"] != params["requestId"]);
+            self.approval_timing();
             if first {
                 self.question_answers.clear();
                 self.mcp_reply = Default::default();
@@ -2010,7 +2172,9 @@ impl Chat {
                     .is_some_and(|id| self.child_threads.contains(id)))
                 && (self.busy || method == "mcpServer/elicitation/request")
             {
+                self.link_ready |= self.link_hold;
                 self.approvals.push_back(message);
+                self.approval_timing();
             } else {
                 self.engine.send(json!({"id":message["id"],"error":{"code":-32601,"message":"Unsupported interaction"}}));
                 self.error = if crate::i18n::english() {
@@ -2209,7 +2373,18 @@ impl Chat {
             "thread/queue/changed" => self.refresh_queue(),
             "thread/goal/updated" => self.goal = params["goal"].clone(),
             "thread/goal/cleared" => self.goal = Value::Null,
+            "thread/status/changed" => {
+                self.progress.idle_since = (matches!(
+                    params["status"]["type"].as_str(),
+                    Some("idle" | "systemError")
+                ) && self.busy
+                    && !self.turn.is_empty()
+                    && !self.progress.awaiting_start)
+                    .then(Instant::now);
+            }
             "turn/started" => {
+                self.progress.idle_since = None;
+                self.progress.probe = None;
                 self.outcomes.remove(&self.active.id);
                 self.tracked = true;
                 if !self.busy {
@@ -2217,7 +2392,9 @@ impl Chat {
                     self.start_timer();
                 }
                 self.turn = text(&params["turn"]["id"]);
+                self.meter.started(&self.turn);
                 self.busy = true;
+                self.index_current();
                 self.progress.awaiting_start = false;
                 if let Some((id, source)) = self.progress.pending_stop.take()
                     && id == self.turn
@@ -2250,6 +2427,7 @@ impl Chat {
                 }
                 self.refine_title();
                 self.completed_status(&turn["status"], end);
+                self.link_ready |= self.link_hold;
                 self.finish();
                 self.list(false);
             }
@@ -2265,14 +2443,7 @@ impl Chat {
                     .map(|step| (text(&step["step"]), text(&step["status"])))
                     .collect()
             }
-            "thread/tokenUsage/updated" => {
-                self.window = params["tokenUsage"]["modelContextWindow"]
-                    .as_u64()
-                    .unwrap_or_default();
-                self.usage = params["tokenUsage"]["last"]["totalTokens"]
-                    .as_u64()
-                    .unwrap_or_default()
-            }
+            "thread/tokenUsage/updated" => self.observe_context(params),
             "error" => {
                 if !self.turn.is_empty()
                     && params["turnId"].as_str().is_some_and(|s| s != self.turn)
@@ -2307,6 +2478,9 @@ impl Chat {
                         let previous = &mut self.entries[slot];
                         if entry.body.is_empty() {
                             entry.body = std::mem::take(&mut previous.body);
+                            if let Some(result) = &mut entry.command {
+                                result.lines = CommandResult::count(&entry.body);
+                            }
                         }
                         if entry.media.is_empty() {
                             entry.media = std::mem::take(&mut previous.media);
@@ -2423,6 +2597,7 @@ impl Chat {
             return;
         }
         if let Some(request) = self.approvals.pop_front() {
+            self.approval_timing();
             let result = if request["method"] == "item/permissions/requestApproval" {
                 json!({"scope":"turn","permissions":if accept {request["params"]["permissions"].clone()}else{json!({})}})
             } else {
@@ -2444,6 +2619,7 @@ impl Chat {
             return;
         }
         if let Some(request) = self.approvals.pop_front() {
+            self.approval_timing();
             let mut answers = serde_json::Map::new();
             for question in request["params"]["questions"]
                 .as_array()

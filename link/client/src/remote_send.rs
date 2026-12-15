@@ -37,6 +37,12 @@ impl Receipt {
 }
 
 impl Link {
+    pub(super) fn pending_here(&self) -> bool {
+        self.send_pending
+            .as_ref()
+            .is_some_and(|(d, _)| Some(d) == self.destination.as_ref())
+    }
+
     #[cfg(test)]
     pub(super) fn expire_text_receipt(&mut self) {
         self.text_receipt.as_mut().unwrap().sent -= Duration::from_secs(33);
@@ -84,6 +90,7 @@ impl Link {
 
     pub(super) fn submit_text(&mut self, ctx: &Context, text: &str, mode: SendMode) {
         if self.binding_pin()
+            || self.branch.is_some()
             || self.send_pending.is_some()
             || !self.supports_send(mode)
             || text.trim().is_empty()

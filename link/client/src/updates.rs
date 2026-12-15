@@ -1,5 +1,6 @@
 //! ARM64 release checks run outside the UI and Link transport. No session
 //! token, device name or account identifier is sent to the release host.
+mod delta;
 use egui::Context;
 use reqwest::{Client, Response, StatusCode, header, redirect};
 use semver::Version;
@@ -18,7 +19,7 @@ use std::{
 
 const REPO: &str = "https://github.com/demacia1314/codex.rs";
 const APK: &str = "codex-rs-android-arm64.apk";
-const MAX: u64 = 96 * 1024 * 1024;
+const MAX: u64 = 192 * 1024 * 1024;
 const PART: &str = "link-update.part";
 const READY: &str = "link-update.apk";
 // An Activity may be recreated during a transfer. Never unlink a live download.
@@ -48,6 +49,7 @@ enum Message {
 pub struct Updater {
     pub(crate) stage: Stage,
     cache: Option<PathBuf>,
+    installed: Option<PathBuf>,
     rx: Option<mpsc::Receiver<Message>>,
     cancel: Arc<AtomicBool>,
     install: Option<String>,
@@ -64,16 +66,19 @@ fn parse_version(tag: &str) -> Option<Version> {
     (v.pre.is_empty() && v.build.is_empty()).then_some(v)
 }
 fn digest(manifest: &str) -> Option<&str> {
+    asset_hash(manifest, APK)
+}
+fn asset_hash<'a>(manifest: &'a str, name: &str) -> Option<&'a str> {
     let mut lines = manifest
         .lines()
         .filter_map(|s| s.split_once("  "))
-        .filter(|v| v.1 == APK);
+        .filter(|v| v.1 == name);
     let (hash, _) = lines.next()?;
     (lines.next().is_none() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         .then_some(hash)
 }
 fn client() -> Option<Client> {
-    Client::builder()
+    crate::network::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(30))
@@ -124,7 +129,7 @@ async fn manifest(mut r: Response) -> Option<String> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some(digest(std::str::from_utf8(&bytes).ok()?)?.to_ascii_lowercase())
+    String::from_utf8(bytes).ok()
 }
 fn clean(dir: &Path) {
     // Only files we created in Android's private cache. Never inspect Downloads.
@@ -136,10 +141,12 @@ async fn download(
     client: &Client,
     version: Version,
     cache: &Path,
+    installed: Option<&Path>,
+    cancel: &AtomicBool,
     report: &impl Fn(Stage),
 ) -> Option<Stage> {
     let base = format!("{REPO}/releases/download/v{version}");
-    let hash = manifest(
+    let sums = manifest(
         client
             .get(format!("{base}/SHA256SUMS.txt"))
             .send()
@@ -147,6 +154,22 @@ async fn download(
             .ok()?,
     )
     .await?;
+    let hash = digest(&sums)?.to_ascii_lowercase();
+    if let Some(apk) = installed
+        && asset_hash(&sums, delta::NAME).is_some()
+    {
+        if delta::fetch(client, &base, apk, cache, &sums, cancel, report)
+            .await
+            .is_some()
+        {
+            return Some(Stage::Ready(version));
+        }
+        let _ = fs::remove_file(cache.join(PART));
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        report(Stage::Downloading(0));
+    }
     let mut res = client.get(format!("{base}/{APK}")).send().await.ok()?;
     let len = res.content_length()?;
     if res.status() != StatusCode::OK || !(1..=MAX).contains(&len) {
@@ -180,7 +203,15 @@ async fn download(
 }
 
 impl Updater {
-    pub fn init(&mut self, ctx: &Context, cache: &str, check_now: bool, supported: bool) {
+    pub fn init(
+        &mut self,
+        ctx: &Context,
+        cache: &str,
+        installed: &str,
+        check_now: bool,
+        supported: bool,
+    ) {
+        self.installed = Path::new(installed).is_absolute().then(|| installed.into());
         if !Path::new(cache).is_absolute() {
             self.stage = Stage::Failed;
             return;
@@ -192,6 +223,7 @@ impl Updater {
         self.start(ctx, None, !supported || !check_now);
     }
     fn start(&mut self, ctx: &Context, version: Option<Version>, only_clean: bool) {
+        let installed = self.installed.clone();
         let Some(dir) = self.cache.clone() else {
             return;
         };
@@ -232,7 +264,7 @@ impl Updater {
                 rt.block_on(async {
                     let transfer=async {
                         match version {
-                            Some(v)=>download(&client,v,&dir,&report).await,
+                            Some(v)=>download(&client,v,&dir,installed.as_deref(),&cancel,&report).await,
                             None=>check(&client).await,
                         }
                     };

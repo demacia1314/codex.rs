@@ -49,7 +49,7 @@ pub(super) fn valid(name: &str) -> bool {
 struct Channel {
     ctx: Context,
     token: String,
-    client: reqwest::Client,
+    client: network::Clients,
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU8>,
 }
@@ -61,6 +61,9 @@ impl Channel {
             }
             match post(&self.client, &self.token, b).await {
                 Ok(v) => return Some(v),
+                Err(Failure::Limited(wait)) if i < 2 && wait <= 60 => {
+                    tokio::time::sleep(Duration::from_secs(wait.max(1))).await
+                }
                 Err(Failure::Temporary) if i < 2 => {
                     tokio::time::sleep(Duration::from_millis(250 << i)).await
                 }
@@ -77,7 +80,9 @@ impl Channel {
     }
     async fn discard(&self, mut id: V) {
         id["op"] = "discard".into();
-        let _ = post(&self.client, &self.token, &id).await;
+        // Discard is best effort. The bounded relay TTL handles an unavailable peer.
+        let _ = tokio::time::timeout(Duration::from_secs(1), post(&self.client, &self.token, &id))
+            .await;
     }
 }
 
@@ -121,14 +126,14 @@ impl<T: Send + 'static> Job<T> {
                         .build()
                         .ok()?;
                     rt.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .https_only(true)
-                            .redirect(reqwest::redirect::Policy::none())
-                            .retry(reqwest::retry::never())
-                            .connect_timeout(Duration::from_secs(6))
-                            .timeout(Duration::from_secs(18))
-                            .build()
-                            .ok()?;
+                        let client = network::Clients::new(|b| {
+                            b.https_only(true)
+                                .redirect(reqwest::redirect::Policy::none())
+                                .retry(reqwest::retry::never())
+                                .connect_timeout(Duration::from_secs(6))
+                                .timeout(Duration::from_secs(18))
+                        })
+                        .ok()?;
                         task(Channel {
                             ctx: ctx.clone(),
                             client,
@@ -184,6 +189,25 @@ fn checked_chunk(reply: &V, total: u64, n: u64) -> Option<usize> {
     (len > 0 && reply["offset"] == n + len && reply["complete"] == (n + len == total))
         .then_some(len as usize)
 }
+// Reserve room for the transfer id in a Windows filename component.
+fn local_name(name: &str) -> String {
+    if name.len() <= 222 {
+        return name.into();
+    }
+    let suffix = name
+        .rsplit_once('.')
+        .map(|(_, s)| s)
+        .filter(|s| s.len() <= 24);
+    let n = 222 - suffix.map_or(0, |s| s.len() + 1);
+    let mut result = name[..name.floor_char_boundary(n)]
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    if let Some(ext) = suffix {
+        result.push('.');
+        result.push_str(ext);
+    }
+    result
+}
 type Prepare = fn(&Path) -> Option<PathBuf>;
 async fn download(
     ch: &Channel,
@@ -195,7 +219,7 @@ async fn download(
     let total = meta["size"].as_u64().filter(|n| (1..=MAX).contains(n))?;
     let name = meta["name"].as_str().filter(|n| valid(n))?;
     fs::create_dir_all(&folder).ok()?;
-    let path = folder.join(format!("{}-{}", random_id()?, name));
+    let path = folder.join(format!("{}-{}", random_id()?, local_name(name)));
     let mut out = fs::File::create_new(&path).ok()?;
     let mut file = File {
         raw: path,
@@ -297,6 +321,7 @@ struct Upload {
     path: PathBuf,
     pin: String,
     submitted: Option<(String, Instant)>,
+    receipt_timeout: Duration,
 }
 #[cfg(any(target_os = "android", test))]
 impl Drop for Upload {
@@ -346,11 +371,6 @@ impl Link {
             && self.view["unavailable"] != true
             && self.supports_send(mode)
             && self.has_control()
-    }
-    pub(super) fn pending_here(&self) -> bool {
-        self.send_pending
-            .as_ref()
-            .is_some_and(|(d, _)| Some(d) == self.destination.as_ref())
     }
     pub fn upload_percent(&self) -> Option<u8> {
         self.transfers
@@ -456,6 +476,7 @@ impl Link {
             path: path.to_owned(),
             pin: self.pin.clone(),
             submitted: None,
+            receipt_timeout: Duration::from_secs(120),
         });
         self.send_pending = Some((dest, text.to_owned()));
         self.queued = false;
@@ -468,7 +489,7 @@ impl Link {
         if let Some((_, sent)) = &upload.submitted {
             // The relay may be done while the PC is still pulling chunks.
             // Let the app sleep between polls, but guarantee an escape.
-            let remaining = Duration::from_secs(120).saturating_sub(sent.elapsed());
+            let remaining = upload.receipt_timeout.saturating_sub(sent.elapsed());
             if !self.online || !self.has_control() || remaining.is_zero() {
                 self.delivery_unknown();
             } else {
@@ -488,9 +509,17 @@ impl Link {
                     let id = txt(&meta["id"]).to_owned();
                     let (_, text) = self.send_pending.as_ref().unwrap();
                     let mut b = self.message_body(text, upload.mode);
+                    let chunks = meta["size"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .div_ceil(CHUNK as u64);
                     b["action"]["attachment"] = meta;
                     if self.send(ctx, b) {
                         let upload = self.transfers.outgoing.as_mut().unwrap();
+                        // The receiver pulls sequentially. Give slow links room
+                        // for two seconds per extra chunk within the relay TTL.
+                        upload.receipt_timeout =
+                            Duration::from_secs(120 + (2 * chunks.saturating_sub(1)).min(600));
                         upload.submitted = Some((id, Instant::now()));
                         ctx.request_repaint();
                         if let Some(commit) = upload.commit.take() {
@@ -569,6 +598,13 @@ impl Link {
             self.inputs[5].clear();
         }
         if accepted == Some(true) {
+            if same
+                && self.has_control()
+                && let Some(key) = self.destination.clone()
+            {
+                self.capture
+                    .keep_upload(key, &mut upload.path, &upload.name);
+            }
             self.error.clear();
         } else {
             self.error = "Attachment unconfirmed".into();
@@ -640,6 +676,7 @@ impl Link {
             path,
             pin: self.pin.clone(),
             submitted: None,
+            receipt_timeout: Duration::from_secs(120),
         });
         self.send_pending = Some((self.destination.clone().unwrap(), self.inputs[5].clone()));
         (ready, decision)
@@ -651,6 +688,8 @@ mod tests {
     use super::*;
     #[test]
     fn file_frames_and_names_are_bounded() {
+        let shortened = local_name(&format!("{}.pdf", "报".repeat(83)));
+        assert!(shortened.len() <= 222 && shortened.ends_with(".pdf") && valid(&shortened));
         for bad in [
             "",
             ".",

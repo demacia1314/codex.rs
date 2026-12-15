@@ -16,6 +16,44 @@ use tokio::{
 };
 
 pub mod worker;
+
+// Scope proxy overrides to the engine process, never the multithreaded UI or
+// other apps. Keep loopback relay keys off proxies, including on first launch.
+fn core_network(command: &mut Command, system: bool) {
+    if !system {
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            command.env_remove(name);
+        }
+        // hyper-util matches names and IP ranges separately.
+        command.env("NO_PROXY", "*,0.0.0.0/0,::/0");
+        return;
+    }
+    let mut bypass = env::var("NO_PROXY").unwrap_or_default();
+    if bypass.is_empty()
+        && let Ok(internet) = windows_registry::CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        && internet.get_u32("ProxyEnable").unwrap_or(0) != 0
+    {
+        bypass = internet
+            .get_string("ProxyOverride")
+            .unwrap_or_default()
+            .replace(';', ",")
+            .replace("*.", "");
+    }
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !bypass
+            .split(',')
+            .any(|h| h.trim().eq_ignore_ascii_case(host))
+        {
+            if !bypass.is_empty() {
+                bypass.push(',');
+            }
+            bypass.push_str(host);
+        }
+    }
+    command.env("NO_PROXY", bypass);
+}
+
 pub const POOL: &str = "codex_relay";
 const RELAY_KEY: &str = "CODEX_RELAY_KEY";
 const HIDDEN: u32 = 0x08000000;
@@ -23,6 +61,8 @@ const HIDDEN: u32 = 0x08000000;
 pub struct Engine {
     pub events: mpsc::Receiver<Value>,
     pub persistent: bool,
+    pub(super) local_system_proxy: Option<bool>,
+    pub(super) sessions: Option<PathBuf>,
     outbound: mpsc::UnboundedSender<Value>,
     handle: JoinHandle<()>,
 }
@@ -45,6 +85,8 @@ impl Engine {
                 outbound,
                 events,
                 persistent: false,
+                local_system_proxy: None,
+                sessions: None,
                 handle: tokio::spawn(async {}),
             },
             wire,
@@ -64,11 +106,16 @@ impl Engine {
     ) -> Self {
         let (outbound, recv) = mpsc::unbounded_channel();
         let (send, events) = mpsc::channel(512);
+        let sessions = home
+            .clone()
+            .or_else(|| crate::runtime::home().ok())
+            .map(|dir| dir.join("sessions"));
+        let system_proxy = codex_link::network::system_proxy();
         let handle = tokio::spawn(async move {
             let result = if persistent {
                 worker::connect(&ctx, &gateway, recv, &send).await
             } else {
-                run(&ctx, &gateway, home.as_deref(), recv, &send).await
+                run(&ctx, &gateway, home.as_deref(), recv, &send, system_proxy).await
             };
             if let Err(error) = result {
                 let _ = send.send(json!({"method":"client/disconnected","params":{"message":format!("{error:#}")}})).await;
@@ -78,6 +125,8 @@ impl Engine {
         Self {
             events,
             persistent,
+            local_system_proxy: (!persistent).then_some(system_proxy),
+            sessions,
             outbound,
             handle,
         }
@@ -347,6 +396,7 @@ async fn run(
     home: Option<&Path>,
     recv: mpsc::UnboundedReceiver<Value>,
     send: &mpsc::Sender<Value>,
+    system_proxy: bool,
 ) -> Result<()> {
     let home = match home {
         Some(home) => home.to_owned(),
@@ -367,6 +417,7 @@ async fn run(
     ];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     let mut command = Command::new(executable);
+    core_network(&mut command, system_proxy);
     command
         .current_dir(&home)
         .env("CODEX_HOME", &home)

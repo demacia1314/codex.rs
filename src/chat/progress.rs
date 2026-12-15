@@ -18,6 +18,8 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Progress {
     phase: Phase,
+    pub(super) idle_since: Option<Instant>,
+    pub(super) probe: Option<(u64, String)>,
     last: Option<Instant>,
     // The start RPC can return a reserved ID before the core accepts interrupts.
     pub(super) awaiting_start: bool,

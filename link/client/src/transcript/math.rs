@@ -420,7 +420,15 @@ pub(super) fn display(ui: &mut Ui, body: &str, en: bool, touch: bool) {
         Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
     );
     let copy = rect.with_min_x(rect.right() - hit);
-    if snippet::copy_button(ui, copy, r.id.with("copy"), en, touch, false, tint(ui)) {
+    if snippet::copy_button(
+        ui,
+        (copy, copy),
+        r.id.with("copy"),
+        en,
+        touch,
+        false,
+        tint(ui),
+    ) {
         ui.ctx().copy_text(body.to_owned());
     }
     let body = rect.with_max_x(copy.left() - 3.).shrink2(vec2(8., 0.));

@@ -117,7 +117,7 @@ fn paint_block(
     }
     let width = ui.available_size_before_wrap().x.max(1.).floor();
     let (title, art) = kind.title(en);
-    let hit = if touch { 48. } else { 32. };
+    let hit = if touch { 48. } else { 28. };
     let pad = if width < 220. { 8. } else { 12. };
     let mono = TextStyle::Monospace.resolve(ui.style());
     // Keep the one-line layout for short commands, including a little reflow.
@@ -141,7 +141,7 @@ fn paint_block(
                     )
                 )
         );
-    let gutter = if compact { 28. } else { 0. };
+    let gutter = if compact { 25. } else { 0. };
     let controls = if compact { hit + 6. } else { 0. };
     job.wrap.max_width = (width - pad * 2. - gutter - controls).max(1.);
     job.wrap.max_rows = usize::MAX;
@@ -162,15 +162,42 @@ fn paint_block(
             };
         }
     }
+    let lines = if !compact && width >= 360. {
+        job.text.lines().count()
+    } else {
+        0
+    };
     let body = ui.fonts_mut(|f| f.layout_job(job));
     let text_h = body
         .size()
         .y
         .max(ui.text_style_height(&TextStyle::Monospace))
         .ceil();
-    let header = if compact { 0. } else { hit + 5. };
-    let h = (text_h + if compact { 16. } else { 20. }).max(hit + 8.);
-    let body_h = h.min(height.max(hit + 8.));
+    // Keep the visual toolbar small. On phones the touch target extends into
+    // the gap above the first line, never into the selectable text itself.
+    let header = if compact {
+        0.
+    } else if touch {
+        32.
+    } else {
+        26.
+    };
+    let before = if compact {
+        ((hit - text_h) * 0.5).max(6.)
+    } else if touch {
+        12.
+    } else {
+        7.
+    };
+    let after = if compact {
+        before
+    } else if touch {
+        9.
+    } else {
+        7.
+    };
+    let h = text_h + before + after;
+    let body_h = h.min(height.max(before + after + mono.size.ceil()));
     let (r, response) = ui.allocate_exact_size(vec2(width, header + body_h), Sense::hover());
     if !ui.is_rect_visible(r) {
         return;
@@ -179,10 +206,23 @@ fn paint_block(
     let id = response.id;
     let p = ui.painter_at(r);
     let ink = ui.visuals().text_color();
-    let accent = ui.visuals().hyperlink_color;
+    let hue = match kind {
+        Kind::Command => Color32::from_rgb(84, 225, 171),
+        Kind::Output => Color32::from_rgb(104, 183, 255),
+        Kind::Diff | Kind::Code(Some("diff" | "patch")) => Color32::from_rgb(251, 192, 94),
+        Kind::Json | Kind::Code(Some("json")) => Color32::from_rgb(255, 146, 119),
+        Kind::Source => Color32::from_rgb(89, 207, 217),
+        _ => Color32::from_rgb(190, 156, 255),
+    };
+    let dark = ui.visuals().dark_mode;
+    let accent = if dark {
+        hue
+    } else {
+        hue.lerp_to_gamma(ink, 0.56)
+    };
     let base = ui.visuals().panel_fill;
-    let fill = base.lerp_to_gamma(ink, if ui.visuals().dark_mode { 0.038 } else { 0.025 });
-    let edge = fill.lerp_to_gamma(ink, 0.15);
+    let fill = base.lerp_to_gamma(hue, if dark { 0.095 } else { 0.08 });
+    let edge = fill.lerp_to_gamma(accent, 0.32);
     let band = if compact {
         r
     } else {
@@ -199,6 +239,18 @@ fn paint_block(
     )
     .intersect(band);
     pixel::panel(&p, r, fill, Stroke::new(1_f32, edge));
+    if !compact {
+        p.with_clip_rect(band).rect_filled(
+            band.shrink2(vec2(3., 1.)),
+            3.,
+            fill.lerp_to_gamma(hue, 0.11),
+        );
+    }
+    p.vline(
+        r.left() + 2.,
+        r.y_range().shrink(5.),
+        Stroke::new(3_f32, accent),
+    );
     if compact {
         p.vline(
             button.left() - 3.,
@@ -212,11 +264,28 @@ fn paint_block(
             Stroke::new(1_f32, edge),
         );
         if button.left() - band.left() > pad + 34. {
+            let count = if lines > 1 {
+                let label = if en {
+                    format!("{lines} lines")
+                } else {
+                    format!("{lines} 行")
+                };
+                let g = p.layout_no_wrap(label, FontId::proportional(12.), accent);
+                let rect = Rect::from_center_size(
+                    pos2(button.left() - 16. - g.size().x * 0.5, band.center().y),
+                    g.size() + vec2(14., 5.),
+                );
+                p.rect_filled(rect, 4., fill);
+                p.galley(rect.min + vec2(7., 2.5), g, accent);
+                rect.width() + 10.
+            } else {
+                0.
+            };
             let title_rect = Rect::from_min_max(
-                band.left_top() + vec2(pad + 27., 0.),
-                pos2(button.left() - 6., band.bottom()),
+                band.left_top() + vec2(pad + 22., 0.),
+                pos2(button.left() - 6. - count, band.bottom()),
             );
-            let title = WidgetText::from(RichText::new(title).size(13.).strong().color(ink))
+            let title = WidgetText::from(RichText::new(title).size(13.).strong().color(accent))
                 .into_galley(
                     ui,
                     Some(TextWrapMode::Truncate),
@@ -231,12 +300,12 @@ fn paint_block(
         }
     }
     if button.left() > band.left() + pad + 22. {
-        let at = band.left_center() + vec2(pad + 9., 0.);
-        pixel::paint(ui, art, at, 20., 0.);
+        let at = band.left_center() + vec2(pad + 8., 0.);
+        pixel::paint(ui, art, at, 16., 0.);
     }
     let content = Rect::from_min_max(
-        r.min + vec2(pad + gutter, header + (h - text_h) * 0.5),
-        r.max - vec2(pad + controls, (h - text_h) * 0.5),
+        r.min + vec2(pad + gutter, header + before),
+        r.max - vec2(pad + controls, after),
     );
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -258,7 +327,14 @@ fn paint_block(
     let value = &body.job.text;
     if copy_button(
         ui,
-        button,
+        (
+            button,
+            if touch && !compact {
+                button.with_max_y(content.top())
+            } else {
+                button
+            },
+        ),
         id.with("copy"),
         en,
         touch,
@@ -297,7 +373,7 @@ fn text(ui: &mut Ui, body: &Arc<Galley>, touch: bool) -> Option<std::ops::Range<
 
 pub(super) fn copy_button(
     ui: &mut Ui,
-    r: Rect,
+    (r, target): (Rect, Rect),
     id: Id,
     en: bool,
     touch: bool,
@@ -306,7 +382,7 @@ pub(super) fn copy_button(
 ) -> bool {
     let l = |cn, us| if en { us } else { cn };
     let res = ui
-        .interact(r, id, Sense::click())
+        .interact(target, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let clicked = res.clicked();
     let now = ui.input(|i| i.time);

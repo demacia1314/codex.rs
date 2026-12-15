@@ -1,15 +1,24 @@
 //! Native device center shared by the Windows and Android builds.
 mod access;
+pub mod completions;
 mod desktop;
+pub mod latest;
+pub mod network;
 mod options;
 pub use options::effort_color;
 #[path = "../../password.rs"]
 mod password;
 pub mod pixel;
+pub mod questions;
+use questions::ReplyDraft;
+mod remote_branch;
 mod remote_send;
 mod remote_sync;
 pub mod snippet;
+mod tokens;
+pub use tokens::Tokens;
 mod transcript;
+pub use transcript::{attachment_label, voice_note};
 mod transfer;
 mod transport;
 use egui::*;
@@ -28,6 +37,17 @@ fn array(v: &V) -> &[V] {
 fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
     if english { en } else { zh }
 }
+fn task_label(state: &str, en: bool) -> &'static str {
+    match state {
+        "running" => tr(en, "运行中", "Running"),
+        "review" => tr(en, "待确认", "Review"),
+        "queued" => tr(en, "已排队", "Queued"),
+        "finished" => tr(en, "已完成", "Done"),
+        "failed" => tr(en, "失败", "Failed"),
+        "stopped" => tr(en, "已停止", "Stopped"),
+        _ => "",
+    }
+}
 fn valid_username(user: &str) -> bool {
     (3..=32).contains(&user.len())
         && user
@@ -43,6 +63,8 @@ fn tint(ui: &Ui) -> Color32 {
 }
 #[cfg(any(target_os = "android", test))]
 mod mobile;
+#[cfg(any(target_os = "android", test))]
+pub use mobile::{OnDevice, RetainedDrafts};
 mod skin;
 #[cfg(any(target_os = "android", test))]
 pub mod updates;
@@ -73,6 +95,10 @@ pub struct Link {
     transfers: transfer::Transfers,
     #[cfg(any(target_os = "android", test))]
     capture: mobile::capture::Capture,
+    #[cfg(any(target_os = "android", test))]
+    mobile_echo: Option<mobile::LocalEcho>,
+    #[cfg(any(target_os = "android", test))]
+    messages: mobile::rows::Cache,
     pub session: V,
     data: Arc<V>,
     target: String,
@@ -80,6 +106,7 @@ pub struct Link {
     view: V,
     sync_wait: Option<remote_sync::Wait>,
     text_receipt: Option<remote_send::Receipt>,
+    branch: Option<remote_branch::Pending>,
     tab: usize,
     register: bool,
     inputs: [String; 6],
@@ -96,6 +123,8 @@ pub struct Link {
     published: V,
     publishing: Option<V>,
     read_after_publish: bool,
+    urgent_publish: bool,
+    loading_since: Option<Instant>,
     publish_retry: Option<Instant>,
     confirm: Option<(String, V)>,
     note: String,
@@ -120,6 +149,10 @@ impl Link {
             transfers: Default::default(),
             #[cfg(any(target_os = "android", test))]
             capture: Default::default(),
+            #[cfg(any(target_os = "android", test))]
+            mobile_echo: None,
+            #[cfg(any(target_os = "android", test))]
+            messages: Default::default(),
             session,
             data: Arc::default(),
             target: String::new(),
@@ -127,6 +160,7 @@ impl Link {
             view: V::Null,
             sync_wait: None,
             text_receipt: None,
+            branch: None,
             tab: 0,
             register: false,
             inputs,
@@ -143,6 +177,8 @@ impl Link {
             published: V::Null,
             publishing: None,
             read_after_publish: false,
+            urgent_publish: false,
+            loading_since: None,
             publish_retry: None,
             confirm: None,
             note: String::new(),
@@ -242,7 +278,15 @@ impl Link {
         }
     }
 
-    fn change_view(&mut self, view: V) {
+    fn change_view(&mut self, mut view: V) {
+        // Routing and grants use the authoritative task state. An older
+        // metrics sample must not resurrect a completed turn in the footer.
+        if view["busy"] == false
+            && let Some(stats) = view["stats"].as_object_mut()
+        {
+            stats.remove("elapsed");
+            stats.remove("phase");
+        }
         if !self.target.is_empty() && (!view.is_object() || view["loading"] == true) {
             self.sync_wait.get_or_insert_with(Default::default);
         } else {
@@ -261,6 +305,22 @@ impl Link {
                 }
                 .to_owned(),
             });
+        #[cfg(any(target_os = "android", test))]
+        let next = if self.mobile
+            && view["loading"] == true
+            && !self.pin.is_empty()
+            && self.capture.can_wait_for_sync()
+            && self
+                .destination
+                .as_ref()
+                .is_some_and(|key| key.device == self.target && key.thread == self.pin)
+        {
+            // A temporary missing revision is not a change of destination.
+            // Keep the local picker alive without granting upload permission.
+            self.destination.clone()
+        } else {
+            next
+        };
         #[cfg(any(target_os = "android", test))]
         if self.mobile
             && next.is_some()
@@ -327,6 +387,7 @@ impl Link {
         if !self.send(ctx, json!({"op":"watch","device":id})) && !id.is_empty() {
             return;
         }
+        self.branch = None;
         self.change_view(V::Null);
         self.target = id.into();
         self.pin.clear();
@@ -336,10 +397,19 @@ impl Link {
     pub fn refresh(&mut self, ctx: &Context) {
         if self.logged_in() {
             self.published = V::Null;
-            self.send(
+            if self.send(
                 ctx,
-                json!({"op":"watch","device":self.target,"pin":self.pin}),
-            );
+                json!({"op":"watch","device":self.target,"pin":self.pin,"wake":true}),
+            ) && self.online
+                && !self.pin.is_empty()
+                && self.view["independent"] == true
+                && self.view["thread"] == self.pin
+                && !self.waiting_for_view()
+            {
+                // Keep text, scroll and the draft visible while revalidating.
+                // No approval or message is enabled by the pre-resume snapshot.
+                self.sync_wait.get_or_insert_with(Default::default);
+            }
         }
     }
 
@@ -377,6 +447,12 @@ impl Link {
     }
     pub fn back(&mut self, ctx: &Context) -> bool {
         if self.confirm.take().is_some() {
+            return true;
+        }
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile && self.capture.voice {
+            self.capture.clear();
+            self.capture.voice = false;
             return true;
         }
         #[cfg(any(target_os = "android", test))]
@@ -418,12 +494,15 @@ impl Link {
         self.published = V::Null;
         self.publishing = None;
         self.read_after_publish = false;
+        self.urgent_publish = false;
+        self.loading_since = None;
         self.publish_retry = None;
         self.view = V::Null;
         self.target.clear();
         self.pin.clear();
         self.sync_wait = None;
         self.text_receipt = None;
+        self.branch = None;
         self.tab = 0;
         self.error.clear();
         self.queued = false;
@@ -525,6 +604,7 @@ impl Link {
                     };
                 }
                 Event::Done => self.error.clear(),
+                Event::ForkRejected(id) => self.reject_fork(&id),
                 Event::TextRejected(id) => self.finish_text(&id, None),
                 Event::FriendResult(ok) => {
                     if let Some(user) = self.friend_pending.take()
@@ -576,6 +656,14 @@ impl Link {
                     if self.online && self.error == transport::OFFLINE {
                         self.error.clear();
                     }
+                    // A new subscription must not wait for the next streaming tick.
+                    if !self.mobile
+                        && (data["needsPublish"] == true
+                            || data["watchers"] != self.data["watchers"]
+                            || !array(&data["actions"]).is_empty())
+                    {
+                        self.urgent_publish = true;
+                    }
                     if data["needsPublish"] == true {
                         self.published = V::Null;
                     }
@@ -607,7 +695,11 @@ impl Link {
                             self.synced_view(ctx, view, control);
                         } else if resuming {
                             // Never re-enable commands using a pre-disconnect view.
-                            self.change_view(V::Null);
+                            if control && !self.pin.is_empty() {
+                                self.loading_pin();
+                            } else {
+                                self.change_view(V::Null);
+                            }
                             self.send(
                                 ctx,
                                 json!({"op":"watch","device":self.target,"pin":self.pin}),
@@ -632,6 +724,7 @@ impl Link {
                 }
             }
         }
+        self.poll_fork(ctx);
         self.poll_view(ctx);
         self.poll_text(ctx);
         #[cfg(any(target_os = "android", test))]
@@ -641,22 +734,72 @@ impl Link {
         }
         actions
     }
+    pub fn prioritize_publish(&mut self) {
+        self.urgent_publish = true;
+    }
+
     pub fn publish(&mut self, ctx: &Context, build: impl FnOnce() -> V) {
         if !self.logged_in() || !self.online || self.publishing.is_some() || self.read_after_publish
         {
             return;
         }
         let now = Instant::now();
-        let due = self
-            .publish_retry
-            .unwrap_or(self.last + Duration::from_millis(500));
+        let due = self.publish_retry.unwrap_or_else(|| {
+            if self.urgent_publish {
+                now
+            } else if self
+                .loading_since
+                .is_some_and(|since| since.elapsed() < Duration::from_millis(500))
+            {
+                self.last + Duration::from_millis(60)
+            } else {
+                self.last + Duration::from_millis(500)
+            }
+        });
         if due > now {
             ctx.request_repaint_after(due - now);
             return;
         }
         self.publish_retry = None;
         self.last = now;
+        self.urgent_publish = false;
         let new = build();
+        let loading = new
+            .get("private")
+            .and_then(V::as_object)
+            .is_some_and(|views| views.values().any(|entry| entry["view"]["loading"] == true));
+        if loading {
+            // The relay already shows "loading". Let a quick local history read
+            // finish before spending two network round trips on the same placeholder.
+            let started = *self.loading_since.get_or_insert(now);
+            ctx.request_repaint_after(Duration::from_millis(
+                if now.duration_since(started) < Duration::from_millis(500) {
+                    60
+                } else {
+                    500
+                },
+            ));
+            if now.duration_since(started) < Duration::from_millis(110) {
+                // Suppress placeholder-only frames, never hold a completed
+                // read or a receipt behind a different device's slow pin.
+                let ready = new["private"].as_object().is_some_and(|views| {
+                    views.iter().any(|(device, entry)| {
+                        entry["view"]["loading"] != true
+                            && self.published["private"].get(device) != Some(entry)
+                    })
+                });
+                if !ready {
+                    return;
+                }
+            }
+            if self.published.get("private") == new.get("private")
+                && now.duration_since(started) < Duration::from_millis(500)
+            {
+                return;
+            }
+        } else {
+            self.loading_since = None;
+        }
         if self.published != new {
             if self.send(ctx, json!({"op":"publish","view":new})) {
                 self.publishing = Some(new);
@@ -759,6 +902,9 @@ impl Link {
             return;
         }
         if matches!(kind, "open" | "new") {
+            if self.branch.is_some() {
+                return;
+            }
             #[cfg(any(target_os = "android", test))]
             if self.mobile && (self.upload_percent().is_some() || self.guard_delivery(kind, value))
             {
@@ -1092,6 +1238,7 @@ impl Link {
                 l("上次同步 · 只读", "Last snapshot · Read only")
             }
         ));
+        let mut history = None;
         if phone {
             card(ui, |ui| {
                 skin::identity(
@@ -1143,6 +1290,11 @@ impl Link {
             }
             if control && self.view["independent"] == true {
                 ui.horizontal_wrapped(|ui| {
+                    if self.can_fork() && button(ui, l("分支对话", "Fork"), false) {
+                        self.request_fork(&ctx, None);
+                    } else if self.branch.is_some() {
+                        ui.weak(l("创建分支…", "Forking…"));
+                    }
                     if button(ui, l("＋ 新对话", "+ New chat"), false) {
                         self.action(&ctx, "new", "")
                     }
@@ -1165,7 +1317,7 @@ impl Link {
                 return;
             }
             let height = (ui.ctx().content_rect().height() * 0.4).clamp(156., 600.);
-            ScrollArea::vertical()
+            let transcript = ScrollArea::vertical()
                 .id_salt(("remote", &self.target, txt(&self.view["thread"])))
                 .max_height(height)
                 .stick_to_bottom(true)
@@ -1178,7 +1330,24 @@ impl Link {
                             l("此会话暂无消息", "No messages yet")
                         });
                     }
+                    let mut reply = if control && !self.binding_pin() && self.send_pending.is_none()
+                    {
+                        ReplyDraft::new(
+                            (
+                                "link-pc",
+                                &self.target,
+                                &self.pin,
+                                txt(&self.view["thread"]),
+                            ),
+                            &self.inputs[5],
+                        )
+                    } else {
+                        ReplyDraft::default()
+                    };
                     for (index, row) in rows.iter().enumerate() {
+                        if transcript::notice(ui, row, en) {
+                            continue;
+                        }
                         let user = row["user"] == true;
                         card(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1204,18 +1373,47 @@ impl Link {
                                 if row["truncated"] == true {
                                     transcript::partial(ui, en);
                                 }
-                                transcript::files(ui, row);
+                                transcript::files(ui, row, en);
                                 if !txt(&row["text"]).is_empty() {
                                     ui.add(Label::new(txt(&row["text"])).wrap().selectable(true));
                                 }
                             } else {
                                 ui.push_id(("link-message", index, txt(&row["text"])), |ui| {
-                                    transcript::reply(ui, row, en, false)
+                                    if row["truncated"] == true
+                                        || !row["kind"].is_null()
+                                        || !reply.show(
+                                            ui,
+                                            (
+                                                txt(&row["questionId"]),
+                                                txt(&row["turnId"]),
+                                                row["questionId"].is_null().then_some(index),
+                                            ),
+                                            txt(&row["text"]),
+                                            &row["questions"],
+                                            en,
+                                            false,
+                                        )
+                                    {
+                                        transcript::reply(ui, row, en, false)
+                                    }
                                 });
                             }
                         });
                     }
+                    if let Some(text) = reply.picked {
+                        self.inputs[5] = text;
+                        self.queued = false;
+                    }
                 });
+            latest::show(
+                ui,
+                &transcript,
+                l("回到底部", "Jump to latest"),
+                mint,
+                false,
+                0.,
+            );
+            history = Some(transcript);
             if self.view["stats"].is_object() {
                 self.remote_stats(ui, en);
             }
@@ -1275,6 +1473,11 @@ impl Link {
                         .inner
                     {
                         self.send_message(&ctx, en, mode);
+                        if self.pending_here()
+                            && let Some(output) = &history
+                        {
+                            latest::follow(&ctx, output);
+                        }
                     }
                     if primary == SendMode::Queue {
                         break;
@@ -1552,6 +1755,65 @@ mod tests {
     }
 
     #[test]
+    fn immediate_watcher_publish_skips_short_lived_placeholders() {
+        let (mut l, ctx, _emit, mut rx) = fixture();
+        l.mobile = false;
+        l.prioritize_publish();
+        l.publish(
+            &ctx,
+            || json!({"private":{"phone":{"view":{"loading":true}}}}),
+        );
+        assert!(rx.try_recv().is_err());
+        l.last -= Duration::from_millis(61);
+        l.publish(
+            &ctx,
+            || json!({"private":{"phone":{"view":{"thread":"a"}}}}),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap()["view"]["private"]["phone"]["view"]["thread"],
+            "a"
+        );
+    }
+    #[test]
+    fn a_late_completion_bypasses_the_idle_interval_but_not_transport_backoff() {
+        let (mut l, ctx, _emit, mut rx) = fixture();
+        l.mobile = false;
+        l.last = Instant::now();
+        l.loading_since = Some(l.last - Duration::from_secs(2));
+        l.publish(&ctx, || panic!("no work on an idle frame"));
+        l.prioritize_publish();
+        l.publish_retry = Some(Instant::now() + Duration::from_secs(5));
+        l.publish(&ctx, || panic!("retry window is still in effect"));
+        l.publish_retry = None;
+        l.publish(
+            &ctx,
+            || json!({"private":{"phone":{"view":{"thread":"slow"}}}}),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap()["view"]["private"]["phone"]["view"]["thread"],
+            "slow"
+        );
+        assert!(l.loading_since.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn one_fast_reader_is_not_blocked_by_another_loading_thread() {
+        let (mut l, ctx, _emit, mut rx) = fixture();
+        l.mobile = false;
+        let mut views = json!({"private":{
+            "a":{"pin":"slow","view":{"loading":true}},
+            "b":{"pin":"fast","view":{"loading":true}},
+        }});
+        l.prioritize_publish();
+        l.publish(&ctx, || views.clone());
+        assert!(rx.try_recv().is_err());
+        views["private"]["b"]["view"] = json!({"thread":"fast","rows":[]});
+        l.prioritize_publish();
+        l.publish(&ctx, || views.clone());
+        assert_eq!(rx.try_recv().unwrap()["view"], views);
+    }
+    #[test]
     fn slow_read_after_publish_cannot_be_starved_by_streaming_snapshots() {
         let (mut l, ctx, emit, mut rx) = fixture();
         l.mobile = false;
@@ -1651,6 +1913,63 @@ mod tests {
         l.inputs[2] = "code".into();
         assert!(l.back(&ctx) && !l.register && l.inputs[2].is_empty() && l.inputs[1].is_empty());
         assert!(!l.back(&ctx));
+    }
+    #[test]
+    fn private_fork_selects_exactly_once_and_keeps_the_original_draft() {
+        let (mut l, ctx, emit, mut rx) = fixture();
+        l.mobile = false;
+        l.pin = "one".into();
+        let update = |id: &str, ack: V, level: u64| {
+            Event::State(json!({
+                "device":"pc","pin":id,"revision":50,"devices":[{"id":"pc","level":level,"connected":true,"online":true}],
+                "view":{"thread":id,"turn":"","scope":"s","forkSupported":true,"forkAck":ack,"independent":true,
+                        "rows":[{"text":"Hello","turnId":"one-turn"}]}
+            }))
+        };
+        emit.send(update("one", V::Null, 2)).unwrap();
+        l.tick(&ctx);
+        l.inputs[5] = "private draft".into();
+        l.request_fork(&ctx, Some("missing"));
+        assert!(rx.try_recv().is_err());
+        l.request_fork(&ctx, Some("one-turn"));
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first["action"]["afterTurnId"], "one-turn");
+        assert_eq!(first["action"]["kind"], "fork");
+        assert!(first["action"].get("text").is_none());
+        let ack = json!({"id":first["action"]["forkId"],"accepted":true,"thread":"created"});
+        l.request_fork(&ctx, None);
+        l.action(&ctx, "new", "");
+        emit.send(update(
+            "one",
+            json!({"id":"delayed","accepted":true,"thread":"wrong"}),
+            2,
+        ))
+        .unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.pin, "one");
+        assert!(rx.try_recv().is_err() && l.branch.is_some());
+        emit.send(update("one", ack.clone(), 2)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(rx.try_recv().unwrap()["pin"], "created");
+        assert!(l.branch.is_none());
+        emit.send(update("created", V::Null, 2)).unwrap();
+        l.tick(&ctx);
+        assert!(l.inputs[5].is_empty());
+        l.action(&ctx, "open", "one");
+        assert_eq!(rx.try_recv().unwrap()["pin"], "one");
+        emit.send(update("one", ack, 2)).unwrap();
+        l.tick(&ctx);
+        assert_eq!(l.inputs[5], "private draft");
+        assert!(rx.try_recv().is_err());
+        l.request_fork(&ctx, None);
+        assert!(
+            rx.try_recv().unwrap()["action"]
+                .get("afterTurnId")
+                .is_none()
+        );
+        emit.send(update("one", V::Null, 1)).unwrap();
+        l.tick(&ctx);
+        assert!(l.pin.is_empty() && !l.can_fork() && l.branch.is_none());
     }
     #[test]
     fn browsing_pins_locally_and_drops_late_views() {

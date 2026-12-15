@@ -45,12 +45,18 @@ fn run() {
             .as_secs();
         #[cfg(target_os = "linux")]
         let mut frame = linux::collect();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let mut frame = windows::collect();
+        #[cfg(not(any(target_os = "linux", windows)))]
         let mut frame = Frame::default();
         frame
             .service_uptime
             .get_or_insert(started.elapsed().as_secs());
         frame.database = database("link.sqlite3");
+        frame.executable = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len());
         let value = Arc::new(sampler.render(frame, ts, (now - last).as_secs_f64()));
         let old = LATEST
             .write()
@@ -97,6 +103,11 @@ struct Task {
 #[derive(Default)]
 struct Frame {
     cpu: Option<(u64, u64)>, // aggregate ticks, idle ticks
+    cpu_model: Option<String>,
+    process_count: Option<u32>,
+    kernel: Option<String>,
+    inodes: Space,
+    executable: Option<u64>,
     cores: Option<usize>,
     uptime: Option<u64>,
     load: Option<[f64; 3]>,
@@ -218,8 +229,20 @@ impl Sampler {
         disk["read"] = json!(read);
         disk["write"] = json!(write);
         let [size, wal, shm] = frame.database;
+        let totals = (!frame.network.is_empty()).then(|| {
+            frame
+                .network
+                .values()
+                .fold((0u64, 0u64), |(rx, tx), &(a, b)| {
+                    (rx.saturating_add(a), tx.saturating_add(b))
+                })
+        });
+        let host = json!({"arch":std::env::consts::ARCH,"system":std::env::consts::OS,"kernel":frame.kernel,
+            "cpuModel":frame.cpu_model,"inodes":frame.inodes.json(),"binary":frame.executable,
+            "processCount":frame.process_count.or_else(||(!frame.processes.is_empty()).then_some(frame.processes.len() as u32)),
+            "received":totals.map(|p|p.0),"sent":totals.map(|p|p.1)});
         let result = json!({
-            "available":available, "ts":ts,"interval":INTERVAL, "uptime":frame.uptime,
+            "host":host,"available":available, "ts":ts,"interval":INTERVAL, "uptime":frame.uptime,
             "cores":frame.cores, "cpu":cpu, "load":frame.load,
             "memory":frame.memory.json(), "swap":frame.swap.json(),
             "network":{"rx":rx,"tx":tx}, "disk":disk,
@@ -233,6 +256,9 @@ impl Sampler {
         result
     }
 }
+
+#[cfg(windows)]
+mod windows;
 
 #[cfg(any(target_os = "linux", test))]
 mod linux {
@@ -304,7 +330,7 @@ mod linux {
     }
 
     #[cfg(target_os = "linux")]
-    fn filesystem() -> Option<Space> {
+    fn filesystem() -> Option<(Space, Space)> {
         let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: NUL-terminated path, valid out-pointer, read only after success.
         let info = unsafe {
@@ -314,11 +340,18 @@ mod linux {
             stat.assume_init()
         };
         let bytes = |n| u64::try_from(u128::from(info.f_frsize) * u128::from(n)).ok();
-        Some(Space {
-            total: bytes(info.f_blocks),
-            used: info.f_blocks.checked_sub(info.f_bfree).and_then(bytes),
-            available: bytes(info.f_bavail),
-        })
+        Some((
+            Space {
+                total: bytes(info.f_blocks),
+                used: info.f_blocks.checked_sub(info.f_bfree).and_then(bytes),
+                available: bytes(info.f_bavail),
+            },
+            Space {
+                total: Some(info.f_files),
+                used: info.f_files.checked_sub(info.f_ffree),
+                available: Some(info.f_favail),
+            },
+        ))
     }
 
     fn disk_io(text: &str, major: u32, minor: u32) -> Option<(u64, u64)> {
@@ -414,7 +447,25 @@ mod linux {
         if let Ok(text) = fs::read_to_string("/proc/net/dev") {
             frame.network = network(&text);
         }
-        frame.disk = filesystem().unwrap_or_default();
+        (frame.disk, frame.inodes) = filesystem().unwrap_or_default();
+        // Read immutable hardware descriptors once, outside the request path.
+        static HOST: std::sync::OnceLock<(Option<String>, Option<String>)> =
+            std::sync::OnceLock::new();
+        (frame.cpu_model, frame.kernel) = HOST
+            .get_or_init(|| {
+                let model = fs::read_to_string("/proc/cpuinfo").ok().and_then(|s| {
+                    s.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        matches!(key.trim(), "model name" | "Hardware" | "cpu model")
+                            .then(|| value.trim().chars().take(96).collect())
+                    })
+                });
+                let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .ok()
+                    .map(|s| s.trim().chars().take(80).collect());
+                (model, kernel)
+            })
+            .clone();
         if let Ok(meta) = fs::metadata(".")
             && let Ok(text) = fs::read_to_string("/proc/diskstats")
         {
@@ -562,6 +613,9 @@ mod tests {
         assert_eq!(second["cpu"], 25.0);
         assert_eq!(second["service"]["cpu"], 1.25);
         assert_eq!(second["network"], json!({"rx":200,"tx":40}));
+        assert_eq!(second["host"]["received"], 101000);
+        assert_eq!(second["host"]["sent"], 200200);
+        assert!(second["host"]["cpuModel"].is_null());
         assert_eq!(second["service"]["read"], 80);
         assert_eq!(second["disk"]["write"], 320);
         assert_eq!(second["history"][1]["mem"], 40.0);

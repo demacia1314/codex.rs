@@ -14,6 +14,8 @@ use tokio::{
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
+mod idle;
+
 const TICKET: &str = "engine-v1.dpapi";
 const BOOKMARK: &str = "resume-v1.dpapi";
 const MAX: usize = 128 * 1024 * 1024;
@@ -96,15 +98,58 @@ pub(super) async fn connect(
     mut recv: mpsc::UnboundedReceiver<Value>,
     send: &mpsc::Sender<Value>,
 ) -> Result<()> {
-    let pipe = attach().await?;
+    loop {
+        let pipe = attach().await?;
+        if !pump(ctx, gateway, &mut recv, send, pipe).await? {
+            return Ok(());
+        }
+        // Drop the previous pipe first. Older workers keep their ticket
+        // for four seconds after the UI detaches. Do not attach during
+        // that grace period or it will start over. A worker that has since
+        // received a turn remains alive and can be reattached normally.
+        for _ in 0..72 {
+            if store::lock().is_ok() {
+                break;
+            }
+            sleep(PAUSE).await;
+        }
+        *gateway.remote.lock().unwrap() = None;
+    }
+}
+
+async fn pump(
+    ctx: &UiContext,
+    gateway: &Gateway,
+    recv: &mut mpsc::UnboundedReceiver<Value>,
+    send: &mpsc::Sender<Value>,
+    pipe: NamedPipeClient,
+) -> Result<bool> {
     let (input, mut out) = tokio::io::split(pipe);
     let mut input = BufReader::new(input);
+    let (to_probe, mut replies) = mpsc::channel(8);
     let writer = async {
         let mut buf = Vec::new();
         while let Some(msg) = recv.recv().await {
-            write(&mut out, &msg, &mut buf).await?
+            if matches!(
+                msg["worker"].as_str(),
+                Some("retireIdle" | "restartNetwork")
+            ) && !idle::idle(&mut out, &mut replies).await?
+            {
+                emit(
+                    ctx,
+                    send,
+                    json!({"worker":"networkDeferred","checkTerminals":true}),
+                    false,
+                )
+                .await?;
+                continue;
+            }
+            write(&mut out, &msg, &mut buf).await?;
+            if msg["worker"] == "retireIdle" {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     };
     tokio::pin!(writer);
     let mut buf = Vec::new();
@@ -113,7 +158,10 @@ pub(super) async fn connect(
             result=&mut writer=>return result,
             result=read(&mut input,&mut buf)=>{
                 let mut msg=result?;
-                if msg["worker"]=="stats" {
+                if idle::is_reply(&msg) {
+                    // Never stall turns on a late reply to a timed-out check.
+                    let _ = to_probe.try_send(msg);
+                } else if msg["worker"]=="stats" {
                     *gateway.remote.lock().unwrap()=Some(msg.take());
                     ctx.request_repaint();
                 }else{
@@ -126,6 +174,8 @@ pub(super) async fn connect(
 }
 #[derive(Default)]
 struct Tracker {
+    core_system_proxy: bool,
+    retire_idle: bool,
     // thread -> turn; approvals remain in RAM until an explicit response
     active: BTreeMap<String, String>,
     approvals: Vec<Value>,
@@ -213,6 +263,9 @@ impl Tracker {
     fn busy(&self) -> bool {
         !self.active.is_empty() || !self.starts.is_empty() || !self.approvals.is_empty()
     }
+    fn can_refresh_core(&self) -> bool {
+        self.init.is_some() && !self.busy() && self.refresh.is_none() && self.last.is_empty()
+    }
     fn ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for id in self
@@ -242,7 +295,7 @@ impl Tracker {
             .init
             .clone()
             .unwrap_or_else(|| json!({"id":0,"result":{}}));
-        msg["workerState"] = json!({"serial":self.serial,"ids":self.ids(),"live":self.active,"parents":self.parents,"approvals":self.approvals,"refresh":self.refresh,"returning":self.detached});
+        msg["workerState"] = json!({"version":crate::update::VERSION,"systemProxy":self.core_system_proxy,"serial":self.serial,"ids":self.ids(),"live":self.active,"parents":self.parents,"approvals":self.approvals,"refresh":self.refresh,"returning":self.detached});
         msg
     }
     fn bookmark(&mut self) -> Result<()> {
@@ -268,9 +321,13 @@ async fn handle_worker(gateway: &Gateway, t: &mut Tracker, p: &Value) -> Result<
         }
         Some("clearEvents") => gateway.clear_events(),
         Some("clearStats") => gateway.clear_route_stats(),
-        Some("configure") => {
+        Some(action @ ("network" | "configure")) => {
             let settings = tokio::task::spawn_blocking(Settings::load).await??;
-            gateway.configure(settings);
+            codex_link::network::set_system_proxy(!settings.disable_proxy);
+            // A route change must not clear provider cooldowns, scores or stats.
+            if action == "configure" {
+                gateway.configure(settings);
+            }
         }
         _ => {}
     }
@@ -301,6 +358,20 @@ async fn attached(
                     if packet["worker"]=="restored"{
                         t.last.clear();
                         let _=store::write(BOOKMARK,&Value::Null);
+                    }else if packet["worker"]=="retireIdle" {
+                        t.retire_idle=t.can_refresh_core();
+                        return Ok(());
+                    }else if packet["worker"]=="restartNetwork" {
+                        // A turn or approval may have arrived after the UI checked.
+                        // An idle process can be replaced without replaying any RPC.
+                        let system_proxy = codex_link::network::system_proxy();
+                        if t.can_refresh_core() && packet["systemProxy"]==system_proxy {
+                            *t=Tracker{core_system_proxy:system_proxy, serial:t.serial,
+                                foreground:std::mem::take(&mut t.foreground), attached:true,..Default::default()};
+                            *engine=Engine::launch(UiContext::default(),gateway.clone(),None);
+                        } else {
+                            write(&mut writer,&json!({"worker":"networkDeferred"}),&mut output).await?;
+                        }
                     }else if let Some(reply)=handle_worker(gateway,t,&packet).await?{
                         write(&mut writer,&reply,&mut output).await?;
                     }
@@ -332,6 +403,7 @@ pub async fn serve(gateway: Gateway) -> Result<()> {
         &json!({"id":id,"secret":key,"pid":std::process::id()}),
     )?;
     let mut tracker = Tracker {
+        core_system_proxy: codex_link::network::system_proxy(),
         last: store::read(BOOKMARK)
             .ok()
             .and_then(|v| serde_json::from_value(v).ok())
@@ -349,6 +421,10 @@ pub async fn serve(gateway: Gateway) -> Result<()> {
                 if tracker.attached{
                     tracker.attached=false;
                     let _=tracker.bookmark();
+                }
+                let retire=std::mem::take(&mut tracker.retire_idle);
+                if !tracker.busy() && (retire || tracker.core_system_proxy != codex_link::network::system_proxy()) {
+                    break;
                 }
                 idle=tokio::time::Instant::now()+Duration::from_secs(4);
             }
@@ -369,6 +445,24 @@ pub async fn serve(gateway: Gateway) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proxy_reload_never_preempts_start_approval_or_token_refresh() {
+        let mut t = Tracker::default();
+        assert!(!t.can_refresh_core());
+        t.observe(&json!({"id":0,"result":{}}));
+        assert!(t.can_refresh_core());
+        t.sent(&json!({"id":5,"method":"turn/start","params":{"threadId":"a"}}));
+        assert!(!t.can_refresh_core());
+        t.observe(&json!({"id":5,"error":{}}));
+        assert!(t.can_refresh_core());
+        t.observe(&json!({"id":6,"method":"item/commandExecution/requestApproval","params":{"threadId":"a"}}));
+        assert!(!t.can_refresh_core());
+        t.sent(&json!({"id":6,"result":{}}));
+        t.observe(&json!({"id":7,"method":"account/chatgptAuthTokens/refresh","params":{}}));
+        assert!(!t.can_refresh_core());
+        t.sent(&json!({"id":7,"result":{}}));
+        assert!(t.can_refresh_core());
+    }
     #[test]
     fn reconnect_between_turn_ack_and_start_notification() {
         for early in [true, false] {

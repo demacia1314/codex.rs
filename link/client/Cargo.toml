@@ -1,9 +1,11 @@
 [package]
 name="codex-link"
-version="0.8.11"
+version="0.9.1"
 edition="2024"
 publish=false
 [dependencies]
+anyhow="1"
+uuid={version="1",features=["v4"]}
 base64="0.22"
 sha2="0.10"
 getrandom="0.2"
@@ -16,6 +18,11 @@ reqwest={version="0.12",default-features=false,features=["json"]}
 semver="1"
 reqwest={version="0.12",default-features=false,features=["rustls-tls-webpki-roots"]}
 [target.'cfg(not(target_os="android"))'.dependencies]
-reqwest={version="0.12",default-features=false,features=["native-tls"]}
+reqwest={version="0.12",default-features=false,features=["native-tls","system-proxy"]}
+[target.'cfg(windows)'.dependencies]
+windows-registry="0.101"
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys={version="0.61",features=["Win32_System_Registry"]}
 [dev-dependencies]
 semver="1"
+tokio={version="1",features=["test-util","io-util"]}

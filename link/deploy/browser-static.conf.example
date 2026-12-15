@@ -1,0 +1,99 @@
+# Serve a standalone copy of the web clients. The upstream is the Link API.
+# Use a read-only web root with cms/index.html and ios/ under current.
+# The upstream must be loopback or a private encrypted tunnel to Link.
+server {
+    listen 443 ssl;
+    server_name cms.example.com;
+    ssl_certificate /etc/nginx/ssl/codex-link-browser.crt;
+    ssl_certificate_key /etc/nginx/ssl/codex-link-browser.key;
+    server_tokens off;
+    access_log off;
+    proxy_http_version 1.1;
+    proxy_read_timeout 35s;
+    proxy_max_temp_file_size 0;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Authorization "";
+    proxy_cache off;
+    proxy_hide_header Cache-Control;
+    add_header Cache-Control "no-store" always;
+    charset utf-8;
+    open_file_cache off;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'" always;
+    location = / {
+        limit_except GET { deny all; }
+        default_type text/html;
+        gzip on;
+        root /srv/codex-link-web/current/cms;
+        try_files /index.html =404;
+    }
+    location = /admin { return 302 /; }
+    location = /admin/ { return 302 /; }
+    location = /admin/api {
+        limit_except POST { deny all; }
+        client_max_body_size 32k;
+        client_body_buffer_size 40k;
+        proxy_pass http://127.0.0.1:29186/admin/api;
+    }
+    location / { return 404; }
+}
+
+server {
+    listen 443 ssl;
+    server_name ios.example.com;
+    ssl_certificate /etc/nginx/ssl/codex-link-browser.crt;
+    ssl_certificate_key /etc/nginx/ssl/codex-link-browser.key;
+    server_tokens off;
+    access_log off;
+    proxy_http_version 1.1;
+    proxy_read_timeout 35s;
+    proxy_max_temp_file_size 0;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    # Pass the host-only HttpOnly Pocket session on the iOS origin.
+    proxy_cache off;
+    proxy_hide_header Cache-Control;
+    add_header Cache-Control "no-store" always;
+    charset utf-8;
+    open_file_cache off;
+    add_header Permissions-Policy "camera=(self), microphone=(self), geolocation=()" always;
+    location = /api {
+        limit_except POST { deny all; }
+        client_max_body_size 520k;
+        client_body_buffer_size 528k;
+        proxy_pass http://127.0.0.1:29186/api;
+    }
+    location = /app { return 302 /; }
+    location = /app/ { return 302 /; }
+    root /srv/codex-link-web/current/ios;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'" always;
+    types {
+        text/html html;
+        text/javascript js;
+        text/css css;
+        image/svg+xml svg;
+        image/png png;
+        application/manifest+json webmanifest;
+    }
+    gzip on;
+    gzip_types text/css text/javascript application/manifest+json image/svg+xml;
+    location = / {
+        limit_except GET { deny all; }
+        default_type text/html;
+        try_files /index.html =404;
+    }
+    location ~ ^/(index\.html|app\.css|(?:app|home|theme|font|typeface|voice|sw)\.js|pixels\.svg|manifest\.webmanifest|(?:icon|touch)\.png)$ {
+        limit_except GET { deny all; }
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

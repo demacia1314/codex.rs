@@ -1,0 +1,9 @@
+winit 0.30.13 (Apache-2.0), https://github.com/rust-windowing/winit
+Modified by codex.rs for Android. The event loop exits on NativeActivity
+destruction and permits a new activity's event loop after shutdown.
+
+eframe 0.33.3 (Apache-2.0), https://github.com/emilk/egui
+Modified by codex.rs for Android. Window events before surface creation wait
+for initialization. Shutdown after suspension supports the
+absence of a native window and current OpenGL context.
+The Apache License for both packages is included in LICENSE-winit.

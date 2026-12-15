@@ -1,0 +1,9 @@
+{
+  "name": "pocket-offline",
+  "plugins": [{
+    "name": "pocket-kit",
+    "source": {"source": "local", "path": "./plugins/pocket-kit"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Productivity"
+  }]
+}

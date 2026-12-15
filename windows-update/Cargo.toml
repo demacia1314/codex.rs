@@ -1,0 +1,24 @@
+[package]
+name = "codex-update"
+version = "0.9.1"
+edition = "2024"
+publish = false
+
+[features]
+offline = ["dep:rfd"]
+
+[[bin]]
+name = "codex-rs-upgrade"
+path = "src/main.rs"
+required-features = ["offline"]
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+rfd = { version = "0.15", optional = true }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Globalization"] }

@@ -1,4 +1,5 @@
 mod cleanup;
+mod delta;
 
 use crate::i18n::text;
 use anyhow::{Context, Result, ensure};
@@ -17,7 +18,7 @@ use std::{
 
 const LATEST: &str = "https://api.github.com/repos/demacia1314/codex.rs/releases/latest";
 const FILE: &str = "codex-rs-windows-x64.exe";
-const MAX_SIZE: u64 = 384 * 1024 * 1024;
+use codex_update::MAX_SIZE;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
@@ -40,6 +41,13 @@ pub struct Package {
     pub version: Version,
     pub size: u64,
     digest: String,
+    patch: Option<delta::Delta>,
+}
+
+impl Package {
+    pub fn download_size(&self) -> u64 {
+        self.patch.as_ref().map_or(self.size, |p| p.size)
+    }
 }
 
 impl Release {
@@ -60,7 +68,7 @@ impl Release {
         }
         let asset = self
             .assets
-            .into_iter()
+            .iter()
             .find(|item| item.name == FILE)
             .context(text("缺少 Windows 更新包"))?;
         let digest = asset
@@ -78,12 +86,13 @@ impl Release {
             version,
             size: asset.size,
             digest: digest.to_ascii_lowercase(),
+            patch: delta::select(&self.assets, asset.size),
         }))
     }
 }
 
 fn client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(codex_link::network::builder()
         .https_only(true)
         .user_agent(concat!("codex.rs/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
@@ -169,16 +178,19 @@ async fn check_public(client: &Client, current: &Version) -> Result<State> {
         ensure!(bytes.len() + chunk.len() <= 32768, "oversized manifest");
         bytes.extend_from_slice(&chunk);
     }
-    let hash = checksum(std::str::from_utf8(&bytes)?)?;
+    let manifest = std::str::from_utf8(&bytes)?;
+    let hash = checksum(manifest)?;
     let release = Release {
         tag_name: format!("v{version}"),
         draft: false,
         prerelease: false,
-        assets: vec![Asset {
+        assets: std::iter::once(Asset {
             name: FILE.into(),
             size,
             digest: Some(format!("sha256:{hash}")),
-        }],
+        })
+        .chain(delta::assets(manifest))
+        .collect(),
     };
     Ok(release
         .newer_than(current)?
@@ -275,6 +287,15 @@ async fn download(
     ctx: &egui::Context,
 ) -> Result<State> {
     use tokio::io::AsyncWriteExt;
+    if let Some(patch) = &package.patch {
+        if let Ok(staged) = delta::download(&package, patch, send, ctx).await {
+            return Ok(State::Ready(package, staged));
+        }
+        // Discard the candidate before falling back. Never install a recipe
+        // or reuse a partially reconstructed executable.
+        send.send(State::Downloading(0, package.size))?;
+        ctx.request_repaint();
+    }
     let url = format!(
         "{}/releases/download/v{}/{FILE}",
         env!("CARGO_PKG_REPOSITORY"),
@@ -296,7 +317,7 @@ async fn download(
         file.write_all(&chunk).await?;
         if tick.elapsed() >= Duration::from_millis(80) || received == package.size {
             tick = Instant::now();
-            send.send(State::Downloading(received))?;
+            send.send(State::Downloading(received, package.size))?;
             ctx.request_repaint();
         }
     }
@@ -363,7 +384,7 @@ pub enum State {
     NoRelease,
     Current,
     Available(Package),
-    Downloading(u64),
+    Downloading(u64, u64),
     Verifying,
     Ready(Package, Staged),
     Installing,
@@ -401,11 +422,12 @@ impl Updater {
             },
             size: 190_285_312,
             digest: String::new(),
+            patch: None,
         };
         self.offer = Some(p.clone());
         self.since = Instant::now().checked_sub(Duration::from_secs(7));
         self.state = match view {
-            "download" => State::Downloading(124_400_000),
+            "download" => State::Downloading(124_400_000, p.size),
             "install" => State::Installing,
             "update-ready" => State::Ready(p, stage(&std::env::temp_dir().join(FILE)).unwrap()),
             _ => State::Available(p),
@@ -419,7 +441,7 @@ impl Updater {
             self.state,
             State::Installing
                 | State::Restarting
-                | State::Downloading(_)
+                | State::Downloading(..)
                 | State::Checking
                 | State::Verifying
         ) {
@@ -438,7 +460,7 @@ impl Updater {
         };
         self.state = match &before {
             State::Ready(..) => State::Installing,
-            State::Available(_) => State::Downloading(0),
+            State::Available(p) => State::Downloading(0, p.download_size()),
             _ => State::Checking,
         };
         self.next = Some(Instant::now() + Duration::from_secs(86400));

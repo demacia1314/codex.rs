@@ -59,7 +59,21 @@ pub(super) fn tool_output(ui: &mut Ui, entry: &Entry) {
     } else {
         Kind::Output
     };
-    limited(ui, &entry.body, kind, 280.);
+    if !entry.body.is_empty() {
+        limited(ui, &entry.body, kind, 280.);
+    }
+    if let Some(code) = entry.command.and_then(|result| result.exit) {
+        let color = if entry.failed {
+            ui.visuals().error_fg_color
+        } else {
+            muted(ui)
+        };
+        ui.label(
+            RichText::new(format!("{} {code}", tr("退出码", "Exit code")))
+                .small()
+                .color(color),
+        );
+    }
 }
 
 #[cfg(test)]

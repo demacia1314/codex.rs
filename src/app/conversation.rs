@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::{Entry, Phase, TurnEnd};
+use codex_link::questions::ReplyDraft;
 
 mod activity;
 mod approval;
@@ -9,6 +10,7 @@ mod heights;
 mod metrics;
 #[cfg(test)]
 mod recovery_tests;
+mod reference;
 pub(super) use children::AgentPane;
 pub(super) use find::Find;
 pub(super) use heights::Heights;
@@ -134,23 +136,23 @@ fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
     }
 }
 
+pub(super) fn turn_title(end: TurnEnd) -> &'static str {
+    match end {
+        TurnEnd::Interrupted => tr("本轮已中断", "Turn interrupted"),
+        TurnEnd::Failed => tr("本轮执行失败", "Turn failed"),
+        TurnEnd::MissingReply => tr(
+            "本轮已结束，未收到最终回复",
+            "Turn ended without a final reply",
+        ),
+    }
+}
+
 fn turn_end(ui: &mut Ui, entry: &Entry, end: TurnEnd) {
-    let (title, tone) = match end {
-        TurnEnd::Interrupted => (
-            tr("本轮已中断", "Turn interrupted"),
-            ui.visuals().warn_fg_color,
-        ),
-        TurnEnd::Failed => (
-            tr("本轮执行失败", "Turn failed"),
-            ui.visuals().error_fg_color,
-        ),
-        TurnEnd::MissingReply => (
-            tr(
-                "本轮已结束，未收到最终回复",
-                "Turn ended without a final reply",
-            ),
-            ui.visuals().warn_fg_color,
-        ),
+    let title = turn_title(end);
+    let tone = if end == TurnEnd::Failed {
+        ui.visuals().error_fg_color
+    } else {
+        ui.visuals().warn_fg_color
     };
     ui.add_space(5.);
     crate::widgets::card(ui, |ui| {
@@ -169,6 +171,14 @@ fn turn_end(ui: &mut Ui, entry: &Entry, end: TurnEnd) {
                             tone,
                         );
                     }
+                }
+            } else if end == TurnEnd::MissingReply {
+                for (offset, height) in [(-3., 10.), (6., 4.)] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(center + vec2(0., offset), vec2(4., height)),
+                        0,
+                        tone,
+                    );
                 }
             } else {
                 for dx in [-4., 4.] {
@@ -397,7 +407,7 @@ impl App {
             ui.colored_label(ui.visuals().warn_fg_color,if crate::i18n::english(){
                 format!("{count} user message(s) and all replies from this turn will leave the conversation.")
             }else{format!("将移除从本轮起的 {count} 条用户消息及其后的所有内容。")});
-            ui.label(tr("将从上一轮结束处继续，原对话移入归档。新分支默认只读。已修改的文件和执行过的命令不受影响。","Continue in a read-only branch. The original goes to the archive. File changes and commands are unaffected."));
+            ui.label(tr("原对话将归档。本轮消息回到输入框，保留当前权限。已修改的文件和执行过的命令不受影响。","The original goes to the archive. Restore this message to the composer and keep current permissions. Files and commands are unaffected."));
             if !self.chat.can_rewind() {
                 ui.weak(tr("请等待任务和队列结束，再撤回普通对话。","Available for saved chats after tasks and queued messages finish."));
             }
@@ -642,129 +652,156 @@ impl App {
                 }
                 d.get_temp::<bool>(key).unwrap_or(false)
             });
-            ScrollArea::vertical()
+            let timeline = ScrollArea::vertical()
                 .wheel_scroll_multiplier(vec2(1., if detent { 1.75 } else { 1. }))
                 .id_salt(("conversation", &self.chat.active.id))
                 .stick_to_bottom(self.find.following())
                 .animated(false)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let start = ui.next_widget_position();
-                    centered_clear_of_dock(ui, clearance, |ui| {
-                        ui.style_mut().text_styles.insert(
-                            TextStyle::Body,
-                            FontId::proportional(self.settings.typography.chat.into()),
-                        );
-                        let stage = self.chat.phase();
-                        let writing = stage.is_some_and(|(p, _)| p == Phase::Writing)
-                            && self.chat.entries.last().is_some_and(|e| {
-                                !e.user
-                                    && e.label.is_empty()
-                                    && !e.body.is_empty()
-                                    && e.activity.is_none()
-                            });
-                        self.heights.writing = if writing {
-                            stage.map(|(_, age)| age)
+                .auto_shrink([false, false]);
+            #[cfg(feature = "ui-smoke")]
+            let timeline = if let Some(probe) = &self.scroll_probe {
+                timeline
+                    .stick_to_bottom(false)
+                    .vertical_scroll_offset(probe.offset())
+            } else if ui
+                .data_mut(|d| d.remove_temp::<bool>(Id::new("preview-scroll")))
+                .is_some()
+            {
+                timeline.stick_to_bottom(false).vertical_scroll_offset(15.)
+            } else {
+                timeline
+            };
+            let output = timeline.show(ui, |ui| {
+                let start = ui.next_widget_position();
+                centered_clear_of_dock(ui, clearance, |ui| {
+                    ui.style_mut().text_styles.insert(
+                        TextStyle::Body,
+                        FontId::proportional(self.settings.typography.chat.into()),
+                    );
+                    let stage = self.chat.phase();
+                    let writing = stage.is_some_and(|(p, _)| p == Phase::Writing)
+                        && self.chat.entries.last().is_some_and(|e| {
+                            !e.user
+                                && e.label.is_empty()
+                                && !e.body.is_empty()
+                                && e.activity.is_none()
+                        });
+                    self.heights.writing = if writing {
+                        stage.map(|(_, age)| age)
+                    } else {
+                        None
+                    };
+                    let mut reply =
+                        ReplyDraft::new(("desktop", &self.chat.active.id), &self.chat.draft);
+                    let action = transcript(
+                        ui,
+                        &mut self.chat.entries,
+                        &mut self.cache,
+                        self.slash.raw,
+                        &self.find,
+                        &mut self.heights,
+                        (&mut self.chat.media, &mut reply),
+                    );
+                    if let Some(draft) = reply.picked {
+                        self.chat.draft = draft;
+                        self.focus_draft = true;
+                        ui.ctx().request_repaint();
+                    } else if let Some((index, action)) = action {
+                        if action == MessageAction::Fork {
+                            let turn = self.chat.entries[index].turn_id.clone();
+                            self.fork_current(Some(&turn));
+                        } else if action == MessageAction::Rewind {
+                            self.rewind = Some((
+                                self.chat.active.id.clone(),
+                                self.chat.entries[index].turn_id.clone(),
+                                self.chat.entries.len(),
+                            ));
                         } else {
-                            None
-                        };
-                        if let Some((index, rewind)) = transcript(
-                            ui,
-                            &mut self.chat.entries,
-                            &mut self.cache,
-                            self.slash.raw,
-                            &self.find,
-                            &mut self.heights,
-                            &mut self.chat.media,
-                        ) {
-                            if rewind {
-                                self.rewind = Some((
-                                    self.chat.active.id.clone(),
-                                    self.chat.entries[index].turn_id.clone(),
-                                    self.chat.entries.len(),
-                                ));
-                            } else {
-                                let message = &self.chat.entries[index];
-                                if !message.body.is_empty() {
-                                    append_to_draft(&mut self.chat.draft, &message.body);
-                                }
-                                if message.user && !message.media.is_empty() {
-                                    let paths = message
-                                        .media
-                                        .iter()
-                                        .filter(|p| crate::media::local_path(p))
-                                        .map(std::path::PathBuf::from)
-                                        .collect();
-                                    self.add_files(paths);
-                                }
-                                self.focus_draft = true;
+                            let message = &self.chat.entries[index];
+                            if !message.body.is_empty() {
+                                append_to_draft(&mut self.chat.draft, &message.body);
                             }
-                            ui.ctx().request_repaint();
-                        }
-                        if let Some((phase, age)) = stage
-                            && !writing
-                        {
-                            ui.add_space(8.);
-                            ui.horizontal(|ui| {
-                                phase_badge(ui, phase, age);
-                            });
-                        }
-                        if continuation_button(ui, &self.chat)
-                            .is_some_and(|button| button.clicked())
-                        {
-                            self.chat.prepare_continuation();
+                            if message.user && !message.media.is_empty() {
+                                let paths = message
+                                    .media
+                                    .iter()
+                                    .filter(|p| crate::media::local_path(p))
+                                    .map(std::path::PathBuf::from)
+                                    .collect();
+                                self.add_files(paths);
+                            }
                             self.focus_draft = true;
-                            ui.ctx().request_repaint();
                         }
-                        if !self.chat.retry_status.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spinner();
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    tr("连接中断，正在重试", "Connection interrupted, retrying"),
-                                );
-                                ui.weak(short(&self.chat.retry_status, 130));
-                            });
-                        }
-                        if !self.chat.diff.is_empty() {
-                            let (files, added, removed) = self.chat.diff_stats;
-                            ui.horizontal(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                                pixel::paint(ui, Art::Files, rect.center(), 25.0, 0.0);
-                                if ui
-                                    .add(
-                                        crate::widgets::Button::new(if crate::i18n::english() {
-                                            format!("Changed {} files", files.max(1))
-                                        } else {
-                                            format!("已更改 {} 个文件", files.max(1))
-                                        })
-                                        .frame_when_inactive(false),
-                                    )
-                                    .clicked()
-                                {
-                                    self.details = true;
-                                    self.agent_pane.open = false;
-                                    self.nav.git = false;
-                                }
-                                ui.colored_label(accent(ui), format!("+{added}"));
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    format!("−{removed}"),
-                                );
-                                if tool(ui, Icon::ChevronRight, crate::i18n::text("查看更改"))
-                                    .clicked()
-                                {
-                                    self.details = true;
-                                    self.agent_pane.open = false;
-                                    self.nav.git = false;
-                                }
-                            });
-                        }
-                        ui.add_space(16.0);
-                    });
-                    self.find.finish_scroll(ui, start);
+                        ui.ctx().request_repaint();
+                    }
+                    if let Some((phase, age)) = stage
+                        && !writing
+                    {
+                        ui.add_space(8.);
+                        ui.horizontal(|ui| {
+                            phase_badge(ui, phase, age);
+                        });
+                    }
+                    if continuation_button(ui, &self.chat).is_some_and(|button| button.clicked()) {
+                        self.chat.prepare_continuation();
+                        self.focus_draft = true;
+                        ui.ctx().request_repaint();
+                    }
+                    if !self.chat.retry_status.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                tr("连接中断，正在重试", "Connection interrupted, retrying"),
+                            );
+                            ui.weak(short(&self.chat.retry_status, 130));
+                        });
+                    }
+                    if !self.chat.diff.is_empty() {
+                        let (files, added, removed) = self.chat.diff_stats;
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            pixel::paint(ui, Art::Files, rect.center(), 25.0, 0.0);
+                            if ui
+                                .add(
+                                    crate::widgets::Button::new(if crate::i18n::english() {
+                                        format!("Changed {} files", files.max(1))
+                                    } else {
+                                        format!("已更改 {} 个文件", files.max(1))
+                                    })
+                                    .frame_when_inactive(false),
+                                )
+                                .clicked()
+                            {
+                                self.details = true;
+                                self.agent_pane.open = false;
+                                self.nav.git = false;
+                            }
+                            ui.colored_label(accent(ui), format!("+{added}"));
+                            ui.colored_label(ui.visuals().error_fg_color, format!("−{removed}"));
+                            if tool(ui, Icon::ChevronRight, crate::i18n::text("查看更改")).clicked()
+                            {
+                                self.details = true;
+                                self.agent_pane.open = false;
+                                self.nav.git = false;
+                            }
+                        });
+                    }
+                    ui.add_space(16.0);
                 });
+                self.find.finish_scroll(ui, start);
+            });
+            if codex_link::latest::show(
+                ui,
+                &output,
+                tr("回到底部", "Jump to latest"),
+                accent(ui),
+                false,
+                clearance,
+            ) {
+                self.find = Default::default();
+            }
         });
     }
 
@@ -913,6 +950,28 @@ fn append_to_draft(draft: &mut String, message: &str) {
     draft.push_str(message);
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MessageAction {
+    Append,
+    Rewind,
+    Fork,
+}
+
+fn fork_turn_button(ui: &mut Ui, hint: &str) -> Response {
+    let (r, response) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, hint));
+    if ui.is_rect_visible(r) {
+        let heat = ui.ctx().animate_bool(
+            response.id.with("fork-turn"),
+            response.hovered() || response.has_focus(),
+        );
+        pixel::paint(ui, Art::Fork, r.center(), 17., heat);
+    }
+    response
+        .on_hover_text(hint)
+        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn transcript(
     ui: &mut Ui,
     entries: &mut [Entry],
@@ -920,8 +979,8 @@ fn transcript(
     raw: bool,
     find: &Find,
     heights: &mut Heights,
-    media: &mut crate::media::Media,
-) -> Option<(usize, bool)> {
+    (media, reply): (&mut crate::media::Media, &mut ReplyDraft<'_>),
+) -> Option<(usize, MessageAction)> {
     let selected = find.selected();
     let mut reuse = None;
     let width = ui.available_width();
@@ -960,20 +1019,20 @@ fn transcript(
             || (entries[index].activity.is_some() && heights.head(index) != index);
         let writing = heights.writing.filter(|_| index + 1 == entries.len());
         let entry = &mut entries[index];
-        let (append, rewind, anchor) = message(
+        let (action, anchor) = message(
             ui,
             entry,
             cache,
             raw,
             hit,
-            media,
+            (media, reply),
             (nested, writing, heights.read_only),
         );
         if let Some((_, height)) = entry.size {
             heights.measure(index, height + title_height);
         }
-        if append || rewind {
-            reuse = Some((index, rewind));
+        if let Some(action) = action {
+            reuse = Some((index, action));
         }
         if let Some(rect) = anchor {
             find.target(ui, rect);
@@ -1047,11 +1106,14 @@ fn message(
     cache: &mut CommonMarkCache,
     raw: bool,
     hit: Option<find::Hit>,
-    media: &mut crate::media::Media,
+    (media, reply): (&mut crate::media::Media, &mut ReplyDraft<'_>),
     (nested, writing, read_only): (bool, Option<u64>, bool),
-) -> (bool, bool, Option<Rect>) {
-    let mut rewind = false;
-    let mut reuse = false;
+) -> (Option<MessageAction>, Option<Rect>) {
+    let mut selected = None;
+    let fork_hint = tr(
+        "从本轮结束处创建分支，保留原对话",
+        "Fork through this turn and keep the original",
+    );
     let mut anchor = None;
     let width = ui.available_width();
     let response = ui.push_id(Id::new((&entry.turn_id, &entry.id)), |ui| {
@@ -1081,11 +1143,11 @@ fn message(
                 let r = Frame::NONE
                     .inner_margin(Margin::symmetric(15, 10))
                     .show(ui, |ui| {
-                        ui.set_max_width((width * 0.78).min((width - 173.).max(42.)));
+                        ui.set_max_width((width * 0.78).min((width - 203.).max(42.)));
                         if let Some(hit) = hit {
                             anchor = Some(hit.highlight(ui, entry, false));
                         } else {
-                            ui.add(Label::new(&entry.body).wrap().selectable(true));
+                            ui.add(Label::new(reference::body(ui, &entry.body)).selectable(true));
                         }
                     })
                     .response
@@ -1093,8 +1155,8 @@ fn message(
                 let actions = r
                     .union(portrait)
                     .union(Rect::from_min_size(
-                        r.left_top() - vec2(102., 0.),
-                        vec2(102., 40.),
+                        r.left_top() - vec2(132., 0.),
+                        vec2(132., 40.),
                     ))
                     .expand(5.);
                 let hot = ui.rect_contains_pointer(actions);
@@ -1118,11 +1180,19 @@ fn message(
                     if action(ui, Icon::Copy, tr("复制消息", "Copy message")) {
                         ui.ctx().copy_text(entry.body.clone());
                     }
-                    if !read_only {
-                        reuse = action(ui, Icon::Plus, tr("追加到草稿", "Append to draft"));
+                    if !read_only && action(ui, Icon::Plus, tr("追加到草稿", "Append to draft"))
+                    {
+                        selected = Some(MessageAction::Append);
                     }
                     if !read_only && !entry.turn_id.is_empty() {
-                        rewind = action(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"));
+                        if action(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn")) {
+                            selected = Some(MessageAction::Rewind);
+                        }
+                        let branch = fork_turn_button(ui, fork_hint);
+                        focused |= branch.has_focus();
+                        if branch.clicked() {
+                            selected = Some(MessageAction::Fork);
+                        }
                     }
                     if focused != had_focus {
                         ui.data_mut(|d| d.insert_temp(key, focused));
@@ -1150,22 +1220,9 @@ fn message(
             CollapsingHeader::new(RichText::new(title).color(muted(ui)))
                 .id_salt("summary")
                 .show(ui, |ui| {
-                    ui.add(Label::new(&entry.body).wrap().selectable(true));
+                    ui.add(Label::new(reference::body(ui, &entry.body)).selectable(true));
                 });
         } else if !entry.label.is_empty() || entry.activity.is_some() {
-            let mut caption = short(activity::preview(entry), (width / 13.0).max(10.0) as usize);
-            if entry.running {
-                caption = format!("{} · {caption}", tr("运行中", "Running"));
-            } else if entry.failed && entry.activity.is_some() {
-                caption = format!("{} · {caption}", tr("失败", "Failed"));
-            }
-            let title = RichText::new(caption).monospace().color(if entry.failed {
-                ui.visuals().error_fg_color
-            } else if entry.running {
-                super::shell::status_badge(ui, crate::chat::Outcome::Running).1
-            } else {
-                muted(ui)
-            });
             ui.horizontal_top(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 if nested {
@@ -1180,7 +1237,10 @@ fn message(
                 } else {
                     pixel::paint(ui, activity::art(entry), rect.center(), 24., 1. - amount);
                 }
-                CollapsingHeader::new(title)
+                let output = CollapsingHeader::new(activity::caption(ui, entry));
+                #[cfg(feature = "ui-smoke")]
+                let output = output.default_open(entry.id == "preview-cli");
+                output
                     .icon(|ui, openness, response| {
                         ui.painter().text(
                             response.rect.center(),
@@ -1238,6 +1298,14 @@ fn message(
                     if tool(ui, Icon::Copy, crate::i18n::text("复制回复")).clicked() {
                         ui.ctx().copy_text(entry.body.clone());
                     }
+                    if !read_only
+                        && writing.is_none()
+                        && !entry.turn_id.is_empty()
+                        && ui.available_width() >= 34.
+                        && fork_turn_button(ui, fork_hint).clicked()
+                    {
+                        selected = Some(MessageAction::Fork);
+                    }
                     ui.painter().hline(
                         ui.available_rect_before_wrap().x_range(),
                         y,
@@ -1252,6 +1320,18 @@ fn message(
                 anchor = Some(hit.highlight(ui, entry, raw));
             } else if raw {
                 blocks::literal(ui, &entry.body, BlockKind::Source);
+            } else if !read_only
+                && let Some(qs) = entry.questions.as_deref()
+                && reply.show(
+                    ui,
+                    (&entry.turn_id, &entry.id),
+                    &entry.body,
+                    qs,
+                    crate::i18n::english(),
+                    false,
+                )
+            {
+                entry.stream = None;
             } else {
                 let mut shown = entry.body.len();
                 if let Some(motion) = &mut entry.stream {
@@ -1279,11 +1359,19 @@ fn message(
                         super::attachments::thumbnail(ui, media, path, false);
                     }
                     if !read_only && entry.body.is_empty() {
-                        reuse = tool(ui, Icon::Plus, tr("追加到草稿", "Append to draft")).clicked();
+                        if tool(ui, Icon::Plus, tr("追加到草稿", "Append to draft")).clicked()
+                        {
+                            selected = Some(MessageAction::Append);
+                        }
                         if !entry.turn_id.is_empty() {
-                            rewind =
-                                tool(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"))
-                                    .clicked();
+                            if fork_turn_button(ui, fork_hint).clicked() {
+                                selected = Some(MessageAction::Fork);
+                            }
+                            if tool(ui, Icon::Undo2, tr("从本轮撤回", "Rewind from this turn"))
+                                .clicked()
+                            {
+                                selected = Some(MessageAction::Rewind);
+                            }
                         }
                     }
                 },
@@ -1295,7 +1383,7 @@ fn message(
         }
     });
     entry.size = Some((width, response.response.rect.height()));
-    (reuse, rewind, anchor)
+    (selected, anchor)
 }
 
 #[cfg(test)]
@@ -1469,7 +1557,7 @@ fn clicking_the_group_reveals_and_refolds_the_original_rows() {
                     false,
                     &Find::default(),
                     &mut heights,
-                    &mut Default::default(),
+                    (&mut Default::default(), &mut Default::default()),
                 );
             });
         });
@@ -1542,7 +1630,7 @@ fn bench_scroll(count: usize) {
                                 false,
                                 &Find::default(),
                                 &mut heights,
-                                &mut Default::default(),
+                                (&mut Default::default(), &mut Default::default()),
                             );
                         });
                     });
@@ -1585,6 +1673,7 @@ impl App {
     }
 
     fn composer(&mut self, ui: &mut Ui, available: f32) {
+        self.focus_draft |= std::mem::take(&mut self.chat.focus_rewind);
         let start = ui.next_widget_position().y;
         self.queue_strip(ui);
         self.goal_strip(ui);
@@ -1601,6 +1690,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.attachment_strip(ui);
+                let prefix = reference::chip(ui, &mut self.chat);
                 let id = Id::new("draft");
                 let focused = ui.memory(|memory| memory.has_focus(id));
                 if focused
@@ -1734,6 +1824,17 @@ impl App {
                             );
                         }
                     });
+                if let Some(mut prefix) = prefix {
+                    if !prefix.ends_with(char::is_whitespace)
+                        && self
+                            .chat
+                            .draft
+                            .starts_with(|c: char| c.is_ascii_alphanumeric() || "-_/?#".contains(c))
+                    {
+                        prefix.push(' ');
+                    }
+                    self.chat.draft.insert_str(0, &prefix);
+                }
                 // Text and Tab can arrive in one native frame. Snapshot the
                 // queue payload only after TextEdit has applied the new text.
                 if queue_requested && !self.chat.draft.trim_start().starts_with('/') {
@@ -1900,7 +2001,7 @@ impl App {
             }
             self.workspace_picker(ui);
             if !self.chat.entries.is_empty()
-                && ui.available_width() > 175.0
+                && ui.available_width() > if self.chat.busy && !self.settings.hide_usage {245.} else {175.}
                 && pixel::button(
                     ui,
                     Art::Search,
@@ -1929,7 +2030,7 @@ impl App {
                     self.open_git();
                 }
             }
-            if ui.available_width() > 200.0 {
+            if ui.available_width() > if self.chat.busy && !self.settings.hide_usage {296.} else {200.} {
                 ui.add_enabled_ui(self.chat.adjustable(), |ui| {
                     if ui
                         .pixel_selectable_label(self.chat.plan_mode, crate::i18n::text("计划模式"))
@@ -1951,21 +2052,22 @@ impl App {
                             (tr("同步失败", "Sync failed"),ui.visuals().error_fg_color)
                         })
                     };
-                    if let Some((label, color)) = tuning {
+                    if let Some((label, color)) = tuning && ui.available_width()>if self.settings.hide_usage {150.} else {270.} {
                         ui.label(RichText::new(label).size(13.).color(color)).on_hover_text(tr(
                             "引擎将在后续请求中使用新设置。已发出的请求和已启动的子代理保留原设置。",
                             "Updates apply to subsequent requests. Current calls and existing subagents keep their settings."));
-                        if ui.available_width() < 158. { return; }
                     }
-                    ui.label(
-                        RichText::new(if crate::i18n::english() {
-                            format!("Working for {}", elapsed_label(self.chat.since.elapsed().as_secs()))
+                    let width=ui.available_width();
+                    if width>if self.settings.hide_usage {90.} else {192.} {
+                        let elapsed=elapsed_label(self.chat.since.elapsed().as_secs());
+                        let value=if width<330. { elapsed } else if crate::i18n::english() {
+                            format!("Working for {elapsed}")
                         } else {
-                            format!("已工作 {}", elapsed_label(self.chat.since.elapsed().as_secs()))
-                        })
-                        .color(muted(ui))
-                        .size(14.0),
-                    );
+                            format!("已工作 {elapsed}")
+                        };
+                        ui.label(RichText::new(value).color(muted(ui)).size(14.));
+                    }
+                    if width > 50. {
                     let (rect, _) = ui.allocate_exact_size(vec2(36.0, 22.0), Sense::hover());
                     for step in 0..3 {
                         let phase = if self.settings.reduced_motion {
@@ -1982,29 +2084,10 @@ impl App {
                             tint.gamma_multiply(0.7 + 0.3 * phase),
                         );
                     }
-                } else if !self.settings.hide_usage
-                    && self.chat.window > 0
-                    && ui.available_width() < 200.0
-                {
-                    ui.small(format!(
-                        "{}%",
-                        self.chat.usage.saturating_mul(100) / self.chat.window
-                    ))
-                    .on_hover_text(format!("{} / {} tokens", self.chat.usage, self.chat.window));
-                } else if !self.settings.hide_usage && self.chat.window > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {:.1}K / {}K  ({}%)",
-                            crate::i18n::text("上下文"),
-                            self.chat.usage as f64 / 1000.0,
-                            self.chat.window / 1000,
-                            self.chat.usage.saturating_mul(100) / self.chat.window
-                        ))
-                        .size(14.0)
-                        .color(muted(ui)),
-                    );
-                } else if !self.settings.hide_usage && self.chat.usage > 0 {
-                    ui.small(format!("{} tokens", self.chat.usage));
+                    }
+                }
+                if !self.settings.hide_usage {
+                    metrics::context_length(ui,self.chat.usage,self.chat.window);
                 }
             });
         });

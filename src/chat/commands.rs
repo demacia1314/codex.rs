@@ -12,6 +12,19 @@ fn word(s: &str) -> (&str, &str) {
         .map_or((s, ""), |(word, tail)| (word, tail.trim_start()))
 }
 
+// Only remove the literal setup used by the runner, never an arbitrary
+// first statement. Keep the original if setup is the entire command.
+fn without_encoding(text: &str) -> &str {
+    let first = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new();";
+    let second = "$OutputEncoding = [Text.UTF8Encoding]::new();";
+    let Some(rest) = text.strip_prefix(first) else {
+        return text;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(second).unwrap_or(rest).trim_start();
+    if rest.is_empty() { text } else { rest }
+}
+
 pub(crate) fn unwrap_shell(text: &str) -> &str {
     let (exe, mut rest) = word(text);
     let exe = exe
@@ -24,18 +37,22 @@ pub(crate) fn unwrap_shell(text: &str) -> &str {
         "pwsh" | "powershell" => &["-command", "-c"],
         "cmd" => &["/c"],
         "bash" | "zsh" | "sh" => &["-c", "-lc"],
-        _ => return text,
+        _ => return without_encoding(text),
     };
     while !rest.is_empty() {
         let (flag, tail) = word(rest);
         if switches.iter().any(|f| flag.eq_ignore_ascii_case(f)) && !tail.is_empty() {
             let cmd = tail.trim();
-            for quote in ['"', '\''] {
-                if let Some(inner) = cmd.strip_prefix(quote).and_then(|t| t.strip_suffix(quote)) {
-                    return inner.trim_start();
-                }
-            }
-            return cmd;
+            let inner = ['"', '\'']
+                .into_iter()
+                .find_map(|q| cmd.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
+                .unwrap_or(cmd)
+                .trim_start();
+            return if matches!(shell, "pwsh" | "powershell") {
+                without_encoding(inner)
+            } else {
+                inner
+            };
         }
         if !matches!(
             flag.to_ascii_lowercase().as_str(),
@@ -292,12 +309,14 @@ impl Chat {
         {
             return;
         }
-        self.error.clear();
-        self.rewind_turn = Some(turn.into());
-        self.fork(&self.active.id.clone(), false);
+        self.begin_branch(&self.active.id.clone(), None, Some(turn));
     }
 
     pub fn fork(&mut self, source: &str, temporary: bool) {
+        if !temporary {
+            self.begin_branch(source, None, None);
+            return;
+        }
         let mut params = engine::thread_params(
             &self.active.cwd,
             engine::Access::ReadOnly,
@@ -305,15 +324,8 @@ impl Chat {
             &self.model,
         );
         params["threadId"] = json!(source);
-        if let Some(boundary) = &self.rewind_turn {
-            params["beforeTurnId"] = json!(boundary);
-        }
-        params["ephemeral"] = json!(temporary);
-        if temporary {
-            params["excludeTurns"] = json!(true);
-        } else {
-            params["deferGoalContinuation"] = json!(true);
-        }
+        params["ephemeral"] = json!(true);
+        params["excludeTurns"] = json!(true);
         if !self.active.provider.is_empty() {
             params["modelProvider"] = json!(self.active.provider);
         }
@@ -508,7 +520,10 @@ impl Chat {
 
     // Keep a remotely authored follow-up out of local echo, input and undo state.
     pub(crate) fn link_follow_up(&mut self, text: &str, file: Option<&str>, queue: bool) -> bool {
-        if !self.link_can_follow_up() || (text.trim().is_empty() && file.is_none()) {
+        if !self.link_can_follow_up()
+            || (text.trim().is_empty() && file.is_none())
+            || !self.check_send_route()
+        {
             return false;
         }
         let files: Vec<String> = file.into_iter().map(str::to_owned).collect();
@@ -527,7 +542,7 @@ impl Chat {
     }
 
     pub fn follow_up(&mut self, queue: bool) {
-        if !self.can_follow_up() || !self.has_input() {
+        if !self.can_follow_up() || !self.has_input() || !self.check_send_route() {
             return;
         }
         if !self.prepare_attachments() {
@@ -566,6 +581,7 @@ impl Chat {
         self.engine
             .send(json!({"id":request["id"],"result":result}));
         self.approvals.pop_front();
+        self.approval_timing();
         self.mcp_reply = Default::default();
     }
 }
@@ -634,4 +650,23 @@ mod tests {
         assert_eq!(params["objective"], "resume writing docs");
         assert_eq!(params["origin"], "user");
     }
+}
+
+#[tokio::test]
+async fn questions_and_streamed_logs_survive_completion() {
+    let (engine, _rx) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.active.id = "demo".into();
+    let item = json!({"type":"agentMessage","id":"ask","delivery":"async","phase":"final_answer",
+        "text":"View?\n- Compact\n- Wide","questions":[{"title":"View?","options":["Compact","Wide"]}]});
+    for method in ["item/started", "item/completed"] {
+        c.notify(json!({"method":method,"params":{"threadId":"demo","turnId":"turn","item":item}}));
+        assert_eq!(c.entries.len(), 1);
+        assert_eq!(c.entries[0].questions.as_deref(), Some(&item["questions"]));
+    }
+    c.notify(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"demo","turnId":"turn","itemId":"cmd","delta":"hello\nworld"}}));
+    c.notify(json!({"method":"item/completed","params":{"threadId":"demo","turnId":"turn","item":{"type":"commandExecution","id":"cmd","command":"cargo test","exitCode":0,"status":"completed"}}}));
+    let result = c.entries.last().unwrap();
+    assert_eq!(result.body, "hello\nworld");
+    assert_eq!(result.command.unwrap().lines, 2);
 }

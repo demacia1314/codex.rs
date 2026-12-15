@@ -395,6 +395,70 @@ impl App {
         }
     }
 
+    fn idle_for_network_restart(&self) -> bool {
+        self.chat.can_restart_network()
+            && self.side.is_none()
+            && self.tools.running.is_none()
+            && self.tools.job.is_none()
+    }
+
+    pub(super) fn apply_pending_proxy(&mut self) {
+        if !self.chat.ready {
+            return;
+        }
+        let enabled = !self.settings.disable_proxy;
+        // A worker can span several desktop upgrades, holding the previous
+        // binary and its MCP children open. Release it only after all work.
+        if self.chat.needs_worker_update() {
+            if (self.chat.worker_update == crate::chat::WorkerUpdate::Pending
+                || self.chat.proxy_restart_pending)
+                && self.idle_for_network_restart()
+            {
+                self.chat.proxy_restart_pending = false;
+                self.chat.restart_network(enabled);
+            }
+            return;
+        }
+        if !self.chat.proxy_restart_pending {
+            return;
+        }
+        if self.chat.core_system_proxy == Some(enabled) {
+            self.chat.proxy_restart_pending = false;
+        } else if self.idle_for_network_restart() {
+            // Request it once. If the worker sees a newer turn or an approval,
+            // it can decline and the user can retry from General.
+            self.chat.proxy_restart_pending = false;
+            self.chat.restart_network(enabled);
+        }
+    }
+
+    fn set_system_proxy(&mut self, enabled: bool) {
+        let mut next = self.settings.clone();
+        next.disable_proxy = !enabled;
+        if let Err(error) = next.save() {
+            self.notice = error.to_string();
+            return;
+        }
+        self.settings = next;
+        self.edit.disable_proxy = !enabled;
+        codex_link::network::set_system_proxy(enabled);
+        self.chat.worker_request("network");
+        self.chat.proxy_restart_pending = true;
+        self.apply_pending_proxy();
+        self.devices.refresh(&self.ctx);
+        self.notice = if !enabled && self.chat.core_system_proxy != Some(false) {
+            tr(
+                "已保存直连设置，等待 Core 切换",
+                "Direct setting saved. Waiting for Core.",
+            )
+        } else if enabled {
+            tr("已使用系统代理", "Using system proxy settings")
+        } else {
+            tr("已关闭代理，直接连接", "Proxy off · Direct connection")
+        }
+        .into();
+    }
+
     fn settings_page(&mut self, ui: &mut Ui) {
         Self::title(ui, Art::Monitor, tr("通用", "General"));
         section(ui, crate::i18n::text("界面语言"), |ui| {
@@ -416,6 +480,85 @@ impl App {
                     }
                 }
             });
+        });
+        section(ui, tr("网络", "Network"), |ui| {
+            let mut enabled = !self.settings.disable_proxy;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .pixel_switch(&mut enabled, tr("使用系统代理", "Use system proxy"))
+                    .changed()
+                {
+                    self.set_system_proxy(enabled);
+                }
+                ui.weak(if self.settings.disable_proxy {
+                    tr("直连", "Direct")
+                } else {
+                    tr("跟随系统", "System default")
+                })
+                .on_hover_text(if self.settings.disable_proxy {
+                    tr(
+                        "忽略系统和环境变量代理",
+                        "Ignore system and environment proxies",
+                    )
+                } else {
+                    tr("未设置代理时直连", "Connect directly if no proxy is set")
+                });
+            });
+            if self.chat.worker_update != crate::chat::WorkerUpdate::Current
+                || self.chat.core_system_proxy == Some(self.settings.disable_proxy)
+            {
+                ui.horizontal_wrapped(|ui| {
+                    let idle = self.idle_for_network_restart();
+                    if ui
+                        .add_enabled_ui(idle, |ui| {
+                            ui.pixel_small_button(tr("重启 Core", "Restart Core"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.chat.restart_network(!self.settings.disable_proxy);
+                    }
+                    ui.weak(if !self.chat.ready {
+                        tr("正在启动…", "Starting…")
+                    } else if self.chat.check_terminals {
+                        tr(
+                            "尚未确认后台终端已结束。可用 /ps 查看，结束后再试。",
+                            "Core may still have a background process. Check /ps and retry when idle.",
+                        )
+                    } else if self.chat.worker_update == crate::chat::WorkerUpdate::Deferred
+                        && !self.chat.proxy_restart_pending {
+                        tr(
+                            "旧版后台仍有任务。空闲后请点「重启 Core」。",
+                            "The older worker is still in use. Retry Restart Core when idle.",
+                        )
+                    } else if self.chat.needs_worker_update() {
+                        tr(
+                            "后台仍在使用旧版，将在空闲时切换。",
+                            "An older worker is still running. Switch when idle.",
+                        )
+                    } else if self.chat.proxy_restart_pending {
+                        tr(
+                            "Core 会在任务、排队消息和临时对话结束后切换。",
+                            "Core switches after tasks, queued messages and temporary chats finish.",
+                        )
+                    } else if idle {
+                        tr(
+                            "重启以切换 Core 和工具的代理。草稿会保留。",
+                            "Apply to Core and its tools. Drafts are kept.",
+                        )
+                    } else {
+                        tr(
+                            "请先完成任务、处理队列并关闭临时对话。",
+                            "Finish jobs, resolve the queue and close temporary chats first.",
+                        )
+                    });
+                });
+            } else if self.chat.core_system_proxy.is_none() {
+                ui.weak(tr(
+                    "已运行的 Core 和工具重启后生效。",
+                    "Restart active Core and tools to apply.",
+                ));
+            }
         });
         settings_card(ui, |ui| {
             self.control.show(ui, &mut self.chat, &mut self.settings);
@@ -744,4 +887,78 @@ async fn settings_switch_perf() {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires a freshly built worker executable and an isolated LOCALAPPDATA directory"]
+async fn general_proxy_applies_once_and_a_failed_save_keeps_the_previous_route() {
+    let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+    assert!(
+        local
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("isolated-worker")
+    );
+    let mut settings = Settings::default();
+    settings.save().unwrap();
+    let gateway = Gateway::new(settings.clone()).unwrap();
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, settings.clone(), gateway.clone());
+    app.chat = Chat::with_engine(
+        crate::engine::Engine::transport(ctx.clone(), gateway, None, true),
+        &settings,
+    );
+    async fn settled(app: &mut App, expecting: bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                app.chat.poll(&app.ctx);
+                app.apply_pending_proxy();
+                assert!(app.chat.error.is_empty(), "{}", app.chat.error);
+                if app.chat.core_system_proxy == Some(expecting) && app.idle_for_network_restart() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    settled(&mut app, true).await;
+    app.edit.dark = !settings.dark;
+    app.chat.draft = "private unsent draft".into();
+    app.chat.temporary = true;
+    app.set_system_proxy(false);
+    assert!(app.chat.proxy_restart_pending && app.chat.ready);
+    app.chat.send();
+    assert!(!app.chat.error.is_empty());
+    assert!(!app.chat.busy && app.chat.entries.is_empty());
+    assert_eq!(app.chat.draft, "private unsent draft");
+    app.chat.error.clear();
+    assert!(!codex_link::network::system_proxy());
+    assert!(Settings::load().unwrap().disable_proxy);
+    assert_eq!(Settings::load().unwrap().dark, settings.dark);
+    assert_ne!(app.edit.dark, settings.dark);
+    app.chat.temporary = false;
+    settled(&mut app, false).await;
+    assert!(!app.chat.proxy_restart_pending);
+    assert_eq!(app.chat.draft, "private unsent draft");
+    app.set_system_proxy(true);
+    settled(&mut app, true).await;
+    assert!(codex_link::network::system_proxy());
+    assert!(!Settings::load().unwrap().disable_proxy);
+    let mut other = Settings::load().unwrap();
+    other.reduced_motion = !settings.reduced_motion;
+    other.save().unwrap();
+    app.set_system_proxy(false);
+    assert!(!app.notice.is_empty());
+    assert!(
+        !app.settings.disable_proxy && !app.edit.disable_proxy && !app.chat.proxy_restart_pending
+    );
+    assert!(codex_link::network::system_proxy());
+    assert_eq!(
+        Settings::load().unwrap().reduced_motion,
+        other.reduced_motion
+    );
 }

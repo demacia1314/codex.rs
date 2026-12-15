@@ -11,7 +11,7 @@ impl Phone {
     fn new(size: Vec2) -> Self {
         let ctx = Context::default();
         ctx.style_mut(|s| {
-            s.visuals.override_text_color = Some(TEXT);
+            s.visuals.override_text_color = Some(NIGHT.text);
             s.animation_time = 0.;
         });
         let mut app = Link::new(V::Null, true);
@@ -19,6 +19,29 @@ impl Phone {
         let (_, events) = std::sync::mpsc::sync_channel(1);
         app.net = Some(Transport { tx, events });
         Self { app, ctx, size, rx }
+    }
+    fn voice_event(&mut self, pos: Pos2, pressed: bool) {
+        self.draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    fn press_voice(&mut self) {
+        if !self.app.capture.voice {
+            let y = self.find("+").y;
+            self.tap_at(pos2(31., y));
+        }
+        let pos = self.find("Hold to talk");
+        self.voice_event(pos, true);
+    }
+    fn release_voice(&mut self, cancel: bool) {
+        let pos = self.ctx.input(|i| i.pointer.interact_pos().unwrap());
+        self.voice_event(pos - vec2(0., if cancel { 70. } else { 0. }), false);
     }
     fn signed(&mut self) {
         self.app
@@ -478,7 +501,8 @@ fn attachment_picker_closes_ime_and_rejects_callbacks_for_previous_thread() {
     p.app.inline_changed(&p.ctx, "unsent".into(), 60, false);
     p.tap("+");
     assert!(p.app.take_inline_bounds(&p.ctx).is_none());
-    p.find("Photo");
+    p.find("File");
+    p.tap("Photo");
     p.find("Video");
     assert!(p.app.back(&p.ctx));
     assert!(p.app.take_capture_command().is_none());
@@ -512,8 +536,7 @@ fn attachment_picker_closes_ime_and_rejects_callbacks_for_previous_thread() {
 #[test]
 fn voice_finish_listen_remove_and_permission_failure_are_local() {
     let mut p = attachment_phone();
-    p.tap("+");
-    p.tap("Voice");
+    p.press_voice();
     let request = command(&mut p);
     assert_eq!(request[0], "voice");
     p.app.capture_event(
@@ -524,12 +547,11 @@ fn voice_finish_listen_remove_and_permission_failure_are_local() {
     assert!(!p.app.capture.active());
     assert!(p.app.error.contains("microphone"));
     assert_eq!(command(&mut p)[0], "cancel");
-    p.tap("+");
-    p.tap("Voice");
+    p.press_voice();
     let id = command(&mut p)[1].clone();
     p.app
         .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
-    p.tap("Done");
+    p.release_voice(false);
     assert_eq!(command(&mut p), json!(["finish", id]));
     let file = reply_path("sample.wav");
     p.app.capture_event(
@@ -573,6 +595,7 @@ fn thumbnail_preview_is_bounded_and_oversized_files_are_discarded() {
     for size in [4096, (48 << 20) + 1] {
         p.tap("+");
         p.tap("Photo");
+        p.tap("Take photo");
         let request = command(&mut p);
         let file = reply_path("photo.bin");
         let reply = json!([
@@ -616,13 +639,11 @@ fn revoking_control_stops_recording_and_invalid_names_never_start_uploads() {
     p.app.capture_event(&p.ctx, &reply.to_string(), true);
     assert!(p.app.error.contains("Rename") && !file.exists());
     assert_eq!(command(&mut p), json!(["cancel", id]));
-    p.tap("+");
-    p.tap("Voice");
+    p.press_voice();
     let id = command(&mut p)[1].clone();
     p.app
         .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
-    p.find("Recording");
-    p.tap("Message Codex");
+    p.find("Recording  0s");
     assert!(p.app.edit.is_none());
     Arc::make_mut(&mut p.app.data)["devices"][0]["level"] = 1.into();
     p.draw(vec![]);
@@ -705,6 +726,116 @@ fn pc_snapshot(pin: &str, view: V) -> Event {
         data["view"] = view;
     }
     Event::State(data)
+}
+
+#[test]
+fn loss_during_voice_start_or_recording_always_stops_the_mic() {
+    for recording in [false, true] {
+        let mut p = attachment_phone();
+        p.press_voice();
+        let id = command(&mut p)[1].clone();
+        if recording {
+            p.app
+                .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
+        }
+        network_event(&mut p, Event::SyncLost);
+        p.draw(vec![]);
+        assert_eq!(command(&mut p), json!(["cancel", id]));
+        assert!(!p.app.capture.active());
+    }
+}
+
+#[test]
+fn native_picker_survives_sync_loss_only_for_the_same_authorized_chat() {
+    for (case, revoked) in [(0, false), (1, true), (2, false), (3, false)] {
+        let mut p = attachment_phone();
+        let old = p.app.view.clone();
+        p.tap("+");
+        p.tap("File");
+        let request = command(&mut p);
+        let file = reply_path(&format!("picker-reconnect-{case}.bin"));
+        let reply = json!([
+            request[1],
+            "ready",
+            file,
+            "picked.txt",
+            4096,
+            "text/plain",
+            0,
+            []
+        ]);
+        network_event(&mut p, Event::SyncLost);
+        p.draw(vec![]);
+        assert!(
+            p.app.capture.active(),
+            "temporary offline state cancelled the OS picker"
+        );
+        let Event::State(mut missing) = pc_snapshot("one", V::Null) else {
+            unreachable!()
+        };
+        missing["revision"] = V::Null;
+        network_event(&mut p, Event::State(missing));
+        p.draw(vec![]);
+        assert!(
+            p.app.capture.active(),
+            "a missing revision lost the selected file"
+        );
+        if revoked {
+            let Event::State(mut data) = pc_snapshot("one", V::Null) else {
+                unreachable!()
+            };
+            data["devices"][0]["level"] = 1.into();
+            network_event(&mut p, Event::State(data));
+        } else if case == 2 {
+            p.app.select_remote(&p.ctx, "two", false);
+        } else if case == 3 {
+            network_event(&mut p, pc_snapshot("one", old.clone()));
+        }
+        p.app.capture_event(&p.ctx, &reply.to_string(), true);
+        if revoked || case == 2 {
+            assert!(!file.exists() && !p.app.capture.active());
+            continue;
+        }
+        p.draw(vec![]);
+        assert!(file.exists());
+        network_event(&mut p, pc_snapshot("one", old));
+        p.find("picked.txt");
+        assert!(p.app.capture.ready());
+        assert!(
+            p.rx.try_recv().is_err(),
+            "refresh must not send the staged file"
+        );
+        p.app.account(V::Null);
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn resume_and_manual_reconnect_revalidate_without_replaying_the_draft() {
+    let mut p = attachment_phone();
+    p.app.inputs[5] = "My unsent draft".into();
+    let old = p.app.view.clone();
+    let wake = json!({"op":"watch","device":"pc","pin":"one","wake":true});
+    p.app.refresh(&p.ctx);
+    assert!(p.app.binding_pin());
+    assert_eq!(p.rx.try_recv().unwrap(), wake);
+    p.app.action(&p.ctx, "message", "do not send");
+    p.app.action(&p.ctx, "allow", "");
+    assert!(p.rx.try_recv().is_err());
+    network_event(&mut p, pc_snapshot("one", old.clone()));
+    assert!(!p.app.binding_pin());
+    p.find("My unsent draft");
+    p.app.refresh(&p.ctx);
+    assert_eq!(p.rx.try_recv().unwrap(), wake);
+    network_event(&mut p, Event::SyncLost);
+    p.find("Studio PC  ·  Codex");
+    p.find("Reconnecting · Read only");
+    p.tap("Retry now");
+    assert_eq!(p.rx.try_recv().unwrap(), wake);
+    assert!(!p.app.online);
+    network_event(&mut p, pc_snapshot("one", old));
+    p.find("My unsent draft");
+    assert!(p.rx.try_recv().is_err());
 }
 
 #[test]
@@ -1298,8 +1429,7 @@ fn draft_files_are_lru_bounded_by_count_and_combined_size() {
 #[test]
 fn recording_or_inflight_attachment_never_becomes_a_parked_draft() {
     let mut p = attachment_phone();
-    p.tap("+");
-    p.tap("Voice");
+    p.press_voice();
     let id = command(&mut p)[1].clone();
     p.app
         .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
@@ -1316,4 +1446,370 @@ fn recording_or_inflight_attachment_never_becomes_a_parked_draft() {
         commit.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Closed)
     ));
+}
+
+#[test]
+fn upward_release_aborts_voice_and_ignores_late_callback() {
+    let mut p = attachment_phone();
+    p.app.inputs[5] = "draft".into();
+    p.press_voice();
+    let id = command(&mut p)[1].clone();
+    p.app
+        .capture_event(&p.ctx, &json!([id, "recording"]).to_string(), true);
+    p.release_voice(true);
+    assert_eq!(command(&mut p), json!(["cancel", id]));
+    assert!(!p.app.capture.active());
+    assert_eq!(p.app.inputs[5], "draft");
+    let file = reply_path("cancelled.wav");
+    p.app.capture_event(
+        &p.ctx,
+        &json!([id, "ready", file, "voice.wav", 4096, "audio/wav", 2, []]).to_string(),
+        true,
+    );
+    assert!(!file.exists());
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn mobile_send_shows_one_immediate_echo_until_host_ack() {
+    let mut p = attachment_phone();
+    let mut v = running_chat();
+    v["rows"] = json!([{"user":true,"text":"repeat"}]);
+    p.app.change_view(v.clone());
+    p.app.inputs[5] = "repeat".into();
+    p.tap("Send now");
+    let b = p.rx.try_recv().unwrap();
+    let count = |p: &mut Phone| {
+        p.draw(vec![])
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="repeat"))
+            .count()
+    };
+    assert_eq!(count(&mut p), 2);
+    v["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"user":true,"text":"repeat"}));
+    p.app.change_view(v.clone());
+    assert_eq!(count(&mut p), 2);
+    v["messageAck"] = json!({"id":b["action"]["messageId"],"accepted":true});
+    p.app.change_view(v);
+    assert_eq!(count(&mut p), 2);
+    assert!(p.app.inputs[5].is_empty() && p.rx.try_recv().is_err());
+}
+
+#[test]
+fn fork_pending_keeps_the_composer_still_and_idle_ignores_stale_work_timers() {
+    for width in [298., 360., 435.] {
+        let mut p = attachment_phone();
+        p.size = vec2(width, 680.);
+        let view = json!({"thread":"one","turn":"","scope":"scope-a","independent":true,
+            "busy":false,"forkSupported":true,"uploads":true,"adjustable":true,
+            "rows":[{"text":"Example","user":true,"turnId":"t"}],
+            "prefs":{"model":"mini","effort":"medium","plan":false},
+            "choices":[{"id":"mini","levels":["medium"]}],
+            "stats":{"elapsed":135,"phase":"Thinking","count":1}});
+        p.app.change_view(view.clone());
+        assert!(p.app.view["stats"]["elapsed"].is_null());
+        assert!(p.app.view["stats"]["phase"].is_null());
+        p.app.inputs[5] = "draft".into();
+        let draft = p.find("draft");
+        let model = p.find("mini");
+        let body = p.find("Example");
+        p.tap("Fork");
+        let event = p.rx.try_recv().unwrap();
+        assert_eq!(event["action"]["kind"], "fork");
+        assert_eq!(p.find("draft"), draft);
+        assert_eq!(p.find("mini"), model);
+        assert_eq!(p.find("Example"), body);
+        p.tap("Wait");
+        p.tap("Fork");
+        assert!(p.rx.try_recv().is_err());
+        let mut reply = view.clone();
+        reply["forkAck"] = json!({"id":event["action"]["forkId"],"accepted":false});
+        network_event(&mut p, pc_snapshot("one", reply));
+        assert_eq!(p.app.inputs[5], "draft");
+        assert_eq!(p.app.pin, "one");
+        assert!(p.app.branch.is_none());
+    }
+}
+
+#[test]
+fn edit_previous_remote_prompt_in_a_fork_does_not_steal_the_original_draft() {
+    let mut p = attachment_phone();
+    p.size = vec2(371., 720.);
+    let mut view = json!({"thread":"one","title":"Original","independent":true,"turn":"","scope":"s",
+        "rows":[{"user":true,"text":"previous message","turnId":"last"},{"text":"reply","turnId":"last"}],
+        "forkSupported":true,"rewindTurnId":"last","uploads":true});
+    p.app.change_view(view.clone());
+    assert_eq!(p.app.rewind_text(), Some(("last", "previous message")));
+    p.app.inputs[5] = "unsent".into();
+    p.tap("Original");
+    p.tap("Edit last prompt in a fork");
+    let event = p.rx.try_recv().unwrap();
+    let request = &event["action"];
+    assert_eq!(request["kind"], "fork");
+    assert_eq!(request["beforeTurnId"], "last");
+    assert!(request["afterTurnId"].is_null() && request["text"].is_null());
+    view["forkAck"] = json!({"id":"wrong","accepted":true,"thread":"new"});
+    network_event(&mut p, pc_snapshot("one", view.clone()));
+    assert_eq!(p.app.inputs[5], "unsent");
+    assert_eq!(p.app.pin, "one");
+    view["forkAck"]["id"] = request["forkId"].clone();
+    network_event(&mut p, pc_snapshot("one", view.clone()));
+    assert_eq!(p.app.pin, "new");
+    assert_eq!(p.rx.try_recv().unwrap()["op"], "watch");
+    network_event(
+        &mut p,
+        pc_snapshot(
+            "new",
+            json!({"thread":"new","scope":"new-s","independent":true,"rows":[]}),
+        ),
+    );
+    assert_eq!(p.app.inputs[5], "previous message");
+    assert!(p.rx.try_recv().is_err());
+    p.app.select_remote(&p.ctx, "one", false);
+    view["rows"][0]["truncated"] = true.into();
+    network_event(&mut p, pc_snapshot("one", view));
+    assert_eq!(p.app.inputs[5], "unsent");
+    assert!(p.app.rewind_text().is_none());
+}
+
+#[test]
+fn sent_voice_replay_is_local_bounded_and_stops_on_revocation() {
+    let mut p = attachment_phone();
+    let key = p.app.destination.clone().unwrap();
+    let name = "voice-1s-note4.wav";
+    let mut files = Vec::new();
+    for i in 0..5 {
+        let mut f = reply_path(&format!("shelf{i}.wav"));
+        files.push(f.clone());
+        p.app
+            .capture
+            .keep_upload(key.clone(), &mut f, &format!("voice-1s-note{i}.wav"));
+        assert!(f.as_os_str().is_empty());
+    }
+    assert!(!files[0].exists());
+    assert!(files[4].exists());
+    let mut wrong = key.clone();
+    wrong.thread = "other".to_owned();
+    p.app.capture.replay(&wrong, name);
+    p.app.capture.replay(&key, "/sdcard/voice-1s-note4.wav");
+    assert!(p.app.take_capture_command().is_none());
+    let label = format!("{}-{name}", "f".repeat(32));
+    p.app.capture.replay(&key, &label);
+    let play = command(&mut p);
+    assert_eq!(play[0], "play");
+    assert_eq!(play[2], files[4].to_string_lossy().as_ref());
+    assert_eq!(p.app.capture.replay_state(&key, name), Some(true));
+    p.app.capture.replay(&key, name);
+    assert_eq!(command(&mut p), json!(["stop", play[1]]));
+    p.app.capture.replay(&key, name);
+    let next = command(&mut p);
+    p.app
+        .capture_event(&p.ctx, &json!([play[1], "stopped"]).to_string(), true);
+    assert_eq!(p.app.capture.replay_state(&key, name), Some(true));
+    p.app
+        .update_roster(json!({"devices":[{"id":"pc","connected":true,"level":1}]}));
+    assert_eq!(command(&mut p), json!(["stop", next[1]]));
+    assert_eq!(p.app.capture.replay_state(&key, name), None);
+    assert!(files.iter().all(|f| !f.exists()));
+}
+
+#[test]
+fn sending_from_scrollback_follows_the_echo_and_growing_reply() {
+    let visible = |p: &mut Phone, label: &str| {
+        p.draw(vec![]).shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains(t.visual_bounding_rect().center()))
+        })
+    };
+    for (motion, busy) in [(0., true), (0.16, true), (0., false), (0.16, false)] {
+        let mut p = attachment_phone();
+        p.ctx.style_mut(|s| s.animation_time = motion);
+        p.size = vec2(393., 783.);
+        let mut v = running_chat();
+        if !busy {
+            v["busy"] = json!(false);
+            v["turn"] = json!("");
+        }
+        v["rows"] = V::Array(
+            (0..80)
+                .map(|i| json!({"user":i%2==0,"text":format!("Row {i}")}))
+                .collect(),
+        );
+        p.app.change_view(v.clone());
+        p.app.inputs[5] = "my new message".into();
+        for _ in 0..8 {
+            p.draw(vec![]);
+        }
+        assert!(visible(&mut p, "Row 79"));
+        let scroll_back = |p: &mut Phone| {
+            p.draw(vec![
+                egui::Event::PointerMoved(pos2(110., 260.)),
+                egui::Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., 1250.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..45 {
+                p.draw(vec![]);
+            }
+        };
+        scroll_back(&mut p);
+        assert!(!visible(&mut p, "Row 79"));
+        p.tap(if busy { "Send now" } else { "Send" });
+        let command = p.rx.try_recv().unwrap();
+        for _ in 0..3 {
+            p.draw(vec![]);
+        }
+        assert!(
+            visible(&mut p, "Sending…"),
+            "echo not visible after scroll, motion={motion}"
+        );
+        v["messageAck"] = json!({"id":command["action"]["messageId"],"accepted":true});
+        v["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":true,"text":"my new message"}));
+        p.app.change_view(v.clone());
+        for _ in 0..2 {
+            p.draw(vec![]);
+        }
+        v["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":false,"text":"Growing\n\nLong response\n\nNew tail"}));
+        p.app.change_view(v.clone());
+        for _ in 0..14 {
+            p.draw(vec![]);
+        }
+        assert!(
+            visible(&mut p, "New tail"),
+            "latest reply hidden, motion={motion}"
+        );
+        scroll_back(&mut p);
+        v["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":false,"text":"Do not steal focus"}));
+        p.app.change_view(v);
+        for _ in 0..4 {
+            p.draw(vec![]);
+        }
+        assert!(!visible(&mut p, "Do not steal focus"));
+    }
+}
+
+#[test]
+fn activity_handoff_resubscribes_without_reusing_control_or_uploading() {
+    let mut source = attachment_phone();
+    let file = reply_path("retained-activity.txt");
+    source.app.inputs[1] = "private-auth-field".into();
+    source.app.inputs[5] = "尚未发送".into();
+    source.app.confirm = Some(("approve".into(), json!({"op":"allow"})));
+    source
+        .app
+        .capture
+        .restore(file.clone(), "example.txt".into());
+    let kept = RetainedDrafts::take(&mut source.app, None);
+    drop(source);
+    assert!(file.exists());
+
+    let mut replacement = Phone::new(vec2(324., 642.));
+    replacement.signed();
+    let l = &mut replacement.app;
+    assert!(kept.restore(&replacement.ctx, l).is_none());
+    assert!(l.inputs[1].is_empty() && l.inputs[5].is_empty());
+    assert!(l.confirm.is_none() && !l.capture.active() && l.waiting_for_view());
+    let request = replacement.rx.try_recv().unwrap();
+    assert_eq!(
+        request,
+        json!({"op":"watch","device":"pc","pin":"one","wake":true})
+    );
+    l.synced_view(
+        &replacement.ctx,
+        json!({"thread":"one","independent":true,"uploads":true}),
+        true,
+    );
+    assert_eq!(l.inputs[5], "尚未发送");
+    assert_eq!(l.capture.display_name(), Some("example.txt"));
+    assert!(replacement.rx.try_recv().is_err());
+    drop(replacement);
+    assert!(!file.exists());
+}
+
+#[test]
+fn activity_handoff_drops_revoked_files_and_changed_sessions() {
+    for changed in [false, true] {
+        let mut source = attachment_phone();
+        let file = reply_path("retained-revoked.bin");
+        source.app.inputs[5] = "old draft".into();
+        source
+            .app
+            .capture
+            .restore(file.clone(), "sample.bin".into());
+        let kept = RetainedDrafts::take(&mut source.app, None);
+        let mut next = Phone::new(vec2(320., 690.));
+        next.signed();
+        if changed {
+            next.app.session["token"] = json!("new-login");
+        }
+        kept.restore(&next.ctx, &mut next.app);
+        if changed {
+            assert!(next.rx.try_recv().is_err() && next.app.drafts.is_empty());
+            assert!(next.app.target.is_empty());
+        } else {
+            next.app
+                .update_roster(json!({"devices":[{"id":"pc","level":1,"connected":true}]}));
+        }
+        assert!(!file.exists() && !next.app.capture.active());
+    }
+}
+
+#[test]
+fn activity_handoff_never_replays_a_pending_message_or_microphone() {
+    for edited in [false, true] {
+        let mut source = attachment_phone();
+        source.press_voice();
+        let id = command(&mut source)[1].clone();
+        source
+            .app
+            .capture_event(&source.ctx, &json!([id, "recording"]).to_string(), true);
+        source.app.inputs[5] = if edited { "different" } else { "submitted" }.into();
+        source.app.send_pending =
+            Some((source.app.destination.clone().unwrap(), "submitted".into()));
+        let kept = RetainedDrafts::take(&mut source.app, None);
+        let mut next = Phone::new(vec2(365., 720.));
+        next.signed();
+        kept.restore(&next.ctx, &mut next.app);
+        assert_eq!(next.rx.try_recv().unwrap()["op"], "watch");
+        next.app
+            .change_view(json!({"thread":"one","independent":true,"uploads":true}));
+        assert_eq!(next.app.inputs[5], if edited { "different" } else { "" });
+        assert!(next.app.take_capture_command().is_none());
+        assert!(!next.app.capture.active() && !next.app.capture.voice);
+        assert!(next.app.send_pending.is_none() && next.rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn first_render_does_not_cancel_handoff_before_the_roster_arrives() {
+    let mut source = attachment_phone();
+    let mut next = Phone::new(vec2(371., 728.));
+    next.app.session = source.app.session.clone();
+    let kept = RetainedDrafts::take(&mut source.app, None);
+    kept.restore(&next.ctx, &mut next.app);
+    assert_eq!(next.rx.try_recv().unwrap()["pin"], "one");
+    for _ in 0..4 {
+        next.draw(vec![]);
+        assert_eq!(next.app.target, "pc");
+        assert_eq!(next.app.pin, "one");
+        assert!(!next.app.online && next.app.view.is_null());
+        assert!(next.rx.try_recv().is_err());
+    }
+    next.app.update_roster(json!({"devices":[]}));
+    next.draw(vec![]);
+    assert!(next.app.target.is_empty());
 }

@@ -14,6 +14,55 @@ pub struct Library {
 }
 
 impl Chat {
+    // thread/list is persisted and paginated. A live chat can already have
+    // an ID while its first turn is still absent from the history snapshot.
+    // Merge at event boundaries so the sidebar and independent Link selector
+    // use the same rows without scanning every session on every paint.
+    pub(crate) fn index_current(&mut self) {
+        if self.temporary || self.link_loading || self.active.id.is_empty() {
+            return;
+        }
+        if let Some(old) = self.history.iter().position(|t| t.id == self.active.id) {
+            if old == 0
+                && self.history[0].title == self.active.title
+                && self.history[0].cwd == self.active.cwd
+            {
+                return;
+            }
+            self.history.remove(old);
+        }
+        self.history.insert(0, self.active.clone());
+    }
+
+    pub(super) fn merge_live_history(&mut self) {
+        let mut seen = std::collections::HashSet::with_capacity(self.history.len());
+        // Pages may overlap after a new turn bumps a conversation in the sort order.
+        self.history
+            .retain(|t| !t.id.is_empty() && seen.insert(t.id.clone()));
+        let mut fresh = Vec::new();
+        let mut append = |t: &Thread, since: Instant| {
+            if !t.id.is_empty() && seen.insert(t.id.clone()) {
+                fresh.push((since, t.clone()));
+            }
+        };
+        if !self.temporary
+            && !self.link_loading
+            && (self.tracked || !self.turn.is_empty() || !self.approvals.is_empty())
+        {
+            append(&self.active, self.since);
+        }
+        for s in &self.background {
+            if !s.temporary
+                && !s.link_loading
+                && (s.tracked || !s.turn.is_empty() || !s.approvals.is_empty())
+            {
+                append(&s.active, s.since);
+            }
+        }
+        fresh.sort_unstable_by_key(|(started, _)| std::cmp::Reverse(*started));
+        self.history.splice(0..0, fresh.into_iter().map(|(_, t)| t));
+    }
+
     pub fn invalidate_search(&mut self) {
         if let Some(id) = self.library.request.take() {
             // Late responses must not replace the current project list.
@@ -214,4 +263,48 @@ mod tests {
         assert_eq!(chat.history.len(), 1);
         assert_eq!(chat.history[0].id, "branch");
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn delayed_pages_do_not_hide_live_sessions_or_publish_temporary_chats() {
+    let (engine, _wire) = crate::engine::Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    chat.ready = true;
+    let thread = |id: &str| Thread {
+        id: id.into(),
+        title: format!("live {id}"),
+        cwd: r"\\?\E:\Games\sandbox".into(),
+        ..Default::default()
+    };
+    chat.active = thread("one");
+    chat.notify(json!({"method":"turn/started","params":{"threadId":"one","turn":{"id":"t"}}}));
+    assert_eq!(chat.history[0].id, "one");
+    chat.reset("second".into());
+    chat.active = thread("two");
+    chat.tracked = true;
+    chat.busy = true;
+    chat.response(
+        "thread/list",
+        &json!({"data":[{"id":"older","name":"archive test"}],"nextCursor":"more"}),
+    );
+    for id in ["one", "two", "older"] {
+        assert_eq!(chat.history.iter().filter(|v| v.id == id).count(), 1);
+    }
+    chat.response(
+        "thread/list",
+        &json!({"data":[{"id":"two"},{"id":"one"},{"id":"older"},{"id":"more"}]}),
+    );
+    assert_eq!(chat.history.len(), 4);
+    assert_eq!(
+        chat.history.iter().find(|t| t.id == "one").unwrap().title,
+        "live one"
+    );
+    chat.temporary = true;
+    chat.active = thread("ephemeral");
+    chat.background[0].link_loading = true;
+    chat.background[0].turn.clear();
+    chat.index_current();
+    chat.response("thread/list", &json!({"data":[]}));
+    assert!(chat.history.is_empty());
 }

@@ -173,7 +173,7 @@ impl App {
                 }
             }
             "edit" => self.queue = Editor::new(&self.chat.active.id, item),
-            "run" if !self.chat.busy => {
+            "run" if !self.chat.busy && self.chat.check_send_route() => {
                 self.chat.busy = true;
                 self.chat.since = Instant::now();
                 self.chat.rpc("thread/queue/start", params);

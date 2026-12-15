@@ -12,15 +12,18 @@ pub(crate) struct LinkReceipt {
     id: String,
     request: Option<u64>,
     accepted: bool,
+    target: Option<String>,
 }
 
 impl Chat {
     pub(crate) fn record_link_result(&mut self, envelope: &Value, sent: bool) {
         let action = &envelope["action"];
-        if action["kind"] != "message" {
+        if !matches!(action["kind"].as_str(), Some("message" | "fork")) {
             return;
         }
-        let (key, id) = if action["attachment"].is_object() {
+        let (key, id) = if action["kind"] == "fork" {
+            ("forkAck", &action["forkId"])
+        } else if action["attachment"].is_object() {
             ("uploadAck", &action["attachment"]["id"])
         } else {
             ("messageAck", &action["messageId"])
@@ -33,6 +36,15 @@ impl Chat {
             && !id.is_empty()
             && id.len() <= 64
         {
+            // A redelivered command must not replace an in-flight (or already
+            // confirmed) receipt with an immediate refusal.
+            if let Some(r) = self.link_receipts.get(device)
+                && r.pin == pin
+                && (r.request.is_some() && (r.key == "forkAck" || key == "forkAck")
+                    || key == "forkAck" && r.key == key && r.id == id)
+            {
+                return;
+            }
             self.link_receipts.insert(
                 device.to_owned(),
                 LinkReceipt {
@@ -41,6 +53,7 @@ impl Chat {
                     id: id.to_owned(),
                     request: sent.then_some(self.serial),
                     accepted: false,
+                    target: None,
                 },
             );
         }
@@ -60,10 +73,84 @@ impl Chat {
                 receipt.request = Some(self.serial);
             } else {
                 receipt.request = None;
+                self.link_ready = true;
+                if receipt.key == "forkAck" {
+                    // Failed validation leaves the temporary document empty.
+                    receipt.accepted = ok
+                        && method == "thread/fork"
+                        && !self.active.id.is_empty()
+                        && self.active.id != receipt.pin;
+                    if receipt.accepted {
+                        receipt.target = Some(self.active.id.clone());
+                    }
+                    return;
+                }
                 receipt.accepted =
                     ok && matches!(method, "turn/start" | "turn/steer" | "thread/queue/add");
             }
         }
+    }
+
+    pub(crate) fn can_link_command(&self, source: &str, pin: &str, action: &Value) -> bool {
+        if let Some(r) = self.link_receipts.get(source)
+            && r.pin == pin
+            && r.request.is_some()
+            && (action["kind"] == "fork" || r.key == "forkAck" && action["kind"] == "message")
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn start_link_fork(
+        &mut self,
+        device: &str,
+        id: &str,
+        after: Option<&str>,
+        before: Option<&str>,
+    ) -> bool {
+        if !self.can_branch()
+            || device.is_empty()
+            || id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || self
+                .link_forks
+                .iter()
+                .any(|(d, key)| d == device && key == id)
+            || self
+                .background
+                .iter()
+                .filter(|s| s.branch.is_some())
+                .count()
+                >= 4
+        {
+            return false;
+        }
+        let Some(spec) = self.branch_spec(&self.active.id, after, before) else {
+            return false;
+        };
+        // Route just the fork RPC to a fresh document. No foreground swap,
+        // no implicit submit, no copy of a developer's draft or permission.
+        let params = spec.params(self);
+        self.rpc("thread/fork", params);
+        let Some(method) = self.pending.remove(&self.serial) else {
+            return false;
+        };
+        let mut new = Session::empty();
+        new.active.cwd.clone_from(&self.active.cwd);
+        new.branch = Some(spec);
+        new.busy = true;
+        new.link_origin = format!("{device}/fork-{id}");
+        new.pending.insert(self.serial, method);
+        self.background.push(new);
+        if self.link_forks.len() >= 128 {
+            self.link_forks.pop_front();
+        }
+        self.link_forks.push_back((device.into(), id.into()));
+        true
     }
 
     pub(crate) fn attach_link_receipt(&self, device: &str, pin: &str, view: &mut Value) {
@@ -72,6 +159,9 @@ impl Chat {
             && r.pin == pin
         {
             view[r.key] = json!({"id":r.id, "accepted":r.accepted});
+            if let Some(target) = &r.target {
+                view[r.key]["thread"] = json!(target);
+            }
         }
     }
 }

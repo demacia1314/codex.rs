@@ -592,8 +592,9 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.8.11"
+version = "0.9.1"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "egui",
  "getrandom 0.2.17",
@@ -603,11 +604,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "uuid",
+ "windows-registry",
 ]
 
 [[package]]
 name = "codex-rs"
-version = "0.8.11"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -617,6 +620,7 @@ dependencies = [
  "chrono",
  "codex-link",
  "codex-theme",
+ "codex-update",
  "csv",
  "eframe",
  "egui_commonmark",
@@ -641,6 +645,7 @@ dependencies = [
  "vt100",
  "wgpu",
  "windows 0.62.2",
+ "windows-registry",
  "windows-sys 0.61.2",
  "winit",
  "zip",
@@ -653,6 +658,21 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "codex-update"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "rfd",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
