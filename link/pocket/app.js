@@ -59,7 +59,7 @@ $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.2-2';
+const pocketBuild='0.9.3-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -546,7 +546,13 @@ fastMode.onclick=()=>{
 };
 // Only handle explicit user gestures. Host paths stay text on iOS. Never
 // navigate the PWA to a file URI or pass a host path to another application.
+function localServer(value){
+  if(value.length>8192||/[\s\\\x00-\x1f]/.test(value))return false;
+  const port=/^(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?=[/?#]|$)/i.exec(value)?.[1];
+  return +port>0 && +port<=65535;
+}
 function textLink(node,caption,target){
+  if(localServer(target))target='http://'+target;
   let browser,thread;
   if (/^https?:\/\//i.test(target)) {
     try { const u=new URL(target); if(!u.username&&!u.password)browser=u.href; }catch{}
@@ -575,7 +581,7 @@ function textLink(node,caption,target){
       $('#contents').append(el('p',t('文件保存在电脑上，可在桌面端打开。','This file is on the host. Open it on the desktop.')));
       if(!/^[a-z]+:/i.test(target)||/^(?:[a-z]:[\\/]|file:)/i.test(target)){
         option(t('复制路径','Copy path'),'',()=>{
-          let path=target.replace(/^file:\/\/\/?/i,'').replace(/#L\d+.*$/i,'').replace(/:\d+(?::\d+)?$/,'');
+          let path=target.replace(/^file:\/\/(?:localhost\/|\/)?/i,'').replace(/[#?].*$/,'').replace(/:\d+(?::\d+)?$/,'');
           try{path=decodeURIComponent(path);}catch{}
           copy(path);
         });
@@ -605,18 +611,25 @@ function textLink(node,caption,target){
 }
 function inlineTarget(text){
   if(text.length>4096||/[\x00-\x1f<>|*]/.test(text))return false;
-  return /^(?:(?:https?|file|codex):\/\/|[a-z]:[\\/])/i.test(text) ||
+  return localServer(text) || /^(?:(?:https?|file|codex):\/\/|[a-z]:[\\/])/i.test(text) ||
     !/[\s=]/.test(text) && /^(?:\.\/)?[\w\u3400-\u9fff.-]+(?:[\\/][\w\u3400-\u9fff.-]+)*\.[a-z][a-z0-9]{0,11}(?:(?:#L?|:)\d+(?:(?:-L?|:|C)\d+)?)?$/i.test(text);
 }
 function literalLinks(node,text) {
-  if(!text.includes('://')&&!text.includes(':\\')&&!text.includes(':/')){node.append(document.createTextNode(text));return;}
-  const re=/(?:\b(?:https?|file|codex):\/\/|\b[a-z]:[\\/])[^\s<>"'，。！？；、（）【】]+/gi;
-  let start=0;
-  for(const hit of text.matchAll(re)){
-    const target=hit[0].replace(/[),.;:!?\]}]+$/,'');
-    if(hit.index>start)node.append(document.createTextNode(text.slice(start,hit.index)));
+  if(!/[:\/\\#]/.test(text)){node.append(document.createTextNode(text));return;}
+  // Scan once, retaining the exact source text, including punctuation around a link.
+  const tokens=/[^\s<>"'“”‘’，。！？；：（）【】、]+/g;
+  let start=0,count=0;
+  for(const hit of text.matchAll(tokens)){
+    if(count>=96)break;
+    let target=hit[0].replace(/^[({]+/,'').replace(/[),.;!}]+$/,'');
+    const at=hit.index+hit[0].indexOf(target);
+    if(!target || target.length>8192)continue;
+    if(!/^(?:(?:https?|file|codex):\/\/|[a-z]:[\\/])/i.test(target) &&
+        !localServer(target) && !(/[/\\#:]|\.\//.test(target)&&inlineTarget(target)))continue;
+    if(at>start)node.append(document.createTextNode(text.slice(start,at)));
     textLink(node,target,target);
-    start=hit.index+target.length;
+    start=at+target.length;
+    count++;
   }
   node.append(document.createTextNode(text.slice(start)));
 }

@@ -63,18 +63,14 @@ fn translate(original: &str) -> &str {
         "正在安装更新…" => "Installing update…",
         "正在检查更新…" => "Checking for updates…",
         "当前已是最新版本" => "Up to date",
-        "暂时没有可用的稳定版" => "No stable release is available yet",
         "发现新版本" => "New version available",
         "校验通过，安装时将保留旧版备份。" => {
             "Verified. Installation keeps a backup of the current version."
         }
         "更新失败" => "Update failed",
-        "通过 GitHub Releases 获取稳定版，安装前会请求确认。" => {
-            "Stable releases come from GitHub. You choose when to install."
-        }
-        "版本标签无效" => "Invalid release tag",
         "缺少 Windows 更新包" => "Windows download is missing",
         "缺少有效的 SHA-256 校验值" => "Missing or invalid SHA-256 checksum",
+        "下载失败" => "Download failed",
         "更新包大小异常" => "Invalid update size",
         "更新包校验失败" => "Update verification failed",
         "无法定位安装目录" => "Installation folder not found",

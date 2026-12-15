@@ -1,8 +1,9 @@
 //! ARM64 release checks run outside the UI and Link transport. No session
 //! token, device name or account identifier is sent to the release host.
 mod delta;
+use crate::release::{self, Asset, Release};
 use egui::Context;
-use reqwest::{Client, Response, StatusCode, header, redirect};
+use reqwest::{Client, StatusCode, header, redirect};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,7 +18,6 @@ use std::{
     time::Duration,
 };
 
-const REPO: &str = "https://github.com/demacia1314/codex.rs";
 const APK: &str = "codex-rs-android-arm64.apk";
 const MAX: u64 = 192 * 1024 * 1024;
 const PART: &str = "link-update.part";
@@ -43,9 +43,8 @@ pub(crate) enum Stage {
     Idle,
     Checking,
     Current,
-    Available(Version),
+    Available(Release),
     Downloading(u8),
-    Streaming(u64),
     Ready(Version),
     Installing,
     Failed(Failure),
@@ -66,7 +65,7 @@ pub struct Updater {
     rx: Option<mpsc::Receiver<Message>>,
     cancel: Arc<AtomicBool>,
     install: Option<String>,
-    retry: Option<Version>,
+    retry: Option<Release>,
     last_action: Option<std::time::Instant>,
 }
 impl Drop for Updater {
@@ -75,22 +74,6 @@ impl Drop for Updater {
     }
 }
 
-fn parse_version(tag: &str) -> Option<Version> {
-    let v = Version::parse(tag.strip_prefix(&format!("{REPO}/releases/tag/v"))?).ok()?;
-    (v.pre.is_empty() && v.build.is_empty()).then_some(v)
-}
-fn digest(manifest: &str) -> Option<&str> {
-    asset_hash(manifest, APK)
-}
-fn asset_hash<'a>(manifest: &'a str, name: &str) -> Option<&'a str> {
-    let mut lines = manifest
-        .lines()
-        .filter_map(|s| s.split_once("  "))
-        .filter(|v| v.1 == name);
-    let (hash, _) = lines.next()?;
-    (lines.next().is_none() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then_some(hash)
-}
 fn client() -> Option<Client> {
     crate::network::builder()
         .https_only(true)
@@ -115,35 +98,13 @@ fn client() -> Option<Client> {
         .ok()
 }
 async fn check(client: &Client) -> Option<Stage> {
-    let r = client
-        .head(format!("{REPO}/releases/latest"))
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .ok()?;
-    if !r.status().is_redirection() {
-        return None;
-    }
-    let version = parse_version(r.headers().get(header::LOCATION)?.to_str().ok()?)?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
-    Some(if version > current {
-        Stage::Available(version)
+    let latest = release::latest(client, &current, APK).await?;
+    Some(if latest.version > current {
+        Stage::Available(latest)
     } else {
         Stage::Current
     })
-}
-async fn manifest(mut r: Response) -> Option<String> {
-    if r.status() != StatusCode::OK {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = r.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > 32768 {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    String::from_utf8(bytes).ok()
 }
 fn clean(dir: &Path) {
     // Only files we created in Android's private cache. Never inspect Downloads.
@@ -153,32 +114,24 @@ fn clean(dir: &Path) {
 }
 async fn download(
     client: &Client,
-    version: Version,
+    release: Release,
     cache: &Path,
     installed: Option<&Path>,
     cancel: &AtomicBool,
     report: &impl Fn(Stage),
 ) -> Result<Stage, Failure> {
-    let base = format!("{REPO}/releases/download/v{version}");
-    let sums = manifest(
-        client
-            .get(format!("{base}/SHA256SUMS.txt"))
-            .timeout(Duration::from_secs(40))
-            .send()
-            .await
-            .map_err(|_| Failure::Network)?,
-    )
-    .await
-    .ok_or(Failure::Manifest)?;
-    let hash = digest(&sums).ok_or(Failure::Manifest)?.to_ascii_lowercase();
-    if let Some(apk) = installed
-        && asset_hash(&sums, delta::NAME).is_some()
+    let apk = release.asset(APK).ok_or(Failure::Manifest)?;
+    if !(1..=MAX).contains(&apk.size) {
+        return Err(Failure::TooLarge);
+    }
+    if let Some(base) = installed
+        && release.asset(delta::NAME).is_some()
     {
-        if delta::fetch(client, &base, apk, cache, &sums, cancel, report)
+        if delta::fetch(client, &release, base, cache, cancel, report)
             .await
             .is_some()
         {
-            return Ok(Stage::Ready(version));
+            return Ok(Stage::Ready(release.version));
         }
         let _ = fs::remove_file(cache.join(PART));
         if cancel.load(Ordering::Relaxed) {
@@ -186,16 +139,9 @@ async fn download(
         }
         report(Stage::Downloading(0));
     }
-    fetch_apk(
-        client,
-        &format!("{base}/{APK}"),
-        cache,
-        &hash,
-        cancel,
-        report,
-    )
-    .await?;
-    Ok(Stage::Ready(version))
+    let urls = release.source.urls(&release.version, APK);
+    fetch_apk(client, [&urls[0], &urls[1]], cache, apk, cancel, report).await?;
+    Ok(Stage::Ready(release.version))
 }
 
 // A proxy may stream a response without a Content-Length. Bound every write
@@ -214,9 +160,9 @@ fn suffix(range: &str, offset: u64, previous: Option<u64>) -> Option<u64> {
 
 async fn fetch_apk(
     client: &Client,
-    url: &str,
+    urls: [&str; 2],
     cache: &Path,
-    hash: &str,
+    apk: &Asset,
     cancel: &AtomicBool,
     report: &impl Fn(Stage),
 ) -> Result<(), Failure> {
@@ -225,11 +171,14 @@ async fn fetch_apk(
     let mut file = fs::File::create_new(&path).map_err(|_| Storage)?;
     let mut hasher = Sha256::new();
     let mut n = 0u64;
-    let mut len = None;
+    let len = apk.size;
+    if !(1..=MAX).contains(&len) {
+        return Err(TooLarge);
+    }
     let mut last = 0;
-    for attempt in 0..3 {
+    for (attempt, url) in [urls[0], urls[1], urls[0]].into_iter().enumerate() {
         if attempt != 0 {
-            tokio::time::sleep(Duration::from_millis(400 * attempt)).await
+            tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(Network);
@@ -251,13 +200,12 @@ async fn fetch_apk(
                     hasher = Sha256::new();
                     last = 0;
                 }
-                len = res.content_length();
-                if let Some(size) = len {
+                if let Some(size) = res.content_length() {
                     if size > MAX {
                         return Err(TooLarge);
                     }
-                    if size == 0 {
-                        return Err(Network);
+                    if size != len {
+                        continue;
                     }
                 }
             }
@@ -266,24 +214,23 @@ async fn fetch_apk(
                     .headers()
                     .get(header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|r| suffix(r, n, len))
+                    .and_then(|r| suffix(r, n, Some(len)))
                     .ok_or(Network)?;
                 if res.content_length().is_some_and(|l| l != size - n) {
                     return Err(Network);
                 }
-                len = Some(size);
             }
-            s if s.is_server_error() => continue,
+            s if s.is_server_error() || s.is_client_error() => continue,
             _ => return Err(Network),
         }
         loop {
             let chunk = match res.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => {
-                    if n == 0 || len.is_some_and(|l| n != l) {
+                    if n != len {
                         break;
                     }
-                    if format!("{:x}", hasher.finalize()) != hash {
+                    if format!("{:x}", hasher.finalize()) != apk.digest {
                         return Err(Checksum);
                     }
                     file.sync_all().map_err(|_| Storage)?;
@@ -299,18 +246,14 @@ async fn fetch_apk(
             if n > MAX {
                 return Err(TooLarge);
             }
-            if len.is_some_and(|l| n > l) {
+            if n > len {
                 return Err(Network);
             }
             file.write_all(&chunk).map_err(|_| Storage)?;
             hasher.update(&chunk);
-            let progress = len.map_or_else(|| n / (1024 * 1024), |l| 100 * n / l);
+            let progress = 100 * n / len;
             if progress != last {
-                report(if len.is_some() {
-                    Stage::Downloading(progress as u8)
-                } else {
-                    Stage::Streaming(progress)
-                });
+                report(Stage::Downloading(progress as u8));
                 last = progress;
             }
         }
@@ -338,7 +281,7 @@ impl Updater {
         }
         self.start(ctx, None, !supported || !check_now);
     }
-    fn start(&mut self, ctx: &Context, version: Option<Version>, only_clean: bool) {
+    fn start(&mut self, ctx: &Context, release: Option<Release>, only_clean: bool) {
         let installed = self.installed.clone();
         let Some(dir) = self.cache.clone() else {
             return;
@@ -347,8 +290,8 @@ impl Updater {
             return;
         }
         if !only_clean {
-            self.retry.clone_from(&version);
-            self.stage = if version.is_some() {
+            self.retry.clone_from(&release);
+            self.stage = if release.is_some() {
                 Stage::Downloading(0)
             } else {
                 Stage::Checking
@@ -371,7 +314,7 @@ impl Updater {
                 let _ = tx.send(Message::State(s));
                 ctx.request_repaint();
             };
-            let checking = version.is_none();
+            let checking = release.is_none();
             let run = || {
                 let client = client()?;
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -380,7 +323,7 @@ impl Updater {
                     .ok()?;
                 rt.block_on(async {
                     let transfer=async {
-                        match version {
+                        match release {
                             Some(v)=>Some(download(&client,v,&dir,installed.as_deref(),&cancel,&report).await.unwrap_or_else(Stage::Failed)),
                             None=>check(&client).await,
                         }
@@ -410,7 +353,7 @@ impl Updater {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 Message::State(s) => {
-                    let done = !matches!(s, Stage::Downloading(_) | Stage::Streaming(_));
+                    let done = !matches!(s, Stage::Downloading(_));
                     // Cancellation may arrive after the worker has queued its
                     // final message but before the frame that consumes it.
                     if done && self.cancel.load(Ordering::Relaxed) {
@@ -445,9 +388,7 @@ impl Updater {
         self.last_action = Some(std::time::Instant::now());
         match &self.stage {
             Stage::Unsupported | Stage::Checking | Stage::Installing => {}
-            Stage::Downloading(_) | Stage::Streaming(_) => {
-                self.cancel.store(true, Ordering::Relaxed)
-            }
+            Stage::Downloading(_) => self.cancel.store(true, Ordering::Relaxed),
             Stage::Failed(Failure::Network | Failure::Storage) if self.retry.is_some() => {
                 self.start(ctx, self.retry.clone(), false)
             }
@@ -557,14 +498,27 @@ mod tests {
             .no_proxy()
             .build()
             .unwrap();
-        let hash = format!("{:x}", Sha256::digest(b"abcdefg"));
+        let apk = Asset {
+            name: APK.into(),
+            size: 7,
+            digest: format!("{:x}", Sha256::digest(b"abcdefg")),
+        };
+        let other = format!("{url}-alternate");
         for expected in [
             Ok(()),
             Ok(()),
             Err(Failure::Checksum),
             Err(Failure::TooLarge),
         ] {
-            let r = fetch_apk(&client, &url, &dir, &hash, &AtomicBool::new(false), &|_| {}).await;
+            let r = fetch_apk(
+                &client,
+                [&url, &other],
+                &dir,
+                &apk,
+                &AtomicBool::new(false),
+                &|_| {},
+            )
+            .await;
             assert_eq!(r, expected);
             assert_eq!(dir.join(READY).exists(), expected.is_ok());
             if expected.is_ok() {
@@ -572,29 +526,12 @@ mod tests {
             }
             clean(&dir);
         }
-        assert!(fixture.await.unwrap()[1].contains("range: bytes=3-"));
+        let requests = fixture.await.unwrap();
+        assert!(requests[1].starts_with("get /file-alternate "));
+        assert!(requests[1].contains("range: bytes=3-"));
         fs::remove_dir(dir).unwrap();
     }
 
-    #[test]
-    fn accepts_one_stable_tag_and_one_exact_arm64_checksum() {
-        let tag = format!("{REPO}/releases/tag/v0.8.4");
-        assert_eq!(parse_version(&tag), Some(Version::new(0, 8, 4)));
-        for bad in [
-            format!("{tag}-rc.1"),
-            format!("{tag}+build"),
-            tag.replace("github.com", "example.org"),
-            format!("{tag}/../"),
-        ] {
-            assert!(parse_version(&bad).is_none());
-        }
-        let sum = "a9".repeat(32);
-        let row = format!("{sum}  {APK}\n");
-        assert_eq!(digest(&row), Some(sum.as_str()));
-        assert!(digest(&row.repeat(2)).is_none());
-        assert!(digest(&row.replace("arm64", "x64")).is_none());
-        assert!(digest(&row.replace("a9", "zx")).is_none());
-    }
     #[test]
     fn cleanup_preserves_unrelated_files_and_clears_interrupted_downloads() {
         let dir = std::env::temp_dir().join(format!(

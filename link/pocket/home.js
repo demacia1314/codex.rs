@@ -363,6 +363,8 @@ function createHome() {
     if(!$('#install').hidden)entry('phone',$('#install').textContent,'Safari','',()=>$('#install').click());
     entry('chip',themeTitle(),t('保存在本机','On this device'),'◐',()=>{switchTheme();signature='';paint();});
     entry('terminal',t('检查应用更新','Check for updates'),'iOS PWA · '+pocketBuild,'',checkShellUpdate);
+    if(location.origin==='https://ios.codex.rs.demacia1314.icu')
+      entry('monitor',t('其他设备下载','Get the app'),'Windows · Android','↗',()=>window.open('/downloads/','_blank','noopener,noreferrer'));
     space();
     entry('shield',t('退出登录','Sign out'),t('将清除本机未发出的草稿','Clears unsent drafts on this device'),'',
       ()=>confirm('@'+session.user,t('退出后需重新登录。','Sign in again to reconnect.'),t('退出登录','Sign out'),()=>logout(true),true)).classList.add('warn');

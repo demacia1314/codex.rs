@@ -2,21 +2,28 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.9.2 · 非官方客户端
+Windows x64 · 0.9.3 · 非官方客户端
 
-首次安装下载完整程序。已有 0.8.0 至 0.8.12、0.9.0 或 0.9.1 的原始发布文件时，可以在客户端检查更新，也可以退出客户端后运行 9.81 MiB 离线升级工具。请按版本对应的 SHA256SUMS.txt 校验。Android 可在应用内检查更新，下载失败时可用下方链接覆盖安装。
+首次使用请下载 Windows 完整程序。已有 0.8.0–0.8.12 或 0.9.0–0.9.2 原始发布文件时，等任务完成并退出应用，再使用离线升级工具。Android 下载 APK 覆盖安装即可，保留原应用和数据。旧客户端只向 GitHub 查询更新，无法连接时请先手动更新一次。
 
-[下载 v0.9.2 Windows 完整程序](https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/codex-rs-windows-x64.exe) · [Windows 升级工具](https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/codex-rs-windows-x64-upgrade.exe) · [发布说明](https://github.com/demacia1314/codex.rs/releases/tag/v0.9.2) · [SHA-256 校验和](https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/SHA256SUMS.txt)
+[三端下载页](https://ios.codex.rs.demacia1314.icu/downloads/) · [Android ARM64](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) · [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/)
+
+[下载 v0.9.3 Windows 完整程序](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-windows-x64.exe) · [Windows 升级工具](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-windows-x64-upgrade.exe) · [发布说明](RELEASE-0.9.3.md) · [SHA-256 校验和](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
-[下载交互预览](https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/Preview.html) · [0.9.2 三端实测与评分](REVIEW-0.9.2.md) · [30 项验收标准](ACCEPTANCE-0.9.1.md) · [0.8.11 交互复查](REVIEW-0.8.11.md)
+[下载交互预览](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/Preview.html) · [0.9.3 更新验证](REVIEW-0.9.3.md) · [0.9.2 三端实测与评分](REVIEW-0.9.2.md) · [30 项验收标准](ACCEPTANCE-0.9.1.md) · [0.8.11 交互复查](REVIEW-0.8.11.md)
 
 ## 手机与设备连接
 
 [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/) · [管理后台](https://cms.codex.rs.demacia1314.icu/) · [移动端使用说明](link/POCKET.md)
 
-### 0.9.2 客户端
+### 0.9.3 客户端
+
+- **更新来源** Windows 和 Android 先从下载站读取 Ed25519 签名清单，必要时再查询 GitHub。同一版本的安装程序和补丁可切换来源，地址固定，文件长度和 SHA-256 以签名清单为准。两边都无法验证时会显示检查失败，提供手动下载入口。自动检查不会自动安装。详见[发布与验证](link/deploy/UPDATES.md)。
+- **本地链接** `localhost:3000` 与 `127.0.0.1:5173` 会按本机 HTTP 服务处理。右键或长按可复制地址、文字或 Markdown。手机上的 localhost 指手机本身。iOS 可以复制电脑上的文件路径，浏览器无法直接读取该文件。
+
+### 0.9.2 以来的对话与设备功能
 
 - **iPhone 和 iPad** 在 Safari 打开上面的网页应用，选择「分享 → 添加到主屏幕」。在主屏幕应用内登录 codex.rs 账号后从「设备」选择在线电脑。关闭页面或重启后自动恢复本次登录。主屏幕应用在「我的」里显示版本号，并提供「检查应用更新」。旧缓存首次升级时保持联网，尚未切换的旧页面可能需要重新打开。设备没有固定的 30 天期限。重复的离线设备可在「我的」里按登录日期和编号核对后移除。清除网站数据、更换浏览器或删除应用后可能需要重新登录。安装到主屏幕仍需联网发送消息。更换域名后重新登录，旧主屏图标建议从新地址重新添加。
 - **Android** 使用原生 APK。从底部最左侧的「聊天」可启动随应用安装的 Codex Core。模型推理和语音转写需要兼容服务。密钥只在本机模式当前进程内使用。项目、终端、Git、插件、MCP 和前台周期任务在「工具」里。从 Phone Use 跳到系统设置，若显示列表，点 codex.rs，打开服务并确认系统提示。回到聊天后等待连接。预览、分享和执行分别确认。悬浮球可拖动、停止任务或关闭。仅在本机使用，Link 上的其他设备无法通过它操作手机。
@@ -35,11 +42,11 @@ Windows x64 · 0.9.2 · 非官方客户端
 - **安卓插件** 打开「聊天 → 工具 → 扩展与技能」，按「已安装」「本机插件」「插件市场」查看。在线市场需要 Core 兼容的账号和目录访问权限，只有模型接口密钥时可能不可用。本机插件支持离线源、当前项目、本地 ZIP 和公开 GitHub 仓库。点「从 GitHub 添加」，输入「所有者/仓库名」，确认默认分支的版本和插件目录。在「管理插件源」点「检查更新」查看新增和移除项。安装时另行确认，更新目录不会自动升级已安装的插件。移除来源时清理应用内导入的副本，保留用户选择的原始 ZIP。要停用或卸载插件，请先在「已安装」中操作。
 - **断网** 安卓端可继续阅读已加载的内容。网络恢复或重新打开应用时会核对当前会话和授权。点「立即重试」可提前刷新，正在发送的消息不会因此自动重发。若当前会话一直没有加载出来，可以选择「重新同步」或切换会话。
 - **安卓代理** 在「通用 → 网络代理」选择系统、直连或自定义。自定义填 HTTP 代理地址和端口，例如 `proxy.example.com:8080`。手机上的 127.0.0.1 指手机本身。设置与 Windows 分开保存。iOS 网页使用浏览器的网络配置。
-- **安卓升级** 0.9.2 的 ARM64 包约 77.8 MiB，低于旧更新器的 96 MiB 限制。这次更换了内置 Core，需下载完整 APK。若旧版本仍提示更新未完成，可下载下方 ARM64 APK，保留原应用，直接覆盖安装。支持增量的安卓版本可复用已安装的同版 Core，生成完整 APK 并校验，Android 仍会让你确认安装。版本不匹配或校验失败会回退。仅清理应用自己的更新暂存文件，保留应用数据和用户下载的文件。
+- **安卓升级** 覆盖 0.9.1 及更早版本需要完整 APK。0.9.2 起内置 Core 相同的版本可复用已安装的 Core。本版为此提供约 9.40 MiB 的增量包。0.9.2 仍从 GitHub 获取更新，查不到时请直接下载完整 APK。安装前会校验完整文件，需在 Android 确认。只清理应用自己的更新暂存文件。下载目录中手动保存的 APK 由你管理。
 
 ### Link 连接
 
-[下载 Android 0.9.2（ARM64）](https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android 0.9.3（ARM64）](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
 - Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。通过 Link 连接电脑时，电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 codex.rs 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。手机和电脑均更新至 0.8.9 后，任务执行中可点「立即发送」补充当前任务，或点「排队」等本轮结束。若会话或任务已变化，原消息保留在输入框。断线后会自动重试读取，收不到回执时请先核对对话和队列。0.8.11 中手机在线等待约 25 秒仍没有收到目标对话时，可以重试同步或切换对话。电脑打开较慢的历史时，标题栏显示目标并提供取消。读取超过 10 秒会允许重试，当前对话与草稿保留。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。
@@ -82,7 +89,7 @@ EXE 尚未签名。在下载目录中运行 `Get-FileHash .\codex-rs-windows-x64
 3. `Enter` 发送，`Shift+Enter` 换行，`Ctrl+N` 新对话，`Ctrl+K` 通过内置引擎搜索本地会话正文。右键可置顶、重命名、分支、复制 ID 或目录、归档和删除。悬停时可点击垃圾桶或按 Del。Ctrl+Shift+Del 操作当前会话。永久删除前会要求确认，子会话也可能被删除。左侧历史首批加载 75 条，可继续加载。打开旧会话只读取历史，发送时才恢复执行。勿在多个客户端同时写入同一会话。
 4. 使用「+」、拖放、Ctrl+V 或 Shift+Insert 添加图片、视频、音频或文件。点麦克风开始录音，按 Esc 取消，停止后可以试听并加入草稿，单次最多 90 秒。点击本机语音气泡即可播放或停止。可以只发附件。图片和视频默认显示缩略图，悬停显示文件名和移除按钮。点击图片放大，点击视频封面查看实际发送的六帧拼图。模型需要支持对应输入。工具输出可折叠，右侧面板显示本轮计划和变更。右侧显示引擎通知，按 `Ctrl+Shift+G` 可另行检查 Git 工作区和暂存区。
 5. 输入 `/` 打开命令菜单，输入 `$` 浏览已启用的技能。上下键选择，Tab 补全，Enter 确认，Esc 收起。任务运行期间，Enter 追加普通指令，Tab 将普通消息排到下一轮。详见[命令与兼容性](COMMANDS.md)。
-6. 「设置 → 更新与关于」可以关闭自动检查，或手动检查本仓库的稳定版 GitHub Release。先从公开发布地址获取版本标签和对应版本的 SHA256SUMS.txt，必要时回退到 GitHub API。更新要求 `v` 前缀版本号和 `codex-rs-windows-x64.exe` 资产。发现新版时主界面会出现更新条。从 0.8.12 开始，若新版本提供与本机运行时相符的增量包，优先下载增量包并在本地还原完整程序。校验增量包和还原后程序的 SHA-256，无法匹配或还原失败时回退到完整下载。0.8.11 及更早版本的内置更新器只支持整包，可改用下文的离线升级工具。下载到当前程序所在目录，校验 SHA-256 后展示安装路径。点击安装时再次校验，临时保留上一版用于回滚，沿用原文件名并重启。目录需可写，启动失败会尝试恢复旧版。新程序连接引擎后清理可核实归属的旧版本、安装文件和未使用的旧引擎。后台会定期重试清理仍被使用的旧文件。内容不明或已被修改的文件会保留。校验和不能替代代码签名。
+6. 「设置 → 更新与关于」可以关闭自动检查、手动检查或打开下载页。0.9.3 起，应用会验证发布清单的 Ed25519 签名，拒绝测试版和低于已安装版本的清单。发现新版时主界面会出现更新条。从 0.8.12 开始，若新版本提供与本机运行时相符的增量包，优先下载增量包并在本地还原完整程序。校验增量包和还原后程序的 SHA-256，无法匹配或还原失败时回退到完整下载。0.8.11 及更早版本的内置更新器只支持整包，可改用下文的离线升级工具。下载到当前程序所在目录，校验 SHA-256 后展示安装路径。点击安装时再次校验，临时保留上一版用于回滚，沿用原文件名并重启。目录需可写，启动失败会尝试恢复旧版。新程序连接引擎后清理可核实归属的旧版本、安装文件和未使用的旧引擎。后台会定期重试清理仍被使用的旧文件。内容不明或已被修改的文件会保留。校验和不能替代代码签名。
 
 **旧版首次增量升级**　可选的 `codex-rs-windows-x64-upgrade.exe` 自带离线补丁。只从可信的发布目录取得，使用前核对 `SHA256SUMS.txt`。先结束任务并退出旧版，再运行升级工具，选择正在使用的主程序并确认。选中的文件必须与已核验的版本逐字节匹配。工具在原目录重建并验证新程序，整个过程无需联网。完成后打开原来的快捷方式，新版启动成功后才会清理可核验的备份。手动保存的离线工具仍归用户保管。若程序被占用、已有同名备份或版本未知，工具不会覆盖文件。可使用完整安装包。
 
@@ -215,7 +222,7 @@ cargo clippy --locked --release --workspace --all-targets --all-features -- -D w
 ./tools/test-standalone.ps1
 ```
 
-v0.9.2 的 Windows 包设置 `CARGO_BUILD_TARGET=x86_64-pc-windows-msvc` 与 `RUSTFLAGS=-Ctarget-feature=+crt-static`，再用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
+v0.9.3 的 Windows 包设置 `CARGO_BUILD_TARGET=x86_64-pc-windows-msvc` 与 `RUSTFLAGS=-Ctarget-feature=+crt-static`，再用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
 
 `tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `50c90d2e9294930c2a5ee77eb106498f1e2a096e`。`build.rs` 将运行组件压缩嵌入发行文件。
 

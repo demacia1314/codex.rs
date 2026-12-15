@@ -13,6 +13,7 @@ pub mod pixel;
 mod providers;
 pub use providers::{ProviderJob, ProviderProblem};
 pub mod questions;
+pub mod release;
 use questions::ReplyDraft;
 mod remote_branch;
 mod remote_send;

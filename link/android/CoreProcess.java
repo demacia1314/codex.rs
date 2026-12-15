@@ -266,7 +266,7 @@ final class CoreProcess {
         MarketZip.recoverLater(owner.getCacheDir());
     }
     private static JSONObject identity() throws JSONException {
-        return obj("clientInfo",obj("name","codex_pocket","title","Pocket","version","0.9.2"),
+        return obj("clientInfo",obj("name","codex_pocket","title","Pocket","version","0.9.3"),
             "capabilities",obj("experimentalApi",true));
     }
     private boolean packet(CoreChild source,String data) {

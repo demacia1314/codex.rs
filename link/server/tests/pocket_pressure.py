@@ -286,6 +286,12 @@ PROBE = r"""async n => {
   userLinks(bubble,raw);
   check(bubble.textContent===raw&&bubble.querySelectorAll('.messageLink').length===3&&
     bubble.querySelector('button').title==='src/lib.rs#L9'&&bubble.querySelector('a').hostname==='localhost','bubble-link-labels');
+  const mixed=document.createElement('span');
+  const content='预览：localhost:8080，127.0.0.1:4173/test。src/demo.rs:13 与 localhost:80@elsewhere.invalid。';
+  literalLinks(mixed,content);
+  check(mixed.textContent===content && mixed.querySelectorAll('a').length===2 &&
+    mixed.querySelector('a').href==='http://localhost:8080/' &&
+    mixed.querySelector('button')?.title==='src/demo.rs:13','loopback-and-relative-file-links');
   const saved='1. S\n2. A';
   const originalFile=file=new File([new Uint8Array(3)],'private.txt');
   promptBox.value=saved;view={...busy,rows:[ask]};render();await frame();

@@ -3,10 +3,10 @@ mod delta;
 
 use crate::i18n::text;
 use anyhow::{Context, Result, ensure};
+use codex_link::release::{self, Asset, Origin, Release};
 use eframe::egui;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use semver::Version;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -16,31 +16,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LATEST: &str = "https://api.github.com/repos/demacia1314/codex.rs/releases/latest";
 const FILE: &str = "codex-rs-windows-x64.exe";
 use codex_update::MAX_SIZE;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<Asset>,
-}
-
-#[derive(Deserialize)]
-struct Asset {
-    name: String,
-    size: u64,
-    digest: Option<String>,
-}
 
 #[derive(Clone, Debug)]
 pub struct Package {
     pub version: Version,
     pub size: u64,
     digest: String,
+    source: Origin,
     patch: Option<delta::Delta>,
 }
 
@@ -50,45 +35,31 @@ impl Package {
     }
 }
 
-impl Release {
-    fn newer(self) -> Result<Option<Package>> {
-        self.newer_than(&Version::parse(VERSION)?)
+fn offered(release: Release, current: &Version) -> Result<Option<Package>> {
+    if !release.version.pre.is_empty()
+        || !release.version.build.is_empty()
+        || &release.version <= current
+    {
+        return Ok(None);
     }
-    fn newer_than(self, current: &Version) -> Result<Option<Package>> {
-        if self.draft || self.prerelease {
-            return Ok(None);
-        }
-        let version = Version::parse(
-            self.tag_name
-                .strip_prefix('v')
-                .context(text("版本标签无效"))?,
-        )?;
-        if !version.pre.is_empty() || !version.build.is_empty() || &version <= current {
-            return Ok(None);
-        }
-        let asset = self
-            .assets
-            .iter()
-            .find(|item| item.name == FILE)
-            .context(text("缺少 Windows 更新包"))?;
-        let digest = asset
-            .digest
-            .as_deref()
-            .and_then(|value| value.strip_prefix("sha256:"))
-            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .context(text("缺少有效的 SHA-256 校验值"))?;
-        ensure!(
-            (1..=MAX_SIZE).contains(&asset.size),
-            "{}",
-            text("更新包大小异常")
-        );
-        Ok(Some(Package {
-            version,
-            size: asset.size,
-            digest: digest.to_ascii_lowercase(),
-            patch: delta::select(&self.assets, asset.size),
-        }))
-    }
+    let asset = release.asset(FILE).context(text("缺少 Windows 更新包"))?;
+    ensure!(
+        (1..=MAX_SIZE).contains(&asset.size),
+        "{}",
+        text("更新包大小异常")
+    );
+    ensure!(
+        asset.digest.len() == 64 && asset.digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{}",
+        text("缺少有效的 SHA-256 校验值")
+    );
+    Ok(Some(Package {
+        version: release.version.clone(),
+        size: asset.size,
+        digest: asset.digest.clone(),
+        source: release.source,
+        patch: delta::select(&release.assets, asset.size),
+    }))
 }
 
 fn client() -> Result<Client> {
@@ -112,121 +83,15 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-const REPO: &str = env!("CARGO_PKG_REPOSITORY");
-
-fn redirect_version(location: &str) -> Result<Version> {
-    let tag = location
-        .strip_prefix(&format!("{REPO}/releases/tag/v"))
-        .context(text("版本标签无效"))?;
-    let version = Version::parse(tag)?;
-    ensure!(
-        version.pre.is_empty() && version.build.is_empty(),
-        "unstable tag"
-    );
-    Ok(version)
-}
-
-fn checksum(manifest: &str) -> Result<&str> {
-    let mut matches = manifest.lines().filter_map(|line| {
-        let (value, name) = line.split_once("  ")?;
-        (name == FILE).then_some(value)
-    });
-    let hash = matches.next().context(text("缺少 Windows 更新包"))?;
-    ensure!(
-        matches.next().is_none() && hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
-        "invalid checksum entry"
-    );
-    Ok(hash)
-}
-
-// Resolve once, then pin both files to that tag even if a release ships mid-check.
-// The redirect policy stops at the tag page. Only asset hosts can be followed.
 async fn check_public(client: &Client, current: &Version) -> Result<State> {
-    let response = client
-        .head(format!("{REPO}/releases/latest"))
-        .send()
-        .await?;
-    ensure!(response.status().is_redirection(), "expected a release tag");
-    let version = redirect_version(
-        response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .context(text("版本标签无效"))?
-            .to_str()?,
-    )?;
-    if &version <= current {
-        return Ok(State::Current);
-    }
-    let root = format!("{REPO}/releases/download/v{version}");
-    let (manifest, binary) = tokio::try_join!(
-        client.get(format!("{root}/SHA256SUMS.txt")).send(),
-        client.head(format!("{root}/{FILE}")).send()
-    )?;
-    ensure!(
-        manifest.status() == StatusCode::OK && binary.status() == StatusCode::OK,
-        "missing release assets"
-    );
-    let size = binary
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .context(text("更新包大小异常"))?
-        .to_str()?
-        .parse()?;
-    let mut bytes = Vec::new();
-    let mut manifest = manifest;
-    while let Some(chunk) = manifest.chunk().await? {
-        ensure!(bytes.len() + chunk.len() <= 32768, "oversized manifest");
-        bytes.extend_from_slice(&chunk);
-    }
-    let manifest = std::str::from_utf8(&bytes)?;
-    let hash = checksum(manifest)?;
-    let release = Release {
-        tag_name: format!("v{version}"),
-        draft: false,
-        prerelease: false,
-        assets: std::iter::once(Asset {
-            name: FILE.into(),
-            size,
-            digest: Some(format!("sha256:{hash}")),
-        })
-        .chain(delta::assets(manifest))
-        .collect(),
+    let Some(release) = release::latest(client, current, FILE).await else {
+        return Ok(State::CheckFailed);
     };
-    Ok(release
-        .newer_than(current)?
-        .map_or(State::Current, State::Available))
+    Ok(offered(release, current)?.map_or(State::Current, State::Available))
 }
 
 async fn check() -> Result<State> {
-    let client = client()?;
-    if let Ok(Ok(state)) = tokio::time::timeout(
-        Duration::from_secs(15),
-        check_public(&client, &Version::parse(VERSION)?),
-    )
-    .await
-    {
-        return Ok(state);
-    }
-    check_api(&client).await.map_err(|_| {
-        anyhow::anyhow!(if crate::i18n::english() {
-            "Couldn’t verify the GitHub release. Try again later."
-        } else {
-            "暂时无法验证 GitHub 发布版本，请稍后重试。"
-        })
-    })
-}
-
-async fn check_api(client: &Client) -> Result<State> {
-    let response = client
-        .get(LATEST)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Ok(State::NoRelease);
-    }
-    let release: Release = response.error_for_status()?.json().await?;
-    Ok(release.newer()?.map_or(State::Current, State::Available))
+    check_public(&client()?, &Version::parse(VERSION)?).await
 }
 
 // The download is delete-pending from creation until the verified swap.
@@ -296,15 +161,13 @@ async fn download(
         send.send(State::Downloading(0, package.size))?;
         ctx.request_repaint();
     }
-    let url = format!(
-        "{}/releases/download/v{}/{FILE}",
-        env!("CARGO_PKG_REPOSITORY"),
-        package.version
-    );
+    let urls = package.source.urls(&package.version, FILE);
     let staged = stage(&std::env::current_exe()?)?;
     let file = tokio::fs::File::from_std(staged.file.try_clone()?);
     let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-    let mut response = client()?.get(url).send().await?.error_for_status()?;
+    let mut response = release::get(&client()?, urls, package.size)
+        .await
+        .context(text("下载失败"))?;
     let mut received = 0u64;
     let mut tick = Instant::now();
     let mut hash = Sha256::new();
@@ -381,7 +244,7 @@ pub enum State {
     #[default]
     Idle,
     Checking,
-    NoRelease,
+    CheckFailed,
     Current,
     Available(Package),
     Downloading(u64, u64),
@@ -422,6 +285,7 @@ impl Updater {
             },
             size: 190_285_312,
             digest: String::new(),
+            source: Origin::Website,
             patch: None,
         };
         self.offer = Some(p.clone());
@@ -527,7 +391,7 @@ impl Updater {
                         self.since = Some(Instant::now());
                     }
                     State::Ready(..) => self.since = Some(Instant::now()),
-                    State::Current | State::NoRelease => self.offer = None,
+                    State::Current | State::CheckFailed => self.offer = None,
                     _ => {}
                 }
                 self.state = state;
@@ -538,7 +402,7 @@ impl Updater {
             && matches!(
                 self.state,
                 State::Idle
-                    | State::NoRelease
+                    | State::CheckFailed
                     | State::Current
                     | State::Failed(_)
                     | State::Available(_)
@@ -561,7 +425,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires public GitHub Releases access"]
+    #[ignore = "requires access to the public signed update index"]
     async fn public_updater_without_rest_or_auth() -> Result<()> {
         let client = client()?;
         let State::Available(pkg) = check_public(&client, &Version::new(0, 0, 0)).await? else {
@@ -578,15 +442,17 @@ mod tests {
     }
     fn release(tag: &str) -> Release {
         Release {
-            tag_name: tag.into(),
-            draft: false,
-            prerelease: false,
+            version: Version::parse(tag.strip_prefix('v').unwrap()).unwrap(),
+            source: Origin::Website,
             assets: vec![Asset {
                 name: FILE.into(),
                 size: 5,
-                digest: Some(format!("sha256:{:x}", Sha256::digest(b"MZnew"))),
+                digest: format!("{:x}", Sha256::digest(b"MZnew")),
             }],
         }
+    }
+    fn newer(r: Release) -> Result<Option<Package>> {
+        offered(r, &Version::parse(VERSION)?)
     }
 
     #[test]
@@ -598,7 +464,7 @@ mod tests {
             ..Default::default()
         };
         for (tag, hidden) in [("v90.0.0", false), ("v90.0.0", true), ("v91.0.0", false)] {
-            tx.send(State::Available(release(tag).newer().unwrap().unwrap()))
+            tx.send(State::Available(newer(release(tag)).unwrap().unwrap()))
                 .ok()
                 .unwrap();
             updater.poll(&ctx, false);
@@ -607,55 +473,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_release_only_trusts_exact_repo_and_stable_version() {
-        let url = format!("{REPO}/releases/tag/v1.2.3");
-        assert_eq!(redirect_version(&url).unwrap(), Version::new(1, 2, 3));
-        for bad in [
-            url.replace("github.com", "github.com.example"),
-            format!("{url}-beta"),
-            format!("{url}/more"),
-            format!("{url}+abc"),
-        ] {
-            assert!(redirect_version(&bad).is_err());
-        }
-    }
-
-    #[test]
-    fn manifest_requires_one_exact_windows_filename() {
-        let digest = "ab".repeat(32);
-        let line = format!("{digest}  {FILE}");
-        assert_eq!(
-            checksum(&format!("bad  other.zip\r\n{line}\r\n")).unwrap(),
-            digest
-        );
-        for bad in [
-            format!("{line}\n{line}"),
-            format!("{line}.bak"),
-            format!("{digest}  ../{FILE}"),
-            format!("xyz  {FILE}"),
-        ] {
-            assert!(checksum(&bad).is_err());
-        }
-    }
-
+    // Channel, tag, unique names, signature and digest syntax are tested in
+    // the shared publisher verifier. These checks exercise Windows selection.
     #[test]
     fn stable_newer_windows_assets_only() {
         for tag in ["v0.0.1", "v99.0.0-beta.1", &format!("v{VERSION}")] {
-            assert!(release(tag).newer().unwrap().is_none());
+            assert!(newer(release(tag)).unwrap().is_none());
         }
         let mut candidate = release("v99.0.0");
-        candidate.assets[0].digest = None;
-        assert!(candidate.newer().is_err());
+        candidate.assets[0].digest.clear();
+        assert!(newer(candidate).is_err());
         let mut candidate = release("v99.0.0");
         candidate.assets[0].size = MAX_SIZE + 1;
-        assert!(candidate.newer().is_err());
+        assert!(newer(candidate).is_err());
         let mut candidate = release("v99.0.0");
-        candidate.prerelease = true;
-        assert!(candidate.newer().unwrap().is_none());
+        candidate.version = Version::parse("99.0.0+local").unwrap();
+        assert!(newer(candidate).unwrap().is_none());
         let mut candidate = release("v99.0.0");
         candidate.assets[0].name = "other.exe".into();
-        assert!(candidate.newer().is_err());
+        assert!(newer(candidate).is_err());
     }
 
     fn fixture(path: &Path, data: &[u8]) -> Staged {
@@ -672,7 +508,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("renamed client.exe");
         fs::write(&path, b"original").unwrap();
-        let package = release("v99.0.0").newer().unwrap().unwrap();
+        let package = newer(release("v99.0.0")).unwrap().unwrap();
         let temp = fixture(&path, b"MZnew");
         assert!(install_at(&path, package, temp).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"original");
@@ -680,7 +516,7 @@ mod tests {
     }
     #[test]
     fn bad_updates_leave_existing_app_untouched_and_valid_updates_keep_backup() {
-        let package = release("v99.0.0").newer().unwrap().unwrap();
+        let package = newer(release("v99.0.0")).unwrap().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("codex-rs.exe");
         fs::write(&path, b"old").unwrap();

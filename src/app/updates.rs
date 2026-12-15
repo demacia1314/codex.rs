@@ -96,10 +96,19 @@ impl App {
             }
             for (caption, url) in [
                 (
-                    tr("版本记录", "Release notes"),
-                    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+                    tr("下载与版本记录", "Downloads & notes"),
+                    codex_link::release::DOWNLOADS,
                 ),
-                (tr("源代码", "Source code"), env!("CARGO_PKG_REPOSITORY")),
+                (
+                    tr("源代码", "Source code"),
+                    concat!(
+                        "https://ios.codex.rs.demacia1314.icu/downloads/v",
+                        env!("CARGO_PKG_VERSION"),
+                        "/codex.rs-v",
+                        env!("CARGO_PKG_VERSION"),
+                        "-source.zip"
+                    ),
+                ),
             ] {
                 let hit = ui.pixel_small_button(caption);
                 files::links::interact(&hit, caption, url);
@@ -138,7 +147,7 @@ impl App {
         );
         let available = matches!(status, State::Available(_));
         let can_cancel = matches!(status, State::Downloading(..) | State::Checking);
-        let failure = matches!(status, State::Failed(_));
+        let failure = matches!(status, State::CheckFailed | State::Failed(_));
         let elapsed = self
             .updater
             .since
@@ -168,7 +177,7 @@ impl App {
             State::Idle => tr("检查新版本", "Check for a new version"),
             State::Checking => text("正在检查更新…"),
             State::Current => text("当前已是最新版本"),
-            State::NoRelease => text("暂时没有可用的稳定版"),
+            State::CheckFailed => tr("无法验证更新", "Update check failed"),
             State::Downloading(..) if incremental => tr("正在下载增量包", "Downloading delta"),
             State::Downloading(..) if offer.is_some_and(|p| p.download_size() < p.size) => {
                 tr("已回退到完整包", "Full download fallback")
@@ -337,6 +346,11 @@ impl App {
             if let State::Failed(message) = status {
                 ui.colored_label(tint, message);
             }
+            if failure {
+                let label = tr("打开下载页", "Open downloads");
+                let r = ui.link(label);
+                files::links::interact(&r, label, codex_link::release::DOWNLOADS);
+            }
         });
         if dismiss {
             self.updater.dismissed = true;
@@ -356,7 +370,7 @@ fn signal(ui: &mut Ui, tint: Color32, time: f32, status: &State) {
     pixel::panel(p, r, tint.gamma_multiply(0.11), Stroke::NONE);
     let glyph = match status {
         State::Current | State::Ready(..) => [0, 1, 3, 134, 204, 120, 48, 0],
-        State::Failed(_) => [24, 24, 24, 24, 24, 0, 24, 0],
+        State::CheckFailed | State::Failed(_) => [24, 24, 24, 24, 24, 0, 24, 0],
         State::Checking | State::Idle => [120, 204, 132, 132, 204, 126, 3, 1],
         State::Installing | State::Restarting => [24, 60, 126, 24, 24, 24, 0, 255],
         State::Verifying => [60, 126, 255, 219, 165, 126, 60, 24],
@@ -559,7 +573,7 @@ mod tests {
                     State::Current,
                     State::Downloading(0, 1),
                     State::Verifying,
-                    State::NoRelease,
+                    State::CheckFailed,
                     State::Failed("Network unavailable".into()),
                 ] {
                     let stage = std::mem::discriminant(&state);

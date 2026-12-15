@@ -14,6 +14,35 @@ pub fn web(target: &str) -> bool {
             .is_ok_and(|u| u.host().is_some() && u.username().is_empty() && u.password().is_none())
 }
 
+// Resolve only an explicit, numeric loopback port. A host prefix ending
+// in userinfo, a backslash, or a different domain must never become a URL.
+fn loopback(s: &str) -> bool {
+    if !matches!(s.as_bytes().first(), Some(b'l' | b'L' | b'1' | b'['))
+        || s.len() > 8192
+        || s.contains('\\')
+        || s.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let host = s.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((name, port)) = host.rsplit_once(':') else {
+        return false;
+    };
+    (name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]"))
+        && !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|v| v > 0)
+}
+
+pub fn normalize(s: &str) -> Cow<'_, str> {
+    if loopback(s) {
+        Cow::Owned(format!("http://{s}"))
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 fn bare(s: &str) -> bool {
     ["https://", "http://", "file://", "codex://threads/"]
         .iter()
@@ -21,6 +50,7 @@ fn bare(s: &str) -> bool {
             s.get(..p.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(p))
         })
+        || loopback(s)
         || matches!(s.as_bytes(),[drive,b':',b'/'|b'\\',_,..] if drive.is_ascii_alphabetic())
 }
 
@@ -50,11 +80,16 @@ fn code_path(s: &str) -> bool {
 }
 
 fn boundary(c: char) -> bool {
-    c.is_whitespace() || "<>\"'“”‘’。，！？；（）【】、".contains(c)
+    c.is_whitespace() || "<>\"'“”‘’。，！？；：（）【】、".contains(c)
 }
 
 pub(super) fn likely(s: &str, explicit: bool) -> bool {
     s.contains(":/")
+        || (s.contains(':')
+            && (s.contains("::1]")
+                || s.match_indices(':').any(|(i, _)| {
+                    i >= 9 && s.as_bytes()[i - 9..i].eq_ignore_ascii_case(b"localhost")
+                })))
         || s.contains(":\\")
         || (s.contains('`') && s.contains(['/', '\\', '#', ':', '.']))
         || (explicit && s.contains("]("))
@@ -107,7 +142,7 @@ pub(super) fn scan(
                         .and_then(|v| v.split_once("]("))
                         .map_or(dest_url.as_ref(), |(caption, _)| caption);
                     at = span.end;
-                    visit(span, label, dest_url);
+                    visit(span, label, &normalize(dest_url));
                     count += 1;
                 }
                 skip += 1;
@@ -127,14 +162,15 @@ pub(super) fn scan(
         let mut append = |range: std::ops::Range<usize>, path: &str| {
             if path.is_empty()
                 || path.len() > 8192
-                || path.contains(['<', '>', '[', ']', '\n', '\r'])
+                || path.contains(['<', '>', '\n', '\r'])
+                || path.contains(['[', ']']) && !loopback(path)
                 || range.start < at
                 || count >= 96
             {
                 return;
             }
             at = range.end;
-            visit(range, path, path);
+            visit(range, path, &normalize(path));
             count += 1;
         };
         match event {
@@ -209,6 +245,8 @@ fn open(ctx: &Context, value: &str) {
     }
 }
 pub(super) fn handle(r: Response, value: &str, label: &str, en: bool, touch: bool) {
+    let destination = normalize(value);
+    let value = destination.as_ref();
     if r.clicked() || r.middle_clicked() {
         open(&r.ctx, value);
     }
@@ -260,8 +298,11 @@ pub(super) fn handle(r: Response, value: &str, label: &str, en: bool, touch: boo
         ) {
             r.ctx.copy_text(format!(
                 "[{}](<{}>)",
-                label.replace(']', "\\]"),
-                value.replace('>', "%3E")
+                label
+                    .replace('\\', "\\\\")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]"),
+                value.replace('<', "%3C").replace('>', "%3E")
             ));
         }
     });
@@ -295,6 +336,21 @@ fn raw_links_ignore_commands_and_existing_destinations() {
     );
     assert_eq!(links[1].2, r"G:\项目 文件\a.txt");
     assert_eq!(links[2].2, "http://localhost:8077");
+    let local = recognize("预览：localhost:3000/docs，127.0.0.1:8888?a=2。");
+    assert!(local.contains("(<http://localhost:3000/docs>)"));
+    assert!(local.contains("(<http://127.0.0.1:8888?a=2>)"));
+    assert_eq!(normalize("[::1]:5173"), "http://[::1]:5173");
+    assert!(likely("LOCALHOST:1234", false));
+    for invalid in [
+        "localhost:0",
+        "localhost:88888",
+        "localhost:8080@elsewhere.invalid",
+        "localhost.evil:80",
+        "localhost:90\\abc",
+        "file.rs:200",
+    ] {
+        assert!(!loopback(invalid));
+    }
     for bad in [
         "file:///root",
         "https://user:secret@example.org",

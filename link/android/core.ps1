@@ -19,13 +19,15 @@ foreach ($package in $index.$arch) {
             # The official APK is a cache for one executable. Only accept
             # the pinned member. build-core.ps1 can build it from source.
             Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $url = "https://github.com/demacia1314/codex.rs/releases/download/$($package.release)/codex-rs-android-arm64.apk"
+            $root = "https://ios.codex.rs.demacia1314.icu/downloads"
+            $packagePath = "$($package.release)/codex-rs-android-arm64.apk"
             Add-Type -AssemblyName System.Net.Http
             $client = [Net.Http.HttpClient]::new()
             $client.MaxResponseContentBufferSize = 96MB
             $client.Timeout = [TimeSpan]::FromMinutes(6)
             try {
-                $bytes = $client.GetByteArrayAsync($url).GetAwaiter().GetResult()
+                try { $bytes = $client.GetByteArrayAsync("$root/$packagePath").GetAwaiter().GetResult() }
+                catch { $bytes = $client.GetByteArrayAsync("https://github.com/demacia1314/codex.rs/releases/download/$packagePath").GetAwaiter().GetResult() }
                 $zip = [IO.Compression.ZipArchive]::new([IO.MemoryStream]::new($bytes,$false))
                 try {
                     $entry = $zip.GetEntry($file.src)

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>codex.rs · 下载</title>
+<link rel="icon" type="image/png" href="/icon.png">
+<style>
+:root{--bg:#0a0d13;--panel:#131822;--fg:#f2f5fb;--sub:#a8b4c6;--line:#2b3545;--mint:#5af2be;--blue:#80c3ff;--lilac:#c1a0ff;--ink:#092620;--grid:#839edf0a}
+@media(prefers-color-scheme:light){:root{--bg:#f5f8fb;--panel:white;--fg:#182031;--sub:#4b596f;--line:#ced8e3;--mint:#007556;--blue:#135baf;--lilac:#7142ab;--ink:white;--grid:#31517708}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);background-image:linear-gradient(90deg,var(--grid) 1px,transparent 1px),linear-gradient(var(--grid) 1px,transparent 1px);background-size:32px 32px;color:var(--fg);font:16px/1.6 "Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+main{width:min(100%,1040px);margin:auto;padding:max(32px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(40px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+header,.brand,.tools,.title,h2,.action,footer{display:flex;align-items:center;gap:12px}
+header,.title,footer{justify-content:space-between}
+.brand{font:700 22px monospace;gap:0}.brand b{color:var(--mint)}.brand img{margin-right:12px;image-rendering:pixelated;border-radius:7px}
+small,footer{color:var(--sub);font:14px/1.5 ui-monospace,Consolas,monospace}
+.title{margin:clamp(28px,7vw,70px) 0 22px;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(27px,4vw,42px);line-height:1.3;letter-spacing:-.04em}
+h1:after{content:"";display:inline-block;width:.42em;margin:0 0 -.02em .26em;height:.11em;background:var(--mint)}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+article{border:1px solid var(--line);background:var(--panel);border-radius:12px;box-shadow:0 4px 0 var(--grid);padding:22px;display:flex;flex-direction:column;gap:16px;--accent:var(--mint)}
+article:first-child{--accent:var(--blue)}article:last-child{--accent:var(--lilac)}
+h2{font-size:21px}svg{width:30px;height:30px;fill:var(--accent);flex:none}
+p,details{font-size:14px;color:var(--sub)}p{flex:1}
+a{color:var(--mint);text-underline-offset:4px;text-decoration-thickness:1px}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--blue);outline-offset:4px}
+.action{justify-content:space-between;min-height:48px;gap:4px;font-size:15px;text-decoration:none;color:var(--ink);background:var(--accent);font-weight:bold;padding:8px 14px;clip-path:polygon(6px 0,calc(100% - 6px) 0,calc(100% - 6px) 3px,calc(100% - 3px) 3px,calc(100% - 3px) 6px,100% 6px,100% calc(100% - 6px),calc(100% - 6px) 100%,6px 100%,0 calc(100% - 6px),0 6px)}
+.action:focus-visible{box-shadow:inset 0 0 0 4px var(--ink);clip-path:none}
+.action span{font:600 13px monospace}
+.more{color:var(--accent);font-size:14px;padding:8px 0}
+.tools{gap:22px;flex-wrap:wrap;font-size:14px}
+details{margin:24px 0;border-block:1px solid var(--line);padding:8px 0}
+summary{cursor:pointer;padding:10px 0;color:var(--fg);width:fit-content}
+details p{max-width:76ch;margin:8px 0}details+details{margin-top:-24px;border-top:0}details a{display:inline-block;margin-right:20px;padding:10px 0}
+footer{flex-wrap:wrap;font-size:13px}
+@media(max-width:850px){.tiles{grid-template-columns:1fr;gap:14px}main{max-width:560px}article{padding:16px 18px;gap:10px}.title{margin:28px 0 16px}h2{font-size:19px}.more{padding:6px 0}.tools{gap:16px;font-size:13px}details{margin:18px 0}details+details{margin-top:-18px}}
+@media(prefers-reduced-motion:no-preference){.action{transition:transform .17s ease,filter .17s ease}.action:hover{transform:translateY(-2px);filter:brightness(1.06)}.action:active{transform:translateY(1px)}}
+</style>
+<main>
+<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.3</small></header>
+<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.3/SHA256SUMS.txt" download>SHA-256</a></nav></div>
+<div class="tiles">
+<article>
+  <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 4h8v6H1zm10-1 8-1v8h-8zM1 11h8v6H1zm10 0h8v8l-8-1z"/></svg>Windows x64</h2>
+  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0–0.8.12、0.9.0–0.9.2。</p>
+  <a class="action" href="v0.9.3/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>9.82 MiB ↓</span></a>
+  <a class="more" href="v0.9.3/codex-rs-windows-x64.exe" download>首次安装 · 完整版 187.53 MiB</a>
+</article>
+<article>
+  <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M4 1h2v2H4zm10 0h2v2h-2zM6 3h8v2h2v2h2v3H2V7h2V5h2zm0 4v2h2V7zm6 0v2h2V7zM4 11h12v5h-2v3h-2v-3H8v3H6v-3H4zm-3 0h2v4H1zm16 0h2v4h-2z"/></svg>Android ARM64</h2>
+  <p>原生应用内置本地 Core。更新时直接覆盖安装，保留对话和设置。请勿先卸载。</p>
+  <a class="action" href="v0.9.3/codex-rs-android-arm64.apk" download>下载 APK <span>77.81 MiB ↓</span></a>
+  <small class="more">已签名 · 支持断点续传</small>
+</article>
+<article>
+  <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M5 0h10v1h2v18h-2v1H5v-1H3V1h2zm0 2v14h10V2h-3v1H8V2zm3 15v1h4v-1z"/></svg>iPhone / iPad</h2>
+  <p>在 Safari 打开，点分享，选择「添加到主屏幕」。从主屏幕登录，连接你的电脑。</p>
+  <a class="action" href="/">打开 iOS 应用 <span>PWA ↗</span></a>
+  <small class="more">网页应用 · 自动更新</small>
+</article>
+</div>
+<details id="notes">
+  <summary>0.9.3 更新记录</summary>
+  <p>Windows 和安卓新增签名更新清单。旧版检查失败时，先用上方安装包更新一次。今后可在应用里优先下载兼容补丁。</p>
+  <p>聊天里的本地地址支持省略 http://。电脑右键或手机长按链接，可复制地址和 Markdown。</p>
+  <a href="v0.9.3/codex-rs-stable.txt" download>签名清单</a>
+  <a href="v0.8.0/codex-rs-4k.mp4" download>4K 演示 · 0.8 版</a>
+</details>
+<details>
+  <summary>源码与自托管</summary>
+  <a href="v0.9.3/codex.rs-v0.9.3-source.zip" download>项目源码</a>
+  <a href="v0.9.3/android-third-party-source.zip" download>Android 组件源码</a>
+  <a href="v0.9.3/codex-link-server-linux-x64" download>Linux x64 服务端</a>
+  <a href="v0.9.3/codex-link-web.tar.gz" download>Web 客户端</a>
+  <a href="v0.9.3/codex-link-web.sha256" download>Web 校验值</a>
+  <a href="v0.9.3/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
+</details>
+<footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.15</span></footer>
+</main>
+</html>

@@ -7,7 +7,7 @@ pub(super) const NAME: &str = "codex-rs-android-arm64.delta";
 const LIMIT: usize = 24 * 1024 * 1024;
 const HEADER: usize = 8 + 4 + 4 + 32;
 
-// The SHA-256 manifest authenticates both the patch and the complete signed APK.
+// The signed index pins both the patch and the complete APK.
 // Bound the scan and verify a fixed 32-byte prefix before copying the old data.
 fn locate(file: &mut fs::File, key: &[u8]) -> Option<u64> {
     let mut buf = vec![0; 65536 + 31];
@@ -77,20 +77,20 @@ fn rebuild(
 
 pub(super) async fn fetch(
     client: &Client,
-    base: &str,
+    release: &Release,
     apk: &Path,
     dir: &Path,
-    sums: &str,
     cancel: &AtomicBool,
     report: &impl Fn(Stage),
 ) -> Option<()> {
-    let hash = asset_hash(sums, NAME)?;
-    let expected = digest(sums)?.to_ascii_lowercase();
-    let mut res = client.get(format!("{base}/{NAME}")).send().await.ok()?;
-    let len = usize::try_from(res.content_length()?).ok()?;
-    if res.status() != StatusCode::OK || !(HEADER..=LIMIT).contains(&len) {
+    let patch = release.asset(NAME)?;
+    let apk_full = release.asset(APK)?;
+    let len = usize::try_from(patch.size).ok()?;
+    if !(HEADER..=LIMIT).contains(&len) || patch.size >= apk_full.size {
         return None;
     }
+    let urls = release.source.urls(&release.version, NAME);
+    let mut res = release::get(client, urls, patch.size).await?;
     let mut bytes = Vec::with_capacity(len);
     let mut last = 0;
     while let Some(chunk) = res.chunk().await.ok()? {
@@ -104,11 +104,15 @@ pub(super) async fn fetch(
             last = percent;
         }
     }
-    if bytes.len() != len || format!("{:x}", Sha256::digest(&bytes)) != hash.to_ascii_lowercase() {
+    if bytes.len() != len || format!("{:x}", Sha256::digest(&bytes)) != patch.digest {
         return None;
     }
     let out = dir.join(PART);
-    rebuild(apk, &out, &bytes, &expected, cancel)?;
+    let length = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as u64;
+    if (len - HEADER) as u64 + length != apk_full.size {
+        return None;
+    }
+    rebuild(apk, &out, &bytes, &apk_full.digest, cancel)?;
     fs::rename(out, dir.join(READY)).ok()
 }
 #[cfg(test)]

@@ -1,6 +1,6 @@
-# Codex Pocket 0.9.2
+# Codex Pocket 0.9.3
 
-The PWA build is **0.9.2-2**. Windows and native Android use the **0.9.2** release.
+The PWA build is **0.9.3-1**. Windows and native Android use the **0.9.3** release.
 
 ## iPhone and iPad
 
@@ -52,7 +52,9 @@ The task clock includes time spent on approvals. First response time runs from d
 
 A file chosen during a connection interruption stays with its original draft. Wait for that same authorized chat to reconnect before sending. Switching chats while the picker is still open or losing permission cancels the pending selection.
 
-The ARM64 APK includes Link and on-device Codex Core. Choose **Chat** on the left of the bottom bar to start local chat. This update replaces Core and uses the full 77.8 MiB APK. It fits the 96 MiB limit of earlier Android updaters. If an older updater cannot complete, download the [signed APK](https://github.com/demacia1314/codex.rs/releases/latest/download/codex-rs-android-arm64.apk) and install over the existing app. Keep the original installation and its data. Compatible builds can reuse the installed Core from a verified delta. Keep enough free space for the full APK, the system install session and extracted native libraries. The installed version stays available until Android accepts the update.
+The ARM64 APK includes Link and on-device Codex Core. Choose **Chat** on the left of the bottom bar to start a local chat. Download the [signed APK](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) and install it over the existing app. Keep the original app and its data. Older clients need this manual update when GitHub is unavailable. Keep enough space for the full APK, the system install session and extracted native libraries.
+
+Version 0.9.3 checks the [download site](https://ios.codex.rs.demacia1314.icu/downloads/) first and GitHub second. Both sources require the same signed index. If the transfer stops, the client can request the remaining bytes from another source for that exact release. Compatible builds reuse the installed Core. The full APK is still verified before Android confirms installation. From iOS, **Me → Get the app** opens the download site on the hosted PWA.
 
 Link controls a paired desktop. On device runs the bundled Android build of Codex app-server under the app UID. Chat needs a network model service. Use **Providers** to choose Responses or Chat Completions and enter an HTTPS base URL and key. Leave the model ID empty to use Core’s picker, or pin a specific ID for that service. Do not append the request path. Chat requires a compatible streaming endpoint with tool calls. The client asks for usage in the final stream chunk. Missing counts stay unknown. This choice never changes a ChatGPT sign-in. The default is https://api.openai.com/v1. Review the full host in the native confirmation dialog. A selected service receives the conversation, including any history and attachments sent to the model. Profile keys stay in memory only and are cleared on exit. Unbound historical chats require selection before sending. Optional rotation assigns the next service to each new chat. Existing chats keep their binding. Failed requests never fall through to another provider. Only compatible models and endpoints work. Voice transcription requires a compatible /audio/transcriptions endpoint on the same service. Model usage may incur charges.
 

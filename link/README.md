@@ -1,10 +1,10 @@
 # codex.rs Link
 
-[Open the iOS PWA](https://ios.codex.rs.demacia1314.icu/) · [Administrator console](https://cms.codex.rs.demacia1314.icu/) · [Android and iOS guide](POCKET.md)
+[Open the iOS PWA](https://ios.codex.rs.demacia1314.icu/) · [Administrator console](https://cms.codex.rs.demacia1314.icu/) · [Android and iOS guide](POCKET.md) · [Native Android](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) · [Windows and offline updates](https://ios.codex.rs.demacia1314.icu/downloads/)
 
 Use the native Android package for Link and on-device Core. The web app is for iOS and iPadOS. Both browser entry points use their own same-origin API. Sign in again at a new origin. Old web bookmarks redirect without forwarding credentials.
 
-After upgrading a self-hosted Link server, reload open admin pages. Use the 0.9.2 or newer relay, Windows host and mobile client together for live delivery confirmations and provider imports. The new Android Core fits the older 96 MiB downloader. Install the full signed APK once when moving to the new Core. An in-place installation retains the app’s data.
+After upgrading a self-hosted Link server, reload open admin pages. Use the 0.9.2 or newer relay, Windows host and mobile client together for live delivery confirmations and provider imports. The new Android Core fits the older 96 MiB downloader. Install the full signed APK once when moving to the new Core. An in-place installation retains the app’s data. Native versions from 0.9.3 check a signed release index. [Publisher setup and verification](deploy/UPDATES.md) covers both download origins and key handling.
 
 Open **Friends** at the bottom right of the Windows app or press **Ctrl+Shift+L**. Sign in there and in the native Android app. Use one codex.rs account for your own devices. Choose **Register with an invite** on Android or **Register** on Windows, enter a username, device name and password, then use a four-character, case-insensitive single-use invitation from the administrator. User passwords must contain at least 6 characters and fit within 256 UTF-8 bytes. No QR code or email is required. Keep the Windows app running.
 

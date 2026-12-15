@@ -21,24 +21,13 @@ fn size(name: &str) -> Option<u64> {
     ((1..=MAX_DELTA).contains(&n) && n.to_string() == value).then_some(n)
 }
 
-pub(super) fn assets(manifest: &str) -> impl Iterator<Item = Asset> + '_ {
-    manifest.lines().filter_map(|line| {
-        let (digest, name) = line.split_once("  ")?;
-        Some(Asset {
-            name: name.into(),
-            size: size(name)?,
-            digest: Some(format!("sha256:{digest}")),
-        })
-    })
-}
-
 pub(super) fn select(assets: &[Asset], full: u64) -> Option<Delta> {
     let mut matches = assets.iter().filter(|a| size(&a.name).is_some());
     let a = matches.next()?;
     if matches.next().is_some() || size(&a.name) != Some(a.size) || a.size >= full {
         return None;
     }
-    let hash = a.digest.as_ref()?.strip_prefix("sha256:")?;
+    let hash = &a.digest;
     (hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit())).then(|| Delta {
         name: a.name.clone(),
         size: a.size,
@@ -65,12 +54,10 @@ pub(super) async fn download(
     send: &mpsc::Sender<State>,
     ctx: &egui::Context,
 ) -> Result<Staged> {
-    let url = format!(
-        "{REPO}/releases/download/v{}/{}",
-        package.version, patch.name
-    );
-    let mut reply = client()?.get(url).send().await?.error_for_status()?;
-    ensure!(reply.status() == StatusCode::OK);
+    let urls = package.source.urls(&package.version, &patch.name);
+    let mut reply = release::get(&client()?, urls, patch.size)
+        .await
+        .context(text("下载失败"))?;
     let mut bytes = Vec::with_capacity(patch.size as usize);
     let mut tick = Instant::now();
     while let Some(chunk) = reply.chunk().await? {
@@ -137,6 +124,7 @@ mod tests {
             version: Version::parse(VERSION).unwrap(),
             size: data.len() as u64,
             digest: format!("{:x}", Sha256::digest(data)),
+            source: Origin::Website,
             patch: None,
         }
     }
@@ -164,13 +152,31 @@ mod tests {
 
     #[test]
     fn selects_only_a_single_smaller_matching_recipe() {
-        let line = format!("{}  {}577.delta", "f".repeat(64), prefix());
-        let entries = |s: &str| assets(s).collect::<Vec<_>>();
-        assert_eq!(select(&entries(&line), 999).unwrap().size, 577);
-        assert!(select(&entries(&line), 500).is_none());
-        assert!(select(&entries(&format!("{line}\n{line}")), 999).is_none());
-        assert!(select(&entries(&line.replace("577", "../577")), 999).is_none());
-        assert!(select(&entries(&line.replace(runtime::cache_id(), "other")), 999).is_none());
+        let patch = Asset {
+            name: format!("{}577.delta", prefix()),
+            size: 577,
+            digest: "f".repeat(64),
+        };
+        let one = std::slice::from_ref(&patch);
+        assert_eq!(select(one, 999).unwrap().size, 577);
+        assert!(select(one, 500).is_none());
+        assert!(select(&[patch.clone(), patch.clone()], 999).is_none());
+        for name in [
+            patch.name.replace("577", "../577"),
+            patch.name.replace(runtime::cache_id(), "other"),
+            patch.name.replace("577", "578"),
+        ] {
+            assert!(
+                select(
+                    &[Asset {
+                        name,
+                        ..patch.clone()
+                    }],
+                    999
+                )
+                .is_none()
+            );
+        }
     }
 
     /// Run on the final, path-scrubbed or signed EXE before hashing release files.

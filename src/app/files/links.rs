@@ -58,6 +58,8 @@ pub(in crate::app) fn file_card(r: &Response, label: &str, path: &str) {
 }
 
 fn actions(r: &Response, label: &str, url: &str, literal: bool) {
+    let target = (!literal).then(|| codex_link::hyperlink::normalize(url));
+    let url = target.as_deref().unwrap_or(url);
     let mut action = (r.clicked() || r.middle_clicked()).then_some(Action::Open);
     r.context_menu(|ui| {
         let remote = !literal && web(url);

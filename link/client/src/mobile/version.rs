@@ -7,7 +7,7 @@ impl Link {
         ui.add_space(20.);
         let (status, label, color) = match &self.updater.stage {
             Stage::Idle => (
-                l("检查 GitHub 稳定版", "GitHub stable releases").into(),
+                l("检查已签名的稳定版", "Signed stable releases").into(),
                 l("检查更新", "Check"),
                 palette(ui).sub,
             ),
@@ -17,14 +17,9 @@ impl Link {
                 palette(ui).sky,
             ),
             Stage::Available(v) => (
-                format!("{} v{v}", l("发现新版本", "Available")),
+                format!("{} v{}", l("发现新版本", "Available"), v.version),
                 l("下载更新", "Download"),
                 palette(ui).mint,
-            ),
-            Stage::Streaming(mib) => (
-                format!("{} {mib} MiB", l("已下载", "Received")),
-                l("取消", "Cancel"),
-                palette(ui).sky,
             ),
             Stage::Downloading(n) => (
                 format!("{} {n}%", l("正在下载", "Downloading")),
@@ -115,6 +110,11 @@ impl Link {
         {
             self.updater.act(ui.ctx());
         }
+        if matches!(self.updater.stage, Stage::CheckFailed | Stage::Failed(_)) {
+            let title = l("打开下载页", "Open downloads");
+            let response = ui.add_sized([ui.available_width(), 44.], egui::Link::new(title));
+            crate::hyperlink::handle(response, crate::release::DOWNLOADS, title, en, true);
+        }
         match &self.updater.stage {
             Stage::Failed(reason) => {
                 let help = match reason {
@@ -123,8 +123,8 @@ impl Link {
                         "Check the connection and system proxy, then retry.",
                     ),
                     Failure::TooLarge => l(
-                        "请从 GitHub 发布页下载完整 APK。",
-                        "Download the full APK from GitHub Releases.",
+                        "请从下载页获取完整 APK。",
+                        "Get the full APK from the download page.",
                     ),
                     Failure::Storage => l(
                         "请检查可用存储空间后重试。",

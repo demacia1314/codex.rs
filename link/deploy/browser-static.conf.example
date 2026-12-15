@@ -72,6 +72,8 @@ server {
     }
     location = /app { return 302 /; }
     location = /app/ { return 302 /; }
+    # Optional installer host. Follow the publisher guide before enabling.
+    # include /etc/nginx/conf.d/codex-downloads.inc;
     root /srv/codex-link-web/current/ios;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
