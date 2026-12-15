@@ -8,6 +8,9 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 mod formats;
+pub(crate) use formats::pdf_worker;
+mod reader;
+pub(super) use reader::Reader;
 pub(super) mod links;
 
 enum Insert {
@@ -223,6 +226,7 @@ impl Rows {
     }
 }
 struct Preview {
+    markdown: Option<reader::Markdown>,
     rows: Rows,
     info: formats::Info,
     name: String,
@@ -234,6 +238,7 @@ struct Preview {
 }
 
 impl Preview {
+    #[cfg(test)]
     fn read(root: &Path, hit: &FileHit) -> Result<Self> {
         Self::page(root, hit, 0)
     }
@@ -258,9 +263,18 @@ impl Preview {
         let at = hit.line.unwrap_or(1).saturating_sub(1);
         ensure!(at < lines.len());
         Ok(Self {
-            info,
-            rows: Rows::default(),
+            markdown: (!info.transformed
+                && matches!(
+                    crate::media::ext(&hit.name).as_str(),
+                    "md" | "markdown" | "mdown" | "mkdn" | "mkd" | "mdx"
+                ))
+            .then(|| reader::Markdown::new(&lines, hit.line.is_none())),
+            rows: Rows {
+                wrap: true,
+                ..Default::default()
+            },
             name: hit.name.clone(),
+            info,
             lines,
             limited,
             anchor: at,
@@ -269,12 +283,160 @@ impl Preview {
         })
     }
 
+    fn is_source(&self) -> bool {
+        self.info.visual.is_none() && self.markdown.as_ref().is_none_or(|doc| !doc.rendered)
+    }
+
+    // Use the same viewer for search results and links in the conversation.
+    fn body(&mut self, ui: &mut Ui, append: Option<&mut String>) -> Option<u32> {
+        if let Some(visual) = &mut self.info.visual {
+            return visual.show(ui, &self.name);
+        }
+        let (a, b) = self.range();
+        ui.horizontal_wrapped(|ui| {
+            if let Some(doc) = &mut self.markdown {
+                doc.toggle(ui);
+            }
+            if self.is_source() {
+                if ui
+                    .pixel_selectable_label(self.rows.wrap, tr("换行", "Wrap"))
+                    .clicked()
+                {
+                    self.rows.wrap = !self.rows.wrap;
+                    self.scroll = true;
+                }
+                ui.weak(if a == b {
+                    format!("L{}", a + 1)
+                } else {
+                    format!("L{} – L{}", a + 1, b + 1)
+                })
+                .on_hover_text(tr("按住 Shift 点选多行", "Shift-click to select a range"));
+                if let Some(append) = append {
+                    if tool(ui, Icon::Copy, tr("复制选中行", "Copy selection")).clicked() {
+                        ui.ctx().copy_text(self.selected());
+                    }
+                    if tool(ui, Icon::Plus, tr("追加选中行到输入框", "Append selection")).clicked()
+                    {
+                        *append = self.excerpt();
+                    }
+                }
+            }
+            if self.limited {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr("预览已截断", "Truncated preview"),
+                );
+            }
+        });
+        if let Some(doc) = &mut self.markdown
+            && doc.rendered
+        {
+            doc.show(ui, &self.name);
+            return None;
+        }
+        self.source(ui, a, b);
+        None
+    }
+
+    fn source(&mut self, ui: &mut Ui, a: usize, b: usize) {
+        let room = ui.available_height().max(50.);
+        let line_height = ui.text_style_height(&TextStyle::Monospace).max(17.0) + 4.0;
+        let width = (ui.available_width() - 14.).max(1.);
+        let font = TextStyle::Monospace.resolve(ui.style());
+        let advance = ui
+            .painter()
+            .layout_no_wrap("M".into(), font.clone(), ink(ui))
+            .size()
+            .x;
+        self.rows.prepare(&self.lines, width, advance);
+        let mut area = ScrollArea::both()
+            .auto_shrink([false, false])
+            .id_salt(("source-view", &self.name))
+            .max_height(room);
+        if std::mem::take(&mut self.scroll) {
+            let row = self.rows.spans.partition_point(|s| s.0 < self.cursor);
+            area = area
+                .horizontal_scroll_offset(0.)
+                .vertical_scroll_offset((row as f32 * line_height - room / 2.0).max(0.0));
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        area.show_rows(ui, line_height, self.rows.spans.len(), |ui, range| {
+            for row in range {
+                let (i, start, end) = self.rows.spans[row];
+                let text = self.lines[i][start..end].replace('\t', "    ");
+                let comment = ["//", "# ", "-- "]
+                    .iter()
+                    .any(|prefix| text.trim_start().starts_with(prefix));
+                let selected = (a..=b).contains(&i);
+                let galley = ui.painter().layout_no_wrap(
+                    text,
+                    font.clone(),
+                    if selected {
+                        accent(ui)
+                    } else if comment {
+                        muted(ui)
+                    } else {
+                        ink(ui)
+                    },
+                );
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(width.max(galley.size().x + 58.0), line_height),
+                    Sense::click(),
+                );
+                if selected || response.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        0,
+                        accent(ui).gamma_multiply(if selected { 0.12 } else { 0.06 }),
+                    );
+                }
+                let left = rect.left_center();
+                let dim = muted(ui);
+                ui.painter().text(
+                    left + vec2(40., 0.),
+                    Align2::RIGHT_CENTER,
+                    if start == 0 {
+                        (i + 1).to_string()
+                    } else {
+                        "·".into()
+                    },
+                    FontId::monospace(12.),
+                    dim,
+                );
+                ui.painter().vline(
+                    left.x + 46.,
+                    rect.y_range(),
+                    if selected {
+                        Stroke::new(2.0_f32, accent(ui))
+                    } else {
+                        line(ui)
+                    },
+                );
+                ui.painter()
+                    .galley(rect.left_top() + vec2(53.0, 1.0), galley, ink(ui));
+                if response.clicked() {
+                    if !ui.input(|v| v.modifiers.shift) {
+                        self.anchor = i;
+                    }
+                    self.cursor = i;
+                }
+            }
+        });
+    }
+
     fn range(&self) -> (usize, usize) {
         (self.anchor.min(self.cursor), self.anchor.max(self.cursor))
     }
     fn selected(&self) -> String {
         let (a, b) = self.range();
         self.lines[a..=b].join("\n")
+    }
+    fn excerpt(&self) -> String {
+        if self.info.transformed {
+            format!("{} · {}\n{}", self.name, self.info.kind, self.selected())
+        } else {
+            self.snippet()
+        }
     }
     fn snippet(&self) -> String {
         let (a, b) = self.range();
@@ -311,8 +473,6 @@ pub(super) struct Browser {
     read: Option<Task<Preview>>,
     preview: Option<Preview>,
     chosen: Option<usize>,
-    direct: bool,
-    link: Option<Task<links::Target>>,
 }
 
 struct Task<T> {
@@ -371,7 +531,7 @@ impl Browser {
     }
     #[cfg(feature = "ui-smoke")]
     pub(super) fn loading(&self) -> bool {
-        self.scan.is_some() || self.read.is_some() || self.link.is_some()
+        self.scan.is_some() || self.read.is_some()
     }
     fn filter(&mut self) {
         let query = self.query.trim().replace('\\', "/").to_lowercase();
@@ -410,9 +570,11 @@ impl Browser {
             return;
         };
         let root = PathBuf::from(&self.cwd);
+        if self.chosen != Some(index) {
+            self.preview = None;
+        }
         self.chosen = Some(index);
         self.message.clear();
-        self.preview = None;
         self.read = Some(Task::new(ctx, async move {
             read_local(move || Preview::page(&root, &hit, page)).await
         }));
@@ -440,7 +602,14 @@ impl Browser {
         }
         if let Some(res) = Task::poll(&mut self.read) {
             match res {
-                Ok(preview) => self.preview = Some(preview),
+                Ok(mut preview) => {
+                    if let Some(old) = self.preview.as_ref().and_then(|v| v.info.visual.as_ref())
+                        && let Some(new) = &mut preview.info.visual
+                    {
+                        new.zoom = old.zoom;
+                    }
+                    self.preview = Some(preview);
+                }
                 Err(_) => {
                     self.message = tr(
                         "此处不能预览。请检查文件编码、位置或行号是否超出预览范围。",
@@ -462,23 +631,19 @@ impl Browser {
         ui.horizontal(|ui| {
             let (icon, _) = ui.allocate_exact_size(Vec2::splat(25.), Sense::hover());
             pixel::paint(ui, Art::Folder, icon.center(), 24., 0.);
-            ui.heading(if self.direct {
-                tr("文件预览", "File preview")
-            } else {
-                tr("项目文件", "Project files")
-            });
+            ui.heading(tr("项目文件", "Project files"));
             ui.weak(short(file_name(&self.cwd), 30))
                 .on_hover_text(&self.cwd);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if tool(ui, Icon::X, tr("关闭", "Close")).clicked() {
                     self.open = false;
                 }
-                if !self.direct && tool(ui, Icon::RefreshCw, tr("刷新", "Refresh")).clicked() {
+                if tool(ui, Icon::RefreshCw, tr("刷新", "Refresh")).clicked() {
                     self.refresh(ui.ctx());
                 }
             });
         });
-        if !self.direct {
+        {
             ui.horizontal(|ui| {
                 for (mode, title) in [
                     (false, tr("文件名", "File names")),
@@ -566,7 +731,7 @@ impl Browser {
         ui.separator();
         ui.allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Min), |ui| {
             ui.set_height(h);
-            if !self.direct {
+            {
                 let lw = split::preview_width(ui, "files-split", w, (w * 0.34).min(318.0));
                 let mut select = None;
                 ui.allocate_ui_with_layout(vec2(lw, h), Layout::top_down(Align::Min), |ui| {
@@ -643,7 +808,7 @@ impl Browser {
                 vec2(ui.available_width(), h),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    if self.read.is_some() || self.link.is_some() {
+                    if self.read.is_some() && self.preview.is_none() {
                         ui.spinner();
                         return;
                     }
@@ -666,131 +831,7 @@ impl Browser {
                             ui.add(Label::new(file_name(&view.name)).truncate())
                                 .on_hover_text(&view.name);
                         });
-                        let left = ui.available_height();
-                        if let Some(visual) = &mut view.info.visual {
-                            next_page = visual.show(ui, left, &view.name);
-                            return;
-                        }
-                        let (a, b) = view.range();
-                        ui.horizontal(|ui| {
-                            if ui
-                                .pixel_selectable_label(view.rows.wrap, tr("换行", "Wrap"))
-                                .clicked()
-                            {
-                                view.rows.wrap = !view.rows.wrap;
-                                view.scroll = true;
-                            }
-                            ui.weak(format!("L{} – L{}", a + 1, b + 1));
-                            if view.limited {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    tr("预览已截断", "Truncated preview"),
-                                );
-                            } else {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(tr(
-                                            "按住 Shift 点选多行",
-                                            "Shift-click to select a range",
-                                        ))
-                                        .color(muted(ui))
-                                        .size(12.),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-                        let room = ui.available_height().max(50.);
-                        let line_height =
-                            ui.text_style_height(&TextStyle::Monospace).max(17.0) + 4.0;
-                        let width = (ui.available_width() - 14.).max(1.);
-                        let font = TextStyle::Monospace.resolve(ui.style());
-                        let advance = ui
-                            .painter()
-                            .layout_no_wrap("M".into(), font.clone(), ink(ui))
-                            .size()
-                            .x;
-                        view.rows.prepare(&view.lines, width, advance);
-                        let mut area = ScrollArea::both()
-                            .auto_shrink([false, false])
-                            .id_salt(("source-view", &view.name))
-                            .max_height(room);
-                        if std::mem::take(&mut view.scroll) {
-                            let row = view.rows.spans.partition_point(|s| s.0 < view.cursor);
-                            area = area.horizontal_scroll_offset(0.).vertical_scroll_offset(
-                                (row as f32 * line_height - room / 2.0).max(0.0),
-                            );
-                        }
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        area.show_rows(ui, line_height, view.rows.spans.len(), |ui, range| {
-                            for row in range {
-                                let (i, start, end) = view.rows.spans[row];
-                                let text = view.lines[i][start..end].replace('\t', "    ");
-                                let comment = ["//", "# ", "-- "]
-                                    .iter()
-                                    .any(|prefix| text.trim_start().starts_with(prefix));
-                                let selected = (a..=b).contains(&i);
-                                let galley = ui.painter().layout_no_wrap(
-                                    text,
-                                    font.clone(),
-                                    if selected {
-                                        accent(ui)
-                                    } else if comment {
-                                        muted(ui)
-                                    } else {
-                                        ink(ui)
-                                    },
-                                );
-                                let (rect, response) = ui.allocate_exact_size(
-                                    vec2(width.max(galley.size().x + 58.0), line_height),
-                                    Sense::click(),
-                                );
-                                if selected || response.hovered() {
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        0,
-                                        accent(ui).gamma_multiply(if selected {
-                                            0.12
-                                        } else {
-                                            0.06
-                                        }),
-                                    );
-                                }
-                                let left = rect.left_center();
-                                let dim = muted(ui);
-                                ui.painter().text(
-                                    left + vec2(40., 0.),
-                                    Align2::RIGHT_CENTER,
-                                    if start == 0 {
-                                        (i + 1).to_string()
-                                    } else {
-                                        "·".into()
-                                    },
-                                    FontId::monospace(12.),
-                                    dim,
-                                );
-                                ui.painter().vline(
-                                    left.x + 46.,
-                                    rect.y_range(),
-                                    if selected {
-                                        Stroke::new(2.0_f32, accent(ui))
-                                    } else {
-                                        line(ui)
-                                    },
-                                );
-                                ui.painter().galley(
-                                    rect.left_top() + vec2(53.0, 1.0),
-                                    galley,
-                                    ink(ui),
-                                );
-                                if response.clicked() {
-                                    if !ui.input(|v| v.modifiers.shift) {
-                                        view.anchor = i;
-                                    }
-                                    view.cursor = i;
-                                }
-                            }
-                        });
+                        next_page = view.body(ui, None);
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.weak(tr(
@@ -819,7 +860,7 @@ impl Browser {
                 insert = Some(Insert::Attachment(Path::new(&self.cwd).join(&hit.name)));
             }
             if let Some(preview) = &self.preview
-                && preview.info.visual.is_none()
+                && preview.is_source()
             {
                 if ui
                     .pixel_button(tr("复制选中行", "Copy selection"))
@@ -828,16 +869,7 @@ impl Browser {
                     ui.ctx().copy_text(preview.selected());
                 }
                 if primary(ui, tr("追加选中行到输入框", "Append selection")).clicked() {
-                    insert = Some(Insert::Text(if preview.info.transformed {
-                        format!(
-                            "{} · {}\n{}",
-                            preview.name,
-                            preview.info.kind,
-                            preview.selected()
-                        )
-                    } else {
-                        preview.snippet()
-                    }));
+                    insert = Some(Insert::Text(preview.excerpt()));
                 }
             }
         });
@@ -879,41 +911,6 @@ impl App {
         if self.files.cwd != self.chat.active.cwd {
             self.files = Browser::default();
             return;
-        }
-        if let Some(result) = Task::poll(&mut self.files.link) {
-            match result {
-                Ok(links::Target::File(hit, preview)) => {
-                    self.files.rows.push(hit);
-                    self.files.chosen = Some(0);
-                    self.files.preview = Some(*preview);
-                }
-                Ok(links::Target::Reveal(path, select)) => {
-                    self.files = Browser::default();
-                    let mut explorer = std::process::Command::new("explorer.exe");
-                    if select {
-                        explorer.arg("/select,");
-                    }
-                    if let Err(e) = explorer.arg(path).spawn() {
-                        self.notice = e.to_string();
-                    }
-                    return;
-                }
-                Ok(links::Target::Media(path)) => {
-                    self.files = Browser::default();
-                    self.chat.media.expanded = Some(path);
-                    return;
-                }
-                Err(_) => {
-                    self.files = Browser::default();
-                    self.notice = tr(
-                        "无法预览，请检查项目路径、文件格式或行号。",
-                        "Cannot preview this project path, file type or line range.",
-                    )
-                    .into();
-                    ctx.request_repaint();
-                    return;
-                }
-            }
         }
         let mut insert = None;
         let window = crate::app::overlay(ctx, Id::new("project-files")).show(ctx, |ui| {
@@ -1000,10 +997,10 @@ mod tests {
         browser.visible.push(0);
         browser.chosen = Some(0);
         for size in [vec2(790., 550.), vec2(1280., 840.)] {
-            for (preview, direct) in [(false, false), (true, false), (true, true)] {
-                browser.direct = direct;
+            for preview in [false, true] {
                 if preview {
                     browser.preview = Some(Preview {
+                        markdown: None,
                         info: Default::default(),
                         rows: Rows::default(),
                         name: "project.rs".into(),

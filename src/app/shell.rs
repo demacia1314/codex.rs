@@ -581,10 +581,17 @@ impl App {
         self.entered = Instant::now();
     }
 
+    fn both_width(&self) -> f32 {
+        if self.reader.visible() {
+            split::BOTH + 110.
+        } else {
+            split::BOTH
+        }
+    }
     pub(super) fn sidebar(&mut self, ctx: &Context) {
         let both = self.details && self.page == Page::Chat;
         let full = ctx.content_rect().width();
-        let allow = !both || full >= split::BOTH;
+        let allow = !both || full >= self.both_width();
         let width = split::panel_width(self.settings.panel_widths[0], full, false, both);
         let shown = ease(ctx.animate_bool_with_time(
             Id::new("nav_motion"),
@@ -1197,11 +1204,12 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.horizontal_centered_height(38.0, |ui| {
                     ui.add_space(9.0);
-                    if (!self.sidebar || self.details && ctx.content_rect().width() < split::BOTH)
+                    if (!self.sidebar
+                        || self.details && ctx.content_rect().width() < self.both_width())
                         && !self.page.is_settings()
                         && sidebar_toggle(ui, false).clicked()
                     {
-                        if ctx.content_rect().width() < split::BOTH {
+                        if ctx.content_rect().width() < self.both_width() {
                             self.details = false;
                         }
                         self.sidebar = true;
@@ -1426,7 +1434,9 @@ impl App {
                         ui.separator();
                         if tool(ui, Icon::PanelRight, crate::i18n::text("工作详情")).clicked() {
                             self.page = Page::Chat;
-                            self.details = !self.details || self.agent_pane.open;
+                            self.details =
+                                !self.details || self.agent_pane.open || self.reader.visible();
+                            self.reader = Default::default();
                             self.agent_pane.open = false;
                             self.nav.git = false;
                         }

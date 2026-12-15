@@ -22,6 +22,7 @@ struct Follow {
     value: String,
     action: Action,
     literal: bool,
+    document: Option<String>,
 }
 fn pending() -> Id {
     Id::new("follow-conversation-link")
@@ -40,7 +41,11 @@ pub(in crate::app) fn markdown(ui: &mut Ui, job: text::LayoutJob, url: &str) {
     if url == "src/startup.rs#L42-L48" {
         ui.data_mut(|d| d.insert_temp(Id::new("link-probe"), r.rect.center()));
     }
-    interact(&r, &label, url);
+    let document = ui
+        .stack()
+        .iter()
+        .find_map(|node| node.tags().get_downcast::<String>("preview-document"));
+    actions(&r, &label, url, false, document);
     if !r.context_menu_opened() {
         r.on_hover_ui(|ui| {
             ui.set_max_width(440.);
@@ -50,14 +55,14 @@ pub(in crate::app) fn markdown(ui: &mut Ui, job: text::LayoutJob, url: &str) {
 }
 
 pub(in crate::app) fn interact(r: &Response, label: &str, url: &str) {
-    actions(r, label, url, false);
+    actions(r, label, url, false, None);
 }
 
 pub(in crate::app) fn file_card(r: &Response, label: &str, path: &str) {
-    actions(r, label, path, true);
+    actions(r, label, path, true, None);
 }
 
-fn actions(r: &Response, label: &str, url: &str, literal: bool) {
+fn actions(r: &Response, label: &str, url: &str, literal: bool, document: Option<&String>) {
     let target = (!literal).then(|| codex_link::hyperlink::normalize(url));
     let url = target.as_deref().unwrap_or(url);
     let mut action = (r.clicked() || r.middle_clicked()).then_some(Action::Open);
@@ -164,6 +169,7 @@ fn actions(r: &Response, label: &str, url: &str, literal: bool) {
                         value: url.to_owned(),
                         action,
                         literal,
+                        document: document.cloned(),
                     },
                 )
             });
@@ -199,7 +205,7 @@ impl App {
                 emitted.map(|value| Follow {
                     value,
                     action: Action::Open,
-                    literal: false,
+                    ..Default::default()
                 })
             })
         else {
@@ -228,7 +234,9 @@ impl App {
             return;
         }
         let root = PathBuf::from(&cwd);
-        let Some(location) = Location::parse(&follow.value, follow.literal) else {
+        let Some(location) =
+            Location::relative_to(&follow.value, follow.literal, follow.document.as_deref())
+        else {
             self.notice = tr("链接格式不受支持", "Unsupported link").into();
             return;
         };
@@ -236,15 +244,23 @@ impl App {
             ctx.copy_text(root.join(location.path).display().to_string());
             return;
         }
-        self.files = Browser {
-            open: true,
-            direct: true,
+        let opening = follow.action == Action::Open
+            && !self.details
+            && !self.files.open
+            && location
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        self.reader.start(
             cwd,
-            link: Some(Task::new(ctx, async move {
+            Task::new(ctx, async move {
                 read_local(move || location.open(&root, follow.action, true)).await
-            })),
-            ..Default::default()
-        };
+            }),
+        );
+        if opening {
+            self.reader.opening = true;
+            self.details = true;
+        }
     }
 }
 
@@ -260,6 +276,7 @@ struct Location {
     path: PathBuf,
     line: Option<usize>,
     end: Option<usize>,
+    page: Option<u32>,
 }
 
 fn line_no(s: &str) -> Option<usize> {
@@ -297,7 +314,12 @@ fn safe_name(name: &std::ffi::OsStr) -> bool {
 impl Location {
     // Parsing and copying do not touch the disk. Decoding is performed once,
     // never on literal attachment paths (which can legitimately contain % or #).
+    #[cfg(test)]
     fn parse(link: &str, literal: bool) -> Option<Self> {
+        Self::relative_to(link, literal, None)
+    }
+
+    fn relative_to(link: &str, literal: bool, document: Option<&str>) -> Option<Self> {
         use std::path::Component;
         if link.len() > 32768 {
             return None;
@@ -305,11 +327,21 @@ impl Location {
         let mut path = link;
         let mut line = None;
         let mut end = None;
+        let mut page = None;
         let decoded;
         if !literal {
             path = path.trim().trim_start_matches('<').trim_end_matches('>');
             if let Some((base, frag)) = path.rsplit_once('#') {
-                if frag.starts_with(['L', 'l'])
+                if let Some(number) = frag.strip_prefix("page=") {
+                    page = Some(
+                        number
+                            .split('&')
+                            .next()?
+                            .parse::<u32>()
+                            .ok()?
+                            .checked_sub(1)?,
+                    );
+                } else if frag.starts_with(['L', 'l'])
                     && frag.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
                     || !frag.is_empty() && frag.bytes().all(|v| v.is_ascii_digit())
                 {
@@ -374,11 +406,39 @@ impl Location {
                 }
             }
         }
+        if path.is_empty() && link.starts_with('#') && line.is_some() {
+            path = document?;
+        }
         if path.is_empty() || path.chars().any(char::is_control) {
             return None;
         }
-        let path = PathBuf::from(path);
+        let mut path = PathBuf::from(path);
         let absolute = local(&path);
+        // Only a link from a document may walk back up its own subfolders.
+        // Validate each input component before popping it, then walk the
+        // resolved project path with the normal reparse-point checks.
+        if let Some(doc) = document
+            && !absolute
+            && !link.starts_with('#')
+        {
+            let mut resolved = Path::new(doc).parent()?.to_path_buf();
+            for part in path.components() {
+                match part {
+                    Component::Normal(name) if safe_name(name) => resolved.push(name),
+                    Component::CurDir => {}
+                    Component::ParentDir if resolved.pop() => {}
+                    _ => return None,
+                }
+            }
+            path = if resolved.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                resolved
+            };
+        }
+        if page.is_some() && (line.is_some() || !path.extension()?.eq_ignore_ascii_case("pdf")) {
+            return None;
+        }
         if !path.components().all(|part| match part {
             Component::Prefix(_) | Component::RootDir => absolute,
             Component::CurDir => true,
@@ -387,7 +447,12 @@ impl Location {
         }) {
             return None;
         }
-        Some(Self { path, line, end })
+        Some(Self {
+            path,
+            line,
+            end,
+            page,
+        })
     }
 
     fn open(self, root: &Path, action: Action, allow_external: bool) -> Result<Target> {
@@ -452,9 +517,9 @@ impl Location {
             ensure!(src.canonicalize()?.starts_with(root.canonicalize()?));
             return Ok(Target::Media(src.display().to_string()));
         }
-        let mut preview = match Preview::read(root, &hit) {
+        let mut preview = match Preview::page(root, &hit, self.page.unwrap_or(0)) {
             Ok(p) => p,
-            Err(_) if self.line.is_none() && allow_external => {
+            Err(_) if self.line.is_none() && allow_external && ext != "pdf" => {
                 return Ok(Target::Reveal(src, true));
             }
             Err(e) => return Err(e),
@@ -519,6 +584,39 @@ mod tests {
         for name in ["image.png", "video.mp4"] {
             std::fs::write(root.join(name), b"fixture")?;
             assert!(matches!(resolve(root, name)?, Target::Media(_)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_documents_preserve_project_scope_and_choose_the_right_view() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = "# 标题\n\n|a|b|\n|---|---|\n|1|2|";
+        std::fs::write(root.join("one 中文.MD"), source)?;
+        let parse = |url| Location::relative_to(url, false, Some("docs/guide.md"));
+        let link = parse("../one%20中文.MD").unwrap();
+        let Target::File(_, doc) = link.open(root, Action::Open, false)? else {
+            panic!()
+        };
+        assert!(!doc.is_source());
+        let Target::File(_, mut doc) = resolve(root, "one%20中文.MD#L3-L5")? else {
+            panic!()
+        };
+        assert!(doc.is_source());
+        assert_eq!(doc.selected(), "|a|b|\n|---|---|\n|1|2|");
+        doc.markdown.as_mut().unwrap().rendered = true;
+        assert_eq!(doc.lines.join("\n"), source);
+        assert_eq!(parse("#L3").unwrap().path, Path::new("docs/guide.md"));
+        assert_eq!(parse("report.pdf#page=2").unwrap().page, Some(1));
+        for bad in [
+            "../../outside.md",
+            "%2e%2e/%2e%2e/data",
+            "nul/../a.md",
+            "a.md#page=3",
+            "a.pdf#page=0",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
         }
         Ok(())
     }

@@ -38,7 +38,17 @@ pub(super) fn show(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
 fn columns(ui: &Ui, rows: &[Vec<&str>], count: usize, available: f32, pad: f32) -> Vec<f32> {
     let body = TextStyle::Body.resolve(ui.style());
     let mono = TextStyle::Monospace.resolve(ui.style());
-    let min = (body.size * 5.2).max(64.) + 2. * pad;
+    // In a docked document, let compact columns (IDs, scores, flags)
+    // use just their measured width to leave room for prose.
+    let docked = ui
+        .stack()
+        .iter()
+        .any(|node| node.tags().get_any("preview-document").is_some());
+    let min = if docked {
+        body.size * 2. + 2. * pad
+    } else {
+        (body.size * 5.2).max(64.) + 2. * pad
+    };
     let mut widths = vec![min; count];
     for row in rows.iter().take(32) {
         for (w, value) in widths.iter_mut().zip(row) {
@@ -80,7 +90,12 @@ fn columns(ui: &Ui, rows: &[Vec<&str>], count: usize, available: f32, pad: f32) 
         order.sort_unstable_by(f32::total_cmp);
         let mut remaining = available;
         for (i, w) in order.into_iter().enumerate() {
-            let cap = (remaining / (count - i) as f32).max(min);
+            let floor = if docked && w > body.size * 7. {
+                body.size * 6. + 2. * pad
+            } else {
+                min
+            };
+            let cap = (remaining / (count - i) as f32).max(floor);
             if w > cap {
                 for width in &mut widths {
                     *width = width.min(cap);

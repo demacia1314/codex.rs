@@ -434,6 +434,7 @@ impl App {
             return;
         }
         self.page = Page::Chat;
+        self.reader = Default::default();
         self.nav.git = true;
         self.agent_pane.open = false;
         self.details = true;

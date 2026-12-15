@@ -2,13 +2,13 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.9.3 · 非官方客户端
+Windows x64 · 0.9.4 · 非官方客户端
 
-首次使用请下载 Windows 完整程序。已有 0.8.0–0.8.12 或 0.9.0–0.9.2 原始发布文件时，等任务完成并退出应用，再使用离线升级工具。Android 下载 APK 覆盖安装即可，保留原应用和数据。旧客户端只向 GitHub 查询更新，无法连接时请先手动更新一次。
+首次使用请下载 Windows 完整程序。已有 0.8.0–0.8.12 或 0.9.0–0.9.3 原始发布文件时，等任务完成并退出应用，再使用离线升级工具。Android 下载 APK 覆盖安装即可，保留原应用和数据。0.9.2 及更早版本只向 GitHub 查询更新，无法连接时请先手动更新一次。
 
-[三端下载页](https://ios.codex.rs.demacia1314.icu/downloads/) · [Android ARM64](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) · [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/)
+[三端下载页](https://ios.codex.rs.demacia1314.icu/downloads/) · [Android ARM64](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.4/codex-rs-android-arm64.apk) · [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/)
 
-[下载 v0.9.3 Windows 完整程序](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-windows-x64.exe) · [Windows 升级工具](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-windows-x64-upgrade.exe) · [发布说明](RELEASE-0.9.3.md) · [SHA-256 校验和](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/SHA256SUMS.txt)
+[下载 v0.9.4 Windows 完整程序](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.4/codex-rs-windows-x64.exe) · [Windows 升级工具](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.4/codex-rs-windows-x64-upgrade.exe) · [发布说明](RELEASE-0.9.4.md) · [SHA-256 校验和](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.4/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
@@ -18,7 +18,9 @@ Windows x64 · 0.9.3 · 非官方客户端
 
 [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/) · [管理后台](https://cms.codex.rs.demacia1314.icu/) · [移动端使用说明](link/POCKET.md)
 
-### 0.9.3 客户端
+### 0.9.4 客户端
+
+- **右侧阅读** 在 Windows 对话中打开项目文档，Markdown 可切换「预览」和「源码」，PDF 可以按页浏览、跳页和缩放。
 
 - **更新来源** Windows 和 Android 先从下载站读取 Ed25519 签名清单，必要时再查询 GitHub。同一版本的安装程序和补丁可切换来源，地址固定，文件长度和 SHA-256 以签名清单为准。两边都无法验证时会显示检查失败，提供手动下载入口。自动检查不会自动安装。详见[发布与验证](link/deploy/UPDATES.md)。
 - **本地链接** `localhost:3000` 与 `127.0.0.1:5173` 会按本机 HTTP 服务处理。右键或长按可复制地址、文字或 Markdown。手机上的 localhost 指手机本身。iOS 可以复制电脑上的文件路径，浏览器无法直接读取该文件。
@@ -46,7 +48,7 @@ Windows x64 · 0.9.3 · 非官方客户端
 
 ### Link 连接
 
-[下载 Android 0.9.3（ARM64）](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android 0.9.4（ARM64）](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.4/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
 - Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。通过 Link 连接电脑时，电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 codex.rs 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。手机和电脑均更新至 0.8.9 后，任务执行中可点「立即发送」补充当前任务，或点「排队」等本轮结束。若会话或任务已变化，原消息保留在输入框。断线后会自动重试读取，收不到回执时请先核对对话和队列。0.8.11 中手机在线等待约 25 秒仍没有收到目标对话时，可以重试同步或切换对话。电脑打开较慢的历史时，标题栏显示目标并提供取消。读取超过 10 秒会允许重试，当前对话与草稿保留。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。
@@ -137,7 +139,9 @@ EXE 尚未签名。在下载目录中运行 `Get-FileHash .\codex-rs-windows-x64
 | 查看快捷键 | `Ctrl+/` 或 `/keymap` | `Ctrl+B` 收放侧栏。终端获得焦点时优先接收按键，避免覆盖终端命令 |
 
 - 会话切换时，最近 20 条临时草稿留在本次运行的内存中。再次打开对应会话时可恢复。手动保存的内容写入对应工作目录下的 `.codex.rs/drafts/drafts.dpapi`，使用当前 Windows 用户的 DPAPI 加密，最多 32 条，序列化合计 4 MiB。图片只记录本机路径，移动文件后需重新添加。
-- 点击回复中的项目文件链接可直接预览文本、代码、图片或视频六帧摘要。代码链接支持 `src/main.rs#L8-L16` 和 `src/main.rs:8:2`。预览仅在本机读取当前项目下的普通文件，不运行脚本。外部网址仍使用浏览器。PDF 通过 Windows 原生接口按页渲染，支持翻页和缩放。视频只看抽帧，不播放音轨。
+- 点击对话里的项目文件链接，文档会在右侧打开。拖动分隔线调宽，双击复位。左侧可以继续输入、发送和阅读回复。工具栏里可重新加载、复制路径、添加附件或返回上一个文件。
+- Markdown 默认打开「预览」，可切到「源码」选取行、复制或追加到草稿。带行号的链接（如 `src/main.rs#L8-L16`、`GUIDE.md:8:2`）直接定位源码。文档内相对链接以文档所在目录为起点，限当前项目内。项目以外的绝对文件路径会在资源管理器中定位。
+- 本地 PDF（最大 128 MiB）由 Windows 独立进程按页渲染，可翻页、输入页码和缩放。链接可指定页码，例如 `docs/report.pdf#page=2`。图片和视频保留专用预览，视频查看六帧摘要。外部网址使用浏览器。
 - 项目文件搜索遵循 ripgrep 忽略规则，跳过隐藏项、target 和 node_modules。文件列表最多 25,000 项。正文搜索检查不超过 2 MiB 的文件，每文件最多 100 个命中行，合计最多 500 行。文本支持 UTF-8、带 BOM 的 UTF-16 和部分 GBK 文件，最多读取前 384 KiB 或 12,000 行。可开关换行，超长行会分段显示，复制和引用保留实际行号。引用和追加都需主动发送才进入聊天。
 - 在 `Ctrl+P` 中可查看 PNG、JPEG、GIF 首帧、WebP、BMP、ICO、TIFF 等，支持放大、缩小和适应窗口。图片限制 48 MiB，PDF 限制 128 MiB，视频预览限制 1 GiB，实际支持与系统解码器有关。
 - 小型 CSV / TSV 可按列对齐，单行 JSON 在大小允许时自动排版。按行号跳转时优先显示原始文本。DOCX、PPTX、XLSX、ODT、ODS 和 ODP 仅提取文字或单元格内容，无法还原 Office 排版、公式或空单元格位置。ZIP、JAR 和 EPUB 等可查看文件列表。压缩文件限制 64 MiB，文档最多读取 4 MiB 的 XML 数据。二进制文件回退到前 8 KiB 的十六进制视图。
@@ -222,7 +226,7 @@ cargo clippy --locked --release --workspace --all-targets --all-features -- -D w
 ./tools/test-standalone.ps1
 ```
 
-v0.9.3 的 Windows 包设置 `CARGO_BUILD_TARGET=x86_64-pc-windows-msvc` 与 `RUSTFLAGS=-Ctarget-feature=+crt-static`，再用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
+v0.9.4 的 Windows 包设置 `CARGO_BUILD_TARGET=x86_64-pc-windows-msvc` 与 `RUSTFLAGS=-Ctarget-feature=+crt-static`，再用 `cargo rustc --locked --release -p codex-rs --bin codex-rs -- -C target-feature=+crt-static` 编译主程序，静态链接 MSVC 运行库。打包时还会移除编译诊断路径中的本机用户名。自编译文件的摘要可能与发布包不同。
 
 `tools/build-runtime.ps1` 支持用 `-Cache` 指定独立的构建缓存。它把 `tools/engine.rs` 作为专用入口加入临时工作区，链接 `codex-app-server` 和 `codex-core`，不构建或调用交互式 Codex CLI。缓存目录由脚本管理。开源引擎版本固定为 `50c90d2e9294930c2a5ee77eb106498f1e2a096e`。`build.rs` 将运行组件压缩嵌入发行文件。
 

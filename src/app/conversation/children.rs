@@ -82,6 +82,7 @@ pub(in crate::app) struct AgentPane {
 
 impl App {
     pub(in crate::app) fn show_agents(&mut self) {
+        self.reader = Default::default();
         self.details = true;
         self.agent_pane.open = true;
         self.nav.git = false;

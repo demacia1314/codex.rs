@@ -21,6 +21,7 @@ mod conversation;
 mod drafts;
 mod extensions;
 mod files;
+pub(crate) use files::pdf_worker;
 mod ime;
 mod instructions;
 mod interactions;
@@ -93,6 +94,7 @@ pub struct App {
     heights: conversation::Heights,
     shelf: drafts::Shelf,
     files: files::Browser,
+    reader: files::Reader,
     changes: changes::Changes,
     queue: Option<queue::Editor>,
     focus_search: bool,
@@ -174,6 +176,7 @@ impl App {
             heights: Default::default(),
             shelf: Default::default(),
             files: Default::default(),
+            reader: Default::default(),
             changes: Default::default(),
             queue: None,
             focus_search: false,
@@ -528,6 +531,7 @@ impl App {
         {
             self.chat.acknowledge_finished();
         }
+        self.poll_reader(ctx);
         self.sidebar(ctx);
         self.header(ctx);
         if self.page == Page::Chat {
@@ -1848,7 +1852,10 @@ impl App {
                     if std::env::var("VIEW").as_deref() == Ok("link-preview") {
                         self.chat.active.cwd =
                             std::env::current_dir().unwrap().display().to_string();
-                        ctx.open_url(OpenUrl::new_tab("preview.rs#L3-L6"));
+                        ctx.open_url(OpenUrl::new_tab(
+                            std::env::var("PREVIEW_FILE")
+                                .unwrap_or_else(|_| "preview.rs#L3-L6".into()),
+                        ));
                         self.conversation_links(ctx);
                     }
                     self.tools.cwd = self.chat.active.cwd.clone();
@@ -1915,6 +1922,9 @@ impl App {
             && !waiting
             && !self.chat.media.pending()
             && !self.files.loading()
+            && !self.reader.loading()
+            && (!self.reader.visible()
+                || ctx.animate_bool(Id::new("detail_motion"), self.details) >= 0.999)
             && !self.changes.pending()
         {
             self.capture_frame = Some(frame);

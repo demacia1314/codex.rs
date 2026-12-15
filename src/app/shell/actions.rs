@@ -311,6 +311,7 @@ impl App {
         if self.focus_draft {
             self.entered = Instant::now();
         }
+        self.reader = Default::default();
         self.details = false;
         self.agent_pane = Default::default();
         self.find = Default::default();

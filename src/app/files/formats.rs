@@ -16,7 +16,7 @@ pub(super) struct Visual {
     handle: Option<TextureHandle>,
     pub page: u32,
     pub pages: u32,
-    zoom: f32,
+    pub(super) zoom: f32,
 }
 
 impl Visual {
@@ -39,7 +39,7 @@ impl Visual {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, height: f32, name: &str) -> Option<u32> {
+    pub fn show(&mut self, ui: &mut Ui, name: &str) -> Option<u32> {
         if let Some(pixels) = self.pixels.take() {
             self.handle = Some(ui.ctx().load_texture(
                 "file-preview",
@@ -52,14 +52,31 @@ impl Visual {
         ui.horizontal_wrapped(|ui| {
             if self.pages > 1 {
                 if ui
-                    .add_enabled(self.page > 0, crate::widgets::Button::new("<"))
+                    .add_enabled(
+                        self.page > 0,
+                        crate::widgets::Button::new(icon(Icon::ChevronLeft, 15.)),
+                    )
                     .clicked()
                 {
                     next = Some(self.page.saturating_sub(1));
                 }
-                ui.label(format!("{} / {}", self.page + 1, self.pages));
+                let mut page = self.page + 1;
+                let edit = ui
+                    .add(
+                        DragValue::new(&mut page)
+                            .range(1..=self.pages)
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text(tr("输入页码", "Go to page"));
+                if edit.changed() {
+                    next = Some(page.saturating_sub(1));
+                }
+                ui.weak(format!("/ {}", self.pages));
                 if ui
-                    .add_enabled(self.page + 1 < self.pages, crate::widgets::Button::new(">"))
+                    .add_enabled(
+                        self.page + 1 < self.pages,
+                        crate::widgets::Button::new(icon(Icon::ChevronRight, 15.)),
+                    )
                     .clicked()
                 {
                     next = Some(self.page + 1);
@@ -79,7 +96,7 @@ impl Visual {
         });
         let available = vec2(
             (ui.available_width() - 12.).max(32.),
-            (height - 52.).max(50.),
+            ui.available_height().max(32.),
         );
         let native = handle.size_vec2();
         let size =
@@ -104,7 +121,7 @@ impl Visual {
     }
 }
 
-fn pdf(path: &str, page: u32) -> Result<Visual> {
+fn render_pdf(path: &str, page: u32) -> Result<(u32, Vec<u8>)> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -136,6 +153,80 @@ fn pdf(path: &str, page: u32) -> Result<Visual> {
     ensure!(reader.LoadAsync(size as u32)?.join()? == size as u32);
     let mut bytes = vec![0; size as usize];
     reader.ReadBytes(&mut bytes)?;
+    Ok((pages, bytes))
+}
+
+// Windows.Data.Pdf can unload a D3D11 device after the GUI's DXGI device
+// has shut down. Keep those lifetimes in different processes. The worker
+// reads one local file, writes the encoded page to a pipe and never starts
+// the application, engine, network or settings service.
+pub(crate) fn pdf_worker() -> Result<()> {
+    use std::io::Write;
+    let mut request = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(32773)
+        .read_to_end(&mut request)?;
+    ensure!((5..=32772).contains(&request.len()));
+    let page = u32::from_le_bytes(request[..4].try_into()?);
+    let name = std::str::from_utf8(&request[4..])?;
+    let file = Path::new(name);
+    ensure!(
+        name.as_bytes().get(1) == Some(&b':')
+            && file.is_absolute()
+            && file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+            && !name[2..].contains(':')
+            && !name.chars().any(char::is_control)
+    );
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= 128 * 1024 * 1024);
+    let (pages, bytes) = render_pdf(name, page)?;
+    let mut out = std::io::stdout().lock();
+    out.write_all(&pages.to_le_bytes())?;
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(not(test))]
+async fn isolated_pdf(path: &str, page: u32) -> Result<(u32, Vec<u8>)> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .arg("--pdf-page")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().context("PDF input")?;
+    input.write_all(&page.to_le_bytes()).await?;
+    input.write_all(path.as_bytes()).await?;
+    drop(input);
+    let mut out = child.stdout.take().context("PDF output")?;
+    let pages = out.read_u32_le().await?;
+    ensure!(page < pages);
+    let mut bytes = Vec::new();
+    out.take(24 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    ensure!(!bytes.is_empty() && bytes.len() <= 24 * 1024 * 1024);
+    ensure!(
+        child.wait().await?.success(),
+        "PDF renderer exited unexpectedly"
+    );
+    Ok((pages, bytes))
+}
+
+fn pdf(path: &str, page: u32) -> Result<Visual> {
+    #[cfg(test)]
+    let (pages, bytes) = render_pdf(path, page)?;
+    #[cfg(not(test))]
+    let (pages, bytes) = tokio::runtime::Handle::current().block_on(async {
+        tokio::time::timeout(Duration::from_secs(18), isolated_pdf(path, page)).await
+    })??;
     let mut bitmap = image::load_from_memory(&bytes)?;
     // WinRT may apply the display scale in addition to the requested logical size.
     if bitmap.width().max(bitmap.height()) > 1920 {
@@ -169,7 +260,10 @@ pub(super) fn decode(
     let normal = absolute.strip_prefix(r"\\?\").unwrap_or(absolute);
     ensure!(!normal.starts_with(r"\\") && !normal.starts_with(r"UNC\"));
     let visual = match kind {
-        "pdf" if size <= 128 * 1024 * 1024 => pdf(normal, page).ok(),
+        "pdf" => {
+            ensure!(size <= 128 * 1024 * 1024, "PDF exceeds 128 MiB");
+            Some(pdf(normal, page)?)
+        }
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico" | "tif" | "tiff" | "pnm"
         | "ppm" | "pgm" | "tga"
             if size <= 48 * 1024 * 1024 =>

@@ -40,6 +40,12 @@ fn trace_close(stage: &str) {
     }
 }
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--pdf-page")) {
+        if app::pdf_worker().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--control-mcp")) {
         if control::serve().is_err() {
             std::process::exit(1)

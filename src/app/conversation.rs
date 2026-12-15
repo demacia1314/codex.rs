@@ -884,6 +884,7 @@ impl App {
                                 )
                                 .clicked()
                             {
+                                self.reader = Default::default();
                                 self.details = true;
                                 self.agent_pane.open = false;
                                 self.nav.git = false;
@@ -892,6 +893,7 @@ impl App {
                             ui.colored_label(ui.visuals().error_fg_color, format!("−{removed}"));
                             if tool(ui, Icon::ChevronRight, crate::i18n::text("查看更改")).clicked()
                             {
+                                self.reader = Default::default();
                                 self.details = true;
                                 self.agent_pane.open = false;
                                 self.nav.git = false;
@@ -924,6 +926,9 @@ impl App {
     fn details(&mut self, ctx: &Context) {
         let amount = ease(ctx.animate_bool(Id::new("detail_motion"), self.details));
         if amount <= 0.0 {
+            if !self.details && self.reader.visible() {
+                self.reader = Default::default();
+            }
             if !self.details && self.agent_pane.open {
                 self.chat.clear_agent_preview();
                 self.agent_pane = Default::default();
@@ -931,7 +936,11 @@ impl App {
             return;
         }
         let full = ctx.available_rect().width();
-        let width = split::panel_width(self.settings.panel_widths[1], full, true, false);
+        let width = if self.reader.visible() {
+            split::reader_width(ctx, full)
+        } else {
+            split::panel_width(self.settings.panel_widths[1], full, true, false)
+        };
         SidePanel::right("details")
             .show_separator_line(false)
             .exact_width(width * amount)
@@ -939,7 +948,11 @@ impl App {
             .frame(Frame::NONE.fill(ctx.style().visuals.faint_bg_color))
             .show(ctx, |outer| {
                 let bounds = outer.max_rect();
-                self.panel_edge(outer, true, width, amount, full, false);
+                if self.reader.visible() {
+                    split::reader_edge(outer, amount, full);
+                } else {
+                    self.panel_edge(outer, true, width, amount, full, false);
+                }
                 let mut child = outer.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
                     bounds.min + vec2(14.0, 12.0),
                     vec2(width - 28.0, bounds.height() - 24.0),
@@ -947,6 +960,10 @@ impl App {
                 child.set_clip_rect(bounds);
                 child.multiply_opacity(amount);
                 let ui = &mut child;
+                if self.reader.visible() {
+                    self.reader_panel(ui);
+                    return;
+                }
                 if self.agent_pane.open {
                     self.agent_sidebar(ui);
                     return;

@@ -52,6 +52,42 @@ fn grip(ui: &mut Ui, edge: Rect, id: Id) -> Response {
     ))
 }
 
+// Large documents need a wider initial split than Git and task details.
+// Resizing a document must not change the saved width of those panels.
+pub(super) fn reader_width(ctx: &Context, full: f32) -> f32 {
+    let preferred = ctx
+        .data(|d| d.get_temp::<f32>(Id::new("reader-width")))
+        .unwrap_or((full * 0.49).clamp(374., 820.));
+    preferred.clamp(248., (full - 430.).max(248.))
+}
+
+pub(super) fn reader_edge(ui: &mut Ui, shown: f32, full: f32) {
+    if shown < 0.999 {
+        return;
+    }
+    let bounds = ui.max_rect();
+    let edge = Rect::from_center_size(
+        bounds.left_center() + vec2(1., 0.),
+        vec2(1., bounds.height() - 12.),
+    );
+    let id = Id::new("reader-width");
+    let response = grip(ui, edge, id.with("edge"));
+    if response.double_clicked() {
+        ui.data_mut(|d| d.remove::<f32>(id));
+        ui.ctx().request_repaint();
+    } else if response.dragged()
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        ui.data_mut(|d| {
+            d.insert_temp(
+                id,
+                (bounds.right() - p.x).clamp(248., (full - 430.).max(248.)),
+            )
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
 impl App {
     pub(super) fn panel_edge(
         &mut self,
