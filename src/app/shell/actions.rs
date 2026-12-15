@@ -16,16 +16,21 @@ pub(super) enum Action {
     Rename,
     Archive,
     Delete,
+    Select,
 }
 pub(in crate::app) struct Manage {
     thread: Thread,
     action: Action,
     name: String,
     focus: bool,
+    batch: Vec<Thread>,
 }
 
 impl Navigation {
     pub(in crate::app) fn forget(&mut self, id: &str) {
+        if let Some(items) = &mut self.selection {
+            items.remove(id);
+        }
         self.history.retain(|s| s.id != id);
         self.forward.retain(|s| s.id != id);
     }
@@ -170,6 +175,15 @@ pub(super) fn menu(ui: &mut Ui, thread: &Thread, pinned: bool, locked: bool) -> 
         ui.ctx().copy_text(thread.cwd.clone())
     }
     ui.separator();
+    if item(
+        ui,
+        Icon::Trash2,
+        tr("批量删除…", "Delete multiple…"),
+        "",
+        false,
+    ) {
+        selected = Some(Action::Select);
+    }
     ui.add_enabled_ui(!locked, |ui| {
         if item(ui, Icon::Archive, tr("归档", "Archive"), "", false) {
             selected = Some(Action::Archive)
@@ -196,9 +210,68 @@ pub(super) fn history_row(
     chat: &Chat,
     thread: &Thread,
     pinned: bool,
+    selection: Option<&HashMap<String, Thread>>,
 ) -> Option<Action> {
-    ui.push_id(&thread.id, |ui| {
+    ui.push_id((&thread.id, &thread.draft_key), |ui| {
+        if thread.ephemeral || thread.id.is_empty() {
+            let label = if thread.ephemeral {
+                tr("临时", "Temporary")
+            } else {
+                tr("草稿", "Draft")
+            };
+            let selected =
+                !thread.draft_key.is_empty() && chat.active.draft_key == thread.draft_key;
+            let res = row(
+                ui,
+                Art::Write,
+                &thread.title,
+                selected,
+                Some((thread.updated, Some((label, accent(ui))), true)),
+            );
+            if !chat.running(&thread.id) {
+                let mut close = false;
+                res.context_menu(|ui| {
+                    close = item(
+                        ui,
+                        Icon::Trash2,
+                        if thread.ephemeral {
+                            tr("清除临时对话", "Clear temporary chat")
+                        } else {
+                            tr("删除草稿", "Delete draft")
+                        },
+                        "",
+                        true,
+                    );
+                });
+                if close {
+                    return Some(Action::Delete);
+                }
+            }
+            return res.navigated().then_some(Action::Open);
+        }
         let locked = chat.running(&thread.id) || chat.managing(&thread.id);
+        if let Some(items) = selection {
+            let mut checked = items.contains_key(&thread.id);
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::hover());
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(r)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            if locked {
+                child.disable();
+            }
+            let hit = child.pixel_checkbox(&mut checked, "");
+            let title = child
+                .add(Label::new(&thread.title).truncate().sense(Sense::click()))
+                .on_hover_text(&thread.title);
+            if ui.is_rect_visible(r) {
+                ui.data_mut(|d| {
+                    d.insert_temp(Id::new(("delete-rect", &thread.id)), (r, Instant::now()))
+                });
+            }
+            return (!locked && (hit.changed() || title.clicked())).then_some(Action::Select);
+        }
         let art = if pinned {
             Art::Star
         } else {
@@ -219,6 +292,12 @@ pub(super) fn history_row(
         if !ui.is_rect_visible(res.rect) {
             return None;
         }
+        ui.data_mut(|d| {
+            d.insert_temp(
+                Id::new(("delete-rect", &thread.id)),
+                (res.rect, Instant::now()),
+            )
+        });
         if chat
             .loading
             .as_ref()
@@ -263,7 +342,7 @@ pub(super) fn history_row(
             choice = Some(Action::Open)
         }
         res.context_menu(|ui| {
-            choice = menu(ui, thread, pinned, locked);
+            choice = menu(ui, thread, pinned, locked).or(choice);
         });
         if res.hovered() {
             res.on_hover_text(format!(
@@ -537,10 +616,29 @@ impl App {
         self.history_action(self.chat.active.clone(), Action::Delete);
     }
     pub(super) fn history_action(&mut self, thread: Thread, action: Action) {
-        if thread.id.is_empty() {
+        if thread.ephemeral || thread.id.is_empty() {
+            if action == Action::Open {
+                self.follow_thread(thread);
+            } else if action == Action::Delete {
+                if thread.ephemeral {
+                    self.chat.close_temporary(&thread.draft_key);
+                } else {
+                    self.chat
+                        .recent_drafts
+                        .retain(|d| d.key != thread.draft_key);
+                }
+                self.nav.history.retain(|t| t.draft_key != thread.draft_key);
+                self.nav.forward.retain(|t| t.draft_key != thread.draft_key);
+            }
             return;
         }
         match action {
+            Action::Select => {
+                let items = self.nav.selection.get_or_insert_with(HashMap::new);
+                if !self.chat.running(&thread.id) && items.remove(&thread.id).is_none() {
+                    items.insert(thread.id.clone(), thread);
+                }
+            }
             Action::Fork if thread.id == self.chat.active.id => self.fork_current(None),
             Action::Open | Action::Fork => {
                 if action == Action::Open
@@ -589,11 +687,124 @@ impl App {
                         thread,
                         action,
                         focus: true,
+                        batch: Vec::new(),
                     });
                 }
             }
         }
     }
+    pub(super) fn selection_bar(&mut self, ui: &mut Ui) {
+        if !self.chat.library.failures.is_empty() {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    tr("删除失败", "Deletion failed"),
+                );
+                if ui.pixel_small_button(tr("关闭", "Dismiss")).clicked() {
+                    self.chat.library.failures.clear();
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("delete-errors")
+                .max_height(78.)
+                .show(ui, |ui| {
+                    for message in &self.chat.library.failures {
+                        ui.small(message);
+                    }
+                });
+        }
+        let Some(items) = &mut self.nav.selection else {
+            return;
+        };
+        let mut done = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.pixel_small_button(tr("取消", "Cancel")).clicked() {
+                done = true;
+            }
+            if ui
+                .pixel_small_button(tr("全选已加载", "Select loaded"))
+                .clicked()
+            {
+                for t in &self.chat.history {
+                    if !self.chat.running(&t.id) && !self.chat.managing(&t.id) {
+                        items.insert(t.id.clone(), t.clone());
+                    }
+                }
+            }
+            if ui
+                .pixel_small_button(format!("{} ({})", tr("删除", "Delete"), items.len()))
+                .clicked()
+                && let Some(first) = items.values().next()
+            {
+                self.nav.manage = Some(Manage {
+                    thread: first.clone(),
+                    name: String::new(),
+                    action: Action::Delete,
+                    focus: false,
+                    batch: items.values().cloned().collect(),
+                });
+            }
+        });
+        if done {
+            self.nav.selection = None;
+        }
+    }
+
+    pub(in crate::app) fn deleted_row(&mut self, ctx: &Context, id: &str) {
+        if ctx.style().animation_time > 0.
+            && self.nav.fades.len() < 16
+            && let Some((rect, seen)) = ctx.data_mut(|d| {
+                let key = Id::new(("delete-rect", id));
+                let v = d.get_temp::<(Rect, Instant)>(key);
+                d.remove::<(Rect, Instant)>(key);
+                v
+            })
+            && seen.elapsed() < Duration::from_secs(2)
+        {
+            self.nav.fades.push((rect, Instant::now()));
+        }
+    }
+
+    pub(super) fn paint_deletions(&mut self, ui: &Ui) {
+        if ui.style().animation_time == 0. {
+            self.nav.fades.clear();
+        }
+        self.nav
+            .fades
+            .retain(|(_, t)| t.elapsed().as_secs_f32() < 0.29);
+        if self.nav.fades.is_empty() {
+            return;
+        }
+        let p = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+        let tint = ui.visuals().error_fg_color;
+        for (r, start) in &self.nav.fades {
+            let t = (start.elapsed().as_secs_f32() / 0.29).min(1.);
+            let k = (1. - t).powi(3);
+            let center = r.center() + vec2(r.width() * (1. - k) * 0.43, 0.);
+            p.rect_filled(
+                Rect::from_center_size(center, r.size() * vec2(k, 1. - t)),
+                4,
+                tint.gamma_multiply(0.24 * (1. - t)),
+            );
+            for i in 0..14 {
+                let phase = (i as f32 * 2.4).sin();
+                let at = center
+                    + vec2(
+                        (i as f32 - 7.) * r.width() / 16. * k,
+                        phase * (4. + 16. * t),
+                    );
+                p.rect_filled(
+                    Rect::from_center_size(at, Vec2::splat((1. - t) * 4.)),
+                    0,
+                    tint.gamma_multiply(0.75 * (1. - t)),
+                );
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+
     pub(in crate::app) fn history_dialog(&mut self, ctx: &Context) {
         let Some(m) = &mut self.nav.manage else {
             return;
@@ -635,10 +846,17 @@ impl App {
                 if enter && (m.name.trim().is_empty() || !self.chat.ready || self.chat.history_pending()) {
                     edit.request_focus();
                 }
+            } else if !m.batch.is_empty() {
+                ui.strong(format!("{}  {}",tr("选中会话数","Selected chats"),m.batch.len()));
+                ScrollArea::vertical().max_height(156.).show(ui,|ui| {
+                    for t in &m.batch {
+                        ui.add(Label::new(format!("{} / {}",file_name(&t.cwd),t.title)).truncate()).on_hover_text(&t.id);
+                    }
+                });
             } else {
                 ui.strong(&m.thread.title);
             }
-            ui.horizontal(|ui| {
+            if m.batch.is_empty() { ui.horizontal(|ui| {
                 let (slot, _) = ui.allocate_exact_size(Vec2::splat(19.), Sense::hover());
                 pixel::paint(ui, Art::Folder, slot.center(), 18., 0.);
                 ui.add(Label::new(RichText::new(format!("{} · {}", file_name(&m.thread.cwd), age(m.thread.updated))).weak()).truncate())
@@ -647,12 +865,13 @@ impl App {
             if !rename && !m.thread.id.is_empty() {
                 ui.small(format!("ID  {}", m.thread.id));
             }
+            }
             if delete {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
                     tr(
-                        "删除会话及其子会话后无法恢复。希望保留记录时请使用归档。",
-                        "This also removes child threads and cannot be undone. Archive to keep the messages.",
+                        "永久删除所选会话及其子代理记录，无法恢复。未选中的独立分支会保留。",
+                        "Selected chats and their subagent records will be permanently deleted. Unselected forks are kept.",
                     ),
                 );
             }
@@ -664,7 +883,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let unavailable = if !self.chat.ready {
                         Some(tr("正在连接引擎", "Waiting for engine"))
-                    } else if !rename && self.chat.running(&m.thread.id) {
+                    } else if !rename && (self.chat.running(&m.thread.id) || m.batch.iter().any(|t| self.chat.running(&t.id))) {
                         Some(tr("请先结束当前任务", "Finish the active task first"))
                     } else if rename && m.name.trim().is_empty() {
                         Some(tr("请输入会话名称", "Enter a conversation name"))
@@ -683,15 +902,14 @@ impl App {
                         button.on_disabled_hover_text(reason);
                         ui.add(Label::new(RichText::new(reason).small().weak()).truncate());
                     } else if button.clicked() || enter {
-                        let method = if rename {
-                            "thread/name/set"
-                        } else if delete {
-                            "thread/delete"
+                        if delete {
+                            if m.batch.is_empty() {m.batch.push(m.thread.clone());}
+                            self.chat.delete_chats(&m.batch);
+                            self.nav.selection = None;
                         } else {
-                            "thread/archive"
-                        };
-                        self.chat
-                            .change_history(&m.thread.id, method, m.name.trim());
+                            let method = if rename {"thread/name/set"} else {"thread/archive"};
+                            self.chat.change_history(&m.thread.id, method, m.name.trim());
+                        }
                         done = true;
                     }
                 });

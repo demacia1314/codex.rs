@@ -719,7 +719,7 @@ fn account_changes_invalidate_plugin_actions_and_never_start_a_turn() {
 }
 
 #[test]
-fn voice_confirmation_binds_recording_and_service_without_routing_chat_to_transcriber() {
+fn voice_keeps_unsent_text_and_uses_the_current_model() {
     let (mut state, mut link) = ready();
     let dir = std::env::temp_dir()
         .join(format!("pocket-voice-grant-{}", std::process::id()))
@@ -732,68 +732,12 @@ fn voice_confirmation_binds_recording_and_service_without_routing_chat_to_transc
     link.view["owner"] = json!("account");
     link.inputs[5] = "keep me".into();
     state.submit(&mut link);
-    assert!(state.take_command().is_none());
-    state.ask_voice(&mut link, true);
-    let op: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
-    assert_eq!(op, json!({"op":"speech","route":"r","thread":"a"}));
-    assert!(state.ask.is_none() && !state.pending());
-    state.event(&mut link,r#"{"type":"state","thread":"a","account":"account","route":"r","key":true,"speech":"example.org/v1","speechId":"speech-1"}"#,true);
-    state.ask_voice(&mut link, true);
-    let grant = state.ask.take().unwrap();
-    assert!(grant.body.contains("example.org/v1") && grant.body.contains("ChatGPT"));
-    for key in [
-        "speechId",
-        "thread",
-        "generation",
-        "token",
-        "text",
-        "prefs",
-        "route",
-    ] {
-        let mut stale = grant.action.clone();
-        stale[key] = json!("other");
-        state.dispatch(&mut link, stale);
-        assert!(!state.pending() && state.take_command().is_none(), "{key}");
-        assert!(link.capture.ready());
-    }
-    state.dispatch(&mut link, grant.action.clone());
-    state.dispatch(&mut link, grant.action);
-    let send: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
-    assert_eq!(send["op"], "send");
-    assert_eq!(send["route"], "r");
-    assert_eq!(send["voiceService"], "speech-1");
-    assert_eq!(send["text"], "keep me");
-    assert!(send.get("speech").is_none() && state.take_command().is_none());
-    state.event(
-        &mut link,
-        r#"{"type":"preparing","id":"stale","thread":"b"}"#,
-        true,
-    );
-    assert!(state.echo.as_ref().unwrap().preparing.is_none());
-    state.event(
-        &mut link,
-        r#"{"type":"preparing","id":"job","thread":"a"}"#,
-        true,
-    );
-    assert_eq!(
-        state.echo.as_ref().unwrap().preparing.as_deref(),
-        Some("job")
-    );
-    state.event(&mut link, r#"{"type":"error","message":"cancelled"}"#, true);
-    assert!(link.capture.ready() && !state.pending());
+    let sent: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
+    assert_eq!(sent["text"], "");
+    assert_eq!(sent["token"].as_str(), file.to_str());
+    assert!(sent.get("voiceService").is_none());
     assert_eq!(link.inputs[5], "keep me");
-    state.ask_voice(&mut link, true);
-    assert!(state.ask.is_some());
-    state.event(&mut link,r#"{"type":"state","thread":"a","account":"account","route":"r","key":true,"speech":"example.org/v1","speechId":"speech-2"}"#,true);
-    assert!(state.ask.is_none());
-    state.ask_voice(&mut link, true);
-    assert!(state.ask.is_some());
-    state.event(&mut link, r#"{"type":"coreRoute","phase":"waiting"}"#, true);
-    assert!(state.ask.is_none() && state.take_command().is_none());
     link.capture.clear();
-    assert!(!file.exists());
-    std::fs::remove_dir(&dir).unwrap();
-    std::fs::remove_dir(dir.parent().unwrap()).unwrap();
 }
 
 #[test]

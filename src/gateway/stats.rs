@@ -607,6 +607,7 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             Duration::from_millis(7),
             60,
+            "RATE_LIMIT",
         );
         let total = gateway.route_stats().unwrap().total;
         assert_eq!((total.requests, total.failed, total.running()), (2, 1, 1));

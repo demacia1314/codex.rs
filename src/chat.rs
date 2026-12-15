@@ -19,6 +19,7 @@ mod ending;
 pub(crate) use ending::{Reply, TurnEnd};
 mod form;
 mod library;
+pub(crate) use library::thread_tree;
 mod live;
 mod pages;
 mod progress;
@@ -96,6 +97,10 @@ pub(crate) use codex_link::topic::thread_reference;
 #[derive(Clone, Default)]
 pub struct Thread {
     pub id: String,
+    pub forked_from: String,
+    pub ephemeral: bool,
+    // Client identity for unsent desktop chats. Never sent to Core or Link.
+    pub draft_key: String,
     pub title: String,
     pub(crate) preview: String,
     pub(crate) provisional: bool,
@@ -109,7 +114,14 @@ pub struct Thread {
 
 impl Thread {
     fn from(value: &Value) -> Self {
+        let forked_from = text(&value["forkedFromId"]);
         let mut title = text(&value["name"]);
+        if !forked_from.is_empty() {
+            title = title
+                .trim_start_matches("Fork · ")
+                .trim_start_matches("分支 · ")
+                .to_owned();
+        }
         if title.is_empty() {
             title = value["preview"]
                 .as_str()
@@ -126,6 +138,9 @@ impl Thread {
         }
         Self {
             id: text(&value["id"]),
+            forked_from,
+            ephemeral: value["ephemeral"] == true,
+            draft_key: String::new(),
             title,
             preview: String::new(),
             provisional: false,
@@ -225,6 +240,32 @@ fn summary_label() -> &'static str {
 }
 
 fn error_message(error: &Value) -> String {
+    let info = &error["codexErrorInfo"];
+    let kind = info
+        .as_str()
+        .or_else(|| info.as_object()?.keys().next().map(String::as_str));
+    let mut codes = Vec::new();
+    if let Some(code) = error["code"].as_i64() {
+        codes.push(format!("RPC {code}"));
+    }
+    if let Some(kind) = kind
+        .or_else(|| error["code"].as_str())
+        .filter(|v| v.len() <= 64 && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+    {
+        codes.push(kind.to_owned());
+        if let Some(status) = info[kind]["httpStatusCode"].as_u64() {
+            codes.push(format!("HTTP {status}"));
+        }
+    }
+    let message = failure_description(error);
+    if codes.is_empty() {
+        message
+    } else {
+        format!("[{}] {message}", codes.join(" · "))
+    }
+}
+
+fn failure_description(error: &Value) -> String {
     let message = error["message"]
         .as_str()
         .or_else(|| error.as_str())
@@ -543,7 +584,7 @@ pub struct Chat {
     /// Earliest changed text for incremental search. Appends are visible by length.
     pub search_dirty_from: usize,
     pub turn: String,
-    link_origin: String,
+    pub(crate) link_origin: String,
     link_hold: bool,
     pub(crate) link_loading: bool,
     link_read: Option<(u64, Instant)>,
@@ -579,7 +620,10 @@ pub struct Chat {
     pub queued: Vec<Value>,
     pub temporary: bool,
     pub loaded: bool,
-    route_change: Option<(bool, String)>,
+    media_root: Option<tempfile::TempDir>,
+    pub(crate) link_lifetimes: HashMap<String, String>,
+    pub(crate) link_deletions: HashMap<String, (String, Value)>,
+    route_choices: HashMap<String, (bool, String)>,
     pub instructions: Option<Vec<String>>,
     pub goal: Value,
     pub mcp_reply: McpForm,
@@ -713,7 +757,10 @@ impl Chat {
             queued: Vec::new(),
             temporary: false,
             loaded: false,
-            route_change: None,
+            media_root: None,
+            link_lifetimes: HashMap::new(),
+            link_deletions: HashMap::new(),
+            route_choices: HashMap::new(),
             instructions: None,
             goal: Value::Null,
             goal_pending: false,
@@ -765,21 +812,35 @@ impl Chat {
         {
             return;
         }
-        let draft = crate::config::drafts::Draft::new(
+        let mut draft = crate::config::drafts::Draft::new(
             &self.active.id,
             &self.active.cwd,
             &self.draft,
             &self.images,
         );
+        if draft.thread.is_empty() && !self.active.draft_key.is_empty() {
+            draft.key.clone_from(&self.active.draft_key);
+        }
         self.recent_drafts.retain(|d| {
             if draft.thread.is_empty() {
-                d.text != draft.text || d.images != draft.images || d.cwd != draft.cwd
+                d.key != draft.key
             } else {
                 d.thread != draft.thread
             }
         });
         self.recent_drafts.insert(0, draft);
-        self.recent_drafts.truncate(20);
+    }
+
+    pub(crate) fn reopen_draft(&mut self, target: Thread) {
+        if !target.draft_key.is_empty() && self.active.draft_key == target.draft_key {
+            self.cancel_navigation();
+            return;
+        }
+        self.reset(target.cwd);
+        if !target.draft_key.is_empty() {
+            self.active.draft_key = target.draft_key;
+            self.restore_input();
+        }
     }
 
     pub fn reset(&mut self, cwd: String) {
@@ -810,7 +871,7 @@ impl Chat {
                 && !method.starts_with("thread/queue/")
                 && !matches!(
                     *method,
-                    "thread/archive" | "process/refresh" | "thread/backgroundTerminals/terminate"
+                    "process/refresh" | "thread/backgroundTerminals/terminate"
                 )
         });
         self.access = self.access_for(&cwd);
@@ -828,7 +889,7 @@ impl Chat {
         self.submitted_images.clear();
         self.effort.clear();
         self.temporary = false;
-        self.route_change = None;
+        self.media_root = None;
         self.loaded = false;
         self.instructions = None;
         self.tier = None;
@@ -836,6 +897,7 @@ impl Chat {
         self.queued.clear();
         self.question_answers.clear();
         self.active = Thread {
+            draft_key: uuid::Uuid::new_v4().to_string(),
             cwd,
             title: crate::i18n::text("新对话").into(),
             ..Default::default()
@@ -996,14 +1058,14 @@ impl Chat {
     }
 
     fn restore_input(&mut self) {
-        if !self.active.id.is_empty()
-            && !self.temporary
+        if !self.temporary
             && self.draft.is_empty()
             && self.images.is_empty()
-            && let Some(idx) = self
-                .recent_drafts
-                .iter()
-                .position(|d| d.thread == self.active.id && d.cwd == self.active.cwd)
+            && let Some(idx) = self.recent_drafts.iter().position(|d| {
+                d.thread == self.active.id
+                    && (!d.thread.is_empty()
+                        || d.key == self.active.draft_key && d.cwd == self.active.cwd)
+            })
         {
             let d = self.recent_drafts.remove(idx);
             self.draft = d.text;
@@ -1016,12 +1078,37 @@ impl Chat {
     }
 
     pub fn submit(&mut self, command: bool) {
+        self.submit_input(command, None);
+    }
+
+    pub(crate) fn send_voice(&mut self, path: tempfile::TempPath) -> bool {
+        if self.busy {
+            return false;
+        }
+        let name = path.to_string_lossy().into_owned();
+        self.submit_input(false, Some(("", vec![name])));
+        if !self.busy {
+            return false;
+        }
+        path.keep().is_ok()
+    }
+    pub(crate) fn media_project(&self) -> &str {
+        if self.temporary {
+            self.media_root
+                .as_ref()
+                .and_then(|dir| dir.path().to_str())
+                .unwrap_or("")
+        } else {
+            &self.active.cwd
+        }
+    }
+    fn submit_input(&mut self, command: bool, literal: Option<(&str, Vec<String>)>) {
         if self.busy
             || self.link_loading
             || !self.ready
             || self.loading.is_some()
             || self.managing(&self.active.id)
-            || (self.draft.trim().is_empty() && self.images.is_empty())
+            || (literal.is_none() && self.draft.trim().is_empty() && self.images.is_empty())
             || self.waiting("turn/steer")
             || self.waiting("thread/queue/add")
         {
@@ -1049,13 +1136,19 @@ impl Chat {
             return;
         }
         self.error.clear();
-        if !self.prepare_attachments() {
+        if literal.is_none() && !self.prepare_attachments() {
             return;
         }
         self.outcomes.remove(&self.active.id);
         self.tracked = true;
         self.submitted_command = command;
-        if command {
+        if let Some((text, media)) = literal {
+            self.prepared.clone_from(&media);
+            self.submitted_images.clone_from(&media);
+            self.submitted = text.to_owned();
+            self.progress = Default::default();
+            self.echo_external(text.to_owned(), media);
+        } else if command {
             self.submitted.clone_from(&self.draft);
             self.submitted_images.clone_from(&self.images);
         } else {
@@ -1074,6 +1167,17 @@ impl Chat {
             self.diff.clear();
             self.plan.clear();
         }
+        if self.switching_route() {
+            self.loaded = false;
+            self.rpc("thread/unsubscribe", json!({"threadId": self.active.id}));
+        } else if !self.active.id.is_empty() && (self.temporary || self.loaded && !command) {
+            self.start_input(&Value::Null);
+        } else {
+            self.open_for_submission();
+        }
+    }
+
+    fn open_for_submission(&mut self) {
         let mut params =
             engine::thread_params(&self.active.cwd, self.access, self.pool, &self.model);
         if let Some(tier) = &self.tier {
@@ -1082,15 +1186,18 @@ impl Chat {
         if !self.effort.is_empty() {
             params["config"] = json!({"model_reasoning_effort": self.effort});
         }
-        if self.temporary || self.loaded && !command && !self.active.id.is_empty() {
-            self.start_input(&Value::Null);
-        } else if self.active.id.is_empty() {
+        if self.active.id.is_empty() {
             params["experimentalRawEvents"] = json!(true);
+            if self.temporary {
+                params["ephemeral"] = json!(true);
+            }
             self.rpc("thread/start", params);
         } else {
             params["threadId"] = json!(self.active.id);
             params["excludeTurns"] = json!(true);
-            if !self.pool && !self.active.provider.is_empty() {
+            if self.switching_route() && !self.pool {
+                params["modelProvider"] = json!("openai");
+            } else if !self.pool && !self.active.provider.is_empty() {
                 params["modelProvider"] = json!(self.active.provider);
             }
             self.rpc("thread/resume", params);
@@ -1220,7 +1327,6 @@ impl Chat {
         self.progress = Default::default();
         self.tuning = Default::default();
         self.delegates.clear();
-        self.route_change = None;
         self.turn.clear();
         self.restoring = false;
         self.sample = Default::default();
@@ -1604,7 +1710,7 @@ impl Chat {
                     if method == "turn/steer" {
                         self.reject_echo();
                     }
-                    self.error = text(&message["error"]["message"]);
+                    self.error = error_message(&message["error"]);
                     if method == "account/login/start"
                         && self.error.contains("failed to start login server")
                     {
@@ -1629,6 +1735,7 @@ impl Chat {
                         "thread/read"
                             | "thread/start"
                             | "thread/resume"
+                            | "thread/unsubscribe"
                             | "turn/start"
                             | "thread/settings/update"
                             | "thread/fork"
@@ -1706,18 +1813,6 @@ impl Chat {
             return;
         }
         let result = response.as_ref();
-        if method == "thread/fork"
-            && let Some((pool, _)) = &self.route_change
-        {
-            let expected = if *pool { POOL } else { "openai" };
-            if result["modelProvider"] != expected
-                || result["thread"]["id"].as_str().is_none_or(str::is_empty)
-            {
-                self.error = crate::i18n::text("路由与预期不符，已停止发送").into();
-                self.finish();
-                return;
-            }
-        }
         if matches!(
             method,
             "thread/start" | "thread/resume" | "thread/fork" | "thread/read"
@@ -1918,11 +2013,6 @@ impl Chat {
                 self.refresh_queue();
             }
             "thread/read" | "thread/fork" => {
-                let changed = if method == "thread/fork" {
-                    self.route_change.take()
-                } else {
-                    None
-                };
                 let branch = (method == "thread/fork")
                     .then(|| self.branch.take())
                     .flatten();
@@ -1942,11 +2032,7 @@ impl Chat {
                     .as_ref()
                     .filter(|b| b.rewind)
                     .map(|b| b.source.clone());
-                if method == "thread/fork"
-                    && !self.temporary
-                    && changed.is_none()
-                    && archive.is_none()
-                {
+                if method == "thread/fork" && !self.temporary && archive.is_none() {
                     self.stash_input();
                     self.draft.clear();
                     self.images.clear();
@@ -2004,18 +2090,11 @@ impl Chat {
                     .or_else(|| result["model"].as_str())
                     .unwrap_or_default()
                     .into();
-                if changed.is_none() {
-                    self.restore_context(thread, branch.as_ref().map(|spec| spec.source.as_str()));
-                }
-                if let Some((pool, model)) = changed {
-                    self.pool = pool;
-                    self.active.provider = text(&result["modelProvider"]);
-                    self.model = model;
-                    self.effort.clear();
-                    self.tier = None;
-                    self.actual_effort.clear();
-                    self.actual_tier.clear();
-                    self.report = Value::Null;
+                self.restore_context(thread, branch.as_ref().map(|spec| spec.source.as_str()));
+                if method == "thread/read"
+                    && let Some((pool, model)) = self.route_choices.get(&self.active.id).cloned()
+                {
+                    self.use_model(pool, &model);
                 }
                 // Respect explicit historical effort/tier, fill missing fields only.
                 self.fill_model_choice();
@@ -2032,8 +2111,8 @@ impl Chat {
                 if !self.pages.more() {
                     self.refine_title();
                 }
-                if branch.as_ref().is_some_and(|b| !b.rewind) {
-                    self.name_branch();
+                if let Some(spec) = &branch {
+                    self.active.forked_from.clone_from(&spec.source);
                 }
                 // Snapshots contain historical turns, not new completion notifications.
                 let rejoining = std::mem::take(&mut self.restoring);
@@ -2069,11 +2148,51 @@ impl Chat {
                     self.change_history(&id, "thread/archive", "");
                 }
             }
+            "thread/unsubscribe" => {
+                if self.busy
+                    && self.turn.is_empty()
+                    && self.switching_route()
+                    && matches!(
+                        result["status"].as_str(),
+                        Some("unsubscribed" | "notLoaded" | "notSubscribed")
+                    )
+                {
+                    self.open_for_submission();
+                } else {
+                    self.error = crate::i18n::text("路由与预期不符，已停止发送").into();
+                    self.finish();
+                }
+            }
             "thread/start" | "thread/resume" => {
                 self.loaded = false;
+                if method == "thread/start"
+                    && self.temporary
+                    && result["thread"]["ephemeral"] != true
+                {
+                    self.error = "[TEMP_UNAVAILABLE] Core did not confirm ephemeral mode".into();
+                    self.finish();
+                    return;
+                }
+                if method == "thread/resume"
+                    && (result["thread"]["id"] != self.active.id
+                        || self.pool != (result["modelProvider"] == POOL)
+                        || self.switching_route()
+                            && !self.pool
+                            && result["modelProvider"] != "openai")
+                {
+                    self.error = format!(
+                        "[ROUTE_MISMATCH] {}",
+                        crate::i18n::text("路由与预期不符，已停止发送")
+                    );
+                    self.finish();
+                    return;
+                }
                 let previous = std::mem::take(&mut self.active);
                 let thread = &result["thread"];
                 self.active = self.titles.thread(thread);
+                if self.temporary {
+                    self.active.draft_key.clone_from(&previous.draft_key);
+                }
                 if method == "thread/resume" {
                     if titles::unnamed(thread) && !previous.title.is_empty() {
                         self.active.title = previous.title;
@@ -2082,6 +2201,9 @@ impl Chat {
                     }
                     // Rejoining a loaded thread returns the original cwd, even after /cd.
                     self.active.cwd = previous.cwd;
+                    if self.active.forked_from.is_empty() {
+                        self.active.forked_from = previous.forked_from;
+                    }
                 } else if titles::unnamed(thread) {
                     self.active
                         .summarize(&self.submitted, &self.submitted_images);
@@ -2095,6 +2217,9 @@ impl Chat {
                     self.error = crate::i18n::text("引擎没有返回会话 ID").into();
                     self.finish();
                     return;
+                }
+                if let Some(provider) = result["modelProvider"].as_str() {
+                    self.active.provider = provider.to_owned();
                 }
                 self.loaded = true;
                 if method == "thread/start" {
@@ -2479,7 +2604,9 @@ impl Chat {
                 self.completed_status(&turn["status"], end);
                 self.link_ready |= self.link_hold;
                 self.finish();
-                self.list(false);
+                if !self.temporary {
+                    self.list(false);
+                }
             }
             "turn/diff/updated" => {
                 self.diff = text(&params["diff"]);

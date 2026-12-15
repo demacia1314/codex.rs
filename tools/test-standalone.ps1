@@ -1,4 +1,4 @@
-param([string]$Target = (Join-Path $PSScriptRoot '../target/release'), [string]$ScratchRoot = [IO.Path]::GetTempPath())
+param([string]$Target = (Join-Path $PSScriptRoot '../target/release'), [string]$ScratchRoot = [IO.Path]::GetTempPath(), [switch]$SmokeOnly)
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath (Join-Path $Target 'codex-rs.exe')).Path
 Push-Location (Join-Path $PSScriptRoot '..')
@@ -82,7 +82,12 @@ $component = Join-Path $runtime 'rg.exe'
 $digest = (Get-FileHash -LiteralPath $component).Hash
 [IO.File]::WriteAllBytes($component, [byte[]](1,2,3))
 # PATH intentionally omits Git. The two integration tests run in the regular suite.
-$checks = New-IsolatedProcess $test '--test-threads=3 --skip stage_untracked_and_unstage_unborn_as_literal_paths_only --skip rename_inside_subfolder_and_stale_or_wrong_workspace_cannot_change_index'
+$arguments = if ($SmokeOnly) {
+    '--test-threads=1 delete_live_fork_and_close_temporary_without_archiving'
+} else {
+    '--test-threads=3 --skip stage_untracked_and_unstage_unborn_as_literal_paths_only --skip rename_inside_subfolder_and_stale_or_wrong_workspace_cannot_change_index'
+}
+$checks = New-IsolatedProcess $test $arguments
 $output = $checks.StandardOutput.ReadToEnd()
 $checks.WaitForExit()
 Write-Output $output

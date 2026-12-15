@@ -60,6 +60,14 @@ fn append_draft(chat: &mut Chat, draft: &Draft) {
 
 impl App {
     pub(super) fn save_draft(&mut self) {
+        if self.chat.temporary {
+            self.notice = tr(
+                "临时对话仅在本次使用期间保留草稿。",
+                "Temporary drafts stay in memory only.",
+            )
+            .into();
+            return;
+        }
         if self.chat.draft.trim().is_empty() && self.chat.images.is_empty() {
             self.notice = tr("先输入要保存的内容。", "Enter a draft first.").into();
             return;

@@ -279,9 +279,7 @@ impl OnDevice {
     // Use the same progress marker next to the action buttons or at the
     // transcript tail. A short keyboard viewport only has space for one.
     pub(super) fn task_status(&self, ui: &Ui, row: Rect, en: bool) {
-        let label = if self.next_turns.transcribing() {
-            tr(en, "正在转写", "Transcribing")
-        } else if self.pending() {
+        let label = if self.pending() {
             tr(en, "发送中", "Sending")
         } else if self.first.is_some() {
             tr(en, "生成中", "Writing")
@@ -394,6 +392,20 @@ impl OnDevice {
 
     pub(super) fn chat(&mut self, link: &mut Link, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
+        if link.capture.take_released_note() {
+            if self.can_steer(link) || self.available(link) {
+                self.submit(link);
+            } else if self.can_enqueue(link) {
+                self.enqueue(link);
+            }
+            if !self.pending() && link.capture.recorded() {
+                link.capture.clear();
+                link.error(l(
+                    "当前无法发送语音，请检查模型和连接。",
+                    "Cannot send voice. Check model and connection.",
+                ));
+            }
+        }
         let r = ui.available_rect_before_wrap();
         let pending = self.pending();
         // An automatic queue submission owns its own snapshot. Keep the
@@ -609,7 +621,7 @@ impl OnDevice {
             .and_then(|echo| echo.preparing.as_deref());
         let hint = if lock_draft && preparing.is_some() {
             if link.capture.recorded() {
-                l("正在转写…", "Transcribing…")
+                l("正在发送语音…", "Sending voice…")
             } else {
                 l("处理附件…", "Processing…")
             }
@@ -665,11 +677,7 @@ impl OnDevice {
                 false,
                 steer && (!ready || card_h > 0.),
             ) {
-                if link.capture.recorded() {
-                    self.ask_voice(link, en);
-                } else {
-                    self.submit(link);
-                }
+                self.submit(link);
             }
         } else if !recording {
             let enabled = self.available(link)
@@ -678,10 +686,7 @@ impl OnDevice {
                 } else {
                     !link.inputs[5].trim().is_empty()
                 });
-            let trigger = if !pending
-                && self.profile["key"] == true
-                && (!link.capture.recorded() || !txt(&self.profile["speechId"]).is_empty())
-            {
+            let trigger = if !pending && self.profile["key"] == true {
                 compose_action(
                     ui,
                     send,
@@ -703,8 +708,6 @@ impl OnDevice {
                         } else {
                             l("登录", "Login")
                         }
-                    } else if link.capture.recorded() && txt(&self.profile["speechId"]).is_empty() {
-                        l("转写", "Setup")
                     } else {
                         l("发送", "Send")
                     },
@@ -720,8 +723,6 @@ impl OnDevice {
                     } else {
                         self.account_action(link, en);
                     }
-                } else if link.capture.recorded() {
-                    self.ask_voice(link, en);
                 } else {
                     self.submit(link);
                 }

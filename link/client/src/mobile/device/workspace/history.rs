@@ -135,10 +135,16 @@ impl OnDevice {
             }
         }
         let locked = self.account_locked(link);
-        if query.is_empty()
-            && !archived
-            && item(
-                ui,
+        if query.is_empty() && !archived {
+            let row = space(ui, 64.);
+            let temp = row.with_min_x(row.right() - 53.);
+            if temporary_button(ui, temp, en, valid) {
+                self.dispatch(link, json!({"op":"temporary"}));
+                return;
+            }
+            let mut child = area(ui, row.with_max_x(temp.left() - 4.), "create-chat");
+            if item(
+                &mut child,
                 Art::Write,
                 if locked {
                     l("新建 API 对话", "New API chat")
@@ -148,10 +154,10 @@ impl OnDevice {
                 project,
                 "+",
                 valid,
-            )
-        {
-            self.dispatch(link, json!({"op":if locked {"newApi"}else{"new"}}));
-            return;
+            ) {
+                self.dispatch(link, json!({"op":if locked {"newApi"}else{"new"}}));
+                return;
+            }
         }
         let next = data["next"] == true;
         if let Some(direction) = pager(ui, en, false, data, valid) {
@@ -227,10 +233,14 @@ impl OnDevice {
         }
         for pinned in [true, false] {
             let mut first = true;
-            for thread in entries
+            let rows: Vec<_> = entries
                 .iter()
                 .filter(|t| (t["pinned"] == true && !archived) == pinned)
+                .collect();
+            for (i, depth) in
+                crate::thread_order(rows.iter().map(|t| (txt(&t["id"]), txt(&t["parent"]))))
             {
+                let thread = rows[i];
                 if first {
                     section(
                         ui,
@@ -265,7 +275,14 @@ impl OnDevice {
                     ""
                 };
                 let title = txt(&thread["title"]);
-                if ui
+                let mut row = space(ui, 64.);
+                row.min.x += depth.min(5) as f32 * 13.;
+                if delete_row(ui, row, id, en, valid) {
+                    self.queue(link, json!({"op":"delete","id":id,"revision":revision}));
+                    return;
+                }
+                let mut child = area(ui, row.with_max_x(row.right() - 54.), ("chat-row", id));
+                if child
                     .push_id((id, revision), |ui| {
                         item(
                             ui,

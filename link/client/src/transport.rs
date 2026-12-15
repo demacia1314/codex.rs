@@ -99,6 +99,7 @@ async fn run(
     emit: impl Fn(Event),
     request: impl AsyncFn(&str, &V) -> Result<V, Failure>,
 ) {
+    let lifetime = uuid::Uuid::new_v4().simple().to_string();
     let mut ack: Vec<V> = Vec::new();
     let mut deliveries: Vec<V> = vec![];
     let mut target = String::new();
@@ -131,7 +132,7 @@ async fn run(
     };
     loop {
         if reading.is_none() && !token.is_empty() {
-            let mut req = json!({"op":"sync","providerProtocol":1,"ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
+            let mut req = json!({"op":"sync","lifetime":lifetime,"providerProtocol":1,"ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
             if refresh {
                 req["refresh"] = V::Bool(true);
             }
@@ -261,17 +262,27 @@ async fn run(
                 let message_id = body["action"]["messageId"].as_str().filter(|id| message && !id.is_empty());
                 // Also block commands already queued between the first failed
                 // poll and the UI learning that its last snapshot is stale.
-                let result = if (sync.0 > 0 && matches!(op, "send" | "permit" | "providers"))
+                let result = if op == "logout" {
+                    tokio::time::timeout(Duration::from_secs(4), request(&token, &body))
+                        .await.unwrap_or(Err(Failure::Temporary))
+                } else if (sync.0 > 0 && matches!(op, "send" | "permit" | "providers"))
                     || (recheck && matches!(op, "send" | "permit" | "providers")) {
                     Err(Failure::Temporary)
                 } else {
                     request(&token, &body).await
                 };
                 match result {
-                    Ok(data) if matches!(op, "login" | "register" | "logout") => {
-                        let account = if op == "logout" { V::Null } else { data };
-                        token = account["token"].as_str().unwrap_or("").to_owned();
-                        emit(Event::Account(account));
+                    result if op == "logout" => {
+                        // Local sign-out must also work when the relay is unreachable.
+                        token.clear();
+                        emit(Event::Account(V::Null));
+                        if !matches!(result, Ok(_) | Err(Failure::Expired)) {
+                            emit(Event::Error("LOGOUT_UNCONFIRMED".into()));
+                        }
+                    }
+                    Ok(data) if matches!(op, "login" | "register") => {
+                        token = data["token"].as_str().unwrap_or("").to_owned();
+                        emit(Event::Account(data));
                     }
                     Ok(_) => {
                         #[cfg(any(target_os = "android", test))]

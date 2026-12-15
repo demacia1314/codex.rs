@@ -520,3 +520,100 @@ pub(super) fn folder_item(
     }
     tap
 }
+
+// Keep vertical scrolling independent. A swipe must start and finish on the
+// same visible row, with a real release (never a cancelled touch).
+pub(super) fn delete_row(ui: &Ui, row: Rect, id: &str, en: bool, enabled: bool) -> bool {
+    let button = row.with_min_x(row.right() - 49.).shrink2(vec2(1., 6.));
+    let clicked = action(
+        ui,
+        button,
+        ("delete-chat", id),
+        tr(en, "删除", "Delete"),
+        Tone::Danger,
+        enabled,
+    );
+    let key = ui.id().with(("swipe-delete", id));
+    let (start, pos, pressed, released, down, cancel) = ui.input(|i| {
+        (
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            i.pointer.primary_down(),
+            !i.focused
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Touch {
+                            phase: TouchPhase::Cancel,
+                            ..
+                        }
+                    )
+                }),
+        )
+    });
+    if pressed || cancel || !enabled {
+        ui.data_mut(|data| data.remove::<Pos2>(key));
+        if enabled
+            && pressed
+            && !cancel
+            && let Some(p) = start.filter(|p| {
+                row.contains(*p)
+                    && ui.clip_rect().contains(*p)
+                    && p.x < button.left()
+                    && ui.rect_contains_pointer(row)
+            })
+        {
+            ui.data_mut(|data| data.insert_temp(key, p));
+        }
+    }
+    if let Some(origin) = ui.data(|d| d.get_temp::<Pos2>(key)) {
+        let p = pos.unwrap_or(origin);
+        let delta = p - origin;
+        let valid = row.contains(origin) && row.contains(p) && delta.y.abs() < 22. && !cancel;
+        if !valid || !down || released {
+            ui.data_mut(|d| d.remove::<Pos2>(key));
+        }
+        if valid && delta.x > 14. {
+            let width = (delta.x / 90.).min(1.) * row.width();
+            ui.painter().rect_filled(
+                row.with_max_x(row.left() + width).shrink2(vec2(0., 3.)),
+                3.,
+                palette(ui).rose.gamma_multiply(0.24),
+            );
+            if released && delta.x >= 90. {
+                return true;
+            }
+        }
+    }
+    clicked
+}
+
+pub(super) fn temporary_button(ui: &Ui, r: Rect, en: bool, enabled: bool) -> bool {
+    let (tap, press) = hit(
+        ui,
+        r,
+        "temporary-chat",
+        tr(en, "临时对话", "Temporary chat"),
+        enabled,
+    );
+    let color = if enabled {
+        palette(ui).mint
+    } else {
+        palette(ui).sub
+    };
+    let p = r.center() - vec2(0., 8.);
+    let stroke = Stroke::new(1.7_f32, color);
+    ui.painter().circle_stroke(p, 9. - press, stroke);
+    ui.painter()
+        .line_segment([p + vec2(-8., 8.), p + vec2(8., -8.)], stroke);
+    center(
+        ui,
+        r.translate(vec2(0., 14.)),
+        tr(en, "临时", "Temp"),
+        11.5,
+        color,
+    );
+    tap
+}

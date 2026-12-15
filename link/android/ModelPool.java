@@ -149,6 +149,7 @@ final class ModelPool {
         if(profile!=null)bound.put(newId,profile);
         return true;
     }
+    void forget(String thread){bound.remove(thread);}
     void remove(Profile profile) {
         profiles.remove(profile);
         bound.values().removeAll(Collections.singleton(profile));

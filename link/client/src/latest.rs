@@ -8,12 +8,22 @@ struct Jump {
     from: f32,
 }
 
-/// A successful send rejoins the live tail once, even with motion disabled.
-/// Reset kinetic scrolling and the old target so a growing reply stays visible.
-/// A later manual scroll can still take over immediately.
+/// A late history page or a layout pass can replace egui's scroll anchor.
+/// Remember the user's choice separately for each transcript.
+pub fn stop_following(ctx: &Context, id: Id) {
+    let key = id.with("jump-to-latest");
+    ctx.data_mut(|d| {
+        d.remove::<Jump>(key.with("travel"));
+        d.remove::<bool>(key.with("follow"));
+    });
+}
+
 pub(crate) fn follow<R>(ctx: &Context, output: &ScrollAreaOutput<R>) {
-    let tween = output.id.with("jump-to-latest").with("travel");
-    ctx.data_mut(|d| d.remove::<Jump>(tween));
+    let key = output.id.with("jump-to-latest");
+    ctx.data_mut(|d| {
+        d.remove::<Jump>(key.with("travel"));
+        d.insert_temp(key.with("follow"), true);
+    });
     let mut state = scroll_area::State::default();
     state.offset.y = (output.content_size.y - output.inner_rect.height()).max(0.);
     state.store(ctx, output.id);
@@ -69,26 +79,34 @@ pub fn show<R>(
     let id = output.id.with("jump-to-latest");
     let tween = id.with("travel");
     let (time, interrupt) = ui.input(|input| {
+        let region = viewport.with_max_x(ui.max_rect().right());
+        let pointer = &input.pointer;
+        let wheel = pointer.hover_pos().is_some_and(|p| region.contains(p))
+            && input
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::MouseWheel { delta, .. } if delta.y != 0.));
+        let drag = pointer.press_origin().is_some_and(|p| {
+            region.contains(p)
+                && (pointer.is_decidedly_dragging() && pointer.delta().y != 0.
+                    || pointer.any_pressed() && p.x >= viewport.right() - 12.)
+        });
         (
             input.time,
-            input.pointer.any_pressed()
-                || input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        Event::MouseWheel { .. }
-                            | Event::Touch {
-                                phase: TouchPhase::Start,
-                                ..
-                            }
-                    )
-                }),
+            wheel || drag || input.key_pressed(Key::PageUp) || input.key_pressed(Key::Home),
         )
     });
-    let mut jump = ui
-        .data_mut(|d| d.remove_temp::<Jump>(tween))
-        .filter(|_| !interrupt);
+    if interrupt {
+        stop_following(ui.ctx(), output.id);
+    }
+    let (mut jump, following) = ui.data_mut(|d| {
+        (
+            d.remove_temp::<Jump>(tween),
+            d.get_temp::<bool>(id.with("follow")).unwrap_or(false),
+        )
+    });
     let duration = ui.style().animation_time;
-    let show = remaining > 24. && button.is_some();
+    let show = !following && remaining > 24. && button.is_some();
     let opacity = ui
         .ctx()
         .animate_bool_with_time(id.with("visible"), show, duration * 0.75);
@@ -145,6 +163,8 @@ pub fn show<R>(
         } else {
             follow(ui.ctx(), output);
         }
+    } else if following && remaining > 0.5 {
+        follow(ui.ctx(), output);
     }
     clicked
 }
@@ -196,6 +216,13 @@ mod tests {
                         modifiers: Modifiers::NONE,
                     });
                 }
+                if i == 26 {
+                    events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., 128.),
+                        modifiers: Modifiers::NONE,
+                    });
+                }
                 let _ = ctx.run(
                     RawInput {
                         time: Some(i as f64 / 30.),
@@ -205,9 +232,14 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                            let timeline = ScrollArea::vertical()
+                            let mut timeline = ScrollArea::vertical()
                                 .stick_to_bottom(i > 0)
                                 .auto_shrink([false, false]);
+                            // Simulate a delayed page restoring the old viewport after the jump.
+                            if i == 18 {
+                                timeline =
+                                    timeline.stick_to_bottom(false).vertical_scroll_offset(120.);
+                            }
                             let output =
                                 timeline.show(ui, |ui| ui.add_space(3000. + i as f32 * 30.));
                             if show(ui, &output, "Jump", Color32::GREEN, touch, 0.) {
@@ -219,12 +251,15 @@ mod tests {
                             if i == 5 {
                                 assert!(last > 2100.);
                             }
+                            if i == 25 {
+                                assert!(last.abs() < 1., "lost the live reply: {last}");
+                            }
                         });
                     },
                 );
             }
             assert_eq!(clicked, 1);
-            assert!(last.abs() < 1., "{last}");
+            assert!(last > 1., "manual scroll was overridden: {last}");
         }
     }
 }

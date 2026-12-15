@@ -16,6 +16,7 @@ const CHANGED: Fail = (
 );
 
 pub(super) struct Viewer {
+    lifetime: String,
     pin: String,
     consent: String,
     announced: bool,
@@ -358,6 +359,7 @@ pub(super) fn bind(
     pin: &str,
     control: bool,
     refresh: bool,
+    lifetime: &str,
 ) -> bool {
     if pin.is_empty()
         || !control
@@ -374,6 +376,7 @@ pub(super) fn bind(
     };
     if let Some(peer) = h.live.get_mut(target)
         && let Some(viewer) = peer.watchers.get_mut(&me.id)
+        && viewer.lifetime == lifetime
         && viewer.pin == pin
         && viewer.consent == consent
     {
@@ -391,6 +394,7 @@ pub(super) fn bind(
     // on a later one, even after switching A -> B -> A between host polls.
     peer.pending.retain(|p| p.source != me.id);
     let mut viewer = Viewer {
+        lifetime: lifetime.into(),
         pin: pin.to_owned(),
         consent,
         announced: false,
@@ -425,6 +429,10 @@ pub(super) fn watchers(live: &mut Live) -> Vec<V> {
             }
             v.announced = true;
             let mut entry = json!({"id":id, "pin":v.pin});
+            if v.consent.is_empty() && !v.lifetime.is_empty() {
+                entry["lifetime"] = json!(v.lifetime);
+                entry["owner"] = V::Bool(true);
+            }
             if projects && v.consent.is_empty() {
                 entry["owner"] = V::Bool(true);
             }
@@ -545,5 +553,20 @@ pub(super) fn still_bound(watchers: &BTreeMap<String, Viewer>, p: &Pending) -> b
     match watchers.get(&p.source) {
         Some(v) => v.consent == p.consent && v.pin == p.pin,
         None => p.pin.is_empty(),
+    }
+}
+
+impl Viewer {
+    pub(super) fn can_delete(&self, action: &V, id: &str) -> bool {
+        !self.lifetime.is_empty()
+            && self.consent.is_empty()
+            && self.snapshot.as_ref().is_some_and(|view| {
+                view["deleteSupported"] == true
+                    && view["thread"] == action["thread"]
+                    && view["scope"] == action["scope"]
+                    && view["threads"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|r| r["id"] == id))
+            })
     }
 }

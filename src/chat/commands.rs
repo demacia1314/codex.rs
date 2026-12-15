@@ -257,35 +257,33 @@ impl Chat {
             .unwrap_or_default()
     }
 
-    // The engine ignores modelProvider overrides on a loaded thread.
-    // Switch transport explicitly, retaining the original and never sending a turn.
-    pub fn fork_route(&mut self, pool: bool, model: String) {
-        if !self.ready
-            || self.active.id.is_empty()
-            || !self.adjustable()
-            || self.managing(&self.active.id)
-            || self.pool == pool
-        {
+    // Core only replaces an idle transport when the old subscription is gone.
+    // Keep the running turn and its follow-ups on their original transport.
+    pub fn switch_model(&mut self, pool: bool, model: &str) {
+        if !self.adjustable() || self.managing(&self.active.id) {
             return;
         }
-        let mut params =
-            engine::thread_params(&self.active.cwd, engine::Access::ReadOnly, pool, &model);
-        params["threadId"] = json!(self.active.id);
-        params["modelProvider"] = json!(if pool { POOL } else { "openai" });
-        params["deferGoalContinuation"] = json!(true);
-        params["ephemeral"] = json!(self.temporary);
-        if self.busy {
-            let draft = std::mem::take(&mut self.draft);
-            let images = std::mem::take(&mut self.images);
-            self.reset(self.active.cwd.clone());
-            self.draft = draft;
-            self.images = images;
+        if self.temporary && !self.active.id.is_empty() && pool != self.pool {
+            self.error = if crate::i18n::english() {
+                "Temporary chats cannot be resumed on another route."
+            } else {
+                "临时对话无法在其他线路恢复。"
+            }
+            .into();
+            return;
         }
-        self.route_change = Some((pool, model));
-        self.error.clear();
-        self.busy = true;
-        self.since = Instant::now();
-        self.rpc("thread/fork", params);
+        if !self.active.id.is_empty() && !self.temporary {
+            self.route_choices
+                .insert(self.active.id.clone(), (pool, model.into()));
+        }
+        self.use_model(pool, model);
+        self.adjust_live();
+    }
+
+    pub(super) fn switching_route(&self) -> bool {
+        !self.active.id.is_empty()
+            && self.route_choices.contains_key(&self.active.id)
+            && self.pool != (self.active.provider == POOL)
     }
 
     pub fn can_rewind(&self) -> bool {

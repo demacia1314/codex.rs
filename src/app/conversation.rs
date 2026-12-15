@@ -314,22 +314,10 @@ fn continuation_button(ui: &mut Ui, chat: &Chat) -> Option<Response> {
     if !chat.can_continue() {
         return None;
     }
+    let last = chat.entries.last()?;
     Some(
-        ui.horizontal_wrapped(|ui| {
-            let existing = !chat.draft.is_empty() || !chat.images.is_empty();
-            let label = if existing {
-                tr("编辑已有草稿", "Edit draft")
-            } else {
-                tr("继续", "Continue")
-            };
-            let response = ui.pixel_button(label);
-            if !existing {
-                ui.weak(tr(
-                    "填入继续请求，确认后再发送",
-                    "Review the draft before sending.",
-                ));
-            }
-            response
+        ui.push_id(("continue", &chat.active.id, &last.turn_id), |ui| {
+            ui.pixel_button(tr("继续", "Continue"))
         })
         .inner,
     )
@@ -723,10 +711,11 @@ impl App {
             let restore = self
                 .heights
                 .restore_page(&self.chat.entries, inserted, more);
+            let following = self.find.following();
             let timeline = ScrollArea::vertical()
                 .wheel_scroll_multiplier(vec2(1., if detent { 1.75 } else { 1. }))
                 .id_salt(("conversation", &self.chat.active.id))
-                .stick_to_bottom(self.find.following())
+                .stick_to_bottom(following)
                 .animated(false)
                 .auto_shrink([false, false]);
             let timeline = if let Some(offset) = restore {
@@ -853,8 +842,7 @@ impl App {
                         });
                     }
                     if continuation_button(ui, &self.chat).is_some_and(|button| button.clicked()) {
-                        self.chat.prepare_continuation();
-                        self.focus_draft = true;
+                        self.chat.send_continuation();
                         ui.ctx().request_repaint();
                     }
                     if !self.chat.retry_status.is_empty() {
@@ -909,6 +897,9 @@ impl App {
                 .track_viewport(inserted, output.state.offset.y, more);
             if more && !self.chat.pages.failed && (upwards || self.find.needs_history()) {
                 self.chat.load_older();
+            }
+            if !following {
+                codex_link::latest::stop_following(ui.ctx(), output.id);
             }
             if codex_link::latest::show(
                 ui,
@@ -1788,13 +1779,8 @@ impl App {
         if !self.chat.adjustable() || self.chat.pool == pool && self.chat.model == model {
             return;
         }
-        if !self.chat.active.id.is_empty() && self.chat.pool != pool {
-            self.picker.confirm = Some((self.chat.active.id.clone(), pool, model));
-            return;
-        }
-        self.chat.use_model(pool, &model);
-        self.chat.adjust_live();
-        if self.chat.active.id.is_empty() {
+        self.chat.switch_model(pool, &model);
+        if self.chat.active.id.is_empty() && !self.chat.temporary {
             if self.edit.pool == self.settings.pool {
                 self.edit.pool = pool;
             }
@@ -1992,11 +1978,12 @@ impl App {
                         ui,
                         Icon::Mic,
                         tr(
-                            "录音 · 可试听，需模型支持音频",
-                            "Record voice · requires audio input support",
+                            "按住说话，松开发送，上滑取消",
+                            "Hold to talk, release to send, slide up to cancel",
                         ),
                     )
-                    .clicked()
+                    .is_pointer_button_down_on()
+                        && ui.input(|i| i.pointer.primary_pressed())
                     {
                         ui.memory_mut(|m| m.surrender_focus(id));
                         self.start_voice(ui.ctx());
@@ -2022,9 +2009,11 @@ impl App {
                     ui.separator();
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                    ui.add_enabled_ui(self.chat.adjustable() && !self.chat.temporary, |ui| {
-                        self.access_button(ui, compact)
-                    });
+                    ui.add_enabled_ui(
+                        self.chat.adjustable()
+                            && (!self.chat.temporary || !self.chat.active.draft_key.is_empty()),
+                        |ui| self.access_button(ui, compact),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.chat.busy {
                             if !self.chat.turn.is_empty()

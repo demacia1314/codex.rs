@@ -292,6 +292,27 @@ pub(super) fn notice(ui: &mut Ui, row: &V, en: bool) -> bool {
         "interrupted" => tr(en, "本轮已中断", "Turn interrupted"),
         _ => return false,
     };
+    let reason = txt(&row["reason"]);
+    let title = if kind == "failed"
+        && matches!(
+            reason,
+            "AUTH"
+                | "ACCESS"
+                | "LIMIT"
+                | "RATE"
+                | "BUSY"
+                | "MODEL"
+                | "ENDPOINT"
+                | "INPUT"
+                | "LENGTH"
+                | "PARTIAL"
+                | "LINK"
+                | "UNKNOWN"
+        ) {
+        format!("[{reason}] {title}")
+    } else {
+        title.to_owned()
+    };
     let color = if kind == "failed" {
         ui.visuals().error_fg_color
     } else {

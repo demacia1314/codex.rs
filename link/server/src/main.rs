@@ -597,12 +597,40 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         let kind = field(action, "kind", 24)?;
         if !matches!(
             kind,
-            "message" | "stop" | "allow" | "deny" | "new" | "open" | "note" | "settings" | "fork"
+            "message"
+                | "stop"
+                | "allow"
+                | "deny"
+                | "new"
+                | "open"
+                | "note"
+                | "settings"
+                | "fork"
+                | "delete"
         ) || action.to_string().len() > 20000
         {
             return Err(BAD);
         }
         let pin = subscriptions::action_pin(h, me, device, b, &consent)?;
+        if kind == "delete" {
+            let id = field(action, "targetId", 96)?;
+            if !consent.is_empty()
+                || pin.is_empty()
+                || b["pin"] != pin
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                || action.get("attachment").is_some()
+                || action.get("preferences").is_some()
+                || !h
+                    .live
+                    .get(device)
+                    .and_then(|host| host.watchers.get(&me.id))
+                    .is_some_and(|v| v.can_delete(action, id))
+            {
+                return Err(DENY);
+            }
+        }
         if kind == "fork" {
             let id = field(action, "forkId", 64)?;
             if pin.is_empty()
@@ -813,6 +841,10 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
         pin,
         visible.is_some_and(|p| p["level"] == 2),
         refresh,
+        b["lifetime"]
+            .as_str()
+            .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or(""),
     );
     if changed && let Some(app) = app {
         app.wake_hosts(

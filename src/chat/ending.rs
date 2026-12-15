@@ -129,16 +129,9 @@ impl Chat {
             && !self.managing(&self.active.id)
     }
 
-    // Recovery is always an editable follow-up. Never replay a tool, grant
-    // permission, replace a draft or submit a message on a terminal event.
-    pub(crate) fn prepare_continuation(&mut self) {
-        if self.can_continue() && self.draft.is_empty() && self.images.is_empty() {
-            let prompt = if crate::i18n::english() {
-                "Continue from the last turn. Check existing results before taking any further action. Avoid repeating completed steps and report the outcome."
-            } else {
-                "请接着上一轮继续。先核对已执行的操作和结果，避免重复执行，再完成剩余工作并说明结果。"
-            };
-            self.draft.push_str(prompt);
+    pub(crate) fn send_continuation(&mut self) {
+        if self.can_continue() {
+            self.submit_input(false, Some(("continue", Vec::new())));
         }
     }
 }
@@ -185,24 +178,30 @@ mod turn_recovery_tests {
         assert_eq!(c.entries[3].elapsed, Some(19));
         assert_eq!(c.entries[3].end, Some(TurnEnd::Interrupted));
         assert!(c.can_continue());
+        c.active.cwd = "C:/test".into();
+        c.loaded = true;
         c.draft = "my unsent message".into();
-        c.prepare_continuation();
-        assert_eq!(c.draft, "my unsent message");
-        c.draft.clear();
         c.images.push("unsent.png".into());
-        c.prepare_continuation();
-        assert!(c.draft.is_empty());
-        c.images.clear();
         c.approvals.push_back(json!({"id":1}));
-        c.prepare_continuation();
-        assert!(c.draft.is_empty());
+        c.send_continuation();
+        assert!(!c.busy);
         c.approvals.clear();
-        c.prepare_continuation();
-        assert!(!c.busy && !c.draft.is_empty());
-        assert!(
-            std::iter::from_fn(|| wire.try_recv().ok())
-                .all(|packet| packet["method"] != "turn/start")
+        c.send_continuation();
+        c.send_continuation();
+        assert!(c.busy);
+        let mut turns = std::iter::from_fn(|| wire.try_recv().ok())
+            .filter(|packet| packet["method"] == "turn/start");
+        let request = turns.next().unwrap();
+        assert!(turns.next().is_none());
+        assert_eq!(request["params"]["input"][0]["text"], "continue");
+        assert_eq!(request["params"]["input"].as_array().unwrap().len(), 1);
+        c.dispatch_packet(
+            &Context::default(),
+            json!({"id":request["id"],"error":{"code":-32001,"message":"offline"}}),
         );
+        assert_eq!(c.draft, "my unsent message");
+        assert_eq!(c.images, ["unsent.png"]);
+        assert!(c.can_continue());
     }
 
     #[tokio::test]

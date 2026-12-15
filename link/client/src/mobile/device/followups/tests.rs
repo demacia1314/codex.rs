@@ -40,7 +40,7 @@ fn repeated_text_is_scoped_to_one_receipt_and_never_owns_the_next_draft() {
     for effort in ["low", "high"] {
         link.view["prefs"]["effort"] = json!(effort);
         link.inputs[5] = "same".into();
-        state.enqueue(&mut link, None);
+        state.enqueue(&mut link);
         assert!(link.inputs[5].is_empty());
     }
     link.inputs[5] = "same".into();
@@ -105,7 +105,7 @@ fn failures_stops_route_changes_and_manual_review_do_not_authorize_replay() {
     ] {
         let (mut state, mut link) = running();
         link.inputs[5] = "keep".into();
-        state.enqueue(&mut link, None);
+        state.enqueue(&mut link);
         link.inputs[5] = "new".into();
         match what {
             "stop" => {
@@ -157,7 +157,7 @@ fn mock_file(link: &mut Link, name: &str) -> std::path::PathBuf {
 fn queued_file_rewinds_its_own_file_without_consuming_a_fresh_attachment() {
     let (mut state, mut link) = running();
     let first = mock_file(&mut link, "queued.txt");
-    state.enqueue(&mut link, None);
+    state.enqueue(&mut link);
     assert!(!link.capture.active());
     let other = mock_file(&mut link, "fresh.txt");
     link.inputs[5] = "fresh".into();
@@ -191,42 +191,20 @@ fn queued_file_rewinds_its_own_file_without_consuming_a_fresh_attachment() {
 }
 
 #[test]
-fn transcription_is_one_specific_file_for_one_service_and_one_busy_turn() {
+fn audio_can_steer_without_transcription() {
     let (mut state, mut link) = running();
-    state.profile["speech"] = json!("sample");
-    state.profile["speechId"] = json!("s");
     let wav = mock_file(&mut link, "voice.wav");
-    state.ask_voice(&mut link, true);
-    let ok = state.ask.take().unwrap().action;
-    assert_eq!(ok["op"], "submit");
-    assert_eq!(ok["turn"], "original");
-    for field in [
-        "turn",
-        "token",
-        "speechId",
-        "generation",
-        "route",
-        "text",
-        "prefs",
-    ] {
-        let mut other = ok.clone();
-        other[field] = json!("mismatch");
-        state.dispatch(&mut link, other);
-        assert!(link.capture.ready() && !state.next_turns.active());
-    }
-    assert!(state.take_command().is_none());
-    state.dispatch(&mut link, ok);
+    state.submit(&mut link);
     assert!(!state.next_turns.active() && link.capture.ready());
     let sent: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
     assert_eq!(sent["op"], "steer");
     assert_eq!(sent["turn"], "original");
-    assert_eq!(sent["voiceService"], "s");
+    assert!(sent.get("voiceService").is_none());
     assert_eq!(sent["token"].as_str(), wav.to_str());
     state.event(&mut link, r#"{"type":"error","message":"ended"}"#, true);
     finish(&mut state, &mut link, true);
     assert!(state.take_command().is_none());
-    assert_eq!(link.capture.ready_token(), wav.to_str());
-    link.capture.clear();
+    assert!(link.capture.ready_token().is_none());
     assert!(!wav.exists());
 }
 
@@ -258,7 +236,7 @@ fn an_attachment_can_follow_the_running_turn_without_creating_a_second_turn() {
 fn cancelled_preparation_releases_no_new_item_and_never_retries_itself() {
     let (mut state, mut link) = running();
     let f = mock_file(&mut link, "cancelled.txt");
-    state.enqueue(&mut link, None);
+    state.enqueue(&mut link);
     finish(&mut state, &mut link, true);
     assert!(state.take_command().is_some());
     state.event(
@@ -286,11 +264,11 @@ fn cancelled_preparation_releases_no_new_item_and_never_retries_itself() {
 fn capacity_limits_leave_the_composer_intact_and_deleted_files_cannot_send() {
     let (mut state, mut link) = running();
     let f = mock_file(&mut link, "expired.txt");
-    state.enqueue(&mut link, None);
+    state.enqueue(&mut link);
     std::fs::remove_file(&f).unwrap();
     for i in 1..=MAX_MESSAGES {
         link.inputs[5] = i.to_string();
-        state.enqueue(&mut link, None);
+        state.enqueue(&mut link);
     }
     assert_eq!(state.next_turns.count(&link), MAX_MESSAGES);
     assert_eq!(link.inputs[5], MAX_MESSAGES.to_string());
@@ -307,7 +285,7 @@ fn requests_from_the_queue_leave_the_next_android_editor_attached() {
     for (w, h) in [(308., 380.), (385., 693.), (680., 181.), (648., 96.)] {
         let (mut state, mut link) = running();
         link.inputs[5] = "in queue".into();
-        state.enqueue(&mut link, None);
+        state.enqueue(&mut link);
         link.inputs[5] = "draft".into();
         link.edit = Some(Editor {
             id: 5,
@@ -373,7 +351,7 @@ fn actions_remain_visible_and_clear_of_the_editor_in_both_orientations() {
         for en in [true, false] {
             let (mut state, mut link) = running();
             link.inputs[5] = "later".into();
-            state.enqueue(&mut link, None);
+            state.enqueue(&mut link);
             link.inputs[5] = "draft".into();
             link.edit = Some(Editor {
                 id: 5,

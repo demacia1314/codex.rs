@@ -122,6 +122,9 @@ fn controlled_threads(c: &Chat) -> V {
             continue;
         }
         let mut row = title_row(t);
+        if !t.forked_from.is_empty() {
+            row["parent"] = json!(t.forked_from);
+        }
         if let Some(state) = c.outcome(&t.id) {
             row["state"] = match state {
                 Running => "running",
@@ -141,7 +144,25 @@ fn controlled_threads(c: &Chat) -> V {
             break;
         }
     }
-    V::Array(rows)
+    let order = codex_link::thread_order(rows.iter().map(|row| {
+        (
+            row["id"].as_str().unwrap_or_default(),
+            row["parent"].as_str().unwrap_or_default(),
+        )
+    }));
+    V::Array(
+        order
+            .into_iter()
+            .map(|(index, depth)| {
+                let mut row = rows[index].take();
+                row.as_object_mut().unwrap().remove("parent");
+                if depth > 0 {
+                    row["depth"] = json!(depth);
+                }
+                row
+            })
+            .collect(),
+    )
 }
 
 fn snapshot(c: &Chat) -> V {
@@ -535,6 +556,58 @@ impl App {
         let pin = envelope["pin"].as_str().unwrap_or_default();
         let source = envelope["source"].as_str().unwrap_or_default();
         let settings = &self.settings;
+        if a["kind"] == "delete" {
+            let Some(id) = a["targetId"].as_str().filter(|id| !id.is_empty()) else {
+                return false;
+            };
+            if pin.is_empty()
+                || file.is_some()
+                || self.chat.history_pending()
+                || !self.chat.link_lifetimes.contains_key(source)
+                || !self
+                    .on_remote_document(watchers, envelope, |c, _| {
+                        a["scope"] == scope(c) && a["thread"] == c.active.id && a["turn"] == c.turn
+                    })
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+            let mut ack = json!({"id":id,"ok":false,"code":"CHAT_BUSY"});
+            if let Some(doc) = self.chat.background.iter().find(|d| {
+                d.temporary
+                    && !d.busy
+                    && d.link_origin.starts_with(&format!("{source}/draft-temp-"))
+                    && d.active
+                        .draft_key
+                        .starts_with(&self.chat.link_lifetimes[source])
+                    && (d.active.id == id
+                        || d.active.id.is_empty() && d.link_origin == format!("{source}/{id}"))
+            }) {
+                let key = doc.active.draft_key.clone();
+                self.chat.close_temporary(&key);
+                ack = json!({"id":id,"ok":true});
+            } else if !self.chat.running(id)
+                && controlled_threads(&self.chat)
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["id"] == id))
+                && let Some(t) = self
+                    .chat
+                    .history
+                    .iter()
+                    .chain(std::iter::once(&self.chat.active))
+                    .chain(self.chat.background.iter().map(|s| &s.active))
+                    .find(|t| t.id == id && !t.ephemeral)
+                    .cloned()
+            {
+                self.chat.delete_chats(&[t]);
+                ack = V::Null;
+            }
+            self.chat
+                .link_deletions
+                .insert(source.into(), (id.into(), ack));
+            self.chat.link_ready = true;
+            return true;
+        }
         if pin.is_empty() {
             return a["kind"] != "fork"
                 && file.is_none()
@@ -549,7 +622,7 @@ impl App {
                 return file.is_none() && apply_fork(c, source, pin, a);
             }
             if let Some(file) = file
-                && !crate::media::workspace::folder(&c.active.cwd)
+                && !crate::media::workspace::folder(c.media_project())
                     .is_ok_and(|dir| std::path::Path::new(file).parent() == Some(&dir))
             {
                 return false;
@@ -616,7 +689,7 @@ impl App {
             let ok = if action["action"]["attachment"].is_object() {
                 // File jobs run independently of the UI, worker and long poll.
                 if let Some(cwd) =
-                    self.on_remote_document(&watchers, &action, |c, _| c.active.cwd.clone())
+                    self.on_remote_document(&watchers, &action, |c, _| c.media_project().to_owned())
                     && self.devices.receive_attachment(
                         ctx,
                         &action,
@@ -729,7 +802,11 @@ fn build_snapshot(
         let owner = w["owner"] == true;
         let key = projects::selected(pin);
         let path = key.filter(|_| owner).and_then(|id| projects.path(id));
-        let mut view = if key.is_some() && path.is_none() {
+        let cleared = chat
+            .link_deletions
+            .get(source)
+            .is_some_and(|(id, ack)| id == pin && ack["ok"] == true);
+        let mut view = if cleared || key.is_some() && path.is_none() {
             // An expired or forged reference must never open the foreground folder.
             json!({"independent":true,"unavailable":true})
         } else {
@@ -742,7 +819,14 @@ fn build_snapshot(
                 } else {
                     transcript(c)
                 };
-                if !pin.starts_with("draft-") && pin == c.active.id && c.can_branch() {
+                if c.temporary {
+                    v["temporary"] = true.into();
+                }
+                if !c.temporary
+                    && !pin.starts_with("draft-")
+                    && pin == c.active.id
+                    && c.can_branch()
+                {
                     v["forkSupported"] = true.into();
                     if let Some(turn) = rewind_target(c, &v).map(str::to_owned) {
                         v["rewindTurnId"] = turn.into();
@@ -763,6 +847,27 @@ fn build_snapshot(
             })
         };
         view["threads"] = controllers.clone();
+        if owner && let Some(epoch) = chat.link_lifetimes.get(source) {
+            view["temporarySupported"] = true.into();
+            view["deleteSupported"] = true.into();
+            if let Some((_, ack)) = chat.link_deletions.get(source) {
+                view["deleteAck"] = ack.clone();
+            }
+            if let Some(rows) = view["threads"].as_array_mut() {
+                for d in chat.background.iter().filter(|s| {
+                    s.temporary
+                        && s.link_origin.starts_with(&format!("{source}/draft-temp-"))
+                        && s.active.draft_key.starts_with(epoch)
+                }) {
+                    let mut row = title_row(&d.active);
+                    if d.active.id.is_empty() {
+                        row["id"] = json!(d.link_origin.split_once('/').unwrap().1);
+                    }
+                    row["temporary"] = true.into();
+                    rows.insert(0, row);
+                }
+            }
+        }
         chat.attach_link_receipt(source, pin, &mut view);
         private[source] = json!({"pin":pin,"view":view});
         if let Some(id) = w["refreshId"].as_u64() {

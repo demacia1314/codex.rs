@@ -76,28 +76,6 @@ impl Branch {
 }
 
 impl Chat {
-    pub(super) fn name_branch(&mut self) {
-        let prefix = if crate::i18n::english() {
-            "Fork"
-        } else {
-            "分支"
-        };
-        let title = self
-            .active
-            .title
-            .trim()
-            .trim_start_matches("分支 · ")
-            .trim_start_matches("Fork · ");
-        let label = if title.is_empty() {
-            prefix.to_owned()
-        } else {
-            format!("{prefix} · {}", title.chars().take(72).collect::<String>())
-        };
-        let id = self.active.id.clone();
-        self.rename_title(&id, &label);
-        self.rpc("thread/name/set", json!({"threadId":id,"name":label}));
-    }
-
     pub fn can_branch(&self) -> bool {
         self.can_rewind()
             && !self.link_loading

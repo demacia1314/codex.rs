@@ -109,6 +109,7 @@ pub(crate) fn dismiss(ctx: &Context) -> bool {
 }
 
 enum PickerAction {
+    Delete(String),
     Open(String),
     Rewind,
 }
@@ -198,6 +199,24 @@ fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction
                             ui.add_space(6.);
                         }
                         let threads = array(&view["threads"]);
+                        for (k, text) in link.drafts.iter().filter(|(k, _)| {
+                            k.device == link.target
+                                && k.thread.starts_with("draft-")
+                                && !k.thread.starts_with("draft-temp-")
+                                && !threads.iter().any(|row| row["id"] == k.thread)
+                        }) {
+                            if folder_item(
+                                ui,
+                                Art::Write,
+                                text.lines().next().unwrap_or(""),
+                                tr(en, "未发送", "Unsent"),
+                                tr(en, "草稿", "Draft"),
+                                true,
+                            ) {
+                                choice = Some(PickerAction::Open(k.thread.clone()));
+                                dismiss(ui.ctx());
+                            }
+                        }
                         if threads.is_empty() {
                             body(
                                 ui,
@@ -249,7 +268,27 @@ fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction
                                     detail = format!("{state} · {detail}");
                                 }
                             }
-                            let row = space(ui, 54.);
+                            let mut row = space(ui, 54.);
+                            let depth = thread["depth"].as_u64().unwrap_or_default().min(5);
+                            row.min.x += depth as f32 * 13.;
+                            if view["deleteSupported"] == true {
+                                if delete_row(
+                                    ui,
+                                    row,
+                                    id,
+                                    en,
+                                    link.deleting.is_none()
+                                        && !matches!(task, "running" | "review" | "queued"),
+                                ) {
+                                    choice = Some(PickerAction::Delete(id.into()));
+                                    dismiss(ui.ctx());
+                                    return;
+                                }
+                                row = row.with_max_x(row.right() - 52.);
+                            }
+                            if thread["temporary"] == true {
+                                detail = format!("{} · {detail}", tr(en, "临时", "Temp"));
+                            }
                             if !detail.is_empty() {
                                 line(
                                     ui,
@@ -459,6 +498,18 @@ impl Link {
         let l = |a, b| tr(en, a, b);
         let ctx = ui.ctx().clone();
         let r = ui.available_rect_before_wrap();
+        if self
+            .deleting
+            .as_ref()
+            .is_some_and(|(_, _, start)| start.elapsed() > Duration::from_secs(25))
+        {
+            self.deleting = None;
+            self.error(tr(
+                en,
+                "删除未确认，请刷新列表",
+                "Deletion unconfirmed. Refresh the list.",
+            ));
+        }
         let short = r.height() < 400.;
         // A replacement window starts with an empty roster and a read-only
         // subscription. The first actual roster, including an empty device
@@ -468,6 +519,7 @@ impl Link {
             .iter()
             .find(|d| d["id"] == self.target && d["connected"] == true && d["online"] == true)
             .or_else(|| validating.then_some(&V::Null))
+            .cloned()
         else {
             dismiss(&ctx);
             self.watch(&ctx, "");
@@ -505,6 +557,7 @@ impl Link {
             && self.can_fork()
             && !waiting
             && (!self.capture.active() || self.capture.ready());
+        let temp_slot = navigation && self.view["temporarySupported"] == true;
         let fork_slot = show_fork || navigation && self.view["forkSupported"] == true;
         let uploads = control && !phone && self.view["uploads"] == true;
         // A permission change must never leave the microphone running behind
@@ -520,6 +573,23 @@ impl Link {
             && self.capture.can_wait_for_sync();
         if !uploads && self.capture.active() && !pending_sync {
             self.capture.clear();
+        }
+        if self.capture.take_released_note() {
+            if uploads && !binding && !waiting && uploading.is_none() && self.send_pending.is_none()
+            {
+                let name = self.capture.display_name().map(str::to_owned);
+                self.send_file(&ctx, en, self.primary_send());
+                if self.pending_here() {
+                    self.show_echo(name);
+                }
+            }
+            if self.capture.recorded() {
+                self.capture.clear();
+                self.error(l(
+                    "当前无法发送语音，请检查连接。",
+                    "Cannot send voice. Check the connection.",
+                ));
+            }
         }
         let voice = uploads && self.capture.voice && !binding && !waiting && uploading.is_none();
         let card_h = if uploads && !voice && self.capture.active() && r.height() >= 142. {
@@ -669,6 +739,7 @@ impl Link {
             };
             let title_rect = head.with_min_x(back.right()).with_max_x(
                 head.right()
+                    - if temp_slot { 48. } else { 0. }
                     - if fork_slot {
                         97.
                     } else if navigation {
@@ -711,10 +782,22 @@ impl Link {
                 {
                     show_picker(&ctx, &self.target, false);
                 }
-                if fork_slot {
-                    let rect = head
+                let header_end = if temp_slot {
+                    let button = head
                         .with_min_x(head.right() - 96.)
                         .with_max_x(head.right() - 48.);
+                    if temporary_button(ui, button, en, switch) {
+                        let pin = self.draft_pin().replacen("draft-", "draft-temp-", 1);
+                        self.action(&ctx, "open", &pin);
+                    }
+                    head.with_max_x(button.left())
+                } else {
+                    head
+                };
+                if fork_slot {
+                    let rect = header_end
+                        .with_min_x(header_end.right() - 96.)
+                        .with_max_x(header_end.right() - 48.);
                     let (tap, press) = hit(
                         ui,
                         rect,
@@ -1360,6 +1443,13 @@ impl Link {
             {
                 match picker(ui, en, self, picking.projects) {
                     Some(PickerAction::Open(id)) => self.action(&ctx, "open", &id),
+                    Some(PickerAction::Delete(id)) => {
+                        let mut body = self.envelope("delete", "");
+                        body["action"]["targetId"] = json!(id);
+                        if self.send(&ctx, body) {
+                            self.deleting = Some((self.target.clone(), id, Instant::now()));
+                        }
+                    }
                     Some(PickerAction::Rewind) => self.request_rewind(&ctx),
                     None => {}
                 }

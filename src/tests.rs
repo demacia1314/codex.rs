@@ -1369,7 +1369,7 @@ async fn full_text_search_and_archive_restore_use_local_history() {
 }
 
 #[tokio::test]
-async fn switch_provider_inside_live_thread_then_fork_transport_with_draft() {
+async fn switch_provider_inside_live_thread_without_forking_or_sending_draft() {
     let (mut settings, gateway) = fixture(&[&["first"], &["second"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
     settings.projects.push(home.path().display().to_string());
@@ -1407,11 +1407,10 @@ async fn switch_provider_inside_live_thread_then_fork_transport_with_draft() {
     let before = gateway.events().len();
     chat.draft = "unsent text".into();
     chat.images = vec!["unsent.png".into()];
-    chat.fork_route(false, String::new());
+    chat.switch_model(false, "");
     settle(&mut chat, |c| !c.busy).await;
-    assert_ne!(chat.active.id, first);
+    assert_eq!(chat.active.id, first);
     assert!(!chat.pool);
-    assert_eq!(chat.active.provider, "openai");
     assert_eq!(chat.draft, "unsent text");
     assert_eq!(chat.images, ["unsent.png"]);
     assert!(
@@ -1419,7 +1418,7 @@ async fn switch_provider_inside_live_thread_then_fork_transport_with_draft() {
             .iter()
             .any(|e| e.body == "explicit-second-provider")
     );
-    chat.fork_route(true, selection.clone());
+    chat.switch_model(true, &selection);
     settle(&mut chat, |c| !c.busy).await;
     assert!(chat.pool);
     assert_eq!(chat.model, selection);
@@ -1486,11 +1485,8 @@ async fn interrupted_turn_survives_engine_restart_and_requires_explicit_send() {
     .await;
     mark("read");
     assert_eq!(chat.entries.last().unwrap().end, Some(TurnEnd::Interrupted));
-    let before = gateway.events().len();
-    chat.prepare_continuation();
-    assert!(!chat.draft.is_empty() && !chat.busy);
-    assert_eq!(gateway.events().len(), before);
-    chat.send();
+    chat.send_continuation();
+    assert!(chat.draft.is_empty() && chat.busy);
     settle(&mut chat, |c| !c.busy).await;
     mark("resumed");
     assert_eq!(chat.entries.last().unwrap().body, "Hello native");
@@ -1750,6 +1746,58 @@ async fn attachment_only_roundtrip_returns_viewable_image() {
 }
 
 #[tokio::test]
+async fn delete_live_fork_and_close_temporary_without_archiving() {
+    let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().display().to_string();
+    settings.projects.push(cwd.clone());
+    settings.model = "native-test".into();
+    settings.pool = true;
+    let mut chat = crate::chat::Chat::with_engine(
+        Engine::launch(Default::default(), gateway, Some(home.path().into())),
+        &settings,
+    );
+    settle(&mut chat, |c| c.ready).await;
+    chat.draft = "fork parent".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    let parent = chat.active.id.clone();
+    assert!(!parent.is_empty());
+    chat.fork(&parent, false);
+    settle(&mut chat, |c| !c.busy && !c.goal_pending).await;
+    let fork = chat.active.clone();
+    assert_eq!(fork.forked_from, parent);
+    chat.delete_chats(std::slice::from_ref(&fork));
+    settle(&mut chat, |c| {
+        !c.history_pending() && !c.waiting("thread/list")
+    })
+    .await;
+    assert!(
+        chat.library.failures.is_empty(),
+        "{:?}",
+        chat.library.failures
+    );
+    assert!(chat.library.removed.contains(&(fork.id.clone(), true)));
+    assert!(chat.history.iter().any(|t| t.id == parent));
+    assert!(!chat.history.iter().any(|t| t.id == fork.id));
+    chat.reset(cwd);
+    chat.start_temporary();
+    chat.draft = "private fixture".into();
+    chat.send();
+    settle(&mut chat, |c| !c.busy).await;
+    assert!(
+        chat.active.ephemeral && !chat.active.id.is_empty(),
+        "{}",
+        chat.error
+    );
+    let temp = chat.active.clone();
+    chat.close_temporary(&temp.draft_key);
+    chat.list(false);
+    settle(&mut chat, |c| !c.waiting("thread/list")).await;
+    assert!(!chat.history.iter().any(|t| t.id == temp.id));
+}
+
+#[tokio::test]
 async fn switch_while_starting_then_navigate_and_manage_inactive_thread() {
     let (mut settings, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
     let home = tempfile::tempdir().unwrap();
@@ -1805,11 +1853,11 @@ async fn switch_while_starting_then_navigate_and_manage_inactive_thread() {
     assert_eq!(chat.active.id, a.id);
     assert!(chat.entries.iter().any(|e| e.body == "Hello native"));
     assert!(!chat.background.iter().any(|s| s.active.id == b.id));
-    chat.library.removed = None;
+    chat.library.removed.clear();
     chat.change_history(&b.id, "thread/delete", "");
     settle(&mut chat, |c| !c.history_pending()).await;
     assert_eq!(
-        chat.library.removed.as_deref(),
+        chat.library.removed.last().map(|(id, _)| id.as_str()),
         Some(b.id.as_str()),
         "{}",
         chat.error

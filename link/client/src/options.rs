@@ -307,7 +307,7 @@ impl Link {
             &[]
         }
     }
-    fn draft_pin(&self) -> String {
+    pub(super) fn draft_pin(&self) -> String {
         self.draft_from(txt(&self.view["thread"]))
     }
 
@@ -359,6 +359,25 @@ impl Link {
         }
     }
     pub(super) fn synced_view(&mut self, ctx: &Context, mut view: V, can_control: bool) {
+        #[cfg(any(target_os = "android", test))]
+        if can_control
+            && let Some((device, id, _)) = &self.deleting
+            && *device == self.target
+            && view["deleteAck"]["id"] == *id
+        {
+            let id = id.clone();
+            self.deleting = None;
+            if view["deleteAck"]["ok"] == true {
+                self.forget_mobile_chat(&id);
+                if id == self.pin {
+                    let next = self.draft_from("");
+                    self.select_remote(ctx, &next, false);
+                    return;
+                }
+            } else {
+                self.error(&format!("Delete failed · {}", view["deleteAck"]["code"]));
+            }
+        }
         // The relay can omit the conversation list on an interim view.
         // Keep the picker usable only within this same authorized device.
         if can_control

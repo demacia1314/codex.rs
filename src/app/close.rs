@@ -208,6 +208,7 @@ impl eframe::App for Desktop<'_> {
             *self.after = Some(tokio::spawn(async move {
                 updater.finish().await?;
                 chat.handoff().await;
+                chat.release_temporary_chats();
                 chat.save_titles();
                 Ok(writing)
             }));

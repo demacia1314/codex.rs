@@ -949,32 +949,23 @@ impl App {
                     self.chat.rpc("experimentalFeature/enablement/set", params);
                 }
             }
-            "delete" => {
-                ui.strong(&self.chat.active.title);
-                ui.monospace(&self.chat.active.id);
-                ui.label(tr(
-                    "永久删除这个会话和记录？此操作无法撤销。",
-                    "Permanently delete this chat and its history? This cannot be undone.",
-                ));
-                if !self.chat.busy
-                    && ui
-                        .pixel_button(tr("确认永久删除", "Delete permanently"))
-                        .clicked()
-                {
-                    self.chat.busy = true;
-                    self.chat
-                        .rpc("thread/delete", json!({"threadId":self.chat.active.id}));
-                    return true;
-                }
-            }
             "logout" => {
                 ui.label(tr(
                     "退出 codex.rs 的直连账号，保留聚合供应商设置。",
                     "Sign out of codex.rs and keep your pooled provider settings.",
                 ));
+                if self.chat.any_busy() {
+                    ui.weak(tr(
+                        "正在运行的直连任务可能会中断。",
+                        "Active direct requests may be interrupted.",
+                    ));
+                }
                 if self.chat.report.is_object() {
                     ui.label(tr("已退出登录。", "Signed out."));
-                } else if !self.chat.any_busy()
+                } else if self.chat.ready
+                    && self.chat.login.is_none()
+                    && !self.chat.waiting("account/read")
+                    && !self.chat.waiting("account/login/cancel")
                     && !self.chat.waiting("account/logout")
                     && !self.chat.waiting("account/login/start")
                     && !self.chat.external_auth.refreshing()
@@ -1624,7 +1615,8 @@ impl App {
                     self.show_command(name);
                     self.chat.list_agents(name == "subagents");
                 }
-                "delete" | "logout" | "feedback" => self.show_command(name),
+                "delete" => self.request_delete(),
+                "logout" | "feedback" => self.show_command(name),
                 "experimental" => {
                     self.show_command(name);
                     self.chat

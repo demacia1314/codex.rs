@@ -277,8 +277,8 @@ impl OnDevice {
                 }
                 return;
             }
-            "fork" | "rewind" | "new" | "newApi" | "newAccount" | "resume" | "archive"
-            | "project" => {
+            "temporary" | "fork" | "rewind" | "new" | "newApi" | "newAccount" | "resume"
+            | "archive" | "project" => {
                 if !self.available(link) {
                     return;
                 }
@@ -288,13 +288,16 @@ impl OnDevice {
                 self.recurring = None;
             }
             "signIn" | "signOut" => {
-                if !self.available(link) || self.profile["phone"] == true || self.loading {
+                if !self.available(link)
+                    || (request["op"] == "signIn" && self.profile["phone"] == true)
+                    || self.loading
+                {
                     return;
                 }
                 self.recurring = None;
                 link.commit_edit(None);
             }
-            "key" | "speech" | "phone" | "stop" => {
+            "key" | "phone" | "stop" => {
                 self.recurring = None;
                 self.next_turns.pause();
             }
@@ -303,14 +306,6 @@ impl OnDevice {
                     return;
                 }
                 self.loading = true;
-            }
-            "queueVoice" => {
-                self.enqueue(link, Some(&request));
-                return;
-            }
-            "submit" => {
-                self.submit_with_consent(link, Some(&request));
-                return;
             }
             _ => {}
         }
@@ -383,81 +378,12 @@ impl OnDevice {
         }
     }
 
-    // A voice prompt grants one clip to one service in one conversation.
-    // This snapshot stays in the local modal. Only the two route identifiers
-    // and the normal attachment capability cross the native bridge.
-    fn voice_consent(&self, link: &Link) -> Option<V> {
-        if !link.capture.recorded()
-            || (!self.available(link) && !self.can_steer(link))
-            || self.profile["key"] != true
-            || self.profile["thread"] != link.pin
-            || txt(&self.profile["route"]).is_empty()
-            || txt(&self.profile["speechId"]).is_empty()
-            || txt(&self.profile["speech"]).is_empty()
-        {
-            return None;
-        }
-        Some(json!({"op":"submit","turn":link.view["turn"],
-            "thread":link.pin,"route":self.profile["route"],
-            "speechId":self.profile["speechId"],"speech":self.profile["speech"],
-            "token":link.capture.ready_token()?,"generation":link.capture.generation(),
-            "text":link.inputs[5],"prefs":link.view["prefs"]}))
-    }
-
-    fn speech_setup(&mut self, link: &mut Link, en: bool) {
-        if self.profile["phone"] == true {
-            link.error(tr(en, "请先关闭手机操作", "Turn off Phone Use first"));
-        } else if self.available(link) && !txt(&link.view["owner"]).is_empty() {
-            link.commit_edit(None);
-            self.dispatch(link, json!({"op":"speech","route":self.profile["route"]}));
-        }
-    }
-
-    fn ask_voice(&mut self, link: &mut Link, en: bool) {
-        link.commit_edit(None);
-        let Some(consent) = self.voice_consent(link) else {
-            if link.view["busy"] == true {
-                link.error(tr(
-                    en,
-                    "本轮结束后请先设置语音转写",
-                    "Set up transcription after this turn",
-                ));
-            } else {
-                self.speech_setup(link, en);
-            }
-            return;
-        };
-        let destination = txt(&consent["speech"]);
-        let note = if txt(&link.view["owner"]).is_empty() {
-            tr(
-                en,
-                "将这段录音发给该服务转写，再把文字发给模型。",
-                "Send this recording to this provider, then send its transcript to the model.",
-            )
-        } else {
-            tr(
-                en,
-                "仅将这段录音发给该服务转写。文字会发给 ChatGPT。",
-                "Only this recording goes to the provider. Its transcript goes to ChatGPT.",
-            )
-        };
-        self.confirm(
-            tr(en, "转写并发送？", "Transcribe and send?"),
-            &format!("{destination}\n{note}"),
-            consent,
-        );
-    }
-
     fn submit(&mut self, link: &mut Link) {
-        self.submit_with_consent(link, None);
-    }
-
-    fn submit_with_consent(&mut self, link: &mut Link, consent: Option<&V>) {
-        if link.capture.recorded() != consent.is_some()
-            || consent.is_some() && consent != self.voice_consent(link).as_ref()
-        {
-            return;
-        }
+        let text = if link.capture.recorded() {
+            String::new()
+        } else {
+            link.inputs[5].clone()
+        };
         let steering = self.can_steer(link);
         if !steering && !self.available(link)
             || self.profile["key"] != true
@@ -466,17 +392,13 @@ impl OnDevice {
             return;
         }
         let prefs = &link.view["prefs"];
-        let mut req = json!({"op":"send","text":link.inputs[5],"model":prefs["model"],
+        let mut req = json!({"op":"send","text":text,"model":prefs["model"],
             "effort":prefs["effort"],"tier":prefs["tier"],"plan":prefs["plan"],"route":self.profile["route"]});
         let expected_turn = steering.then(|| txt(&link.view["turn"]).to_owned());
         if let Some(id) = &expected_turn {
-            req =
-                json!({"op":"steer","turn":id,"text":link.inputs[5],"route":self.profile["route"]});
+            req = json!({"op":"steer","turn":id,"text":text,"route":self.profile["route"]});
         }
-        let mut row = json!({"user":true,"text":link.inputs[5]});
-        if let Some(grant) = consent {
-            req["voiceService"] = grant["speechId"].clone();
-        }
+        let mut row = json!({"user":true,"text":text});
         if let Some(token) = link.capture.ready_token() {
             req["token"] = json!(token);
             row["files"] = json!([link.capture.display_name()]);
@@ -546,7 +468,8 @@ impl OnDevice {
     // remain only in Link's bounded text and attachment draft stores.
     fn keep_blank(&mut self, link: &Link) {
         let project = txt(&link.view["project"]);
-        if !project.is_empty()
+        if link.view["temporary"] != true
+            && !project.is_empty()
             && !link.pin.is_empty()
             && array(&link.view["rows"]).is_empty()
             && (!link.inputs[5].is_empty() || link.capture.ready())
@@ -809,13 +732,6 @@ impl OnDevice {
             }
             "coreRoute" => {
                 self.next_turns.pause();
-                if self
-                    .ask
-                    .as_ref()
-                    .is_some_and(|p| matches!(txt(&p.action["op"]), "submit" | "queueVoice"))
-                {
-                    self.ask = None;
-                }
                 self.route = match txt(&m["phase"]) {
                     "waiting" => CoreRoute::Waiting,
                     "changing" => CoreRoute::Changing,
@@ -853,12 +769,12 @@ impl OnDevice {
                     self.next_turns.pause();
                 }
                 self.profile = m;
-                if self.ask.as_ref().is_some_and(|p| {
-                    matches!(txt(&p.action["op"]), "submit" | "queueVoice")
-                        && self.voice_consent(link).as_ref() != Some(&p.action)
-                }) {
-                    self.ask = None;
-                }
+            }
+            "deleted" => {
+                let id = txt(&m["id"]);
+                self.blanks.retain(|(_, key, _)| key != id);
+                self.prefs.retain(|(key, _)| key != id);
+                link.forget_mobile_chat(id);
             }
             "listPending" | "list" => {
                 let Some(revision) = m["revision"].as_u64() else {
@@ -886,6 +802,9 @@ impl OnDevice {
                 }
                 if m["fatal"] == true {
                     self.bridge_failed(link, en);
+                }
+                if self.pending() && link.capture.recorded() {
+                    link.capture.clear();
                 }
                 if self.pending() && self.echo.take().is_some_and(|e| e.expected_turn.is_none()) {
                     self.start = None;

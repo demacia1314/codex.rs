@@ -81,9 +81,12 @@ impl Chat {
             .find(|r| r.request == Some(id))
         {
             if ok
-                && matches!(method, "thread/start" | "thread/resume")
                 && self.serial > id
-                && self.pending.get(&self.serial) == Some(&"turn/start")
+                && matches!(
+                    (method, self.pending.get(&self.serial).copied()),
+                    ("thread/start" | "thread/resume", Some("turn/start"))
+                        | ("thread/unsubscribe", Some("thread/resume"))
+                )
             {
                 receipt.request = Some(self.serial);
             } else {
@@ -253,6 +256,54 @@ impl Chat {
     }
 
     pub(crate) fn pin_link_documents(&mut self, watchers: &[Value]) {
+        let previous = std::mem::take(&mut self.link_lifetimes);
+        self.link_lifetimes = watchers
+            .iter()
+            .take(4)
+            .filter_map(|w| {
+                let epoch = w["lifetime"].as_str()?;
+                (w["owner"] == true
+                    && epoch.len() == 32
+                    && epoch.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some((w["id"].as_str()?.to_owned(), epoch.to_owned()))
+            })
+            .collect();
+        self.link_deletions.retain(|dev, _| {
+            self.link_lifetimes.contains_key(dev)
+                && previous.get(dev) == self.link_lifetimes.get(dev)
+        });
+        // Revoke the old document before servicing a freshly opened client.
+        let mut expired = Vec::new();
+        for doc in &mut self.background {
+            if doc.temporary && !doc.link_origin.is_empty() {
+                let owner = doc.link_origin.split_once('/').map(|v| v.0).unwrap_or("");
+                if self
+                    .link_lifetimes
+                    .get(owner)
+                    .is_none_or(|epoch| !doc.active.draft_key.starts_with(epoch))
+                {
+                    expired.push((
+                        doc.active.draft_key.clone(),
+                        doc.active.id.clone(),
+                        doc.turn.clone(),
+                        doc.busy,
+                    ));
+                }
+            }
+        }
+        for (key, id, turn, busy) in expired {
+            if !busy {
+                self.close_temporary(&key);
+            } else if !id.is_empty() && !turn.is_empty() && !self.waiting("turn/interrupt") {
+                if let Some(doc) = self.background.iter_mut().find(|d| {
+                    d.active.draft_key == key && !d.pending.values().any(|m| *m == "turn/interrupt")
+                }) {
+                    self.serial += 1;
+                    doc.pending.insert(self.serial, "turn/interrupt");
+                    self.engine.send(json!({"id":self.serial,"method":"turn/interrupt","params":{"threadId":id,"turnId":turn}}));
+                }
+            }
+        }
         let watching = |device: &String, pin: &String| {
             watchers
                 .iter()
@@ -297,7 +348,8 @@ impl Chat {
         // Unsubmitted mobile drafts live on the viewing device. The host
         // only needs the associated project while that draft is selected.
         self.background.retain(|s| {
-            s.link_hold
+            s.temporary
+                || s.link_hold
                 || s.busy
                 || !s.pending.is_empty()
                 || !s.approvals.is_empty()
@@ -362,7 +414,16 @@ impl Chat {
                     self.history
                         .iter()
                         .take(24)
-                        .chain(self.background.iter().map(|s| &s.active))
+                        .chain(
+                            self.background
+                                .iter()
+                                .filter(|s| {
+                                    !s.temporary
+                                        || s.link_origin
+                                            .starts_with(&format!("{device}/draft-temp-"))
+                                })
+                                .map(|s| &s.active),
+                        )
                         .find(|t| t.id == parent)?
                         .cwd
                         .clone()
@@ -375,6 +436,22 @@ impl Chat {
                     title: crate::i18n::text("新对话").into(),
                     ..Default::default()
                 };
+                if pin.starts_with("draft-temp-") {
+                    let epoch = self.link_lifetimes.get(device)?;
+                    doc.temporary = true;
+                    doc.media_root = tempfile::Builder::new()
+                        .prefix("codex-chat-")
+                        .tempdir()
+                        .ok();
+                    doc.active.ephemeral = true;
+                    doc.active.draft_key = format!("{epoch}-{}", uuid::Uuid::new_v4());
+                    doc.active.title = if crate::i18n::english() {
+                        "Temporary chat"
+                    } else {
+                        "临时对话"
+                    }
+                    .into();
+                }
                 doc.model = self.model.clone();
                 doc.pool = self.pool;
                 doc.effort = self.effort.clone();
@@ -391,7 +468,16 @@ impl Chat {
             self.background.push(doc);
             self.background.len() - 1
         };
-        if self.background[index].temporary {
+        let selected = &self.background[index];
+        if selected.temporary
+            && (!selected
+                .link_origin
+                .starts_with(&format!("{device}/draft-temp-"))
+                || self
+                    .link_lifetimes
+                    .get(device)
+                    .is_none_or(|epoch| !selected.active.draft_key.starts_with(epoch)))
+        {
             return None;
         }
         let mut doc = self.background.swap_remove(index);

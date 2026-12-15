@@ -468,3 +468,10 @@ button.mark:enabled:active{transform:none}
 .offlinePick[aria-pressed=true] b{color:var(--rose)}
 .offlinePick small{white-space:normal;text-align:right;max-width:55%;font-variant-numeric:tabular-nums}
 #reviewOffline{position:sticky;bottom:0;justify-content:center}
+
+#temporary i{font:22px/23px system-ui}
+.threadRow{touch-action:pan-y;position:relative}
+.threadRow.childThread i:before{content:"";position:absolute;left:-10px;top:0;width:6px;height:50%;border:solid var(--sub);border-width:0 0 1px 1px}
+.threadRow.childThread i{position:relative}
+.threadRow .deleteChat{flex:none;color:var(--rose);margin-left:auto;padding:13px 5px;font-size:13px}
+@media(prefers-reduced-motion:no-preference){.threadRow{transition:transform .12s ease-out}}

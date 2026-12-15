@@ -413,39 +413,52 @@ public final class PhoneUse extends AccessibilityService {
         }
     }
     private Screen last;
+    private volatile String inspectionError;
+    private Screen unavailable(String code){inspectionError=code;return null;}
     private Screen screen(long ticket) {
-        try {return inspect(ticket);}
-        catch(RuntimeException changed) {return null;}
+        // Let transient focus changes after tapping the approval overlay settle.
+        // Retry only reads. Never replay a gesture or approve a new screen.
+        for(int attempt=0;attempt<3 && ticket==inspection;attempt++){
+            inspectionError="[PHONE_STALE] Refresh the app preview.";
+            if(attempt!=0)SystemClock.sleep(120);
+            try{
+                Screen s=inspect(ticket);
+                if(s!=null || !inspectionError.startsWith("[PHONE_STALE]"))return s;
+            }catch(RuntimeException changed){ /* stale accessibility node */ }
+        }
+        return null;
     }
     private boolean unlocked() {
         return !getSystemService(KeyguardManager.class).isDeviceLocked()
             && getSystemService(PowerManager.class).isInteractive();
     }
     private Screen inspect(long ticket) {
-        if (!unlocked()) return null;
+        if (!unlocked()) return unavailable("[PHONE_LOCKED] Unlock the phone first.");
         boolean fresh=Build.VERSION.SDK_INT>=34 && clearCache();
         AccessibilityNodeInfo root=getRootInActiveWindow();
         if(root==null || !root.refresh() || root.getPackageName()==null) return null;
         Screen s=new Screen();
         s.pkg=root.getPackageName().toString();
-        if (s.pkg.equals(getPackageName()) || s.pkg.startsWith("com.android.") ||
-            s.pkg.equals("android") || s.pkg.matches("(?i).*(permission|settings|systemui|installer|keystore|auth|bank|wallet|passwor|pay|credential|security|keyguard|launcher).*")) return null;
+        if(s.pkg.equals(getPackageName()))return unavailable("[PHONE_FOREGROUND] Switch to the target app before previewing.");
+        if (s.pkg.startsWith("com.android.") ||
+            s.pkg.equals("android") || s.pkg.matches("(?i).*(permission|settings|systemui|installer|keystore|auth|bank|wallet|passwor|pay|credential|security|keyguard|launcher).*")) return unavailable("[PHONE_PRIVATE] Protected app. Choose a different app.");
         s.window=root.getWindowId();
         ArrayDeque<AccessibilityNodeInfo> nodes=new ArrayDeque<>();
         nodes.add(root);
         StringBuilder list=new StringBuilder();
         int seen=0;
         while(!nodes.isEmpty()) {
-            if(ticket!=inspection || ++seen>400) return null;
+            if(ticket!=inspection)return null;
+            if(++seen>1600)return unavailable("[PHONE_COMPLEX] Too many controls. Open a simpler screen.");
             AccessibilityNodeInfo node=nodes.removeFirst();
             if(!node.isVisibleToUser()) continue;
-            if(sensitive(node))return null;
+            if(sensitive(node))return unavailable("[PHONE_PRIVATE] Sensitive screen. Choose another screen.");
             if(node.isEnabled() && (node.isEditable() || node.isClickable() ||
                     node.isLongClickable() || node.isScrollable()) && s.controls.size()<20) {
                 if(!fresh && (!node.refresh() || !node.isEnabled() ||
                     sensitive(node) || !node.isVisibleToUser()))return null;
                 String name=node.isEditable()?emptySearch(node):labelOf(node);
-                if(PhoneAction.privateLabel(name))return null;
+                if(PhoneAction.privateLabel(name))return unavailable("[PHONE_PRIVATE] Sensitive controls cannot be shared.");
                 if(name.length()<=55){
                     Control control=new Control(node,name);
                     if(!control.actions.isEmpty()){
@@ -455,7 +468,7 @@ public final class PhoneUse extends AccessibilityService {
                 }
             }
             if(node.isEditable())continue;
-            if(node.getChildCount()>400-nodes.size()) return null;
+            if(node.getChildCount()>1600-seen-nodes.size())return unavailable("[PHONE_COMPLEX] Too many controls. Open a simpler screen.");
             for(int i=0;i<node.getChildCount();i++) {
                 if(ticket!=inspection)return null;
                 AccessibilityNodeInfo c=node.getChild(i);
@@ -472,6 +485,18 @@ public final class PhoneUse extends AccessibilityService {
         if(!ok) {last=null; approvedApp=null;}
         handler.removeCallbacks(timeout);
         CoreProcess c=target;target=null;
+        if(!ok && owner!=null && result.startsWith("[PHONE_")) {
+            String code=result.split(" ",2)[0];
+            String hint;
+            switch(code){
+                case "[PHONE_FOREGROUND]":hint="请先切到目标应用再预览";break;
+                case "[PHONE_LOCKED]":hint="请先解锁手机";break;
+                case "[PHONE_PRIVATE]":hint="当前页面涉及隐私，无法操作";break;
+                case "[PHONE_COMPLEX]":hint="当前页面控件过多";break;
+                default:hint="请重新预览并选择可用操作";
+            }
+            owner.toast(tr(code+" "+hint,result));
+        }
         c.reply(requestId,ok,result);
         requestId=null;
         expanded=false;draw();
@@ -506,7 +531,9 @@ public final class PhoneUse extends AccessibilityService {
         },yes,()->{
             if(core!=target || id!=requestId)return;
             core.phoneReview(requestTurn,id,false);
-            action.run();
+            handler.postDelayed(()->{
+                if(core==target && id==requestId)action.run();
+            },140);
         });
         int width=Math.max(1,Math.min(dp(338),areaWidth-dp(24)));
         int height=Math.max(1,areaHeight-dp(24));
@@ -558,10 +585,13 @@ public final class PhoneUse extends AccessibilityService {
         PhoneAction op=request.op;
         int index=request.index;
         boolean view=op==PhoneAction.VIEW;
-        if(s==null || (!view && (!s.same(last) || !s.pkg.equals(approvedApp))) ||
-           (op.indexed() && (index<0 || index>=s.controls.size() ||
+        if(s==null){finish(false,inspectionError);return;}
+        if(!view && (!s.same(last) || !s.pkg.equals(approvedApp))){
+            finish(false,"[PHONE_STALE] Request phone_view again before this action.");return;
+        }
+        if((op.indexed() && (index<0 || index>=s.controls.size() ||
                 !s.controls.get(index).actions.contains(op)))) {
-            finish(false,"Control unavailable or screen changed"); return;
+            finish(false,"[PHONE_ACTION] Use a supported action and index from phone_view."); return;
         }
         PhonePanel panel=card();
         details(panel,s,request);
@@ -574,6 +604,7 @@ public final class PhoneUse extends AccessibilityService {
         PhoneAction op=request.op;
         Screen now=screen(ticket);
         if(inspection!=ticket)return;
+        if(now==null){complete(ticket,false,inspectionError);return;}
         if(!reviewed.same(now)){complete(ticket,false,"Screen changed");return;}
         Control control=op.indexed()?now.controls.get(request.index):null;
         if(control!=null && !control.ready(now.pkg,now.window,op)){

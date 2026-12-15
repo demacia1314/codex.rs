@@ -84,6 +84,8 @@ fn fork_button(ui: &mut Ui, start: Pos2, wide: bool, enabled: bool) -> Response 
 #[derive(Default)]
 pub(super) struct Navigation {
     pub manage: Option<actions::Manage>,
+    selection: Option<HashMap<String, Thread>>,
+    fades: Vec<(Rect, Instant)>,
     avatar_login: bool,
     pub search_scope: Scope,
     search_time: Option<Instant>,
@@ -480,7 +482,7 @@ impl App {
     }
 
     fn new_project_chat(&mut self, cwd: String) {
-        if !self.chat.active.id.is_empty() {
+        if self.chat.temporary || !self.chat.active.id.is_empty() || self.chat.has_input() {
             self.nav.history.push(self.chat.active.clone());
         }
         self.nav.forward.clear();
@@ -564,8 +566,22 @@ impl App {
         self.jump(thread);
     }
     fn jump(&mut self, target: Thread) {
-        if target.id.is_empty() {
-            self.new_chat(target.cwd);
+        if target.ephemeral {
+            if let Some(i) = self
+                .chat
+                .background
+                .iter()
+                .position(|s| s.temporary && s.active.draft_key == target.draft_key)
+            {
+                self.chat.activate(i);
+                self.reset_view();
+            }
+        } else if target.id.is_empty() {
+            self.chat.reopen_draft(target);
+            self.chat
+                .use_model(self.settings.pool, &self.settings.model);
+            self.reset_view();
+            self.prompt_refresh.request(&self.ctx);
         } else {
             if self.chat.active.id == target.id {
                 self.chat.cancel_navigation();
@@ -756,9 +772,35 @@ impl App {
             0,
             |_| {},
             |ui| {
-                if row(ui, Art::Write, crate::i18n::text("新建对话"), false, None).clicked() {
-                    self.new_project_chat(self.chat.active.cwd.clone());
-                }
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 32. - ui.spacing().item_spacing.x).max(1.);
+                    if ui
+                        .allocate_ui_with_layout(
+                            vec2(width, 35.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                row(ui, Art::Write, crate::i18n::text("新建对话"), false, None)
+                                    .clicked()
+                            },
+                        )
+                        .inner
+                    {
+                        self.new_project_chat(self.chat.active.cwd.clone());
+                    }
+                    if tool(
+                        ui,
+                        Icon::EyeOff,
+                        tr(
+                            "临时对话 · 关闭应用后清除",
+                            "Temporary chat · cleared on exit",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        self.new_project_chat(self.chat.active.cwd.clone());
+                        self.chat.start_temporary();
+                    }
+                });
                 if row(
                     ui,
                     Art::Search,
@@ -830,6 +872,7 @@ impl App {
                 }
             });
         }
+        self.selection_bar(ui);
         let library = self.history_modes(ui);
         let available = (ui.available_height() - 61.0).max(70.0);
         let mut open = None;
@@ -865,7 +908,37 @@ impl App {
             }
             let pins: HashSet<_> = self.settings.pinned.iter().map(String::as_str).collect();
             let mut pinned = Vec::new();
-            for thread in &self.chat.history {
+            let drafts: Vec<_> = self
+                .chat
+                .recent_drafts
+                .iter()
+                .filter(|d| d.thread.is_empty())
+                .map(|d| Thread {
+                    draft_key: d.key.clone(),
+                    cwd: d.cwd.clone(),
+                    updated: d.updated,
+                    title: d
+                        .text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| short(l, 65))
+                        .unwrap_or_else(|| tr("未发送的附件", "Unsent attachment").into()),
+                    ..Default::default()
+                })
+                .collect();
+            let temporary = std::iter::once((
+                &self.chat.active,
+                self.chat.temporary,
+                self.chat.link_origin.is_empty(),
+            ))
+            .chain(
+                self.chat
+                    .background
+                    .iter()
+                    .map(|s| (&s.active, s.temporary, s.link_origin.is_empty())),
+            )
+            .filter_map(|(t, temp, local)| (temp && local).then_some(t));
+            for thread in temporary.chain(&drafts).chain(&self.chat.history) {
                 if !query.is_empty()
                     && !thread.title.to_lowercase().contains(&query)
                     && !thread.preview.to_lowercase().contains(&query)
@@ -895,8 +968,13 @@ impl App {
                     |_| {},
                     |ui| {
                         for thread in pinned {
-                            if let Some(choice) = actions::history_row(ui, &self.chat, thread, true)
-                            {
+                            if let Some(choice) = actions::history_row(
+                                ui,
+                                &self.chat,
+                                thread,
+                                true,
+                                self.nav.selection.as_ref(),
+                            ) {
                                 action = Some((thread.clone(), choice));
                             }
                         }
@@ -906,6 +984,7 @@ impl App {
             let max = panes.space(ui, 3, 0, 0.);
             let mut add = false;
             let mut pick_folder = false;
+            let mut select = false;
             let ready = self.chat.ready;
             let mut more = false;
             panes.panel(
@@ -914,6 +993,15 @@ impl App {
                 (max, max),
                 groups.len(),
                 |ui| {
+                    if tool(
+                        ui,
+                        Icon::Trash2,
+                        tr("批量删除会话", "Delete multiple conversations"),
+                    )
+                    .clicked()
+                    {
+                        select = true;
+                    }
                     if tool(ui, Icon::FolderPlus, crate::i18n::text("添加项目")).clicked() {
                         add = true;
                     }
@@ -938,6 +1026,7 @@ impl App {
                         if !query.is_empty() && threads.is_empty() {
                             continue;
                         }
+                        let threads = crate::chat::thread_tree(&threads);
                         let expanded = self
                             .nav
                             .expanded
@@ -945,7 +1034,7 @@ impl App {
                             .or_insert(index == 0 || Some(index) == active_group);
                         let locate = reveal
                             .as_ref()
-                            .and_then(|(id, _)| threads.iter().position(|t| &t.id == id));
+                            .and_then(|(id, _)| threads.iter().position(|(t, _)| &t.id == id));
                         if locate.is_some() {
                             *expanded = true;
                         }
@@ -1046,12 +1135,33 @@ impl App {
                                     .min(threads.len())
                                     .max(first);
                                 tree.add_space(first as f32 * 33.);
-                                for &thread in &threads[first..end] {
+                                for &(thread, depth) in &threads[first..end] {
+                                    let indent = (depth.min(8) as f32 * 15.)
+                                        .min(tree.available_width() * 0.42);
+                                    let at = tree.next_widget_position();
+                                    if depth != 0 {
+                                        let x = at.x + indent - 8.;
+                                        let stroke =
+                                            Stroke::new(1_f32, muted(&tree).gamma_multiply(0.7));
+                                        tree.painter().vline(x, at.y - 2. ..=at.y + 15., stroke);
+                                        tree.painter().hline(x..=at.x + indent, at.y + 15., stroke);
+                                    }
+                                    let rect = Rect::from_min_size(
+                                        at + vec2(indent, 0.),
+                                        vec2(tree.available_width() - indent, 31.),
+                                    );
+                                    let mut child = tree.new_child(
+                                        UiBuilder::new()
+                                            .max_rect(rect)
+                                            .id_salt((&thread.id, &thread.draft_key)),
+                                    );
+                                    tree.advance_cursor_after_rect(rect);
                                     if let Some(choice) = actions::history_row(
-                                        &mut tree,
+                                        &mut child,
                                         &self.chat,
                                         thread,
                                         pins.contains(thread.id.as_str()),
+                                        self.nav.selection.as_ref(),
                                     ) {
                                         action = Some((thread.clone(), choice));
                                     }
@@ -1066,6 +1176,14 @@ impl App {
                     }
                 },
             );
+            if select {
+                self.nav.selection.get_or_insert_with(HashMap::new);
+                self.nav.searching = false;
+                if panes.folded[3] {
+                    panes.folded[3] = false;
+                    panes.save = true;
+                }
+            }
             self.nav.reveal = reveal;
             if more {
                 self.chat.list(true);
@@ -1083,6 +1201,7 @@ impl App {
         } else if panes.drag {
             self.settings.sidebar_sizes = panes.sizes;
         }
+        self.paint_deletions(ui);
         if refresh {
             self.chat.list(false);
         }

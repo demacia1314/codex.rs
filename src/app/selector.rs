@@ -9,7 +9,6 @@ mod reasoning;
 
 #[derive(Default)]
 pub(super) struct Picker {
-    pub confirm: Option<(String, bool, String)>,
     provider: String,
     search: String,
     cursor: Option<usize>,
@@ -369,56 +368,6 @@ impl App {
 const DIRECT: &str = "direct";
 const AUTO: &str = "pool";
 impl App {
-    pub(super) fn route_dialog(&mut self, ctx: &Context) {
-        let Some((source, pool, model)) = &self.picker.confirm else {
-            return;
-        };
-        if *source != self.chat.active.id || !self.chat.adjustable() {
-            self.picker.confirm = None;
-            return;
-        }
-        let mut proceed = false;
-        let mut cancel = false;
-        let title = self
-            .settings
-            .scoped_model(model)
-            .map(|(p, m)| format!("{}  /  {m}", p.name))
-            .unwrap_or_else(|| {
-                format!(
-                    "{}  /  {}",
-                    if *pool {
-                        tr("聚合", "Aggregate")
-                    } else {
-                        "Codex"
-                    },
-                    if model.is_empty() {
-                        text("默认模型")
-                    } else {
-                        model
-                    }
-                )
-            });
-        let modal=crate::app::overlay(ctx,Id::new("change-engine")).show(ctx,|ui|{
-            ui.set_width(396.);
-            heading(ui,tr("在分支中切换线路","Switch routes in a new branch"),accent(ui));
-            ui.label(title);
-            if self.chat.busy {
-                ui.colored_label(ui.visuals().warn_fg_color, tr("原任务将在后台继续执行。","The original task keeps running in the background."));
-            }
-            ui.label(tr("原对话会保留。新分支继承历史和草稿，权限重置为只读。下次发送时，新供应商将收到对话上下文。","The original stays intact. The new branch keeps history and your draft, with read-only access. Your next message will share context with the selected provider."));
-            ui.add_space(8.);
-            ui.horizontal(|ui|{
-                cancel=ui.pixel_button(text("取消")).clicked();
-                proceed=primary(ui,tr("创建分支并切换","Branch and switch")).clicked();
-            });
-        });
-        if proceed && let Some((_, pool, model)) = self.picker.confirm.take() {
-            self.chat.fork_route(pool, model);
-        } else if cancel || modal.should_close() {
-            self.picker.confirm = None;
-        }
-    }
-
     pub(super) fn model_picker(&mut self, ui: &mut Ui, compact: bool) {
         let (source, title, provider) = if !self.chat.pool {
             (
@@ -763,7 +712,10 @@ impl App {
                 let note = if changes {
                     tr("仅显示已保存的供应商", "Showing saved providers")
                 } else if !self.chat.active.id.is_empty() && self.chat.pool != (id != DIRECT) {
-                    tr("跨线路将创建分支", "Switching routes creates a branch")
+                    tr(
+                        "下次发送将在原对话切换线路并共享上下文",
+                        "Next send shares this chat’s context with the new provider",
+                    )
                 } else if id == AUTO {
                     tr("遵循已保存的路由策略", "Uses saved routing policy")
                 } else if id != DIRECT {
@@ -790,9 +742,7 @@ impl App {
         }
         if let Some((pool, model)) = selection {
             self.select_model(pool, model);
-            if self.picker.confirm.is_none() {
-                ui.memory_mut(|m| m.request_focus(Id::new("draft")));
-            }
+            ui.memory_mut(|m| m.request_focus(Id::new("draft")));
         }
     }
 }

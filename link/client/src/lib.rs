@@ -33,6 +33,55 @@ use serde_json::{Value as V, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use transport::{Event, Transport};
+// Preserve sibling recency. A new reply to a deep fork lifts its whole family.
+// Missing parents (filtered, archived or on a later page) stay visible as roots.
+pub fn thread_order<'a>(links: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(usize, usize)> {
+    let rows: Vec<_> = links.collect();
+    let ids: std::collections::HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.0.is_empty())
+        .map(|(i, t)| (t.0, i))
+        .collect();
+    let mut children = vec![Vec::new(); rows.len()];
+    let mut roots = vec![None; rows.len()];
+    let mut seen = vec![false; rows.len()];
+    let mut out = Vec::with_capacity(rows.len());
+    let mut stack = Vec::new();
+    for (i, t) in rows.iter().enumerate() {
+        if let Some(&p) = ids.get(t.1)
+            && p != i
+        {
+            children[p].push(i);
+            roots[i] = Some(p);
+        }
+    }
+    for i in 0..rows.len() {
+        if seen[i] {
+            continue;
+        }
+        let mut root = i;
+        for _ in 0..rows.len() {
+            let Some(p) = roots[root] else {
+                break;
+            };
+            if seen[p] {
+                break;
+            }
+            root = p;
+        }
+        stack.push((root, 0));
+        while let Some((at, depth)) = stack.pop() {
+            if std::mem::replace(&mut seen[at], true) {
+                continue;
+            }
+            out.push((at, depth));
+            stack.extend(children[at].iter().rev().map(|&child| (child, depth + 1)));
+        }
+    }
+    out
+}
+
 fn txt(v: &V) -> &str {
     v.as_str().unwrap_or_default()
 }
@@ -132,6 +181,8 @@ pub struct Link {
     data: Arc<V>,
     target: String,
     pin: String,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) deleting: Option<(String, String, Instant)>,
     view: V,
     sync_wait: Option<remote_sync::Wait>,
     text_receipt: Option<remote_send::Receipt>,
@@ -193,6 +244,8 @@ impl Link {
             data: Arc::default(),
             target: String::new(),
             pin: String::new(),
+            #[cfg(any(target_os = "android", test))]
+            deleting: None,
             view: V::Null,
             sync_wait: None,
             text_receipt: None,
@@ -320,7 +373,6 @@ impl Link {
         self.drafts.retain(|(k, _)| k != &key);
         if !text.is_empty() {
             self.drafts.push_front((key, text));
-            self.drafts.truncate(16);
         }
     }
 
@@ -542,6 +594,7 @@ impl Link {
         #[cfg(any(target_os = "android", test))]
         {
             self.retain_attachment_devices(|_| false);
+            self.deleting = None;
             self.clear_mobile_echoes();
         }
         self.edit = None;

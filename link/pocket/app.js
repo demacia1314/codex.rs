@@ -27,6 +27,8 @@ document.querySelectorAll('[data-icon]').forEach(b => icon(b, b.dataset.icon));
 const promptBox = $('#prompt'), timeline = $('#timeline'), rows = $('#rows');
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
 const uuid = () => hex(crypto.getRandomValues(new Uint8Array(16)));
+const lifetime=uuid();
+let deletion;
 const drafts = new Map();
 let session = {}, device = '', pin = '', cursor, revision, devices = [], view = {};
 let connected = false, active = false, control = false;
@@ -59,7 +61,7 @@ $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.3-1';
+const pocketBuild='0.9.5-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -384,8 +386,9 @@ function keepDraft(key, draft) {
   let bytes = 0;
   for (const [k,v] of [...drafts].reverse()) {
     bytes += v.file?.size || 0;
-    if (bytes > 64*1024*1024 || drafts.size > 24 && k === drafts.keys().next().value) {
-      drafts.delete(k);
+    if (bytes > 64*1024*1024 && v.file) {
+      v.file=null;
+      if(!v.text)drafts.delete(k);
     }
   }
 }
@@ -396,6 +399,7 @@ function leave() {
   clearReplySelection();
   resetBranch();
   forkButton.hidden=true;
+  $("#temporary").hidden=true;
   document.body.classList.remove('canFork');
   stopSound(); clips.clear(); endRecord(true); voiceMode(false);
   if (active && (promptBox.value || file)) keepDraft(draftKey(),{text:promptBox.value,file,selection});
@@ -420,19 +424,22 @@ function leave() {
 }
 const latest=$('#latest');
 let scrollingFrame=0, followingFrame=0, jumpFrame=0;
+let trackingLatest=false;
 const gap=()=>timeline.scrollHeight-timeline.clientHeight-timeline.scrollTop;
 function syncJump(){
   scrollingFrame=0;
-  const hide=!active || gap()<=24 || timeline.clientHeight<62;
+  const hide=!active || trackingLatest || gap()<=24 || timeline.clientHeight<62;
   if(hide!==latest.disabled)latest.disabled=hide;
 }
 function stopFollowing(){
+  trackingLatest=false;
   cancelAnimationFrame(jumpFrame);
   cancelAnimationFrame(followingFrame);
   jumpFrame=followingFrame=0;
 }
 function follow(force = false) {
-  if (force || gap()<=24) {
+  if(force)trackingLatest=true;
+  if (trackingLatest) {
     if(followingFrame || jumpFrame)return;
     followingFrame=requestAnimationFrame(()=>{
       followingFrame=0;
@@ -441,15 +448,28 @@ function follow(force = false) {
   } else if(!scrollingFrame)scrollingFrame=requestAnimationFrame(syncJump);
 }
 timeline.addEventListener('scroll',()=>{
+  if(active && !jumpFrame){
+    if(gap()<=2)trackingLatest=true;
+    else if(trackingLatest)follow();
+  }
   if(!scrollingFrame)scrollingFrame=requestAnimationFrame(syncJump);
 },{passive:true});
-for (const name of ['touchstart','wheel','pointerdown']) timeline.addEventListener(name,stopFollowing,{passive:true});
+// A tap, an expanding block or the keyboard moving the viewport is not a
+// request to leave the live reply. Only actual scroll gestures release it.
+timeline.addEventListener('wheel',e=>{if(e.deltaY)stopFollowing();},{passive:true});
+timeline.addEventListener('touchmove',stopFollowing,{passive:true});
+timeline.addEventListener('pointermove',e=>{if(e.buttons && e.movementY)stopFollowing();},{passive:true});
+timeline.addEventListener('pointerdown',e=>{
+  if(e.pointerType==='mouse' && e.clientX>=timeline.getBoundingClientRect().right-14)stopFollowing();
+},{passive:true});
+timeline.addEventListener('keydown',e=>{if(['PageUp','Home','ArrowUp'].includes(e.key))stopFollowing();});
 // WebKit suppresses the synthetic click after preventDefault on a touch
 // pointerdown. Keep mouse focus in the editor without swallowing a tap.
 latest.onpointerdown=e=>{if(e.pointerType==='mouse')e.preventDefault();};
 latest.onclick=()=>{
   if(latest.disabled)return;
   stopFollowing();
+  trackingLatest=true;
   const start=performance.now(), from=timeline.scrollTop;
   const motion=!matchMedia('(prefers-reduced-motion: reduce)').matches;
   function step(time){
@@ -807,7 +827,7 @@ function format(row, node, historical=false) {
 }
 function render() {
   const opening = !active;
-  const bottom = opening || gap()<=24;
+  const bottom = opening || trackingLatest || gap()<=24;
   active = true;
   document.body.classList.remove('switching');
   document.body.classList.add('conversation');
@@ -873,6 +893,8 @@ function render() {
   const count=Number.isSafeInteger(view.queuedCount) && view.queuedCount>0 ? view.queuedCount : 0;
   $('#progress span').textContent=count?t('已排队 '+count,count+' queued'):phases.get(view.stats?.phase)||t('等待回复','Waiting for response');
   $('#create').disabled = !!branch || !connected || !control || !!pending || !view.independent;
+  $('#temporary').hidden=!view.temporarySupported;
+  $('#temporary').disabled=$('#create').disabled;
   if (branch) status(branch.rewind?t('正在撤回','Rewinding'):t('创建分支','Forking'),true);
   else if (connected) {
     const host=devices.find(d => d.id===device)?.label||'PC';
@@ -957,6 +979,10 @@ $('#model').onclick = $('#effort').onclick = settings;
 // mounted during that gap without locking the composer or replaying the send.
 const confirmed=el('div','','confirmed');
 $('#pending').before(confirmed);
+if(typeof ResizeObserver!=='undefined'){
+  const sizes=new ResizeObserver(()=>{if(active)follow();});
+  for(const node of [timeline,rows,confirmed,$('#pending')])sizes.observe(node);
+}
 const clips=new Map();
 const cleanFileName=name=>String(name).replace(/^[a-f\d]{32}-/i,'');
 function matchesItem(row,item){
@@ -1003,7 +1029,7 @@ function finish(ok, message) {
     },32000);
   }
   if (!ok) {
-    if(!pending.choice) {
+    if(!pending.choice && !pending.note) {
       promptBox.value = [pending.text,promptBox.value].filter(Boolean).join('\n');
       file = pending.file;
     }
@@ -1285,13 +1311,15 @@ function projectChoices() {
 function currentProject() {
   return projectChoices().find(p=>p.id===view.projectId);
 }
-function startChat() {
+function startChat(temporary=false) {
+  if(temporary && !view.temporarySupported)return;
+  const prefix=temporary?'draft-temp-':'draft-';
   if (!selectable() || !device || !control || !view.independent) return;
   const owner=device, choices=projectChoices();
   if (!choices.length) {
     // Compatibility with hosts that only know parent thread references.
     const parent=/^[a-zA-Z0-9_-]{1,56}$/.test(view.thread||'')?'_'+view.thread:'';
-    select(device,'draft-'+uuid()+parent);
+    select(device,prefix+uuid()+parent);
     return;
   }
   sheet(t('选择项目文件夹','Choose a project folder'));
@@ -1310,7 +1338,7 @@ function startChat() {
         toast(t('项目已变化，请重新选择','Projects changed. Choose again.'));
         return;
       }
-      select(owner,'draft-'+uuid()+'_p-'+folder.id);
+      select(owner,prefix+uuid()+'_p-'+folder.id);
     });
     b.classList.add('projectRow');
     b.dataset.project=folder.id;
@@ -1330,7 +1358,7 @@ function startChat() {
 function menu() {
   sheet(t('对话','Conversations'));
   if(projectChoices().length && connected && !branch && !pending) {
-    const row=option(t('在项目中新建','New chat in project'),currentProject()?.name,startChat);
+    const row=option(t('在项目中新建','New chat in project'),currentProject()?.name,()=>startChat());
     row.id='chooseProject';
     row.prepend(el('i','','px folder'));
   }
@@ -1358,6 +1386,46 @@ const taskNames=new Map([
   ['queued',t('已排队','Queued')],['finished',t('已完成','Done')],
   ['failed',t('失败','Failed')],['stopped',t('已停止','Stopped')]
 ]);
+async function deleteChat(owner,id){
+  if(deletion || owner!==device || !selectable() || !view.deleteSupported || !pin ||
+     !view.threads?.some(r=>r.id===id && !['running','review','queued'].includes(r.state)))return;
+  const request=envelope('delete');
+  request.action.targetId=id;
+  const item=deletion={owner,id};
+  item.timer=setTimeout(()=>{
+    if(deletion===item){deletion=null;toast(t('删除未确认，请刷新列表','Deletion unconfirmed. Refresh the list.'));}
+  },25000);
+  try{await rpc(request);refresh();}
+  catch(e){if(deletion===item){clearTimeout(item.timer);deletion=null;toast(t('删除失败','Delete failed')+' · '+(e.status||'NETWORK'));}}
+}
+function deletionControls(button,owner,id){
+  const remove=el('span',t('删除','Delete'),'deleteChat');
+  remove.role='button';remove.tabIndex=0;
+  remove.onclick=e=>{e.stopPropagation();deleteChat(owner,id);};
+  remove.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();remove.click();}};
+  button.append(remove);
+  let start;
+  button.onpointerdown=e=>{
+    if(e.isPrimary && e.button===0 && e.target!==remove)start={id:e.pointerId,x:e.clientX,y:e.clientY};
+  };
+  const reset=()=>{start=null;button.style.removeProperty('transform');};
+  button.onpointercancel=reset;
+  button.onpointermove=e=>{
+    if(start?.id!==e.pointerId)return;
+    if(Math.abs(e.clientY-start.y)>22)return reset();
+    const dx=Math.max(0,e.clientX-start.x);
+    button.style.transform='translateX('+Math.min(dx,98)+'px)';
+  };
+  button.onpointerup=e=>{
+    const swipe=start?.id===e.pointerId && e.clientX-start.x>=90 && Math.abs(e.clientY-start.y)<22;
+    reset();
+    if(swipe){
+      button.suppressUntil=performance.now()+450;
+      deleteChat(owner,id);
+    }
+  };
+  button.addEventListener('click',e=>{if(performance.now()<button.suppressUntil){e.preventDefault();e.stopImmediatePropagation();}},true);
+}
 function syncThreadChoices(){
   const list=$('#threadChoices');
   if(!list)return;
@@ -1365,6 +1433,11 @@ function syncThreadChoices(){
   const threads=control && Array.isArray(view.threads)
     ? view.threads.filter(row=>typeof row?.id==='string' && row.id)
       .slice(0,24).sort((a,b)=>Number(!!b.pinned)-Number(!!a.pinned)) : [];
+  for(const [key,draft] of drafts){
+    if(!key.startsWith(owner+'/draft-') || key.startsWith(owner+'/draft-temp-'))continue;
+    const id=key.slice(owner.length+1);
+    if(!threads.some(r=>r.id===id))threads.unshift({id,title:draft.text?.slice(0,48)||draft.file?.name,local:true});
+  }
   search.hidden=threads.length<=2 && !search.value;
   const query=search.value.trim().toLowerCase();
   const counts=new Map();
@@ -1376,11 +1449,11 @@ function syncThreadChoices(){
     const id=thread.id;
     if(shown.has(id))continue;
     shown.add(id);
-    const current=id===view.thread;
+    const current=id===(view.thread||pin);
     const draft=current ? !!(promptBox.value || file) : drafts.has(owner+'/'+id);
     const state=thread.state || (current && view.busy?'running':'');
     const title=typeof thread.title==='string' && thread.title || id;
-    const detail=[phases.get(thread.phase)||taskNames.get(state),counts.get(thread.title)>1?'#'+id.slice(-6):'',
+    const detail=[thread.temporary?t('临时','Temp'):'',phases.get(thread.phase)||taskNames.get(state),counts.get(thread.title)>1?'#'+id.slice(-6):'',
       draft?t('草稿','Draft'):'',current?'✓':thread.pinned?'★':''].filter(Boolean).join(' · ');
     let button=prior.get(id);
     prior.delete(id);
@@ -1392,7 +1465,11 @@ function syncThreadChoices(){
       button.prepend(el('i','','px chat'));
       button.append(el('small'));
       button.dataset.thread=id;
+      if(view.deleteSupported && !thread.local)deletionControls(button,owner,id);
     }
+    const depth=Math.min(5,Math.max(0,Number(thread.depth)||0));
+    button.style.paddingInlineStart=depth?(12+depth*14)+'px':'';
+    button.classList.toggle('childThread',depth>0);
     const name=button.querySelector('span'), sub=button.querySelector('small');
     if (name.textContent!==title) name.textContent=title;
     if (sub.textContent!==detail) sub.textContent=detail;
@@ -1407,7 +1484,10 @@ function syncThreadChoices(){
   for(const old of prior.values())old.remove();
 }
 $('#nav').onclick = menu;
-$('#create').onclick = startChat;
+$('#create').onclick=()=>startChat();
+$('#temporary').onclick=()=>startChat(true);
+$('#temporary').append(el('span',t('临时','Temp')));
+$('#temporary').ariaLabel=t('新建临时对话','New temporary chat');
 async function completeLogout(id){
   if(!id)return;
   try{await rpc({op:'logout'},new AbortController(),{cookie:true,id});}
@@ -1424,7 +1504,8 @@ async function completeLogout(id){
   if(storage.get('signout')===id)storage.put('signout','');
 }
 function logout(remote) {
-  if(remote && !selectable())return;
+  resetBranch();
+  if(deletion){clearTimeout(deletion.timer);deletion=null;}
   const old=session;
   ++loginAttempt;
   restoring=false;
@@ -1589,7 +1670,7 @@ async function pollOnce(g,reread=false) {
   if (g!==generation || document.hidden || navigationTimer) return;
   poll = new AbortController();
   try {
-    const request={op:'sync',device,pin,cursor,revision,ack:home.ack()};
+    const request={op:'sync',device,pin,lifetime,cursor,revision,ack:home.ack()};
     if(reread && pin)request.refresh=true;
     const r = await rpc(request,poll);
     if (g !== generation) return;
@@ -1621,6 +1702,17 @@ async function pollOnce(g,reread=false) {
       home.paint();
     } else if (r.pin === pin && r.device === device && r.view) {
       const next = r.view;
+      if(deletion && deletion.owner===device && next.deleteAck?.id===deletion.id){
+        const {id}=deletion;
+        clearTimeout(deletion.timer);deletion=null;
+        if(next.deleteAck.ok){
+          drafts.delete(device+'/'+id);
+          if(pin===id){
+            promptBox.value='';file=null;closeSheet();
+            return select(device,'draft-'+uuid());
+          }
+        } else toast(t('删除失败','Delete failed')+' · '+next.deleteAck.code);
+      }
       if (next.independent && control && !pin && next.thread) return select(device,next.thread);
       // A matching envelope can still contain an old public view. Keep the
       // previous transcript read-only and explicitly request a fresh snapshot.
@@ -1794,16 +1886,16 @@ async function transfer(item,body) {
   }
 }
 let lastSend=-Infinity;
-async function send(mode=primaryMode(),choice=null) {
+async function send(mode=primaryMode(),choice=null,note=null) {
   if (choice && (mode!=='steer' || !replyEnabled() || liveQuestion()?.questionId!==choice.id))return;
-  if ((!choice && $('#send').disabled) || pending || !active || !connected || !control || branch) return;
+  if ((!choice && !note && $('#send').disabled) || pending || !active || !connected || !control || branch) return;
   if (mode==='stop') return performance.now()-lastSend>=300 && primaryMode()==='stop' && command('stop');
   if (mode==='blocked')return;
   if (mode==='send' ? view.busy : !canFollow(mode)) return;
-  if (!choice && (!(promptBox.value.trim() || file) || (file && (!view.uploads || !pin))))return;
+  if (!choice && !note && (!(promptBox.value.trim() || file) || (file && (!view.uploads || !pin))))return;
   stopSound();
-  const text = choice?choice.text:promptBox.value.trim();
-  const attachment=choice?null:file;
+  const text = note?'':choice?choice.text:promptBox.value.trim();
+  const attachment=choice?null:note||file;
   const body = envelope('message',text);
   if(choice){
     delete body.action.preferences;
@@ -1811,7 +1903,7 @@ async function send(mode=primaryMode(),choice=null) {
     body.action.picks=choice.picks;
   }
   const identity={text,name:attachment?.name};
-  const item = pending = {...identity,file:attachment,choice:choice && {id:choice.id,turn:view.turn,thread:view.thread},id:uuid(),receipt:!!attachment || !!view.messageAckSupported,
+  const item = pending = {...identity,note:!!note,file:attachment,choice:choice && {id:choice.id,turn:view.turn,thread:view.thread},id:uuid(),receipt:!!attachment || !!view.messageAckSupported,
     mode,queued:mode==='queue',
     matches:(view.rows || []).filter(x=>matchesItem(x,identity)).length +
       [...confirmed.children].filter(n=>n.receipt.text===text && n.receipt.name===identity.name).length};
@@ -1822,7 +1914,7 @@ async function send(mode=primaryMode(),choice=null) {
   if (item.receipt && !attachment) body.action.messageId = item.id;
   lastSend=performance.now();
   startEcho(text,attachment);
-  if(!choice){file = null; promptBox.value = '';}
+  if(!choice && !note){file = null; promptBox.value = '';}
   changeDraft();
   const expire = () => {if (pending === item) finish(false);};
   try {
@@ -1989,9 +2081,11 @@ function encodeClip(r,samples,length) {
       dismissEncoding();
       if(!currentClip(r))return;
       const seconds=Math.ceil(length/16000);
-      file=new File([e.data],'voice-'+seconds+'s-'+uuid().slice(0,10)+'.wav',{type:'audio/wav'});
-      file.seconds=seconds;
-      voiceMode(false);changeDraft();
+      const note=new File([e.data],'voice-'+seconds+'s-'+uuid().slice(0,10)+'.wav',{type:'audio/wav'});
+      note.seconds=seconds;
+      const mode=!view.busy?'send':canFollow('steer')?'steer':canFollow('queue')?'queue':null;
+      if(!mode)return toast(t('当前无法发送语音','Voice unavailable in this chat'));
+      send(mode,null,note);
     };
     worker.postMessage(samples,[samples.buffer||samples]);
   } catch {clipError(r);}
@@ -2048,7 +2142,7 @@ hold.onpointerdown=async e=>{
     rec.onerror=interrupt;
     rec.start();r.started=performance.now();
     clearTimeout(r.timer);
-    r.timer=setTimeout(()=>{if(recording===r) endRecord(hold.classList.contains('cancel'));},90000);
+    r.timer=setTimeout(()=>{if(recording===r){endRecord(true);toast(t("录音超过 90 秒，已取消","Recording cancelled at 90 seconds"));}},90000);
     const tick=()=>badge.querySelector('span').textContent=Math.min(90,Math.ceil((performance.now()-r.started)/1000))+' s / 90 s';
     tick();r.tick=setInterval(tick,500);
     badge.hidden=false;
@@ -2061,7 +2155,7 @@ hold.onpointerdown=async e=>{
   }
 };
 function recordHint(cancel){
-  return cancel?t('松开取消','Release to cancel'):t('松开完成 · 上滑取消','Release to finish · Slide up to cancel');
+  return cancel?t('松开取消','Release to cancel'):t('松开发送 · 上滑取消','Release to send · Slide up to cancel');
 }
 hold.onpointermove=e=>{
   if(!recording || e.pointerId!==recording.id) return;
@@ -2087,7 +2181,7 @@ function viewport(){
   const key=[height,innerWidth,offset,keyboard].join('/');
   if(key===lastViewport)return;
   lastViewport=key;
-  const stick=active && gap()<=24;
+  const stick=active && (trackingLatest || gap()<=24);
   if(keyboard){
     root.style.setProperty('--height',height+'px');
     root.style.setProperty('--offset',offset+'px');

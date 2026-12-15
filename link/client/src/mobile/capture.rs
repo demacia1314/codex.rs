@@ -79,6 +79,7 @@ pub(crate) struct Capture {
     playing: bool,
     pub(crate) voice: bool,
     hold: Option<f32>,
+    released_note: Option<u64>,
     requests: VecDeque<String>,
     drafts: VecDeque<(DraftKey, Attachment)>,
     recent: Option<(DraftKey, String, Attachment)>,
@@ -132,6 +133,9 @@ impl Capture {
         }
     }
 
+    pub(super) fn take_released_note(&mut self) -> bool {
+        self.released_note.take() == Some(self.id) && self.recorded()
+    }
     pub(super) fn recorded(&self) -> bool {
         matches!(&self.stage, Stage::Ready(file) if file.seconds > 0)
     }
@@ -591,6 +595,14 @@ impl Link {
                 let name = txt(&v[3]).to_owned();
                 let size = v[4].as_u64().unwrap_or(0);
                 if local(&path) && (1..=MAX_BYTES).contains(&size) && transfer::valid(&name) {
+                    if v[6].as_u64().unwrap_or(0) > 0 {
+                        if !matches!(capture.stage, Stage::Finishing) {
+                            discard(&path);
+                            capture.clear();
+                            return;
+                        }
+                        capture.released_note = Some(capture.id);
+                    }
                     capture.voice = false;
                     capture.hold = None;
                     capture.stage_file(Attachment {
@@ -636,7 +648,11 @@ impl Link {
         };
         let path = file.path.clone();
         let name = file.name.clone();
-        let text = self.inputs[5].clone();
+        let text = if file.seconds > 0 {
+            String::new()
+        } else {
+            self.inputs[5].clone()
+        };
         if self.send_attachment(ctx, &text, &path, &name, mode) {
             // Ownership now belongs to the upload worker, never unlink here.
             self.capture.request("cancel");
@@ -843,7 +859,11 @@ impl Link {
         let label = if abandon {
             tr(en, "松开取消", "Release to cancel")
         } else if held {
-            tr(en, "松开完成 · 上滑取消", "Release · Slide up to cancel")
+            tr(
+                en,
+                "松开发送 · 上滑取消",
+                "Release to send · Slide up to cancel",
+            )
         } else if self.capture.active() {
             tr(en, "处理中…", "Saving…")
         } else {
@@ -1171,6 +1191,39 @@ impl Link {
                 );
             }
             Stage::Empty => {}
+        }
+    }
+}
+
+impl Link {
+    pub(crate) fn forget_mobile_chat(&mut self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let target = &self.target;
+        let matches = |k: &DraftKey| k.device == *target && k.thread == id;
+        self.drafts.retain(|(k, _)| !matches(k));
+        let cap = &mut self.capture;
+        for files in [&mut cap.drafts, &mut cap.notes] {
+            files.retain(|(key, file)| {
+                if matches(key) {
+                    discard(&file.path);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if cap.recent.as_ref().is_some_and(|(k, _, _)| matches(k))
+            && let Some((_, _, file)) = cap.recent.take()
+        {
+            discard(&file.path);
+        }
+        if self.pin == id {
+            cap.clear();
+            self.inputs[5].clear();
+            self.destination = None;
+            self.commit_edit(None);
         }
     }
 }

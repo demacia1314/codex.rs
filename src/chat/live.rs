@@ -54,7 +54,7 @@ session_fields! {
     approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
     child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,
     listing_children:bool,agent_error:String,agent_read:Option<u64>, preview_agent:String, agent_messages:Vec<Entry>,
-    route_change:Option<(bool,String)>, tier:Option<String>, report:Value, queued:Vec<Value>, temporary:bool, loaded:bool, instructions:Option<Vec<String>>,
+    tier:Option<String>, report:Value, queued:Vec<Value>, temporary:bool, media_root:Option<tempfile::TempDir>, loaded:bool, instructions:Option<Vec<String>>,
     goal:Value, goal_pending:bool, submitted:String, submitted_command:bool,
     prepared:Vec<String>,submitted_images:Vec<String>, model:String, pool:bool, access:engine::Access,
     engine_access:Option<engine::Access>, retry_status:String, confirm_full_access:bool,
@@ -334,6 +334,7 @@ impl Chat {
                     *method,
                     "thread/start"
                         | "thread/resume"
+                        | "thread/unsubscribe"
                         | "thread/settings/update"
                         | "thread/live-settings"
                         | "thread/fork"
@@ -442,6 +443,7 @@ impl Chat {
     }
     fn must_keep(&self) -> bool {
         self.link_hold
+            || self.temporary
             || self.busy
             || !self.approvals.is_empty()
             || !self.queued.is_empty()
@@ -450,6 +452,76 @@ impl Chat {
                 .values()
                 .any(|m| matches!(*m, "thread/queue/add" | "thread/queue/start" | "turn/steer"))
     }
+    pub(crate) fn start_temporary(&mut self) {
+        self.temporary = true;
+        self.active.ephemeral = true;
+        self.media_root = tempfile::Builder::new()
+            .prefix("codex-chat-")
+            .tempdir()
+            .ok();
+        self.active.title = if crate::i18n::english() {
+            "Temporary chat"
+        } else {
+            "临时对话"
+        }
+        .into();
+    }
+
+    pub(crate) fn close_temporary(&mut self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let id = if self.temporary && self.active.draft_key == key && !self.busy {
+            let id = self.active.id.clone();
+            self.temporary = false;
+            self.link_hold = false;
+            self.queued.clear();
+            self.draft.clear();
+            self.images.clear();
+            self.reset(self.active.cwd.clone());
+            id
+        } else if let Some(i) = self
+            .background
+            .iter()
+            .position(|s| s.temporary && !s.busy && s.active.draft_key == key)
+        {
+            self.background.remove(i).active.id
+        } else {
+            return;
+        };
+        self.release_temporary(&id);
+    }
+
+    fn release_temporary(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.outcomes.remove(id);
+            self.recent_usage.retain(|(t, _, _)| t != id);
+            self.serial += 1;
+            self.engine.send(
+                json!({"id":self.serial, "method":"thread/unsubscribe","params":{"threadId":id}}),
+            );
+        }
+    }
+
+    pub(crate) fn release_temporary_chats(&mut self) {
+        let docs: Vec<_> = std::iter::once((&self.active, &self.turn, self.temporary))
+            .chain(
+                self.background
+                    .iter()
+                    .map(|s| (&s.active, &s.turn, s.temporary)),
+            )
+            .filter(|(t, _, temp)| *temp && !t.id.is_empty())
+            .map(|(t, turn, _)| (t.id.clone(), turn.clone()))
+            .collect();
+        for (id, turn) in docs {
+            if !turn.is_empty() {
+                self.serial += 1;
+                self.engine.send(json!({"id":self.serial, "method":"turn/interrupt","params":{"threadId":id,"turnId":turn}}));
+            }
+            self.release_temporary(&id);
+        }
+    }
+
     pub(super) fn park(&mut self) {
         if self.must_keep() {
             let mut session = Session::empty();
@@ -613,6 +685,7 @@ impl Chat {
             let discard = count > 0
                 && !s.cached
                 && !s.link_hold
+                && !s.temporary
                 && !s.busy
                 && s.approvals.is_empty()
                 && s.draft.is_empty()

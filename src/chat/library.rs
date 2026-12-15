@@ -1,5 +1,12 @@
 use super::*;
 
+pub(crate) fn thread_tree<'a>(rows: &[&'a Thread]) -> Vec<(&'a Thread, usize)> {
+    codex_link::thread_order(rows.iter().map(|t| (t.id.as_str(), t.forked_from.as_str())))
+        .into_iter()
+        .map(|(i, depth)| (rows[i], depth))
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Library {
     pub hits: Vec<(Thread, String)>,
@@ -10,7 +17,11 @@ pub struct Library {
     pub error: String,
     pub restored: bool,
     pub(super) change: Option<(u64, String, &'static str, String)>,
-    pub removed: Option<String>,
+    pub removed: Vec<(String, bool)>,
+    delete_queue: VecDeque<String>,
+    pub failures: Vec<String>,
+    pub notice: String,
+    deleted_count: usize,
 }
 
 impl Chat {
@@ -26,6 +37,7 @@ impl Chat {
             if old == 0
                 && self.history[0].title == self.active.title
                 && self.history[0].cwd == self.active.cwd
+                && self.history[0].forked_from == self.active.forked_from
             {
                 return;
             }
@@ -126,7 +138,46 @@ impl Chat {
     }
     pub fn managing(&self, id: &str) -> bool {
         self.library.change.as_ref().is_some_and(|c| c.1 == id)
+            || self.library.delete_queue.iter().any(|v| v == id)
     }
+    pub fn delete_chats(&mut self, targets: &[Thread]) {
+        if !self.ready || self.history_pending() || targets.is_empty() {
+            return;
+        }
+        let mut ids = std::collections::HashSet::new();
+        let unique: Vec<_> = targets
+            .iter()
+            .filter(|t| !t.id.is_empty() && !t.ephemeral && ids.insert(&t.id))
+            .collect();
+        self.library.failures.clear();
+        self.library.deleted_count = 0;
+        self.library.delete_queue = thread_tree(&unique)
+            .into_iter()
+            .rev()
+            .map(|(t, _)| t.id.clone())
+            .collect();
+        self.delete_next();
+    }
+
+    fn delete_next(&mut self) {
+        while let Some(id) = self.library.delete_queue.pop_front() {
+            if self.running(&id) {
+                self.library.failures.push(format!("[CHAT_BUSY] {id}"));
+                continue;
+            }
+            self.change_history(&id, "thread/delete", "");
+            return;
+        }
+        let count = self.library.deleted_count;
+        let failed = self.library.failures.len();
+        self.library.notice = if crate::i18n::english() {
+            format!("Deleted {count} · Failed {failed}")
+        } else {
+            format!("已删除 {count} 个会话 · 失败 {failed} 个")
+        };
+        self.refresh_after_edit();
+    }
+
     pub fn change_history(&mut self, id: &str, method: &'static str, name: &str) {
         if !self.ready
             || self.library.change.is_some()
@@ -148,9 +199,7 @@ impl Chat {
         // A list requested while forking may arrive after the archive succeeds.
         // Ignore that snapshot and force a fresh first page. Keep the concurrent
         // subagent lookup, which happens to use the same RPC method.
-        if self.library.request.is_some() {
-            self.invalidate_search();
-        }
+        self.invalidate_search();
         self.pending
             .retain(|id, method| *method != "thread/list" || Some(*id) == self.agent_request);
         self.list(false);
@@ -159,8 +208,32 @@ impl Chat {
     pub(super) fn library_response(&mut self, id: u64, message: &Value) -> bool {
         if self.library.change.as_ref().is_some_and(|c| c.0 == id) {
             let (_, target, method, name) = self.library.change.take().unwrap();
+            if method == "thread/delete" {
+                for (key, ack) in self.link_deletions.values_mut() {
+                    if key == &target && ack.is_null() {
+                        *ack = json!({"id":target,"ok":message["error"].is_null(),"code":message["error"]["code"]});
+                        self.link_ready = true;
+                    }
+                }
+            }
             if !message["error"].is_null() {
-                self.error = error_message(&message["error"]);
+                let mut reason = error_message(&message["error"]);
+                if method == "thread/delete" {
+                    if reason.contains("forked history still references")
+                        || reason.contains("cannot delete thread while attached")
+                    {
+                        let hint = if crate::i18n::english() {
+                            "Delete dependent forks first. Check archived chats too."
+                        } else {
+                            "请先删除依赖它的分支，也请检查归档中的分支。"
+                        };
+                        reason = format!("[FORK_IN_USE] {hint} {reason}");
+                    }
+                    self.library.failures.push(format!("{target} · {reason}"));
+                    self.delete_next();
+                } else {
+                    self.error = reason;
+                }
                 return true;
             }
             if method == "thread/name/set" {
@@ -178,16 +251,27 @@ impl Chat {
                 self.library.hits.retain(|h| h.0.id != target);
                 self.background.retain(|s| s.active.id != target || s.busy);
                 if self.active.id == target && !self.busy {
+                    self.link_hold = false;
                     self.queued.clear();
                     self.reset(self.active.cwd.clone());
                 }
+                self.outcomes.remove(&target);
                 if method == "thread/delete" {
+                    self.library.deleted_count += 1;
+                    self.route_choices.remove(&target);
+                    self.recent_usage.retain(|(id, _, _)| id != &target);
                     self.titles.remove(&target);
                     self.recent_drafts.retain(|d| d.thread != target);
                 }
-                self.library.removed = Some(target);
+                self.library
+                    .removed
+                    .push((target, method == "thread/delete"));
             }
-            self.refresh_after_edit();
+            if method == "thread/delete" {
+                self.delete_next();
+            } else {
+                self.refresh_after_edit();
+            }
             return true;
         }
         let result = &message["result"];
@@ -307,4 +391,81 @@ async fn delayed_pages_do_not_hide_live_sessions_or_publish_temporary_chats() {
     chat.index_current();
     chat.response("thread/list", &json!({"data":[]}));
     assert!(chat.history.is_empty());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn independent_drafts_temporary_sessions_and_in_place_switch() {
+    let (engine, mut wire) = crate::engine::Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    chat.ready = true;
+    chat.reset("C:/project".into());
+    let first = chat.active.clone();
+    chat.draft = "one".into();
+    chat.images.push("one.png".into());
+    chat.reset(first.cwd.clone());
+    let second = chat.active.clone();
+    chat.draft = "two".into();
+    chat.reset(first.cwd.clone());
+    chat.start_temporary();
+    let temp = chat.active.draft_key.clone();
+    chat.draft = "secret".into();
+    chat.reopen_draft(first.clone());
+    assert_eq!(chat.draft, "one");
+    assert_eq!(chat.images, ["one.png"]);
+    chat.reopen_draft(second);
+    assert_eq!(chat.draft, "two");
+    let i = chat.background.iter().position(|s| s.temporary).unwrap();
+    chat.activate(i);
+    assert_eq!(chat.draft, "secret");
+    assert!(chat.recent_drafts.iter().all(|d| d.text != "secret"));
+    chat.close_temporary(&temp);
+    assert!(!chat.temporary && chat.draft.is_empty());
+    while wire.try_recv().is_ok() {}
+    chat.active.id = "same".into();
+    chat.active.provider = "openai".into();
+    chat.switch_model(true, "pool-model");
+    chat.draft = "hello".into();
+    chat.send();
+    let off = wire.try_recv().unwrap();
+    assert_eq!(off["method"], "thread/unsubscribe");
+    let ctx = Context::default();
+    chat.dispatch_packet(
+        &ctx,
+        json!({"id":off["id"],"result":{"status":"unsubscribed"}}),
+    );
+    let resume = wire.try_recv().unwrap();
+    assert_eq!(resume["method"], "thread/resume");
+    assert_eq!(resume["params"]["threadId"], "same");
+    chat.dispatch_packet(&ctx,json!({"id":resume["id"],"result":{"modelProvider":POOL,"thread":{"id":"same","modelProvider":POOL}}}));
+    let turn = wire.try_recv().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "same");
+    assert_eq!(turn["params"]["input"][0]["text"], "hello");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn batch_delete_visits_forks_before_parents() {
+    let (engine, mut wire) = crate::engine::Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    chat.ready = true;
+    let parent = Thread::from(&json!({"id":"a","name":"Parent"}));
+    let child = Thread::from(&json!({"id":"b","forkedFromId":"a","name":"Fork · Child"}));
+    let nested = Thread::from(&json!({"id":"c","forkedFromId":"b","name":"分支 · Nested"}));
+    assert_eq!(
+        thread_tree(&[&nested, &child, &parent])
+            .iter()
+            .map(|(t, d)| (t.title.as_str(), *d))
+            .collect::<Vec<_>>(),
+        [("Parent", 0), ("Child", 1), ("Nested", 2)]
+    );
+    chat.delete_chats(&[child, nested, parent]);
+    for id in ["c", "b", "a"] {
+        let call = wire.try_recv().unwrap();
+        assert_eq!(call["method"], "thread/delete");
+        assert_eq!(call["params"]["threadId"], id);
+        chat.dispatch_packet(&Context::default(), json!({"id":call["id"],"result":{}}));
+    }
+    assert_eq!(chat.library.removed.len(), 3);
 }

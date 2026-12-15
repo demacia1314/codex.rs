@@ -174,14 +174,14 @@ impl OnDevice {
                 l("退出 ChatGPT", "Sign out of ChatGPT"),
                 "",
                 "",
-                ready,
+                self.available(link) && !self.loading,
             )
         {
             self.confirm(
                 l("退出 ChatGPT？", "Sign out of ChatGPT?"),
                 l(
-                    "保留本机记录，退出后隐藏该账号的对话。",
-                    "Local history stays on this device. Account chats will be hidden.",
+                    "停止手机操作并隐藏账号对话，保留本机记录。",
+                    "Phone Use will stop. Account chats will be hidden. Local history stays on this device.",
                 ),
                 json!({"op":"signOut"}),
             );
@@ -404,23 +404,6 @@ impl OnDevice {
             valid && !phone,
         ) {
             self.dispatch(link, json!({"op":if official {"newApi"} else {"key"}}));
-        }
-        if official && !locked {
-            let speech = txt(&self.profile["speech"]);
-            if item(
-                ui,
-                Art::Chat,
-                l("语音转写", "Voice transcription"),
-                if speech.is_empty() {
-                    l("仅当前对话", "This chat only")
-                } else {
-                    speech
-                },
-                if speech.is_empty() { "+" } else { "ON" },
-                valid && !phone && !self.loading,
-            ) {
-                self.speech_setup(link, en);
-            }
         }
         if !locked {
             self.account_rows(link, ui, en);

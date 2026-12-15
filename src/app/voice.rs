@@ -9,19 +9,12 @@ const BYTES_PER_SEC: u32 = RATE * 2; // mono, signed 16-bit PCM
 const LIMIT: Duration = Duration::from_secs(90);
 const CAP: usize = BYTES_PER_SEC as usize * LIMIT.as_secs() as usize;
 const HEADER: usize = 44;
-const BARS: usize = 48;
-
-enum Action {
-    Stop,
-    Listen,
-    Attach,
-}
+type Action = ();
 #[derive(Debug, PartialEq)]
 enum Issue {
     Device,
     Short,
     Silent,
-    Playback,
     Save,
 }
 impl Issue {
@@ -39,10 +32,6 @@ impl Issue {
                 "没有检测到声音，请检查麦克风后重录。",
                 "No sound detected. Check your microphone and record again.",
             ),
-            Self::Playback => tr(
-                "无法试听，请检查音频输出。",
-                "Playback failed. Check audio output.",
-            ),
             Self::Save => tr(
                 "无法保存录音，请检查可用空间。",
                 "Can't save this clip. Check free space.",
@@ -53,20 +42,15 @@ impl Issue {
 enum Phase {
     Opening,
     Recording(Instant),
-    Stopping,
-    Review {
-        duration: Duration,
-        peaks: [u16; BARS],
-        playing: Option<Instant>,
-        warning: Option<Issue>,
-    },
-    Saving,
     Saved(tempfile::TempPath),
     Failed(Issue),
 }
 pub(super) struct Session {
     thread: String,
     cwd: String,
+    key: String,
+    y: f32,
+    released: bool,
     tx: mpsc::Sender<Action>,
     rx: mpsc::Receiver<Phase>,
     phase: Phase,
@@ -216,76 +200,6 @@ fn save(dir: &Path, clip: &[u8]) -> std::io::Result<tempfile::TempPath> {
         .tempfile_in(dir)?;
     file.write_all(clip)?;
     Ok(file.into_temp_path())
-}
-
-fn review(cwd: &str, clip: &[u8], rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) {
-    let samples = &clip[HEADER..];
-    let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(BYTES_PER_SEC));
-    let mut peaks = [0u16; BARS];
-    for (i, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
-        let index = i * BARS / (samples.len() / 2);
-        peaks[index] = peaks[index].max(i16::from_le_bytes(*pair).unsigned_abs());
-    }
-    let update = |playing, warning| {
-        show(Phase::Review {
-            duration,
-            peaks,
-            playing,
-            warning,
-        })
-    };
-    update(None, None);
-    let mut listening = false;
-    loop {
-        let action = if listening {
-            let result = rx.recv_timeout(duration);
-            // SAFETY: the immutable WAV buffer remains live until playback
-            // is stopped, including when the modal was closed mid-preview.
-            unsafe {
-                PlaySoundW(std::ptr::null(), null_mut(), 0);
-            }
-            listening = false;
-            match result {
-                Ok(action) => action,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => Action::Stop,
-            }
-        } else if let Ok(action) = rx.recv() {
-            action
-        } else {
-            break;
-        };
-        match action {
-            Action::Stop => update(None, None),
-            Action::Listen => {
-                // SAFETY: SND_MEMORY selects the buffer overload. Only our
-                // own bounded, validated PCM stream reaches this path.
-                listening = unsafe {
-                    PlaySoundW(
-                        clip.as_ptr().cast(),
-                        null_mut(),
-                        SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP,
-                    ) != 0
-                };
-                if listening {
-                    update(Some(Instant::now()), None);
-                } else {
-                    update(None, Some(Issue::Playback));
-                }
-            }
-            Action::Attach => {
-                let result = crate::media::workspace::folder(cwd).ok().and_then(|dir| {
-                    crate::media::workspace::prepare(&dir).ok()?;
-                    save(&dir, clip).ok()
-                });
-                if let Some(path) = result {
-                    show(Phase::Saved(path));
-                    break;
-                }
-                update(None, Some(Issue::Save));
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -481,17 +395,20 @@ impl App {
         if self.voice.is_some() {
             return;
         }
-        if self.chat.images.len() >= 16 {
+        if self.chat.busy || !self.chat.ready || self.chat.loading.is_some() {
             self.notice = tr(
-                "每条消息最多添加 16 个附件。",
-                "Up to 16 attachments per message.",
+                "当前无法发送语音，请稍后重试。",
+                "Voice unavailable while this chat is busy.",
             )
             .into();
             return;
         }
+        let Some(y) = ctx.input(|i| i.pointer.press_origin().map(|p| p.y)) else {
+            return;
+        };
         let (tx, actions) = mpsc::channel();
         let (events, rx) = mpsc::channel();
-        let cwd = self.chat.active.cwd.clone();
+        let cwd = self.chat.media_project().to_owned();
         let ctx = ctx.clone();
         let job = std::thread::Builder::new()
             .name("voice-note".into())
@@ -502,11 +419,20 @@ impl App {
                     }
                 };
                 match capture(&actions, &show) {
-                    Ok(clip) => review(&cwd, &clip, &actions, &show),
+                    Ok(clip) => {
+                        let path = crate::media::workspace::folder(&cwd).ok().and_then(|dir| {
+                            crate::media::workspace::prepare(&dir).ok()?;
+                            save(&dir, &clip).ok()
+                        });
+                        show(path.map_or(Phase::Failed(Issue::Save), Phase::Saved));
+                    }
                     Err(issue) => show(Phase::Failed(issue)),
                 }
             });
         self.voice = Some(Session {
+            key: self.chat.active.draft_key.clone(),
+            y,
+            released: false,
             thread: self.chat.active.id.clone(),
             cwd: self.chat.active.cwd.clone(),
             tx,
@@ -528,203 +454,74 @@ impl App {
             || self.chat.loading.is_some()
             || self.chat.active.id != session.thread
             || self.chat.active.cwd != session.cwd
+            || self.chat.active.draft_key != session.key
+            || ctx.input(|i| !i.focused || i.key_pressed(Key::Escape))
         {
             self.voice = None;
             return;
         }
-        while let Ok(phase) = session.rx.try_recv() {
-            if let Phase::Saved(path) = phase {
+        let (cancel, up, down) = ctx.input(|i| {
+            (
+                i.pointer
+                    .interact_pos()
+                    .is_none_or(|p| p.y < session.y - 50.),
+                i.pointer.primary_released(),
+                i.pointer.primary_down(),
+            )
+        });
+        if !session.released {
+            if up && !cancel {
+                session.released = true;
+                let _ = session.tx.send(());
+            } else if !down || up {
                 self.voice = None;
-                if self.chat.images.len() >= 16 {
-                    self.notice = tr(
-                        "每条消息最多添加 16 个附件。",
-                        "Up to 16 attachments per message.",
-                    )
-                    .into();
-                } else if let Ok(path) = path.keep() {
-                    self.add_files(vec![path]);
-                } else {
-                    self.notice = Issue::Save.label().into();
-                }
-                ctx.request_repaint();
                 return;
             }
+        }
+        while let Ok(phase) = session.rx.try_recv() {
             session.phase = phase;
         }
-        if !self.chat.approvals.is_empty() || ctx.input(|i| i.viewport().minimized == Some(true)) {
-            if matches!(
-                session.phase,
-                Phase::Recording(_)
-                    | Phase::Review {
-                        playing: Some(_),
-                        ..
-                    }
-            ) {
-                session.act(Action::Stop);
-            }
-            return;
-        }
-        let response = overlay(ctx, Id::new("voice-note")).show(ctx, |ui| session.panel(ui));
-        if response.should_close() || response.inner {
-            self.voice = None;
-            self.focus_draft = true;
-            ctx.request_repaint();
-        }
-    }
-}
-
-impl Session {
-    fn act(&mut self, action: Action) {
-        // Keep the waveform stable across playback commands. The worker
-        // acknowledges the actual playback start or reports a device error.
-        if matches!(action, Action::Attach) {
-            self.phase = Phase::Saving;
-        } else if let Phase::Review { playing, .. } = &mut self.phase {
-            *playing = matches!(action, Action::Listen).then(Instant::now);
-        } else {
-            self.phase = Phase::Stopping;
-        }
-        if self.tx.send(action).is_err() {
-            self.phase = Phase::Failed(Issue::Device);
-        }
-    }
-
-    fn panel(&mut self, ui: &mut Ui) -> bool {
-        ui.set_width((ui.ctx().content_rect().width() - 54.).clamp(160., 344.));
-        let label = match &self.phase {
-            Phase::Opening => tr("正在开启麦克风", "Opening microphone"),
-            Phase::Recording(_) => tr("正在录音", "Recording"),
-            Phase::Stopping => tr("正在处理", "Processing"),
-            Phase::Saving | Phase::Saved(_) => tr("正在保存语音", "Saving voice note"),
-            Phase::Review {
-                playing: Some(_), ..
-            } => tr("正在试听", "Playing"),
-            Phase::Review { .. } => tr("语音预览", "Voice preview"),
-            Phase::Failed(_) => tr("录音失败", "Recording failed"),
-        };
-        let tint = if matches!(self.phase, Phase::Recording(_) | Phase::Failed(_)) {
-            ui.visuals().error_fg_color
-        } else {
-            accent(ui)
-        };
-        ui.horizontal(|ui| {
-            ui.label(icon(Icon::Mic, 19.).color(tint));
-            ui.add(Label::new(RichText::new(label).strong().size(17.)).truncate());
-        });
-        ui.add_space(6.);
-        let mut next = None;
-        let (elapsed, total, peaks) = match &self.phase {
-            Phase::Recording(start) => (Some(start.elapsed().min(LIMIT)), LIMIT, None),
-            Phase::Review {
-                duration,
-                peaks,
-                playing,
-                ..
-            } => (
-                playing.map(|start| start.elapsed().min(*duration)),
-                *duration,
-                Some(peaks),
-            ),
+        let label = match &session.phase {
             Phase::Failed(issue) => {
-                ui.label(issue.label());
-                return ui.pixel_button(tr("关闭", "Close")).clicked();
+                self.notice = issue.label().into();
+                self.voice = None;
+                return;
             }
-            _ => (None, LIMIT, None),
+            Phase::Saved(_) if session.released => {
+                let Phase::Saved(path) = self.voice.take().unwrap().phase else {
+                    unreachable!()
+                };
+                if !self.chat.send_voice(path) {
+                    self.notice = tr(
+                        "语音未发送，请检查当前会话和模型。",
+                        "Voice not sent. Check this chat and model.",
+                    )
+                    .into();
+                }
+                return;
+            }
+            _ if session.released => tr("正在发送语音", "Sending voice").to_string(),
+            _ if cancel => tr("松开取消", "Release to cancel").to_string(),
+            Phase::Recording(start) => format!(
+                "{}s  ·  {}",
+                start.elapsed().as_secs(),
+                tr("松开发送，上滑取消", "Release to send, slide up to cancel")
+            ),
+            Phase::Saved(_) => {
+                tr("已达上限，松开发送", "Limit reached, release to send").to_string()
+            }
+            Phase::Opening => tr("正在开启麦克风", "Opening microphone").to_string(),
         };
-        if elapsed.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(
-                if ui.style().animation_time > 0. {
-                    50
-                } else {
-                    250
-                },
-            ));
-        }
-        let time = |duration: Duration| {
-            let secs = duration.as_secs();
-            format!(
-                "{:02}:{:02}.{}",
-                secs / 60,
-                secs % 60,
-                duration.subsec_millis() / 100
-            )
-        };
-        let clock = if let Some(value) = elapsed {
-            format!("{} / {}", time(value), time(total))
-        } else if peaks.is_some() {
-            time(total)
-        } else {
-            String::from("—:—")
-        };
-        ui.label(RichText::new(clock).monospace().size(17.).color(tint));
-        let progress = elapsed.map_or(if peaks.is_some() { 1. } else { 0. }, |d| {
-            d.as_secs_f32() / total.as_secs_f32()
-        });
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
-        let step = rect.width() / BARS as f32;
-        let peak = peaks
-            .and_then(|p| p.iter().max())
-            .copied()
-            .unwrap_or_default()
-            .max(2000);
-        for i in 0..BARS {
-            let height = peaks.map_or(9., |p| {
-                3. + (35. * f32::from(p[i]) / f32::from(peak)).round()
+        eframe::egui::Area::new(Id::new("voice-hold"))
+            .order(Order::Tooltip)
+            .interactable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                eframe::egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.strong(label);
+                });
             });
-            let center = pos2(rect.left() + (i as f32 + 0.5) * step, rect.center().y);
-            let fill = if (i as f32) < progress * BARS as f32 {
-                tint
-            } else {
-                ink(ui).gamma_multiply(0.19)
-            };
-            ui.painter().rect_filled(
-                Rect::from_center_size(center, vec2((step - 2.).max(1.), height)),
-                0,
-                fill,
-            );
-        }
-        if let Phase::Review {
-            warning: Some(issue),
-            ..
-        } = &self.phase
-        {
-            ui.colored_label(ui.visuals().error_fg_color, issue.label());
-        }
-        ui.label(
-            RichText::new(tr(
-                "按 Esc 随时取消。确认后再发送语音。",
-                "Esc to cancel. Review before sending.",
-            ))
-            .size(13.)
-            .color(muted(ui)),
-        );
-        ui.add_space(8.);
-        let mut cancel = false;
-        ui.horizontal_wrapped(|ui| {
-            cancel = ui.pixel_button(tr("取消", "Cancel")).clicked();
-            match self.phase {
-                Phase::Recording(_) if primary(ui, tr("停止录音", "Stop recording")).clicked() => {
-                    next = Some(Action::Stop)
-                }
-                Phase::Review { playing, .. } => {
-                    if playing.is_some() {
-                        if ui.pixel_button(tr("停止试听", "Stop")).clicked() {
-                            next = Some(Action::Stop);
-                        }
-                    } else if ui.pixel_button(tr("试听", "Play")).clicked() {
-                        next = Some(Action::Listen);
-                    }
-                    if primary(ui, tr("加入草稿", "Add to draft")).clicked() {
-                        next = Some(Action::Attach);
-                    }
-                }
-                _ => {}
-            }
-        });
-        if let Some(action) = next {
-            self.act(action);
-        }
-        cancel
+        ctx.request_repaint_after(Duration::from_millis(70));
     }
 }
 
@@ -804,99 +601,9 @@ mod tests {
     }
 
     #[test]
-    fn voice_preview_buttons_are_separate_and_never_send_implicitly() {
-        let ctx = Context::default();
-        fonts(&ctx);
-        let (tx, actions) = mpsc::channel();
-        let mut session = Session {
-            tx,
-            rx: mpsc::channel().1,
-            thread: String::new(),
-            cwd: String::new(),
-            phase: Phase::Review {
-                duration: Duration::from_secs(3),
-                peaks: [200; BARS],
-                playing: None,
-                warning: None,
-            },
-        };
-        let mut frame = |events| {
-            ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(304., 300.))),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    CentralPanel::default().show(ctx, |ui| {
-                        assert!(ui.fonts_mut(|font| font.has_glyph(
-                            &FontId::new(16., FontFamily::Name("icons".into())),
-                            char::from(Icon::Mic)
-                        )));
-                        let rect = ui.scope(|ui| assert!(!session.panel(ui))).response.rect;
-                        assert!(rect.right() <= 304. && rect.bottom() <= 300., "{rect:?}");
-                    });
-                },
-            )
-        };
-        let mut click = |label: &str| {
-            let out = frame(vec![]);
-            let pos = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing {label}"));
-            for pressed in [true, false] {
-                frame(vec![
-                    Event::PointerMoved(pos),
-                    Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    },
-                ]);
-            }
-        };
-        click(tr("试听", "Play"));
-        assert!(matches!(actions.try_recv(), Ok(Action::Listen)));
-        click(tr("停止试听", "Stop"));
-        assert!(matches!(actions.try_recv(), Ok(Action::Stop)));
-        assert!(actions.try_recv().is_err());
-        click(tr("加入草稿", "Add to draft"));
-        assert!(matches!(actions.try_recv(), Ok(Action::Attach)));
-        assert!(actions.try_recv().is_err());
-    }
-
-    #[test]
-    fn drop_cancels_review_and_unclaimed_file_is_removed() {
+    fn unclaimed_file_is_removed() {
         let n = BYTES_PER_SEC as usize;
-        let mut clip = finalize(vec![0; HEADER + n], n).unwrap();
-        clip[HEADER..HEADER + 2].copy_from_slice(&i16::MIN.to_le_bytes());
-        let (tx, rx) = mpsc::channel();
-        drop(tx);
-        let (send, events) = mpsc::channel();
-        review("", &clip, &rx, &|e| send.send(e).unwrap());
-        let Phase::Review {
-            peaks,
-            duration,
-            playing,
-            ..
-        } = events.try_recv().unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(duration, Duration::from_secs(1));
-        assert_eq!(peaks[0], 32768);
-        assert_eq!(peaks[1], 0);
-        assert!(playing.is_none());
-        assert!(events.try_recv().is_err());
-
+        let clip = finalize(vec![0; HEADER + n], n).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let unclaimed = save(dir.path(), &clip).unwrap();
         let path = unclaimed.to_path_buf();

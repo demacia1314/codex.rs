@@ -112,6 +112,7 @@ impl App {
                                 &self.chat,
                                 thread,
                                 self.settings.pinned.contains(&thread.id),
+                                self.nav.selection.as_ref(),
                             ) {
                                 if choice == actions::Action::Open {
                                     open = Some(thread.clone());
@@ -137,6 +138,12 @@ impl App {
                             ))
                             .on_hover_text(&thread.cwd);
                             if archived {
+                                if ui
+                                    .pixel_small_button(tr("永久删除…", "Delete permanently…"))
+                                    .clicked()
+                                {
+                                    action = Some((thread.clone(), actions::Action::Delete));
+                                }
                                 ui.add_enabled_ui(view.restoring.is_none(), |ui| {
                                     if ui.pixel_small_button(tr("恢复", "Restore")).clicked() {
                                         restore = Some(thread.id.clone());

@@ -92,7 +92,7 @@ impl Chat {
     // A slider can cross several stops before a reply arrives. Only send the
     // final snapshot after each acknowledgement, with one request per session.
     pub fn adjust_live(&mut self) {
-        if !self.busy || !self.adjustable() || !self.ready {
+        if !self.busy || !self.adjustable() || !self.ready || self.switching_route() {
             return;
         }
         if self.tuning.pending.is_some() {
@@ -209,7 +209,7 @@ impl Chat {
     }
 
     pub(super) fn apply_turn_settings(&self, params: &mut Value) {
-        let mode = if self.temporary {
+        let mode = if self.temporary && self.active.draft_key.is_empty() {
             Access::ReadOnly
         } else {
             self.access

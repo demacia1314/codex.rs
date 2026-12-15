@@ -419,7 +419,11 @@ impl Link {
         }
         let mut upload = self.transfers.outgoing.take().unwrap();
         upload.job.stop.store(true, Ordering::Release);
-        if restore && self.pin == upload.pin && self.pending_here() {
+        if restore
+            && self.pin == upload.pin
+            && self.pending_here()
+            && voice_note(&upload.name).is_none()
+        {
             self.capture
                 .restore(std::mem::take(&mut upload.path), upload.name.clone());
         }
@@ -589,7 +593,7 @@ impl Link {
         self.confirm_mobile_echo(accepted);
         let pending = self.send_pending.take();
         if accepted == Some(false) {
-            if same && self.has_control() {
+            if same && self.has_control() && voice_note(&upload.name).is_none() {
                 self.capture
                     .restore(std::mem::take(&mut upload.path), upload.name.clone());
             }

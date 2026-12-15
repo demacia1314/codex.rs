@@ -481,6 +481,8 @@ impl Chat {
 
     pub(super) fn catalog_response(&mut self, method: &str, result: &mut Cow<'_, Value>) -> bool {
         let data = result["data"].as_array().into_iter().flatten();
+        let media_project = matches!(method, "mcpServer/tool/call" | "mcpServer/resource/read")
+            .then(|| self.media_project().to_owned());
         let catalog = &mut self.catalog;
         match method {
             "config/read" => {
@@ -604,7 +606,7 @@ impl Chat {
                 crate::media::tool_images(
                     result.to_mut(),
                     &mut catalog.tool_media,
-                    &self.active.cwd,
+                    media_project.as_deref().unwrap_or_default(),
                 );
                 let mut output = serde_json::to_string_pretty(result.as_ref()).unwrap_or_default();
                 if let Some((boundary, _)) = output.char_indices().nth(65536) {

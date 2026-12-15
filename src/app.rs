@@ -241,7 +241,7 @@ impl App {
         self.chat.access = access;
         self.chat.adjust_live();
         self.chat.confirm_full_access = false;
-        if self.chat.remember_permission(&mut self.settings, remember) {
+        if !self.chat.temporary && self.chat.remember_permission(&mut self.settings, remember) {
             self.edit
                 .workspace_access
                 .clone_from(&self.settings.workspace_access);
@@ -385,12 +385,23 @@ impl App {
                 }
             }
             self.poll_avatar(ctx);
-            if let Some(id) = self.chat.library.removed.take() {
+            let mut save = false;
+            for (id, deleted) in std::mem::take(&mut self.chat.library.removed) {
+                if deleted {
+                    self.deleted_row(ctx, &id);
+                }
                 self.nav.forget(&id);
                 if self.settings.pinned.contains(&id) {
                     self.settings.pinned.retain(|v| v != &id);
-                    self.persist();
+                    self.edit.pinned.retain(|v| v != &id);
+                    save = true;
                 }
+            }
+            if save {
+                self.persist();
+            }
+            if !self.chat.library.notice.is_empty() {
+                self.notice = std::mem::take(&mut self.chat.library.notice);
             }
             if starting && self.chat.ready && self.page.is_plugins() {
                 self.extensions();
@@ -424,7 +435,6 @@ impl App {
             && self.provider_ui.import.is_none()
             && self.nav.manage.is_none()
             && self.rewind.is_none()
-            && self.picker.confirm.is_none()
             && !self.chat.confirm_full_access;
         let can_type = can_open_settings && self.slash.dialog.is_empty() && self.queue.is_none();
         if can_type && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Backtick)) {
@@ -472,9 +482,14 @@ impl App {
         {
             self.chat.media.image_action = Some((crate::media::ImageAction::Copy, path.clone()));
         }
-        self.chat
-            .media
-            .protect(&self.chat.images, &self.chat.active.cwd);
+        let private_media = self
+            .chat
+            .temporary
+            .then(|| self.chat.media_project().to_owned());
+        self.chat.media.protect(
+            &self.chat.images,
+            private_media.as_deref().unwrap_or(&self.chat.active.cwd),
+        );
         if crate::media::paste_target(ctx, composer) {
             match self.chat.media.clipboard(ctx) {
                 Ok(files) => self.add_files(files),
@@ -608,7 +623,6 @@ impl App {
         }
         self.rewind_dialog(ctx);
         self.permission_dialog(ctx);
-        self.route_dialog(ctx);
         self.link_window(ctx);
         #[cfg(feature = "ui-smoke")]
         {

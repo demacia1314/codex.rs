@@ -17,7 +17,6 @@ struct FollowUp {
     route: String,
     text: String,
     file: Option<capture::QueuedFile>,
-    speech: Option<String>,
     prefs: V,
 }
 impl FollowUp {
@@ -63,10 +62,6 @@ impl FollowUps {
         }
         self.sending = None;
         std::mem::take(self)
-    }
-    pub(super) fn transcribing(&self) -> bool {
-        self.sending
-            .is_some_and(|id| self.items.iter().any(|q| q.id == id && q.speech.is_some()))
     }
     pub(super) fn active(&self) -> bool {
         !self.items.is_empty()
@@ -172,17 +167,12 @@ impl OnDevice {
             && !link.capture.voice
             && (!link.capture.active() || link.capture.ready())
             && (!link.inputs[5].trim().is_empty() || link.capture.ready())
-            && (!link.capture.recorded() || !txt(&self.profile["speechId"]).is_empty())
             && (self.next_turns.position(link).is_none()
                 || self.next_turns.follows(&link.pin, turn))
     }
 
-    pub(super) fn enqueue(&mut self, link: &mut Link, consent: Option<&V>) {
-        if !self.can_enqueue(link)
-            || !self.next_turns.room(link)
-            || link.capture.recorded() != consent.is_some()
-            || consent.is_some() && consent != self.voice_consent(link).as_ref()
-        {
+    pub(super) fn enqueue(&mut self, link: &mut Link) {
+        if !self.can_enqueue(link) || !self.next_turns.room(link) {
             return;
         }
         let q = &mut self.next_turns;
@@ -196,9 +186,12 @@ impl OnDevice {
             owner: txt(&link.view["owner"]).into(),
             route: txt(&self.profile["route"]).into(),
             prefs: link.view["prefs"].clone(),
-            text: std::mem::take(&mut link.inputs[5]),
+            text: if link.capture.recorded() {
+                String::new()
+            } else {
+                std::mem::take(&mut link.inputs[5])
+            },
             file: link.capture.take_queued(),
-            speech: consent.map(|c| txt(&c["speechId"]).into()),
         });
         q.after = Some((link.pin.clone(), txt(&link.view["turn"]).into()));
         self.recurring = None;
@@ -221,10 +214,6 @@ impl OnDevice {
             || self.profile["thread"] != link.pin
             || self.profile["key"] != true
             || self.profile["route"] != item.route
-            || item
-                .speech
-                .as_ref()
-                .is_some_and(|s| self.profile["speechId"] != *s)
             || self.ask.is_some()
             || self.next_turns.visible
             || link.capture.voice
@@ -249,9 +238,6 @@ impl OnDevice {
             };
             body["token"] = json!(token);
             row["files"] = json!([file.name()]);
-        }
-        if let Some(service) = &item.speech {
-            body["voiceService"] = json!(service);
         }
         self.next_turns.sending = Some(item.id);
         self.queue(link, body);

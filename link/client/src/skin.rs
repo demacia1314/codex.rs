@@ -66,6 +66,10 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "消息未被接收，请检查会话状态再试。草稿已保留。",
             "Message not accepted. Draft kept. Check the chat before retrying.",
         ),
+        "LOGOUT_UNCONFIRMED" => l(
+            "[LOGOUT_UNCONFIRMED] 本机已退出。请在其他设备上移除此设备以撤销远程访问。",
+            "[LOGOUT_UNCONFIRMED] Signed out locally. Remove this device on another device to revoke remote access.",
+        ),
         "Session expired" => l(
             "登录已失效，请重新登录 codex.rs 账号。",
             "Your session ended. Sign in with your codex.rs account again.",

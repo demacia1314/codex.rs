@@ -178,6 +178,7 @@ struct Tracker {
     retire_idle: bool,
     // thread -> turn; approvals remain in RAM until an explicit response
     active: BTreeMap<String, String>,
+    ephemeral: std::collections::HashSet<String>,
     approvals: Vec<Value>,
     refresh: Option<Value>,
     parents: HashMap<String, String>,
@@ -191,6 +192,18 @@ struct Tracker {
 }
 impl Tracker {
     fn observe(&mut self, msg: &Value) {
+        for t in [&msg["result"]["thread"], &msg["params"]["thread"]] {
+            if t["ephemeral"] == true
+                && let Some(id) = t["id"].as_str()
+            {
+                self.ephemeral.insert(id.into());
+            }
+        }
+        if msg["method"] == "thread/closed"
+            && let Some(id) = msg["params"]["threadId"].as_str()
+        {
+            self.ephemeral.remove(id);
+        }
         if msg.get("method").is_none() {
             if msg["id"] == 0 {
                 self.init = Some(msg.clone());
@@ -275,6 +288,7 @@ impl Tracker {
             .chain(&self.last)
         {
             if !id.is_empty()
+                && !self.ephemeral.contains(id)
                 && !ids.contains(id)
                 && !self
                     .parents

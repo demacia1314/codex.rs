@@ -275,12 +275,15 @@ impl App {
         settings_card(ui, |ui| {
             let wide = ui.available_width() >= 505.;
             let mut actions = |ui: &mut Ui| {
-                ui.add_enabled_ui(can_change, |ui| {
+                ui.add_enabled_ui(!pending && self.chat.login.is_none(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         reconnect = ui
-                            .pixel_button(tr("重连引擎", "Reconnect"))
-                            .on_hover_text(crate::i18n::text("重新连接引擎"))
-                            .clicked();
+                            .add_enabled_ui(can_change, |ui| {
+                                ui.pixel_button(tr("重连引擎", "Reconnect"))
+                                    .on_hover_text(crate::i18n::text("重新连接引擎"))
+                                    .clicked()
+                            })
+                            .inner;
                         if signed && self.chat.ready {
                             logout = ui.pixel_small_button(tr("退出登录", "Sign out")).clicked();
                         }

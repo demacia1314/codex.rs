@@ -451,7 +451,6 @@ public final class CatalogCheck {
         curvedScreens();
         if(args.length==2)fixture(args[0],args[1]);
         AccountCheck.run();
-        MediaCheck.transcripts();
         PhoneCheck.run();
         check(TurnFailure.classify(null,true)==TurnFailure.PARTIAL);
         check(TurnFailure.classify(obj("codexErrorInfo","unauthorized"),false)==TurnFailure.AUTH);

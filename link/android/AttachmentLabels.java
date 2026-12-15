@@ -62,12 +62,17 @@ final class AttachmentLabels {
         }
         return firstTopic(id, thread.optString("preview",""));
     }
-    void put(String turn,String caption,String name,String prepared,String first) {
+    void forget(String id){
+        resolved.remove(id);
+        if(recent.values().removeIf(v->id.equals(v.optString("thread")) || id.equals(v.optString("first"))))
+            store.edit().putString("items",new JSONArray(recent.values()).toString()).apply();
+    }
+    void put(String thread,String turn,String caption,String name,String prepared,String first) {
         if(name.isEmpty() || name.length()>256 || turn.isEmpty() || prepared==null ||
             !prepared.startsWith(caption))return;
         try {
             String digest=signature(prepared);
-            recent.put(turn+"/"+digest,CoreProcess.obj("turn",turn,"name",name,"n",caption.length(),"digest",digest,"first",first));
+            recent.put(turn+"/"+digest,CoreProcess.obj("thread",thread,"turn",turn,"name",name,"n",caption.length(),"digest",digest,"first",first));
             while(recent.size()>MAX)recent.remove(recent.keySet().iterator().next());
             store.edit().putString("items",new JSONArray(recent.values()).toString()).apply();
         }catch(Exception ignored){ /* optional presentation metadata */ }

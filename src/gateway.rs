@@ -190,16 +190,28 @@ impl RouterState {
         )
     }
 
-    fn record(&mut self, route: &Route, status: StatusCode, elapsed: Duration, retry: u64) {
+    fn record(
+        &mut self,
+        route: &Route,
+        status: StatusCode,
+        elapsed: Duration,
+        retry: u64,
+        reason: &str,
+    ) {
         if route.generation != self.generation {
             return;
         }
         self.recent.push_front(format!(
-            "{}  ·  {}  ·  {}  ·  Key {}  ·  {}  ·  {} ms",
+            "{}  ·  {}  ·  {}  ·  Key {}{}  ·  {}  ·  {} ms",
             route.protocol(),
             route.name,
             route.model,
             route.slot + 1,
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  {reason}")
+            },
             status.as_u16(),
             elapsed.as_millis()
         ));
@@ -329,35 +341,156 @@ impl Gateway {
     }
 }
 
-fn upstream_reason(protocol: &str, status: StatusCode) -> String {
-    let (zh, en) = match status.as_u16() {
-        401 | 403 => (
-            "请检查供应商密钥和模型权限",
-            "Check the provider key and model access",
+fn diagnostic(code: &str, zh: &str, en: &str) -> String {
+    format!("[{code}] {}", if crate::i18n::english() { en } else { zh })
+}
+
+fn network_reason(err: Option<&reqwest::Error>) -> String {
+    use std::error::Error;
+    let Some(e) = err.filter(|e| !e.is_timeout()) else {
+        return diagnostic("TIMEOUT", "等待上游响应超时", "Upstream timed out");
+    };
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let msg = c.to_string().to_ascii_lowercase();
+        for (terms, code, zh, en) in [
+            (
+                &["dns", "lookup", "11001"][..],
+                "DNS",
+                "域名解析失败",
+                "DNS lookup failed",
+            ),
+            (
+                &["certificate", "tls", "ssl"],
+                "TLS",
+                "TLS 握手或证书校验失败",
+                "TLS handshake or certificate failed",
+            ),
+            (
+                &["refused", "10061"],
+                "REFUSED",
+                "连接被拒绝",
+                "Connection refused",
+            ),
+            (
+                &["reset", "10054"],
+                "RESET",
+                "连接被重置",
+                "Connection reset",
+            ),
+        ] {
+            if terms.iter().any(|t| msg.contains(t)) {
+                return diagnostic(code, zh, en);
+            }
+        }
+        cause = c.source();
+    }
+    if e.is_connect() {
+        diagnostic(
+            "CONNECT",
+            "无法连接上游，请检查地址和代理",
+            "Cannot connect. Check address and proxy",
+        )
+    } else {
+        diagnostic("TRANSPORT", "上游传输失败", "Upstream transport failed")
+    }
+}
+
+// Use only a bounded prefix to classify errors. Never log upstream payloads or credentials.
+async fn upstream_reason(response: &mut reqwest::Response) -> String {
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let n = chunk.len().min(16384 - bytes.len());
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.len() == 16384 {
+                break;
+            }
+        }
+    })
+    .await;
+    let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|t| body.contains(t));
+    let (code, zh, en) = match status {
+        _ if has(&[
+            "context_length_exceeded",
+            "maximum context",
+            "too many tokens",
+            "context window",
+        ]) =>
+        {
+            (
+                "CONTEXT_LENGTH",
+                "上下文过长，请缩短输入或压缩对话",
+                "Context too long. Shorten input or compact the chat",
+            )
+        }
+        402 => (
+            "BALANCE",
+            "余额不足，请检查账单",
+            "Insufficient balance. Check billing",
         ),
-        402 => ("请检查供应商余额", "Check the provider balance"),
+        _ if has(&[
+            "insufficient_quota",
+            "insufficient balance",
+            "quota exceeded",
+            "余额不足",
+        ]) =>
+        {
+            ("QUOTA", "额度或余额不足", "Insufficient quota or balance")
+        }
+        _ if has(&["model_not_found", "model not found", "unknown model"]) => (
+            "MODEL_NOT_FOUND",
+            "模型不存在或没有权限",
+            "Model missing or inaccessible",
+        ),
+        _ if has(&["input_audio", "audio input"]) => (
+            "AUDIO_INPUT",
+            "模型或接口拒绝音频输入",
+            "Model or endpoint rejected audio input",
+        ),
+        400 | 422 => (
+            "INVALID_REQUEST",
+            "参数或协议不兼容",
+            "Invalid parameters or incompatible protocol",
+        ),
+        401 => ("AUTH", "密钥无效或已过期", "Invalid or expired API key"),
+        403 => (
+            "FORBIDDEN",
+            "无权访问该模型或接口",
+            "Model or endpoint access denied",
+        ),
         404 | 405 => (
-            "请检查供应商基础地址和上游模型名",
-            "Check the provider base URL and upstream model ID",
+            "ENDPOINT",
+            "请检查接口地址和模型名",
+            "Check endpoint and model ID",
+        ),
+        408 | 504 => ("TIMEOUT", "上游请求超时", "Upstream timed out"),
+        413 => (
+            "PAYLOAD_TOO_LARGE",
+            "请求内容过大",
+            "Request body too large",
         ),
         429 => (
-            "供应商限流，请稍后重试",
-            "Provider rate limit reached. Try again later",
+            "RATE_LIMIT",
+            "请求限流，请稍后重试",
+            "Rate limited. Try again later",
         ),
-        500..=599 | 408 => (
-            "上游连接失败或服务暂不可用",
-            "Upstream connection failed or service unavailable",
+        502 => (
+            "BAD_GATEWAY",
+            "上游网关响应无效",
+            "Invalid upstream gateway response",
         ),
-        _ => (
-            "上游拒绝请求，请检查模型、协议及请求参数",
-            "Check the model, protocol and request parameters",
+        503 => (
+            "UNAVAILABLE",
+            "供应商服务暂不可用",
+            "Provider temporarily unavailable",
         ),
+        500..=599 => ("SERVER", "上游服务器错误", "Upstream server error"),
+        _ => ("REJECTED", "上游拒绝请求", "Request rejected by provider"),
     };
-    format!(
-        "{protocol} · HTTP {} · {}",
-        status.as_u16(),
-        if crate::i18n::english() { en } else { zh }
-    )
+    diagnostic(code, zh, en)
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -400,6 +533,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
     };
     let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_protocol = "";
+    let mut reason = String::new();
     for mut group in routes {
         let start = gateway
             .inner
@@ -412,6 +546,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             body["model"] = json!(route.model);
             let Ok(client) = gateway.clients.for_url(&route.url) else {
                 last_status = StatusCode::BAD_GATEWAY;
+                reason = diagnostic("URL", "供应商地址无效", "Invalid provider URL");
                 break;
             };
             let mut request = client.post(&route.url);
@@ -419,6 +554,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             if route.chat_api {
                 let Ok((payload, names)) = crate::compat::request(&body) else {
                     // Other providers mapped to this alias may support Responses.
+                    reason.clear();
                     last_status = StatusCode::UNPROCESSABLE_ENTITY;
                     break;
                 };
@@ -442,9 +578,10 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                     .send(&route.id, &client, request, route.chat_api),
             )
             .await;
-            let response = match upstream {
+            let mut response = match upstream {
                 Ok(Ok(response)) => response,
-                _ => {
+                failure => {
+                    reason = network_reason(failure.as_ref().ok().and_then(|r| r.as_ref().err()));
                     attempt.fail();
                     last_status = StatusCode::BAD_GATEWAY;
                     gateway.inner.lock().unwrap().record(
@@ -452,6 +589,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                         last_status,
                         started.elapsed(),
                         30,
+                        &reason,
                     );
                     break;
                 }
@@ -464,11 +602,16 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(45);
+            reason = if status.is_success() {
+                String::new()
+            } else {
+                upstream_reason(&mut response).await
+            };
             gateway
                 .inner
                 .lock()
                 .unwrap()
-                .record(&route, status, started.elapsed(), retry);
+                .record(&route, status, started.elapsed(), retry, &reason);
             last_status = status;
             if status.is_server_error() || status.as_u16() == 408 {
                 break;
@@ -477,7 +620,10 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 continue;
             }
             if !status.is_success() {
-                return error(status, &upstream_reason(route.protocol(), status));
+                return error(
+                    status,
+                    &format!("{last_protocol} · HTTP {status} · {reason}"),
+                );
             }
             if let Some(names) = tool_names {
                 return attempt.observe(crate::compat::stream(response, names), true);
@@ -498,13 +644,16 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             return attempt.observe(outgoing, body["stream"] == true);
         }
     }
-    if last_status == StatusCode::UNPROCESSABLE_ENTITY {
+    if last_status == StatusCode::UNPROCESSABLE_ENTITY && reason.is_empty() {
         return error(
             last_status,
             crate::i18n::text("当前输入需要 Responses 协议"),
         );
     }
-    error(last_status, &upstream_reason(last_protocol, last_status))
+    error(
+        last_status,
+        &format!("{last_protocol} · HTTP {last_status} · {reason}"),
+    )
 }
 
 #[cfg(test)]

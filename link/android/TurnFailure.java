@@ -19,6 +19,7 @@ enum TurnFailure {
                 kind=key;
                 int status=details.optInt("httpStatusCode");
                 if(status==401)return AUTH;
+                if(status==402)return LIMIT;
                 if(status==403)return ACCESS;
                 if(status==404 || status==405)return ENDPOINT;
                 if(status==429)return RATE;

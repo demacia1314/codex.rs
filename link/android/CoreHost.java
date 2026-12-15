@@ -139,6 +139,10 @@ abstract class CoreHost extends NativeActivity {
             if("close".equals(op)) {closeCore();return;}
             if(core==null)return;
             switch(op) {
+                case "signOut":
+                    disablePhone();
+                    core.input(request);
+                    break;
                 case "steer":
                 case "send":
                     JSONArray ready;
@@ -351,27 +355,8 @@ abstract class CoreHost extends NativeActivity {
         if(saved) confirm.setNeutralButton(tr("移除","Remove"),(d,i)->source.configure(thread,p,"remove"));
         showSecure(confirm);
     }
-    void speechProfiles(CoreProcess source,String thread,String route,List<ModelPool.Profile> list,ModelPool.Profile active) {
-        runOnUiThread(()->{
-            if(busy || core!=source || isFinishing() || enabled || PhoneUse.active(this))return;
-            if(list.isEmpty() && active==null){editProfile(source,thread,route);return;}
-            List<String> labels=new ArrayList<>();
-            if(active!=null && !list.contains(active))list.add(active);
-            for(int i=0;i<list.size();i++) {
-                ModelPool.Profile profile=list.get(i);
-                labels.add((profile==active?"✓  ":"    ")+(i+1)+"   "+profile.summary());
-            }
-            labels.add(tr("＋  其他转写服务","＋  Other transcription service"));
-            if(active!=null)labels.add(tr("关闭语音转写","Turn off transcription"));
-            showSecure(dialog().setTitle(tr("语音转写 · 仅当前对话","Transcription · This chat only"))
-                .setItems(labels.toArray(new String[0]),(d,i)->{
-                    if(i==list.size())editProfile(source,thread,route);
-                    else source.setSpeech(thread,route,i<list.size()?list.get(i):null);
-                }).setNegativeButton(android.R.string.cancel,null));
-        });
-    }
     private void addProfile(CoreProcess source,String thread) {
-        editProfile(source,thread,null);
+        editProfile(source,thread);
     }
     private RadioButton protocol(RadioGroup options,String title){
         RadioButton button=new RadioButton(this);
@@ -385,8 +370,7 @@ abstract class CoreHost extends NativeActivity {
         options.addView(button,new RadioGroup.LayoutParams(0,-2,1));
         return button;
     }
-    private void editProfile(CoreProcess source,String thread,String speechRoute) {
-        boolean speech=speechRoute!=null;
+    private void editProfile(CoreProcess source,String thread) {
         AlertDialog.Builder builder=dialog();
         LinearLayout box=new LinearLayout(builder.getContext());
         box.setOrientation(LinearLayout.VERTICAL);
@@ -407,7 +391,7 @@ abstract class CoreHost extends NativeActivity {
         field.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|
             android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI|android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN|
-            (speech?android.view.inputmethod.EditorInfo.IME_ACTION_DONE:android.view.inputmethod.EditorInfo.IME_ACTION_NEXT));
+            (android.view.inputmethod.EditorInfo.IME_ACTION_NEXT));
         field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         if(android.os.Build.VERSION.SDK_INT>=29)
             field.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO);
@@ -419,13 +403,13 @@ abstract class CoreHost extends NativeActivity {
         RadioButton responses=protocol(api,"Responses");
         RadioButton chat=protocol(api,"Chat Completions");
         responses.setChecked(true);
-        if(!speech){
+        {
             box.addView(api,-1,-2);
             api.setPadding(0,0,0,dp(6));
         }
         form(box,endpoint,field);
         EditText model=new EditText(this);
-        if(!speech){
+        {
             model.setHint(tr("指定模型 ID（可选）","Fixed model ID (optional)"));
             model.setSingleLine(true);
             model.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -435,13 +419,10 @@ abstract class CoreHost extends NativeActivity {
         }
         ScrollView scroll=new ScrollView(this);
         scroll.addView(box,-1,-2);
-        showSecure(builder.setTitle(speech?tr("语音转写","Voice transcription"):tr("添加模型服务","Add provider"))
-            .setMessage(speech
-                ?tr("使用支持语音转写的 HTTPS 服务。切换对话即清除。每次录音单独确认，可能产生 API 费用。",
-                    "Use an HTTPS transcription API. Cleared when you switch chats. Each clip needs confirmation. API fees may apply.")
-                :tr("填写 HTTPS 基础地址。密钥仅本次使用。","HTTPS base URL. Keys last for this session."))
+        showSecure(builder.setTitle(tr("添加模型服务","Add provider"))
+            .setMessage(tr("填写 HTTPS 基础地址。密钥仅本次使用。","HTTPS base URL. Keys last for this session."))
             .setView(scroll).setNegativeButton(android.R.string.cancel,null)
-            .setPositiveButton(speech?tr("选择","Select"):tr("下一步","Next"),null));
+            .setPositiveButton(tr("下一步","Next"),null));
         AlertDialog editor=secureDialog;
         editor.setOnDismissListener(d->{
             field.getText().clear();
@@ -452,12 +433,11 @@ abstract class CoreHost extends NativeActivity {
             if(closing.closing())return;
             try {
                 ModelPool.Profile profile=new ModelPool.Profile(endpoint.getText().toString(),
-                    field.getText().toString().trim(),!speech && chat.isChecked(),model.getText().toString());
+                    field.getText().toString().trim(),chat.isChecked(),model.getText().toString());
                 field.setText("");
                 closing.close(()->{
                     if(core!=source || editor!=secureDialog)return;
-                    if(speech)source.setSpeech(thread,speechRoute,profile);
-                    else approveProfile(source,thread,profile,false);
+                    approveProfile(source,thread,profile,false);
                 });
             } catch(IllegalArgumentException invalid) {
                 if(!ModelPool.validModel(model.getText().toString().trim())){
