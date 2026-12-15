@@ -1,13 +1,14 @@
 package icu.demacia1314.codex;
 
 import java.io.*;
+import java.net.*;
 import java.nio.file.*;
 import java.util.zip.*;
 import java.nio.charset.StandardCharsets;
 import org.json.*;
 import static icu.demacia1314.codex.CoreProcess.obj;
 
-/** Android runtime test using private temporary files. No account or network access. */
+/** Android runtime test using private temporary files. No account or external network access. */
 public final class CatalogCheck {
     private static final Catalog catalog=new Catalog(null);
     private static final String dir="/data/local/tmp/qa-marketplace", scope="thread-A";
@@ -333,7 +334,121 @@ public final class CatalogCheck {
         }finally{Files.delete(base);}
         System.out.println("Preview released. Total ms "+(System.nanoTime()-start)/1000000);
     }
+    private static void providerExchange()throws Exception{
+        ModelPool pool=new ModelPool();
+        ModelPool.Profile local=new ModelPool.Profile("https://local.example/v1","local-key");
+        pool.select(local,"old");
+        JSONArray models=new JSONArray().put(obj("upstream","one","enabled",true,"preferred",false))
+            .put(obj("upstream","two","enabled",true,"preferred",true));
+        JSONObject row=obj("base","https://peer.example/v1","keys",new JSONArray().put("sample-key"),
+            "chat_api",true,"enabled",true,"weight",7,"name","Imported","models",models);
+        JSONObject doc=obj("version",1,"providers",new JSONArray().put(row));
+        JSONObject job=obj("replace",false,"document",doc.toString());
+        check(ProviderTransfer.perform(pool,job,"").count==1);
+        check(ProviderTransfer.perform(pool,job,"").count==0);
+        check(pool.list().size()==2 && pool.resume("old",false)==local);
+        ModelPool.Profile remote=pool.list().get(1);
+        check(remote.chat && remote.model.equals("two") && remote.supports("one") && !remote.supports("three"));
+        check(new ModelCatalog().offered(remote).length()==2);
+        job.put("replace",true);
+        check(ProviderTransfer.perform(pool,job,"blank").count==1);
+        check(pool.list().size()==1 && pool.resume("old",false)==null && pool.resume("blank",false).matches(remote));
+        ProviderTransfer.Result exported=ProviderTransfer.perform(pool,obj(),"");
+        check(exported.status.equals("ok") && exported.count==1);
+        ModelPool copy=new ModelPool();
+        check(ProviderTransfer.perform(copy,obj("document",exported.data,"replace",true),"").count==1);
+        check(copy.list().get(0).matches(remote));
+        ModelPool sample=new ModelPool();
+        models.getJSONObject(0).put("alias","public-name");
+        JSONObject disabled=new JSONObject(row.toString()).put("enabled",false).put("keys",new JSONArray().put("sample-disabled").put("sample-disabled-2"));
+        JSONObject more=new JSONObject(row.toString()).put("base","https://second.example/v1");
+        JSONObject mixed=obj("version",1,"providers",new JSONArray().put(disabled).put(row).put(more));
+        check(ProviderTransfer.perform(sample,obj("document",mixed.toString(),"replace",true),"fresh").count==4);
+        check(sample.resume("fresh",false).matches(remote));
+        sample.rotate(true);
+        for(int i=0;i<9;i++)check(sample.resume("rotation-"+i,true).automatic());
+        JSONObject returned=new JSONObject(ProviderTransfer.perform(sample,obj(),"").data);
+        JSONArray entries=returned.getJSONArray("providers");
+        check(entries.length()==3 && !entries.getJSONObject(0).getBoolean("enabled") && entries.getJSONObject(0).getJSONArray("keys").length()==2);
+        check(entries.getJSONObject(0).getInt("weight")==7 && entries.getJSONObject(0).getString("name").equals("Imported"));
+        check(entries.getJSONObject(0).getJSONArray("models").getJSONObject(0).getString("alias").equals("public-name"));
+        mixed.put("providers",new JSONArray().put(disabled));
+        check(ProviderTransfer.perform(sample,obj("document",mixed.toString(),"replace",true),"new").count==2);
+        check(sample.resume("new",true)==null && sample.resume("fresh",false)==null && !sample.rotation());
+        doc.getJSONArray("providers").put(obj("base","http://untrusted.example","keys",new JSONArray().put("sample-key"),"chat_api",true,"models",models));
+        check(ProviderTransfer.perform(pool,job.put("document",doc.toString()),"").status.equals("invalid"));
+        check(pool.list().size()==1 && pool.resume("blank",false).matches(remote));
+        for(int i=0;i<ModelPool.LIMIT;i++)row.getJSONArray("keys").put("sample-key-"+i);
+        check(ProviderTransfer.perform(pool,job.put("document",doc.toString()),"").status.equals("capacity"));
+        check(pool.list().size()==1 && pool.resume("blank",false).matches(remote));
+        System.out.println("Provider transfer checked. Replace, append, round trip, models and failure atomicity.");
+    }
+    private static void networkRoutes() throws Exception {
+        // The test runs as an isolated app_process, without access to the
+        // installed app's preferences. Both HTTP endpoints are loopback-only.
+        java.lang.reflect.Field field=NetworkRoute.class.getDeclaredField("current");
+        field.setAccessible(true);
+        Object previous=field.get(null);
+        InetAddress local=InetAddress.getByName("127.0.0.1");
+        try(ServerSocket proxy=new ServerSocket(0,2,local);
+                ServerSocket gateway=new ServerSocket(0,2,local)) {
+            String origin="http://127.0.0.1:"+proxy.getLocalPort();
+            field.set(null,origin);
+            java.util.Map<String,String> env=NetworkRoute.core(null);
+            for(String key:new String[]{"HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"})check(origin.equals(env.get(key)));
+            check(env.get("NO_PROXY").contains("127.0.0.1") && !NetworkRoute.useSystem());
+            for(int i=0;i<3;i++) {
+                if(i==2)field.set(null,"direct");
+                String target=i==0?"http://qa.invalid/probe":"http://127.0.0.1:"+gateway.getLocalPort()+"/probe";
+                ServerSocket expected=i==0?proxy:gateway;
+                expected.setSoTimeout(3500);
+                HttpURLConnection request=NetworkRoute.open(new URL(target));
+                request.setConnectTimeout(3500);request.setReadTimeout(3500);
+                java.util.concurrent.FutureTask<String> receiver=new java.util.concurrent.FutureTask<>(()->{
+                    try(Socket s=expected.accept()) {
+                        s.setSoTimeout(3500);
+                        BufferedReader in=new BufferedReader(new InputStreamReader(s.getInputStream(),StandardCharsets.US_ASCII));
+                        String line=in.readLine(),header;
+                        while((header=in.readLine())!=null && !header.isEmpty()){}
+                        s.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        return line;
+                    }
+                });
+                new Thread(receiver).start();
+                try {
+                    check(request.getResponseCode()==204);
+                    check(receiver.get(5,java.util.concurrent.TimeUnit.SECONDS).startsWith("GET "+(i==0?target:"/probe")+" "));
+                } finally {request.disconnect();}
+            }
+            check(!NetworkRoute.core(null).containsKey("HTTP_PROXY"));
+            field.set(null,"system");
+            check(NetworkRoute.useSystem());
+        } finally {field.set(null,previous);}
+    }
+    private static void curvedScreens(){
+        for(int radius: new int[]{0,1,6,21,45,70,111,184,375}){
+            for(int x=0;x<=radius+8;x+=2)for(int y=0;y<=radius+8;y+=3){
+                int v=Math.max(y,CurveInsets.clearance(radius,x));
+                int h=Math.max(x,CurveInsets.clearance(radius,v));
+                check(Math.pow(Math.max(0,radius-h),2)+Math.pow(Math.max(0,radius-v),2)<=radius*radius);
+                if(x>=radius || y>=radius)check(h==x && v==y);
+            }
+        }
+    }
     public static void main(String[] args)throws Exception{
+        JSONObject ask=obj("answerable",true,"turnId","turn","questionId","id","questions",
+            new JSONArray().put(obj("options",new JSONArray().put("One").put("Two"))));
+        JSONObject pick=obj("answerTo","id","picks",new JSONArray().put(1),"turn","turn","text","Two");
+        check(CoreProcess.matchesAnswer(ask,pick));
+        check(!CoreProcess.matchesAnswer(ask,pick.put("text","One")));
+        check(!CoreProcess.matchesAnswer(ask,pick.put("text","Two").put("turn","another")));
+        check(!CoreProcess.matchesAnswer(ask,pick.put("turn","turn").put("answerTo","other")));
+        check(!CoreProcess.matchesAnswer(ask,pick.put("answerTo","id").put("token","file")));
+        providerExchange();
+        networkRoutes();
+        ProjectImportCheck.run();
+        ResponsesCheck.run();
+        curvedScreens();
         if(args.length==2)fixture(args[0],args[1]);
         AccountCheck.run();
         MediaCheck.transcripts();

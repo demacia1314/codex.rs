@@ -174,7 +174,7 @@ async fn pump(
 }
 #[derive(Default)]
 struct Tracker {
-    core_system_proxy: bool,
+    core_route: codex_link::network::Route,
     retire_idle: bool,
     // thread -> turn; approvals remain in RAM until an explicit response
     active: BTreeMap<String, String>,
@@ -295,7 +295,7 @@ impl Tracker {
             .init
             .clone()
             .unwrap_or_else(|| json!({"id":0,"result":{}}));
-        msg["workerState"] = json!({"version":crate::update::VERSION,"systemProxy":self.core_system_proxy,"serial":self.serial,"ids":self.ids(),"live":self.active,"parents":self.parents,"approvals":self.approvals,"refresh":self.refresh,"returning":self.detached});
+        msg["workerState"] = json!({"version":crate::update::VERSION,"systemProxy":self.core_route.is_system(),"proxyRoute":self.core_route.as_str(),"serial":self.serial,"ids":self.ids(),"live":self.active,"parents":self.parents,"approvals":self.approvals,"refresh":self.refresh,"returning":self.detached});
         msg
     }
     fn bookmark(&mut self) -> Result<()> {
@@ -323,7 +323,7 @@ async fn handle_worker(gateway: &Gateway, t: &mut Tracker, p: &Value) -> Result<
         Some("clearStats") => gateway.clear_route_stats(),
         Some(action @ ("network" | "configure")) => {
             let settings = tokio::task::spawn_blocking(Settings::load).await??;
-            codex_link::network::set_system_proxy(!settings.disable_proxy);
+            codex_link::network::set_route(settings.network_route());
             // A route change must not clear provider cooldowns, scores or stats.
             if action == "configure" {
                 gateway.configure(settings);
@@ -364,9 +364,9 @@ async fn attached(
                     }else if packet["worker"]=="restartNetwork" {
                         // A turn or approval may have arrived after the UI checked.
                         // An idle process can be replaced without replaying any RPC.
-                        let system_proxy = codex_link::network::system_proxy();
-                        if t.can_refresh_core() && packet["systemProxy"]==system_proxy {
-                            *t=Tracker{core_system_proxy:system_proxy, serial:t.serial,
+                        let core_route = codex_link::network::route();
+                        if t.can_refresh_core() && packet["proxyRoute"]==core_route.as_str() {
+                            *t=Tracker{core_route, serial:t.serial,
                                 foreground:std::mem::take(&mut t.foreground), attached:true,..Default::default()};
                             *engine=Engine::launch(UiContext::default(),gateway.clone(),None);
                         } else {
@@ -403,7 +403,7 @@ pub async fn serve(gateway: Gateway) -> Result<()> {
         &json!({"id":id,"secret":key,"pid":std::process::id()}),
     )?;
     let mut tracker = Tracker {
-        core_system_proxy: codex_link::network::system_proxy(),
+        core_route: codex_link::network::route(),
         last: store::read(BOOKMARK)
             .ok()
             .and_then(|v| serde_json::from_value(v).ok())
@@ -423,7 +423,7 @@ pub async fn serve(gateway: Gateway) -> Result<()> {
                     let _=tracker.bookmark();
                 }
                 let retire=std::mem::take(&mut tracker.retire_idle);
-                if !tracker.busy() && (retire || tracker.core_system_proxy != codex_link::network::system_proxy()) {
+                if !tracker.busy() && (retire || tracker.core_route != codex_link::network::route()) {
                     break;
                 }
                 idle=tokio::time::Instant::now()+Duration::from_secs(4);

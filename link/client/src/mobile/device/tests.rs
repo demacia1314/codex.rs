@@ -21,6 +21,43 @@ pub(super) fn ready() -> (OnDevice, Link) {
 }
 
 #[test]
+fn project_picker_accepts_only_the_current_folder_list_and_never_sends_the_draft() {
+    let (mut state, mut link) = ready();
+    link.view["project"] = json!("local");
+    link.inputs[5] = "unfinished".into();
+    state.choose_project(&mut link);
+    assert!(state.page == Page::NewProject);
+    let request: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
+    assert_eq!(request, json!({"op":"folders","thread":"a"}));
+    for (thread, project) in [("b", "local"), ("a", "other")] {
+        state.event(
+            &mut link,
+            &json!({"type":"folders","workspace":project,"thread":thread,"projects":["wrong"]})
+                .to_string(),
+            true,
+        );
+        assert!(state.work.is_null());
+    }
+    state.event(
+        &mut link,
+        r#"{"type":"folders","workspace":"local","thread":"a","projects":["work","local"]}"#,
+        true,
+    );
+    assert_eq!(state.work["projects"][0], "work");
+    state.back(&mut link, &Context::default(), true);
+    assert!(state.page == Page::Chat);
+    assert_eq!(link.inputs[5], "unfinished");
+    assert!(state.take_command().is_none());
+    state.open(&mut link, Page::Folders);
+    state.event(
+        &mut link,
+        r#"{"type":"files","workspace":"local","thread":"a","projects":["work","local"]}"#,
+        true,
+    );
+    assert!(state.page == Page::Folders);
+}
+
+#[test]
 fn restarting_core_restores_a_matching_local_draft_once_without_rerunning_actions() {
     let (mut state, mut link) = ready();
     let dir = std::env::temp_dir()
@@ -412,6 +449,61 @@ fn a_never_sent_draft_is_recovered_only_in_a_fresh_chat_in_its_project() {
             .iter()
             .any(|(k, s)| k.thread == "c" && s == "newer text")
     );
+}
+
+#[test]
+fn quick_steer_does_not_consume_matching_input_or_attachment() {
+    let (mut state, mut link) = ready();
+    let mut busy = view(
+        "a",
+        json!([{"user":true,"turnId":"t","text":"ask"},
+        {"turnId":"t","questionId":"q","answerable":true,"text":"Pick\n- A\n- B","questions":[{"title":"Pick","options":["A","B"]}]}]),
+    );
+    busy["view"]["busy"] = true.into();
+    busy["view"]["turn"] = "t".into();
+    state.accept_view(&mut link, busy.clone(), true);
+    link.inputs[5] = "B".into();
+    let pick = |id: &str| remote::Answer {
+        id: id.into(),
+        text: "B".into(),
+        picks: vec![1],
+    };
+    state.submit_answer(&mut link, pick("old"));
+    assert!(state.take_command().is_none());
+    state.submit_answer(&mut link, pick("q"));
+    state.submit_answer(&mut link, pick("q"));
+    let request: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
+    assert_eq!(
+        request,
+        json!({"op":"steer","text":"B","thread":"a","route":"r","turn":"t","answerTo":"q","picks":[1]})
+    );
+    assert!(state.take_command().is_none());
+    busy["accepted"] = true.into();
+    busy["view"]["rows"] = json!([{"user":true,"turnId":"t","text":"B"}]);
+    state.accept_view(&mut link, busy, true);
+    assert!(!state.pending());
+    assert_eq!(link.inputs[5], "B");
+}
+#[test]
+fn reserved_id_needs_a_matching_started_event_before_live_input() {
+    let (mut state, mut link) = ready();
+    let mut busy = view("a", json!([{"user":true,"turnId":"t","text":"ask"}]));
+    busy["view"]["busy"] = true.into();
+    busy["view"]["turn"] = "t".into();
+    busy["view"]["steerSupported"] = false.into();
+    state.accept_view(&mut link, busy, true);
+    link.inputs[5] = "keep typing".into();
+    for (thread, turn) in [("b", "t"), ("a", "stale"), ("a", "t")] {
+        assert!(!state.can_steer(&link));
+        state.event(
+            &mut link,
+            &json!({"type":"turnReady","thread":thread,"turn":turn}).to_string(),
+            true,
+        );
+    }
+    assert!(state.can_steer(&link));
+    assert_eq!(link.inputs[5], "keep typing");
+    assert!(state.take_command().is_none());
 }
 
 #[test]

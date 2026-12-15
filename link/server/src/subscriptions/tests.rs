@@ -223,6 +223,79 @@ fn independent_snapshots_are_per_device_even_for_the_same_pin_and_account() {
 }
 
 #[test]
+fn project_picker_is_owner_only_for_public_private_and_loading_views() {
+    let r = Relay::new();
+    r.befriend();
+    r.grant(2);
+    r.consent();
+    let mut view = json!({"independent":true, "thread":"one","private":{
+        "_projects":{"items":[{"id":"deadbeef","name":"Hidden folder"}],"current":"deadbeef"}
+    }});
+    r.publish(view.clone());
+    assert_eq!(r.watch("a", "")["view"]["projectId"], "deadbeef");
+    assert_eq!(
+        r.watch("a", "one")["view"]["projects"][0]["name"],
+        "Hidden folder"
+    );
+    for pin in ["", "one"] {
+        assert!(!r.watch("phone", pin).to_string().contains("deadbeef"));
+    }
+    let host = r.sync("pc");
+    let watchers = host["watchers"].as_array().unwrap();
+    assert!(
+        watchers
+            .iter()
+            .any(|w| w["id"] == "a" && w["owner"] == true)
+    );
+    assert!(
+        watchers
+            .iter()
+            .any(|w| w["id"] == "phone" && w.get("owner").is_none())
+    );
+    for source in ["a", "phone"] {
+        view["private"][source] = json!({"pin":"one","view":{"thread":"one","rows":[]}});
+    }
+    r.publish(view);
+    assert_eq!(r.watch("a", "one")["view"]["projects"][0]["id"], "deadbeef");
+    assert!(!r.watch("phone", "one").to_string().contains("deadbeef"));
+    r.publish(json!({"independent":true}));
+    assert!(r.watch("a", "one")["view"].get("projects").is_none());
+}
+
+#[tokio::test]
+async fn unchanged_web_revision_is_lossless_and_suppresses_repeated_transcripts() {
+    let r = Relay::new();
+    r.0.lock().unwrap().live.get_mut("pc").unwrap().rev = u64::MAX;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", hash("a")).parse().unwrap(),
+    );
+    let mut body = json!({"op":"sync","web":true,"device":"pc"});
+    let first = api(State(r.0.clone()), headers.clone(), Json(body.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(first["revision"], u64::MAX.to_string());
+    assert!(first["view"].is_object());
+    body["revision"] = first["revision"].clone();
+    let next = api(State(r.0.clone()), headers, Json(body))
+        .await
+        .unwrap()
+        .0;
+    assert!(next.get("view").is_none());
+    assert_eq!(r.watch("a", "")["revision"], u64::MAX);
+    r.publish(json!({"independent":true,"title":"next"}));
+    let new = r
+        .call(
+            "a",
+            json!({"op":"sync","device":"pc","revision":first["revision"]}),
+        )
+        .unwrap();
+    assert_eq!(new["view"]["title"], "next");
+}
+
+#[test]
 fn refresh_rearms_only_the_authorized_viewer_and_rejects_delayed_publications() {
     let r = Relay::new();
     r.publish(json!({"supportsRefresh":true,"independent":true,"thread":"one","title":"public"}));
@@ -634,4 +707,50 @@ async fn only_changes_wake_polls_and_a_cancelled_poll_cannot_restore_its_pin() {
     r.sync("a");
     assert!(rx.has_changed().unwrap());
     assert_eq!(r.sync("pc")["watchers"], json!([]));
+}
+
+#[test]
+fn early_steer_receipt_is_private_idempotent_and_bound_to_one_selection() {
+    let r = Relay::new();
+    r.watch("a", "one");
+    r.watch("b", "one");
+    let send = json!({"op":"send","device":"pc","pin":"one","action":{"kind":"message","steer":true,
+        "text":"second","turn":"live","thread":"one","messageId":"from-a"}});
+    r.call("a", send.clone()).unwrap();
+    r.call("a", send.clone()).unwrap();
+    let actions = &r.sync("pc")["actions"];
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    let packet = &actions[0];
+    assert!(packet["receipt"].is_string());
+    let confirm = |device: &str, receipt: &V, ok: bool| {
+        r.call(
+            device,
+            json!({"op":"sync","ack":[receipt],"deliveries":[{"receipt":receipt,"accepted":ok}]}),
+        )
+        .unwrap();
+    };
+    confirm("pc", &json!("wrong"), true);
+    confirm("c", &packet["receipt"], true);
+    assert!(r.watch("a", "one").get("delivery").is_none());
+    confirm("pc", &packet["receipt"], true);
+    confirm("pc", &packet["receipt"], false);
+    r.call("a", send.clone()).unwrap();
+    assert!(r.sync("pc")["actions"].as_array().unwrap().is_empty());
+    let mut conflict = send.clone();
+    conflict["action"]["text"] = json!("edited");
+    assert!(r.call("a", conflict).is_err());
+    assert_eq!(
+        r.watch("a", "one")["delivery"],
+        json!({"messageAck":{"id":"from-a","accepted":true}})
+    );
+    assert!(r.watch("b", "one").get("delivery").is_none());
+    let mut next = send.clone();
+    next["action"]["messageId"] = json!("again");
+    r.call("a", next.clone()).unwrap();
+    r.call("a", send).unwrap();
+    assert_eq!(r.sync("pc")["actions"][0]["action"], next["action"]);
+    assert_eq!(r.sync("pc")["actions"].as_array().unwrap().len(), 1);
+    assert!(r.watch("a", "two").get("delivery").is_none());
+    confirm("pc", &packet["receipt"], true);
+    assert!(r.watch("a", "one").get("delivery").is_none());
 }

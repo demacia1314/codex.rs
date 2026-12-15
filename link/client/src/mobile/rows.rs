@@ -32,7 +32,7 @@ impl Cache {
         ui: &mut Ui,
         rows: &[V],
         en: bool,
-        (can_fork, reply): (bool, &mut ReplyDraft<'_>),
+        (can_fork, reply, pinned): (bool, &mut ReplyDraft<'_>, Option<usize>),
         mut player: Option<(&mut capture::Capture, &DraftKey)>,
         echo: Option<(&str, Instant)>,
     ) -> Option<String> {
@@ -40,6 +40,9 @@ impl Cache {
         let effect = echo.filter(|(_, t)| t.elapsed() < EFFECT && ui.style().animation_time > 0.);
         let newest_user = effect.and_then(|_| rows.iter().rposition(|row| row["user"] == true));
         self.show(ui, rows, en, effect.map(|(turn, _)| turn), |ui, i, row| {
+            if pinned == Some(i) {
+                return;
+            }
             let turn = txt(&row["turnId"]);
             let fork = can_fork
                 && row["user"] != true
@@ -104,7 +107,8 @@ impl Cache {
             let pos = ui.next_widget_position();
             // Playback availability can change outside of the snapshot. An
             // entering bubble also changes height until the animation ends.
-            let stable = array(&row["files"]).is_empty()
+            let stable = row["answerable"] != true
+                && array(&row["files"]).is_empty()
                 && !(row["user"] == true && animating == Some(turn));
             if stable
                 && let Some((id, size)) = *slot

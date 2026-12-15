@@ -1,5 +1,5 @@
-//! Native rendering for bounded, untrusted Link snapshots. Links and images
-//! stay local. Tool results, shell commands and truncated text remain literal.
+//! Only activate links on user input. Tool results, shell commands and
+//! truncated text remain literal. Images are never fetched automatically.
 use super::*;
 use crate::snippet::{self, Kind};
 use pulldown_cmark::{CodeBlockKind, CowStr, Event as Md, Options, Parser, Tag, TagEnd};
@@ -381,7 +381,8 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
         "output" => return snippet::show(ui, text, Kind::Output, en, touch),
         _ => {}
     }
-    let normalized = math::delimiters(text);
+    let linked = crate::hyperlink::decorated(ui, text);
+    let normalized = math::delimiters(linked.as_deref().unwrap_or(text));
     let parts = split(&normalized);
     let mut job = text::LayoutJob::default();
     let mut lists: Vec<Option<u64>> = Vec::new();
@@ -499,13 +500,13 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
                     if let Some((url, start)) = link.take()
                         && !url.is_empty()
                     {
-                        if !job.text.ends_with(url.as_ref()) {
-                            fmt.font_id = FontId::proportional(13.);
-                            job.append(&format!(" ({url})"), 0., fmt);
+                        if start == job.text.len() {
+                            job.append(url.as_ref(), 0., fmt);
                         }
-                        if columns == 0 && start < job.text.len() {
+                        if start < job.text.len() {
                             targets.push(Target {
                                 range: start..job.text.len(),
+                                label: job.text[start..].to_owned(),
                                 value: url.into_string(),
                                 formula: false,
                             });
@@ -518,10 +519,12 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
                 }
                 Md::Start(Tag::TableHead) => header = true,
                 Md::End(TagEnd::TableHead) => header = false,
-                Md::End(TagEnd::TableCell) => cells.push(std::mem::take(&mut job)),
+                Md::End(TagEnd::TableCell) => {
+                    cells.push((std::mem::take(&mut job), std::mem::take(&mut targets)))
+                }
                 Md::End(TagEnd::Table) => {
                     ui.push_id(("table", i), |ui| {
-                        table(ui, std::mem::take(&mut cells), columns, touch)
+                        table(ui, std::mem::take(&mut cells), columns, touch, en)
                     });
                     columns = 0;
                     ui.add_space(9.);
@@ -547,6 +550,7 @@ pub(super) fn reply(ui: &mut Ui, row: &V, en: bool, touch: bool) {
                             range: start..job.text.len(),
                             value: body.into_string(),
                             formula: true,
+                            label: String::new(),
                         });
                     }
                 }
@@ -561,10 +565,10 @@ struct Target {
     range: std::ops::Range<usize>,
     value: String,
     formula: bool,
+    label: String,
 }
 
-// Link content never opens URLs automatically. Clicking a wrapped destination
-// or inline formula copies its original value without affecting adjacent text.
+// Hit-test only the glyphs on each wrapped line, including in table cells.
 fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bool, touch: bool) {
     if job.text.trim().is_empty() {
         return;
@@ -580,15 +584,91 @@ fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bo
         return;
     }
     let mut targets = targets;
+    if !char_ranges(body.text(), &mut targets) {
+        return;
+    }
+    hits(ui, &body, r.rect.min, r.id, &targets, |response, target| {
+        if target.formula {
+            if response.clicked() {
+                ui.ctx().copy_text(target.value.clone());
+            }
+            if !touch {
+                response.on_hover_text(tr(en, "复制公式", "Copy LaTeX"));
+            }
+        } else {
+            crate::hyperlink::handle(response, &target.value, &target.label, en, touch);
+        }
+    });
+}
+
+#[derive(Default)]
+struct PlainLinks;
+impl egui::cache::ComputerMut<&str, Arc<[Target]>> for PlainLinks {
+    fn compute(&mut self, text: &str) -> Arc<[Target]> {
+        let mut targets = Vec::new();
+        crate::hyperlink::scan(text, true, |range, label, value| {
+            targets.push(Target {
+                range,
+                label: label.to_owned(),
+                value: value.to_owned(),
+                formula: false,
+            });
+        });
+        if !char_ranges(text, &mut targets) {
+            targets.clear();
+        }
+        targets.into()
+    }
+}
+
+/// Overlay link hits without replacing a user's original message with
+/// formatted Markdown or disturbing the selection/clipboard contents.
+pub fn plain_links(
+    ui: &Ui,
+    body: &Galley,
+    origin: Pos2,
+    id: Id,
+    mut activate: impl FnMut(Response, &str, &str),
+) {
+    if !ui.is_rect_visible(Rect::from_min_size(origin, body.size())) {
+        return;
+    }
+    if !crate::hyperlink::likely(body.text(), true) {
+        return;
+    }
+    type Plain = egui::cache::FrameCache<Arc<[Target]>, PlainLinks>;
+    let targets = ui.memory_mut(|m| m.caches.cache::<Plain>().get(body.text()));
+    if targets.is_empty() {
+        return;
+    }
+    hits(ui, body, origin, id, &targets, |r, target| {
+        let tint = ui.visuals().hyperlink_color;
+        ui.painter().hline(
+            r.rect.x_range(),
+            r.rect.bottom() - 1.,
+            Stroke::new(
+                1_f32,
+                if r.hovered() {
+                    tint
+                } else {
+                    tint.gamma_multiply(0.72)
+                },
+            ),
+        );
+        activate(r, &target.label, &target.value);
+    });
+}
+
+fn char_ranges(text: &str, targets: &mut [Target]) -> bool {
     let (mut byte, mut chars) = (0, 0);
-    for target in &mut targets {
+    for target in targets {
         let start = target.range.start;
         let stop = target.range.end;
-        let Some(prefix) = body.text().get(byte..start) else {
-            return;
+        let Some(prefix) = text.get(byte..start) else {
+            return false;
         };
-        let Some(value) = body.text().get(start..stop) else {
-            return;
+        let Some(value) = text.get(start..stop) else {
+            return false;
         };
         chars += prefix.chars().count();
         let count = value.chars().count();
@@ -596,6 +676,17 @@ fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bo
         chars += count;
         byte = stop;
     }
+    true
+}
+
+fn hits(
+    ui: &Ui,
+    body: &Galley,
+    origin: Pos2,
+    id: Id,
+    targets: &[Target],
+    mut register: impl FnMut(Response, &Target),
+) {
     let mut first = 0;
     let mut index = 0;
     for (line, row) in body.rows.iter().enumerate() {
@@ -610,21 +701,14 @@ fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bo
                 let x0 = row.x_offset(start - first);
                 let x1 = row.x_offset(stop - first);
                 let hit = Rect::from_min_size(
-                    r.rect.min + row.pos.to_vec2() + vec2(x0, 0.),
+                    origin + row.pos.to_vec2() + vec2(x0, 0.),
                     vec2(x1 - x0, row.height()),
                 );
                 let response = ui
-                    .interact(hit, r.id.with((line, index)), Sense::click())
+                    .interact(hit, id.with((line, index)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if response.clicked() {
-                    ui.ctx().copy_text(target.value.clone());
-                }
-                if !touch {
-                    response.on_hover_text(if target.formula {
-                        tr(en, "复制公式", "Copy LaTeX")
-                    } else {
-                        tr(en, "复制链接", "Copy link")
-                    });
+                if ui.is_rect_visible(hit) {
+                    register(response, target);
                 }
             }
             if target.range.end > end {
@@ -635,7 +719,13 @@ fn paragraph(ui: &mut Ui, mut job: text::LayoutJob, targets: Vec<Target>, en: bo
         first += row.char_count_including_newline();
     }
 }
-fn table(ui: &mut Ui, cells: Vec<text::LayoutJob>, columns: usize, touch: bool) {
+fn table(
+    ui: &mut Ui,
+    cells: Vec<(text::LayoutJob, Vec<Target>)>,
+    columns: usize,
+    touch: bool,
+    en: bool,
+) {
     if columns == 0 {
         return;
     }
@@ -651,7 +741,11 @@ fn table(ui: &mut Ui, cells: Vec<text::LayoutJob>, columns: usize, touch: bool) 
                 .spacing(vec2(12., 8.))
                 .show(ui, |ui| {
                     for (i, cell) in cells.into_iter().enumerate() {
-                        ui.add(Label::new(cell).wrap().selectable(!touch));
+                        if cell.0.text.is_empty() {
+                            ui.label("");
+                        } else {
+                            paragraph(ui, cell.0, cell.1, en, touch);
+                        }
                         if (i + 1) % columns == 0 {
                             ui.end_row();
                         }
@@ -817,7 +911,7 @@ mod math_checks {
     }
 
     #[test]
-    fn narrow_math_and_link_copy_the_source_without_opening_the_destination() {
+    fn narrow_math_copies_and_web_link_navigates_only_on_click() {
         for touch in [true, false] {
             let ctx = Context::default();
             let input = json!({"text":"[site](https://example.org)\n\n$x^2$\n\n$$\\frac{3}{4}$$\n\n| title | value |\n|--|--|\n| a | b |\n\n- one\n- two"});
@@ -872,7 +966,11 @@ mod math_checks {
                     outputs.extend(out.platform_output.commands);
                 }
                 assert!(
-                    matches!(outputs.as_slice(),[OutputCommand::CopyText(v)] if v==source),
+                    if label == "site" {
+                        matches!(outputs.as_slice(),[OutputCommand::OpenUrl(u)] if u.url==source)
+                    } else {
+                        matches!(outputs.as_slice(),[OutputCommand::CopyText(v)] if v==source)
+                    },
                     "{source} {outputs:?}"
                 );
             }

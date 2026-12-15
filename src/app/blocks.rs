@@ -7,6 +7,7 @@ use egui_commonmark::CommonMarkViewer;
 mod table;
 
 pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
+    cache.render_link = Some(files::links::markdown);
     cache.render_code = Some(|ui, language, job| {
         if matches!(language, Some("diff" | "patch")) {
             literal(ui, &job.text, Kind::Diff);
@@ -20,7 +21,8 @@ pub(super) fn markdown(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
     let old = ui.spacing().interact_size.y;
     let line = ui.text_style_height(&TextStyle::Body);
     ui.spacing_mut().interact_size.y = line;
-    table::show(ui, cache, text);
+    let linked = codex_link::hyperlink::decorated(ui, text);
+    table::show(ui, cache, linked.as_deref().unwrap_or(text));
     ui.spacing_mut().interact_size.y = old;
 }
 

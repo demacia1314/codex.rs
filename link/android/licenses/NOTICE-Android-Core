@@ -1,0 +1,8 @@
+The ARM64 Codex CLI is built from OpenAI Codex rust-v0.177.4.
+Source https://github.com/openai/codex/tree/50c90d2e9294930c2a5ee77eb106498f1e2a096e
+
+This build includes the Termux packages/codex patches for the Android
+mxc-sdk target, managed daemon startup and CLI self-updates. The patches
+are included under the Codex Apache-2.0 license in LICENSE-Codex.
+Source https://github.com/termux/termux-packages/tree/master/packages/codex
+Rebuild with link/android/build-core.ps1 in the codex.rs source tree.

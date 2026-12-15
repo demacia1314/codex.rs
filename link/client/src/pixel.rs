@@ -4,6 +4,12 @@ use egui::*;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Art {
+    Guide,
+    Graph,
+    Diff,
+    Clipboard,
+    Bug,
+    Idea,
     Fork,
     Write,
     Search,
@@ -46,6 +52,30 @@ impl Art {
         let purple = [0x412572, 0x7249bd, 0xb08afa, 0xe3ccff];
         let green = [0x09633a, 0x16a845, 0x49de60, 0xb5ff97];
         match self {
+            Guide => (
+                ".......44.......\n.......33.......\n.......22.......\n...444ww44444...\n..433333333332..\n.43311111111332.\n.43111111111132.\n4321133111331122\n4321133111331122\n4321111111111122\n.43211111111122.\n.23322222222232.\n..233333333332..\n...1222222221...",
+                [0x08282a, 0x119285, 0x4df8c4, 0xbdfff2],
+            ),
+            Graph => (
+                "............44..\n...........4332.\n...........4332.\n...........4332.\n.......44..4332.\n......4332.4332.\n......4332.4332.\n......4332.4332.\n..44..4332.4332.\n.4332.4332.4332.\n.4332.4332.4332.\n.4332.4332.4332.\n.2221.2221.2221.",
+                gold,
+            ),
+            Diff => (
+                "....uuuuuuu.....\n...uwwwwwwwu....\n...uwgggggwau...\n...uwgggggwwu...\n...uwgggggggu...\n.4444444ggggu...\n433333332pppppp.\n4333ww332rrrrrrp\n4333ww332rrrrrrp\n43wwwwww2rwwwwrp\n43wwwwww2rwwwwrp\n4333ww332rrrrrrp\n4333ww332rrrrrrp\n.22222221pppppp.",
+                blue,
+            ),
+            Clipboard => (
+                "......gggg......\n.....gwwwdg.....\n..333gddddd333..\n.3444ddgggd4442.\n.34wwwwwwwwwww2.\n.34w2w333333ww2.\n.34wwwwwwwwwww2.\n.34w2w333333ww2.\n.34wwwwwwwwwww2.\n.34w2w333333ww2.\n.34wwwwwwwwwww2.\n.34w2w3333wwww2.\n.34wwwwwwwwwww2.\n.34444444444442.\n..222222222222..",
+                blue,
+            ),
+            Bug => (
+                "...33......33...\n....3......3....\n.....344443.....\n....43333332....\n.3...222222...3.\n.33.44441444.33.\n..343333133332..\n...43333133332..\n3334333313333223\n...43333133332..\n..343333133332..\n.33.333313332.3.\n.3...3331332..3.\n......22222.....",
+                [0x821641, 0xb41549, 0xff4366, 0xff9ca3],
+            ),
+            Idea => (
+                ".......44.......\n...4...33...4...\n..43........34..\n......4444......\n.....4ww443.....\n....4w433332....\n.33.44333332.33.\n....43333332....\n....43333332....\n...3.332232..3..\n..43..3222...34.\n......gggg......\n......dddd......\n......gggg......\n.......dd.......",
+                gold,
+            ),
             Terminal => (
                 "................\n.wwwwwwwwwwwwww.\n.wddddddddddddg.\n.wd1111111111dg.\n.wd1311111111dg.\n.wd1131111111dg.\n.wd1114111111dg.\n.wd1131111111dg.\n.wd1311333311dg.\n.wd1111111111dg.\n.wddddddddddddg.\n.gggggggggggggd.\n......ddd.......\n.....ggggg......\n....ggggggg.....",
                 [0x121a18, 0x127d3f, 0x49de60, 0xb5ff97],
@@ -396,7 +426,8 @@ fn ios_atlas_matches_native_pixel_art() {
     use std::fmt::Write;
     let arts = [
         Prompt, Write, Fork, Chip, Keyboard, Monitor, Avatar, Shield, Star, Phone, Chat, Files,
-        Terminal, Network, Clock, Folder, Plugin, Search,
+        Terminal, Network, Clock, Folder, Plugin, Search, Guide, Graph, Diff, Clipboard, Bug, Idea,
+        Flask,
     ];
     let w = GRID * arts.len();
     let h = 2 * GRID;

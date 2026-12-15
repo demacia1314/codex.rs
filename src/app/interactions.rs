@@ -107,58 +107,97 @@ pub(super) fn mcp_form(ui: &mut Ui, form: &mut McpForm, params: &Value) -> bool 
 }
 
 impl App {
-    pub(super) fn questions(&mut self, ctx: &Context, request: &serde_json::Value) {
-        crate::app::overlay(ctx, Id::new("agent-questions")).show(ctx, |ui| {
-            ui.set_width(500.0);
-            crate::app::dialog_title(ui, Art::Chat, crate::i18n::text("需要你的回答"));
-            let mut complete = true;
-            ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
-                for question in request["params"]["questions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    let id = question["id"].as_str().unwrap_or_default();
-                    ui.push_id(id, |ui| {
-                        ui.add_space(12.0);
-                        ui.strong(question["header"].as_str().unwrap_or_default());
-                        ui.label(question["question"].as_str().unwrap_or_default());
-                        let answer = self.chat.question_answers.entry(id.to_owned()).or_default();
-                        let options = question["options"].as_array();
-                        for option in options.into_iter().flatten() {
-                            let label = option["label"].as_str().unwrap_or_default();
-                            if ui.pixel_selectable_label(answer == label, label).clicked() {
-                                *answer = label.to_owned();
-                            }
-                            ui.small(option["description"].as_str().unwrap_or_default());
+    pub(super) fn questions(&mut self, ui: &mut Ui, request: &Value, height: f32) {
+        let groups = request["params"]["questions"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let mut complete = !groups.is_empty();
+        let mut clicked = false;
+        let mut fixed = true;
+        let mut submit = false;
+        let mut skip = false;
+        ui.push_id(
+            ("agent-questions", &self.chat.active.id, &request["id"]),
+            |ui| {
+                ScrollArea::vertical()
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for question in groups {
+                            let id = question["id"].as_str().unwrap_or_default();
+                            ui.push_id(id, |ui| {
+                                ui.add_space(4.0);
+                                if let Some(header) =
+                                    question["header"].as_str().filter(|s| !s.is_empty())
+                                {
+                                    ui.small(header);
+                                }
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(
+                                            question["question"].as_str().unwrap_or_default(),
+                                        )
+                                        .strong(),
+                                    )
+                                    .wrap(),
+                                );
+                                let answer =
+                                    self.chat.question_answers.entry(id.to_owned()).or_default();
+                                let options = question["options"].as_array();
+                                let secret = question["isSecret"] == true;
+                                for (j, option) in options.into_iter().flatten().enumerate() {
+                                    let label = option["label"].as_str().unwrap_or_default();
+                                    if codex_link::questions::option_button(
+                                        ui,
+                                        ui.id().with(j),
+                                        label,
+                                        answer == label,
+                                        false,
+                                        (!secret && groups.len() == 1).then_some(j),
+                                    ) {
+                                        *answer = label.to_owned();
+                                        clicked = true;
+                                    }
+                                    if let Some(description) =
+                                        option["description"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        ui.small(description);
+                                    }
+                                }
+                                fixed &= !secret
+                                    && options.is_some_and(|list| {
+                                        list.iter().any(|o| o["label"] == *answer)
+                                    });
+                                if options.is_none_or(Vec::is_empty) || question["isOther"] == true
+                                {
+                                    ui.add(
+                                        crate::widgets::TextEdit::singleline(answer)
+                                            .password(question["isSecret"] == true)
+                                            .desired_width(ui.available_width())
+                                            .hint_text(crate::i18n::text("填写回答")),
+                                    );
+                                }
+                                complete &= !answer.trim().is_empty();
+                            });
                         }
-                        if options.is_none_or(Vec::is_empty) || question["isOther"] == true {
-                            ui.add(
-                                crate::widgets::TextEdit::singleline(answer)
-                                    .password(question["isSecret"] == true)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(crate::i18n::text("填写回答")),
-                            );
-                        }
-                        complete &= !answer.trim().is_empty();
                     });
-                }
-            });
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        complete,
-                        crate::widgets::Button::new(crate::i18n::text("提交回答")).selected(true),
-                    )
-                    .clicked()
-                {
-                    self.chat.answer_questions(false);
-                }
-                if ui.pixel_button(crate::i18n::text("跳过")).clicked() {
-                    self.chat.answer_questions(true);
-                }
-            });
-        });
+                ui.horizontal_wrapped(|ui| {
+                    if !fixed {
+                        submit = ui
+                            .add_enabled(
+                                complete,
+                                crate::widgets::Button::new(crate::i18n::text("提交回答"))
+                                    .selected(true),
+                            )
+                            .clicked();
+                    }
+                    skip = ui.pixel_button(crate::i18n::text("跳过")).clicked();
+                });
+            },
+        );
+        if skip || complete && (submit || clicked && fixed) {
+            self.chat.answer_questions(skip);
+            ui.ctx().request_repaint();
+        }
     }
 }

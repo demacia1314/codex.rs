@@ -100,14 +100,14 @@ async fn exercise(registry: bool) {
         let pools = Clients::new(configure).unwrap();
         let url = format!("http://route.invalid:{port}/check");
         let local = format!("http://127.0.0.1:{port}/check");
-        assert!(system_proxy());
+        assert!(route().is_system());
         #[cfg(windows)]
         if registry {
             changes(&std::env::var(SYSTEM).unwrap(), pools, &url).await;
             return;
         }
         for enabled in [true, false, true, false] {
-            set_system_proxy(enabled);
+            set_route(Route::system(enabled));
             let expected = if enabled { "proxy" } else { "origin" };
             for client in [
                 pools.for_url(&url).unwrap(),
@@ -127,6 +127,47 @@ async fn exercise(registry: bool) {
                 .unwrap();
             assert_eq!(response.text().await.unwrap(), "origin");
         }
+        let first = std::env::var("HTTP_PROXY").unwrap();
+        let second = std::env::var(SYSTEM).unwrap();
+        for (target, expected) in [(&second, "second"), (&first, "proxy"), (&second, "second")] {
+            set_route(Route::custom(target).unwrap());
+            for client in [
+                pools.for_url(&url).unwrap(),
+                configure(builder()).build().unwrap(),
+            ] {
+                assert_eq!(
+                    client.get(&url).send().await.unwrap().text().await.unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    client
+                        .get(&local)
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap(),
+                    "origin"
+                );
+            }
+            check_tls(&pools, &url).await;
+            check_tls(&pools, &local).await;
+        }
+        set_route(Route::Direct);
+        assert_eq!(
+            pools
+                .for_url(&url)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "origin"
+        );
         return;
     }
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -165,6 +206,7 @@ async fn exercise(registry: bool) {
             );
         } else {
             child
+                .env(SYSTEM, backup.to_string())
                 .env("NO_PROXY", "bypass.invalid")
                 .env("no_proxy", "bypass.invalid");
         }
@@ -195,7 +237,8 @@ async fn exercise(registry: bool) {
         ]
     } else {
         vec![
-            "proxy", "origin", "origin", "origin", "proxy", "origin", "origin", "origin",
+            "proxy", "origin", "origin", "origin", "proxy", "origin", "origin", "origin", "second",
+            "origin", "proxy", "origin", "second", "origin",
         ]
     };
     assert_eq!(*tls.lock().unwrap(), expected, "wrong HTTPS route");
@@ -267,7 +310,7 @@ async fn changes(address: &str, pools: Clients, url: &str) {
             .unwrap();
         network.set_string("ProxyOverride", bypass).unwrap();
         network.set_u32("ProxyEnable", installed).unwrap();
-        set_system_proxy(enabled);
+        set_route(Route::system(enabled));
         check_tls(&pools, url).await;
         let first = pools.for_url(url).unwrap().get(url).send().await.unwrap();
         let connection = first.headers()["x-peer"].clone();
@@ -290,7 +333,7 @@ async fn changes(address: &str, pools: Clients, url: &str) {
     }
     if std::env::var_os("CODEX_LINK_ROUTE_TIMING").is_some() {
         for enabled in [false, true, false, true] {
-            set_system_proxy(enabled);
+            set_route(Route::system(enabled));
             std::hint::black_box(pools.for_url(url).unwrap());
             let mut ns = Vec::with_capacity(20_000);
             for _ in 0..20_000 {

@@ -29,6 +29,9 @@ pub(in crate::app) struct Find {
     total: usize,
     cursor: usize,
     jump: Jump,
+    start_requested: bool,
+    inserted: usize,
+    pending_history: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +70,46 @@ impl Find {
             query: query.into(),
             ..Default::default()
         };
+    }
+
+    pub(super) fn needs_history(&self) -> bool {
+        self.start_requested || self.open && !self.composing && !self.query.trim().is_empty()
+    }
+
+    fn prepend(&mut self, entries: &[Entry], count: usize) {
+        if count == 0 || self.rows.is_empty() || self.query != self.indexed || count > entries.len()
+        {
+            return;
+        }
+        let needle = self.indexed.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        let fold = needle.bytes().any(|b| b.is_ascii_alphabetic());
+        let mut added = 0;
+        let mut prefix = Vec::with_capacity(count);
+        for entry in &entries[..count] {
+            let mut row = Row {
+                first: added,
+                ..Default::default()
+            };
+            row.refresh(entry, &needle, fold);
+            added += row.offsets.len();
+            prefix.push(row);
+        }
+        // Keep the selected occurrence on its original text while older
+        // results arrive. No rescanning previously indexed message bodies.
+        if self.total > 0 {
+            self.cursor += added;
+        } else if added > 0 {
+            self.jump = Jump::Match(3);
+        }
+        for row in &mut self.rows {
+            row.first += added;
+        }
+        self.total += added;
+        self.rows.splice(..0, prefix);
+        self.dirty_from = self.dirty_from.saturating_add(count);
     }
 
     fn refresh(&mut self, entries: &[Entry]) {
@@ -213,13 +256,17 @@ impl Find {
             self.refresh(entries);
             let position = if self.total == 0 { 0 } else { self.cursor + 1 };
             ui.label(
-                RichText::new(format!("{position}/{}", self.total))
-                    .size(13.0)
-                    .color(if self.total == 0 && !self.query.trim().is_empty() {
-                        ui.visuals().warn_fg_color
-                    } else {
-                        muted(ui)
-                    }),
+                RichText::new(format!(
+                    "{position}/{}{}",
+                    self.total,
+                    if self.pending_history { "…" } else { "" }
+                ))
+                .size(13.0)
+                .color(if self.total == 0 && !self.query.trim().is_empty() {
+                    ui.visuals().warn_fg_color
+                } else {
+                    muted(ui)
+                }),
             );
             if owns_input && !block_enter {
                 ui.input_mut(|input| {
@@ -307,15 +354,30 @@ impl App {
         {
             ctx.input_mut(|i| {
                 if i.consume_key(Modifiers::CTRL, Key::Home) {
+                    self.find.start_requested = true;
+                    self.find.thread = Some(self.chat.active.id.clone());
                     self.find.jump = Jump::First;
                 } else if i.consume_key(Modifiers::CTRL, Key::End) {
+                    self.find.start_requested = false;
                     self.find.jump = Jump::Latest(3);
                 }
             });
         }
+        if self.find.start_requested {
+            if !self.chat.pages.more() {
+                self.find.jump = Jump::First;
+                self.find.start_requested = false;
+            } else if self.chat.pages.failed || ctx.input(|i| i.raw_scroll_delta.y != 0.) {
+                self.find.start_requested = false;
+            }
+        }
         if !self.find.open {
             return;
         }
+        self.find.pending_history = self.chat.pages.more() && !self.chat.pages.failed;
+        let added = self.chat.pages.inserted.saturating_sub(self.find.inserted);
+        self.find.inserted = self.chat.pages.inserted;
+        self.find.prepend(&self.chat.entries, added);
         self.find.dirty_from = self.find.dirty_from.min(std::mem::replace(
             &mut self.chat.search_dirty_from,
             usize::MAX,
@@ -509,7 +571,7 @@ mod tests {
                                 false,
                                 find,
                                 &mut heights,
-                                (&mut Default::default(), &mut Default::default()),
+                                (&mut Default::default(), None),
                             );
                             find.finish_scroll(ui, start);
                         });

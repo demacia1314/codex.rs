@@ -260,6 +260,7 @@ impl OnDevice {
         self.start = Some(start);
         self.reveal_sent = true;
         self.echo = Some(Echo {
+            choice: false,
             expected_turn: None,
             preparing: None,
             row,
@@ -268,75 +269,8 @@ impl OnDevice {
         });
     }
 
-    fn request_queue(&mut self, link: &mut Link, en: bool) {
-        if !self.next_turns.room(link) {
-            link.error(tr(
-                en,
-                "队列已满，请先取回一项",
-                "Queue full. Move an item back to the composer.",
-            ));
-        } else if link.capture.recorded() {
-            self.ask_voice(link, en);
-        } else {
-            self.enqueue(link, None);
-        }
-    }
-    pub(super) fn queue_button(
-        &mut self,
-        link: &mut Link,
-        ui: &Ui,
-        r: Rect,
-        en: bool,
-        solid: bool,
-    ) {
-        if action(
-            ui,
-            r,
-            (
-                "enqueue",
-                &link.pin,
-                txt(&link.view["turn"]),
-                link.capture.generation(),
-            ),
-            tr(en, "排队", "Queue"),
-            if solid { Tone::Solid } else { Tone::Subtle },
-            self.can_enqueue(link),
-        ) {
-            self.request_queue(link, en);
-            ui.ctx().request_repaint();
-        }
-    }
-    pub(super) fn queue_bar(
-        &mut self,
-        link: &mut Link,
-        ui: &Ui,
-        r: Rect,
-        en: bool,
-        steer: bool,
-        add: bool,
-    ) {
-        let mut left = r;
-        if add {
-            let [more, stop] = split(left, 59.);
-            left = more;
-            let turn = txt(&link.view["turn"]);
-            if action(
-                ui,
-                stop,
-                ("queue-stop", &link.pin, turn),
-                tr(en, "停止", "Stop"),
-                Tone::Danger,
-                true,
-            ) {
-                self.dispatch(link, json!({"op":"stop","turn":turn}));
-                return;
-            }
-            if steer {
-                let [more, slot] = split(left, 64.);
-                left = more;
-                self.queue_button(link, ui, slot, en, false);
-            }
-        }
+    // Queues already present can still be inspected or reclaimed.
+    pub(super) fn queue_bar(&mut self, link: &mut Link, ui: &Ui, left: Rect, en: bool) {
         let n = self.next_turns.count(link);
         if n > 0 {
             let label = if self.next_turns.after.is_some() {

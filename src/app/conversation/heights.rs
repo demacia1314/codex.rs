@@ -8,7 +8,9 @@ pub(in crate::app) struct Heights {
     pub(super) read_only: bool,
     width: f32,
     spacing: f32,
+    pinned: Option<(usize, f32)>,
     key: Option<Id>,
+    viewport: Option<(usize, f32, bool)>,
     // Only repeated activities need an index. Hidden rows keep their original
     // search offsets but contribute neither height nor spacing.
     groups: std::collections::BTreeMap<usize, usize>,
@@ -24,17 +26,51 @@ impl Heights {
     pub(super) fn set_key(&mut self, key: Id) {
         if self.key != Some(key) {
             self.key = Some(key);
+            self.viewport = None;
+            self.pinned = None;
             self.groups.clear();
             self.sizes.clear();
             self.tree.clear();
         }
     }
+    // Rebuild group boundaries across the join, then keep the old start row
+    // at the same pixel. Prefix sums use the same estimates as transcript().
+    pub(super) fn restore_page(
+        &mut self,
+        entries: &[Entry],
+        inserted: usize,
+        more: bool,
+    ) -> Option<f32> {
+        let (old, offset, button) = self.viewport?;
+        let added = inserted.saturating_sub(old);
+        if added == 0 || added > entries.len() {
+            return None;
+        }
+        self.pinned = None;
+        self.groups.clear();
+        self.sizes.clear();
+        self.tree.clear();
+        self.sync(entries, self.width, self.spacing);
+        let delta = if button && !more {
+            32. + self.spacing
+        } else {
+            0.
+        };
+        Some((offset + self.before(added) - delta).max(0.))
+    }
+
+    pub(super) fn track_viewport(&mut self, inserted: usize, offset: f32, more: bool) -> bool {
+        let old = self.viewport.replace((inserted, offset, more));
+        more && offset < 220. && old.is_some_and(|(n, y, _)| n == inserted && offset + 0.1 < y)
+    }
+
     pub(super) fn sync(&mut self, entries: &[Entry], width: f32, spacing: f32) {
         // Preserve offscreen measurements and group boundaries across a resize.
         // Visible rows are always remeasured by transcript(). Resetting every
         // height to a guess here makes the scroll anchor jump with every pixel.
         self.width = width;
         if self.spacing != spacing || self.sizes.len() > entries.len() {
+            self.pinned = None;
             self.groups.clear();
             self.sizes.clear();
             self.tree.clear();
@@ -90,6 +126,23 @@ impl Heights {
                 let previous = self.sum(i - 1) - self.sum(i - lowbit(i));
                 self.tree.push(previous + f64::from(self.sizes[i - 1]));
             }
+        }
+    }
+
+    // Keep the source row and its search offsets. Only its display moves to
+    // the live reply panel, and the previous height returns after a choice.
+    pub(super) fn pin(&mut self, index: Option<usize>) {
+        if self.pinned.map(|(i, _)| i) == index {
+            return;
+        }
+        if let Some((i, h)) = self.pinned.take()
+            && i < self.sizes.len()
+        {
+            self.measure(i, h);
+        }
+        if let Some(i) = index.filter(|i| *i < self.sizes.len()) {
+            self.pinned = Some((i, self.height(i)));
+            self.measure(i, -self.spacing);
         }
     }
 

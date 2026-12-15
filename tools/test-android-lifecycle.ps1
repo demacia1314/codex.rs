@@ -2,10 +2,10 @@
 # disposable package. No account, microphone, network or service permissions.
 param(
     [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
-    [string]$Sdk = "$PSScriptRoot/../target/android-tools",
-    [string]$Platform = "$Sdk/android-35/android.jar",
-    [string]$BuildTools = "$Sdk/android-15",
-    [string]$Apk = "$PSScriptRoot/../target/codex-rs-emulator.apk",
+    [string]$Sdk,
+    [string]$Platform,
+    [string]$BuildTools,
+    [string]$Apk,
     # Test soft keyboard geometry in a separate run. Requires an enabled IME.
     [switch]$Keyboard,
     # Checks real MediaMetadataRetriever behavior. Requires ffmpeg with libx264.
@@ -17,6 +17,12 @@ param(
     [ValidateRange(0,30)][int]$ColdStarts = 0
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell can evaluate default parameter expressions before
+# PSScriptRoot is available when started with -File.
+if (!$Sdk) { $Sdk = "$PSScriptRoot/../target/android-tools" }
+if (!$Platform) { $Platform = "$Sdk/android-35/android.jar" }
+if (!$BuildTools) { $BuildTools = "$Sdk/android-15" }
+if (!$Apk) { $Apk = "$PSScriptRoot/../target/codex-rs-emulator.apk" }
 $adb = (Resolve-Path -LiteralPath "$Sdk/platform-tools/adb.exe").Path
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 $java = "$env:JAVA_HOME/bin"

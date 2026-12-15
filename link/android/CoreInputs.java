@@ -58,7 +58,7 @@ final class CoreInputs {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(18),dp(14),dp(18),dp(4));
         body.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-        name=field(hint,(kind.equals("rename")||search)?100:kind.equals("gitCommit")?200:70,false);
+        name=field(hint,file?480:(kind.equals("rename")||search)?100:kind.equals("gitCommit")?200:70,false);
         text=field(recurring?a.tr("输入周期任务","Recurring prompt"):a.tr("输入文件内容","File contents"),recurring?4000:131072,true);
         if(!recurring)body.addView(name,-1,dp(48));
         if(file || recurring){

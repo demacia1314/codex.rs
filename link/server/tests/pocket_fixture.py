@@ -56,7 +56,9 @@ def desktop(me):
         text=title + "".join("\n- " + answer for answer in answers)),
         dict(kind="missing", text="Turn ended without a final reply")]
     chats["session-c"].update(busy=True, turn="running-id", steerSupported=True, queueSupported=True,
-                              queuedCount=0, rows=[dict(user=True, text="检查构建结果。")])
+                              queuedCount=0, rows=[dict(user=True, text="检查构建结果。"),
+                                dict(text="下一步？\n- 继续\n- 换一个",answerable=True,turnId="running-id",questionId="question-id",
+                                     questions=[dict(title="下一步？",options=["继续","换一个"])])])
     public = dict(chats["session-a"])
     forks = {}
     ack = []
@@ -81,14 +83,16 @@ def desktop(me):
                 forks[(message["source"],pin)]=dict(id=a["forkId"],accepted=True,thread=key)
                 ack.append(message["receipt"])
                 continue
-            p = a["preferences"]
+            p = a.get("preferences")
             if pin=="session-c":
-                is_queue = a["text"].startswith("Queue ")
-                assert a.get("turn") == "running-id" and p["model"] == model
-                assert a.get("queue" if is_queue else "steer") is True
-                assert ("steer" if is_queue else "queue") not in a
-                assert is_queue == ("attachment" in a)
-                if is_queue: chat["queuedCount"] += 1
+                assert a.get("turn") == "running-id"
+                assert a.get("steer") is True and "queue" not in a
+                if "answerTo" in a:
+                    assert a["answerTo"]=="question-id" and a["picks"]==[0] and a["text"]=="继续"
+                    assert p is None and "attachment" not in a and chat["rows"][-1].pop("answerable")
+                else:
+                    # The running turn already owns its model, tier and effort.
+                    assert p is None and ("attachment" in a)==a["text"].startswith("Upload ")
             elif a.get("text","").startswith("Automatic "):
                 assert p["effort"] == "" and p["model"] == "no-reasoning"
             else:
@@ -117,10 +121,6 @@ def desktop(me):
                 chat["uploadAck"] = dict(id=meta["id"],accepted=True)
             else:
                 chat["messageAck"] = dict(id=a["messageId"],accepted=True)
-            if pin=="session-c" and a.get("queue"):
-                # A queued turn is acknowledged long before its transcript row exists.
-                ack.append(message["receipt"])
-                continue
             files = [a['attachment']['name']] if 'attachment' in a else []
             chat['rows'] = [*chat['rows'],dict(user=True,text=a['text'] or '',files=files),
                             dict(text='工作站已收到。\n\n~~~sh\nsha256sum photo.txt\n~~~' if files and files[0]=='photo.txt' else '工作站已收到。')]

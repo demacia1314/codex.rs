@@ -226,7 +226,27 @@ mod turn_recovery_tests {
                 .filter(|p| p["method"] == "turn/interrupt")
                 .collect();
             assert_eq!(stops.len(), usize::from(announced == "first"));
-            assert_eq!(c.stopping(), announced == "first");
+            assert_eq!(c.turn, "first");
+            assert!(c.stopping());
+            assert_eq!(c.progress.awaiting_start, announced != "first");
+            // A delayed start for a different turn must neither consume the
+            // stop nor redirect it. If the actual start frame was missed, a
+            // matching model event should flush the stop exactly once.
+            for turn in ["second", "first", "first"] {
+                c.notify(json!({"method":"item/agentMessage/delta","params":{"threadId":"chat","turnId":turn,"itemId":"answer","delta":"ok"}}));
+                assert_eq!(
+                    c.progress.awaiting_start,
+                    announced != "first" && turn != "first"
+                );
+            }
+            let late = std::iter::from_fn(|| wire.try_recv().ok())
+                .filter(|p| p["method"] == "turn/interrupt")
+                .collect::<Vec<_>>();
+            assert_eq!(late.len() + stops.len(), 1);
+            assert_eq!(
+                stops.iter().chain(late.iter()).next().unwrap()["params"]["turnId"],
+                "first"
+            );
         }
     }
 

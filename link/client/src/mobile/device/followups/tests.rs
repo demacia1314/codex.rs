@@ -198,7 +198,7 @@ fn transcription_is_one_specific_file_for_one_service_and_one_busy_turn() {
     let wav = mock_file(&mut link, "voice.wav");
     state.ask_voice(&mut link, true);
     let ok = state.ask.take().unwrap().action;
-    assert_eq!(ok["op"], "queueVoice");
+    assert_eq!(ok["op"], "submit");
     assert_eq!(ok["turn"], "original");
     for field in [
         "turn",
@@ -214,15 +214,44 @@ fn transcription_is_one_specific_file_for_one_service_and_one_busy_turn() {
         state.dispatch(&mut link, other);
         assert!(link.capture.ready() && !state.next_turns.active());
     }
+    assert!(state.take_command().is_none());
     state.dispatch(&mut link, ok);
-    assert!(state.next_turns.active() && !link.capture.ready());
-    state.profile["speechId"] = json!("new");
+    assert!(!state.next_turns.active() && link.capture.ready());
+    let sent: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
+    assert_eq!(sent["op"], "steer");
+    assert_eq!(sent["turn"], "original");
+    assert_eq!(sent["voiceService"], "s");
+    assert_eq!(sent["token"].as_str(), wav.to_str());
+    state.event(&mut link, r#"{"type":"error","message":"ended"}"#, true);
     finish(&mut state, &mut link, true);
     assert!(state.take_command().is_none());
-    state.next_turns.reclaim(&mut link, 0, true);
     assert_eq!(link.capture.ready_token(), wav.to_str());
     link.capture.clear();
     assert!(!wav.exists());
+}
+
+#[test]
+fn an_attachment_can_follow_the_running_turn_without_creating_a_second_turn() {
+    let (mut state, mut link) = running();
+    let file = mock_file(&mut link, "followup.txt");
+    state.submit(&mut link);
+    let sent: V = serde_json::from_str(&state.take_command().unwrap()).unwrap();
+    assert_eq!(sent["op"], "steer");
+    assert_eq!(sent["turn"], "original");
+    assert_eq!(sent["token"].as_str(), file.to_str());
+    state.submit(&mut link);
+    assert!(state.take_command().is_none());
+    receipt(&mut state, &mut link, &sent, "original");
+    assert!(!state.pending() && !link.capture.ready() && file.exists());
+    finish(&mut state, &mut link, true);
+    assert!(state.take_command().is_none());
+    assert!(
+        link.capture
+            .rewind(link.destination.as_ref().unwrap(), "original")
+    );
+    assert_eq!(link.capture.ready_token(), file.to_str());
+    link.capture.clear();
+    assert!(!file.exists());
 }
 
 #[test]
@@ -368,12 +397,20 @@ fn actions_remain_visible_and_clear_of_the_editor_in_both_orientations() {
             let [x, y, width, height] = link.take_inline_bounds(&ctx).unwrap();
             let editor =
                 Rect::from_min_size(pos2(x as f32, y as f32), vec2(width as f32, height as f32));
-            let mut found = Vec::new();
-            for label in [
+            for old in [
                 tr(en, "排队", "Queue"),
                 tr(en, "引导", "Steer"),
                 tr(en, "停止", "Stop"),
             ] {
+                assert!(
+                    !output
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==old))
+                );
+            }
+            {
+                let label = tr(en, "发送", "Send");
                 let r = output
                     .shapes
                     .iter()
@@ -388,8 +425,6 @@ fn actions_remain_visible_and_clear_of_the_editor_in_both_orientations() {
                     screen.contains_rect(r) && !r.intersects(editor),
                     "{label} {w}x{h} {r:?} {editor:?}"
                 );
-                assert!(found.iter().all(|prev| !r.intersects(*prev)));
-                found.push(r);
             }
         }
     }

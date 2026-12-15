@@ -272,6 +272,9 @@ impl Link {
             }
             return;
         }
+        if self.online && self.provider_entry(ui, en) {
+            self.providers.start();
+        }
         let alone = peers.len() == 1 && peers[0]["id"] == self.session["id"];
         let mut known = None;
         for d in peers {
@@ -409,7 +412,7 @@ impl Link {
         self.field(
             &mut area(ui, input, "friend"),
             4,
-            l("好友账号", "Friend’s username"),
+            l("好友账号", "Friend’s codex.rs username"),
         );
         let pending = self.friend_pending.is_some();
         if action(
@@ -584,7 +587,10 @@ impl Link {
                 } else {
                     l("暂无在线好友", "No friends online")
                 },
-                l("用 Link 账号发送好友申请", "Add a friend by Link username."),
+                l(
+                    "用 codex.rs 账号发送好友申请",
+                    "Add a friend by codex.rs username.",
+                ),
             );
         }
     }
@@ -633,7 +639,8 @@ impl Link {
         if tap {
             self.copy_requested = true;
         }
-        section(ui, l("通用", "General"));
+        section(ui, l("通用设置", "General"));
+        appearance(ui, en);
         proxy_row(ui, en, "");
         self.version(ui, en);
         ui.add_space(18.);

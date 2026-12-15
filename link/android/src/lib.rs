@@ -20,7 +20,7 @@ static EVENTS: AtomicU16 = AtomicU16::new(0);
 static REPAINT: Mutex<Option<Context>> = Mutex::new(None);
 // The random handoff key comes only from Android's non-configuration instance.
 // Single-task launch and ordered teardown let just one replacement consume it.
-static REPLACEMENT: Mutex<Option<(String, RetainedDrafts)>> = Mutex::new(None);
+static REPLACEMENT: Mutex<Option<(String, RetainedDrafts, bool)>> = Mutex::new(None);
 const BACK: u16 = 1;
 const RESUME: u16 = 2;
 const EDIT_CLOSED: u16 = 4;
@@ -31,6 +31,7 @@ const CAPTURE: u16 = 64;
 const CORE_EVENT: u16 = 128;
 const NETWORK_READY: u16 = 256;
 const LANGUAGE: u16 = 512;
+const PROVIDER_RESULT: u16 = 1024;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_signal(
@@ -45,6 +46,48 @@ pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_signal(
     }
 }
 
+// Validate both desktop and Android edits with the same authority parser.
+// Nothing reaches preferences until the user presses Apply.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_icu_demacia1314_codex_LinkActivity_normalizeProxy(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    input: JString,
+) -> jni::sys::jstring {
+    let normalized = env
+        .get_string(&input)
+        .ok()
+        .map(String::from)
+        .and_then(|s| network::Route::custom(&s));
+    normalized
+        .and_then(|r| env.new_string(r.as_str()).ok())
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
+}
+
+// Run on the Core actor at list ingestion, never on a scroll or a paint.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_icu_demacia1314_codex_AttachmentLabels_suggest(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    input: JString,
+) -> jni::sys::jstring {
+    env.get_string(&input)
+        .ok()
+        .map(String::from)
+        .and_then(|s| codex_link::topic::topic(codex_link::topic::source(&s)))
+        .and_then(|s| env.new_string(s).ok())
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
+}
+
+fn read_proxy(app: &AndroidApp) {
+    if let Some(route) = call(app, "proxy", "")
+        .as_deref()
+        .and_then(network::Route::parse)
+    {
+        network::set_route(route);
+    }
+}
+
 impl Drop for Pocket {
     fn drop(&mut self) {
         if let Ok(mut slot) = REPAINT.lock() {
@@ -54,9 +97,15 @@ impl Drop for Pocket {
         if let Some(key) = call(&self.app, "draftKey", "save").filter(|s| !s.is_empty())
             && let Ok(mut slot) = REPLACEMENT.lock()
         {
+            if self.parked
+                && let Some((local, _)) = &mut self.local
+            {
+                std::mem::swap(&mut self.link, local);
+            }
             *slot = Some((
                 key,
                 RetainedDrafts::take(&mut self.link, self.local.as_mut()),
+                self.parked,
             ));
         }
     }
@@ -67,6 +116,9 @@ struct Pocket {
     // While Core owns the screen the remote Link session stays isolated. It
     // can receive roster updates, but cannot mutate or send the local draft.
     local: Option<(Link, OnDevice)>,
+    // link is always the visible document. Keep the other one live across
+    // tab changes, including pending Core events and the remote roster.
+    parked: bool,
     editing: bool,
     presented: bool,
     inline_id: u64,
@@ -223,15 +275,16 @@ impl eframe::App for Pocket {
         {
             self.link.inline_changed(ctx, text, height, closed);
         }
-        if let Some((_, state)) = &mut self.local
+        if let Some((other, state)) = &mut self.local
             && events & CORE_EVENT != 0
         {
+            let local = if self.parked { other } else { &mut self.link };
             for count in 1..=24 {
                 let Some(message) = call(&self.app, "corePoll", "").filter(|s| !s.is_empty())
                 else {
                     break;
                 };
-                state.event(&mut self.link, &message, self.en);
+                state.event(local, &message, self.en);
                 if count == 24 {
                     EVENTS.fetch_or(CORE_EVENT, Ordering::Release);
                     ctx.request_repaint();
@@ -241,8 +294,41 @@ impl eframe::App for Pocket {
         let network = self
             .local
             .as_mut()
+            .filter(|_| !self.parked)
             .map_or(&mut self.link, |(remote, _)| remote);
         network.tick(ctx);
+        if events & PROVIDER_RESULT != 0
+            && let Some(reply) = call(&self.app, "providerPoll", "")
+                .and_then(|text| serde_json::from_str::<V>(&text).ok())
+            && let Some(id) = reply["id"].as_str()
+        {
+            use codex_link::ProviderProblem as P;
+            let result = match reply["status"].as_str() {
+                Some("ok") => Ok((
+                    reply["document"].as_str().unwrap_or_default().to_owned(),
+                    reply["count"].as_u64().unwrap_or_default() as usize,
+                )),
+                Some("busy") => Err(P::Busy),
+                Some("empty") => Err(P::Empty),
+                Some("capacity") => Err(P::Capacity),
+                Some("expired") => Err(P::Expired),
+                _ => Err(P::Invalid),
+            };
+            network.provider_result(ctx, id, result);
+        }
+        if let Some(job) = network.take_provider_job() {
+            let mut request = json!({"id":job.transfer,"replace":job.replace});
+            if let Some(doc) = &job.document {
+                request["document"] = json!(doc.as_str());
+            }
+            if call(&self.app, "providers", &request.to_string()).as_deref() != Some("ok") {
+                network.provider_result(
+                    ctx,
+                    &job.transfer,
+                    Err(codex_link::ProviderProblem::Storage),
+                );
+            }
+        }
         network.updater.poll(ctx);
         if network.needs_save()
             && call(&self.app, "save", &network.session.to_string()).as_deref() != Some("ok")
@@ -258,6 +344,7 @@ impl eframe::App for Pocket {
             let status = call(&self.app, "installResult", "").unwrap_or_default();
             self.local
                 .as_mut()
+                .filter(|_| !self.parked)
                 .map_or(&mut self.link, |(remote, _)| remote)
                 .updater
                 .install_result(ctx, &status);
@@ -275,11 +362,13 @@ impl eframe::App for Pocket {
             }
         }
         if events & NETWORK_READY != 0 {
+            read_proxy(&self.app);
             network::network_changed();
         }
         if events & (RESUME | NETWORK_READY) != 0 {
             self.local
                 .as_mut()
+                .filter(|_| !self.parked)
                 .map_or(&mut self.link, |(remote, _)| remote)
                 .refresh(ctx);
         }
@@ -291,7 +380,14 @@ impl eframe::App for Pocket {
                 ctx.request_repaint();
             } else if self.inline_rect.is_some() {
                 self.link.commit_edit(None);
-            } else if let Some((_, state)) = &mut self.local {
+            } else if self
+                .local
+                .as_mut()
+                .filter(|_| !self.parked)
+                .is_some_and(|(remote, _)| remote.dismiss_provider(ctx))
+            {
+                ctx.request_repaint();
+            } else if let Some((_, state)) = self.local.as_mut().filter(|_| !self.parked) {
                 state.back(&mut self.link, ctx, self.en);
             } else if !self.link.back(ctx) {
                 call(&self.app, "background", "");
@@ -316,30 +412,55 @@ impl eframe::App for Pocket {
                 r.max.y = r.max.y.max(r.min.y + 64.);
                 let mut page = ui.new_child(UiBuilder::new().max_rect(r));
                 page.set_clip_rect(r);
-                if let Some((_, state)) = &mut self.local {
+                if let Some((remote, state)) = self.local.as_mut().filter(|_| !self.parked) {
                     state.show(&mut self.link, &mut page, self.en);
+                    if self.inline_rect.is_none() && !self.editing {
+                        remote.provider_dialog(&mut page, self.en);
+                    }
                 } else {
                     self.link.show(&mut page, self.en);
                 }
                 Link::typeface_dialog(ctx, r, self.en);
             });
-        if ctx
+        let open_chat = ctx
             .data_mut(|d| d.remove_temp::<bool>(Id::new("open-core")))
-            .unwrap_or_default()
-            && self.local.is_none()
+            .unwrap_or_default();
+        let tab = ctx.data_mut(|d| d.remove_temp::<usize>(Id::new("pocket-home")));
+        if open_chat && !self.editing {
+            if let Some((other, _)) = &mut self.local {
+                if self.parked {
+                    std::mem::swap(&mut self.link, other);
+                    self.parked = false;
+                }
+            } else {
+                let (state, link) = OnDevice::start();
+                let remote = std::mem::replace(&mut self.link, link);
+                self.local = Some((remote, state));
+            }
+            ctx.request_repaint();
+        } else if let Some(tab) = tab
             && !self.editing
+            && !self.parked
+            && let Some((other, _)) = &mut self.local
         {
-            let (state, link) = OnDevice::start();
-            let remote = std::mem::replace(&mut self.link, link);
-            self.local = Some((remote, state));
+            std::mem::swap(&mut self.link, other);
+            self.parked = true;
+            self.link.select_home_tab(tab);
             ctx.request_repaint();
         }
-        if let Some(enabled) = ctx.data_mut(|d| d.remove_temp::<bool>(Id::new("system-proxy"))) {
-            let choice = if enabled { "system" } else { "direct" };
-            if call(&self.app, "proxy", choice).as_deref() == Some(choice) {
-                network::set_system_proxy(enabled);
+        if let Some(choice) = ctx.data_mut(|d| d.remove_temp::<String>(Id::new("proxy-route"))) {
+            let result = call(&self.app, "proxy", &choice);
+            if choice == "custom" && result.as_deref() == Some("editing") {
+                // The form signals NETWORK_READY only after a valid save.
+            } else if let Some(route) = result
+                .as_deref()
+                .filter(|s| *s == choice)
+                .and_then(network::Route::parse)
+            {
+                network::set_route(route);
                 self.local
                     .as_mut()
+                    .filter(|_| !self.parked)
                     .map_or(&mut self.link, |(remote, _)| remote)
                     .refresh(ctx);
             } else {
@@ -366,10 +487,11 @@ impl eframe::App for Pocket {
                 break;
             }
         }
-        if let Some((_, state)) = &mut self.local {
+        if let Some((other, state)) = &mut self.local {
+            let local = if self.parked { other } else { &mut self.link };
             while let Some(command) = state.take_command() {
                 if call(&self.app, "core", &command).as_deref() != Some("ok") {
-                    state.bridge_failed(&mut self.link, self.en);
+                    state.bridge_failed(local, self.en);
                     ctx.request_repaint();
                     break;
                 }
@@ -377,19 +499,47 @@ impl eframe::App for Pocket {
             if state.closed()
                 && let Some((remote, _)) = self.local.take()
             {
-                self.link = remote;
+                if !self.parked {
+                    self.link = remote;
+                }
+                self.parked = false;
                 ctx.request_repaint();
             }
         }
-        if self.local.is_none()
+        if (self.local.is_none() || self.parked)
             && let Some(version) = self.link.updater.take_install()
         {
             let status = call(&self.app, "installUpdate", &version).unwrap_or_default();
             self.local
                 .as_mut()
+                .filter(|_| !self.parked)
                 .map_or(&mut self.link, |(remote, _)| remote)
                 .updater
                 .install_result(ctx, &status);
+        }
+        // Only a clicked HTTP(S) transcript link reaches the activity. Never
+        // forward project paths, custom schemes or a message from a worker.
+        let mut browser = None;
+        ctx.output_mut(|out| {
+            out.commands.retain(|cmd| {
+                if let OutputCommand::OpenUrl(url) = cmd {
+                    if codex_link::hyperlink::web(&url.url) {
+                        browser = Some(url.url.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            })
+        });
+        if let Some(url) = browser
+            && call(&self.app, "openWeb", &url).as_deref() != Some("ok")
+        {
+            self.link.error(if self.en {
+                "Cannot open browser"
+            } else {
+                "无法打开浏览器"
+            });
         }
         for text in self.link.take_text_copies(ctx) {
             if call(&self.app, "copyText", &text).as_deref() != Some("ok") {
@@ -450,7 +600,7 @@ fn android_main(app: AndroidApp) {
             if let Ok(mut slot) = REPAINT.lock() {
                 *slot = Some(ctx.clone());
             }
-            network::set_system_proxy(call(&app, "proxy", "").as_deref() == Some("system"));
+            read_proxy(&app);
             install_selector(&app);
             let installed = call(&app, "fontPath", "").unwrap_or_default();
             ctx.set_fonts(face::installed(&installed));
@@ -480,17 +630,24 @@ fn android_main(app: AndroidApp) {
                 cfg!(target_arch = "aarch64"),
             );
             let pending = REPLACEMENT.lock().ok().and_then(|mut slot| slot.take());
-            let local = pending.and_then(|(key, drafts)| {
+            let mut parked = false;
+            let mut local = pending.and_then(|(key, drafts, hidden)| {
                 if call(&app, "draftKey", "read").as_deref() == Some(&key) {
+                    parked = hidden;
                     drafts.restore(ctx, &mut link)
                 } else {
                     None
                 }
             });
+            parked &= local.is_some();
+            if parked && let Some((other, _)) = &mut local {
+                std::mem::swap(other, &mut link);
+            }
             Ok(Box::new(Pocket {
                 app,
                 link,
                 local,
+                parked,
                 editing: false,
                 presented: false,
                 inline_rect: None,

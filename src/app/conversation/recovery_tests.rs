@@ -119,7 +119,7 @@ async fn transcript_recovery_fits_and_is_visible_only_after_an_unfinished_turn()
                                     false,
                                     &Find::default(),
                                     &mut heights,
-                                    (&mut Default::default(), &mut Default::default()),
+                                    (&mut Default::default(), None),
                                 );
                                 button = continuation_button(ui, &chat).map(|r| r.rect);
                                 bounds = ui.min_rect();

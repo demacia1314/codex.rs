@@ -23,6 +23,7 @@ pub(super) struct Receipt {
     pub(super) id: String,
     pub(super) mode: SendMode,
     pin: String,
+    pub(super) choice: Option<(String, String)>,
     sent: Instant,
 }
 
@@ -81,7 +82,15 @@ impl Link {
     pub(super) fn message_body(&self, text: &str, mode: SendMode) -> V {
         let mut body = self.envelope("message", text);
         match mode {
-            SendMode::Steer => body["action"]["steer"] = true.into(),
+            SendMode::Steer => {
+                body["action"]["steer"] = true.into();
+                // This turn has already selected a model and effort. Don't
+                // resend a stale preference as part of a follow-up.
+                body["action"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("preferences");
+            }
             SendMode::Queue => body["action"]["queue"] = true.into(),
             SendMode::Send => {}
         }
@@ -89,6 +98,16 @@ impl Link {
     }
 
     pub(super) fn submit_text(&mut self, ctx: &Context, text: &str, mode: SendMode) {
+        self.submit_bound(ctx, text, mode, None);
+    }
+
+    pub(super) fn submit_bound(
+        &mut self,
+        ctx: &Context,
+        text: &str,
+        mode: SendMode,
+        reply: Option<(&str, &[usize])>,
+    ) {
         if self.binding_pin()
             || self.branch.is_some()
             || self.send_pending.is_some()
@@ -101,6 +120,23 @@ impl Link {
             return;
         };
         let mut body = self.message_body(text, mode);
+        if let Some((id, picks)) = reply {
+            if mode != SendMode::Steer
+                || self.view["messageAckSupported"] != true
+                || questions::pending(&self.view).is_none_or(|(_, row)| {
+                    row["questionId"] != id
+                        || questions::assemble(&row["questions"], picks).as_deref() != Some(text)
+                })
+            {
+                return;
+            }
+            body["action"]
+                .as_object_mut()
+                .unwrap()
+                .remove("preferences");
+            body["action"]["answerTo"] = json!(id);
+            body["action"]["picks"] = json!(picks);
+        }
         let receipt = if self.view["messageAckSupported"] == true {
             if !self.has_control()
                 || self.pin.is_empty()
@@ -118,6 +154,7 @@ impl Link {
                 id,
                 pin: self.pin.clone(),
                 sent: Instant::now(),
+                choice: reply.map(|(id, _)| (txt(&self.view["turn"]).to_owned(), id.to_owned())),
                 mode,
             })
         } else {
@@ -146,7 +183,9 @@ impl Link {
         if self.text_receipt.as_ref().is_none_or(|p| p.id != id) {
             return;
         }
-        self.text_receipt = None;
+        #[cfg(any(target_os = "android", test))]
+        self.confirm_mobile_echo(accepted);
+        let choice = self.text_receipt.take().and_then(|p| p.choice);
         if self
             .confirm
             .as_ref()
@@ -158,6 +197,14 @@ impl Link {
             return;
         };
         if accepted == Some(true) {
+            if let Some(answer) = choice {
+                if self.destination.as_ref() == Some(&key) {
+                    self.answered = Some(answer);
+                    questions::retire(&mut self.view, self.answered.as_ref());
+                }
+                self.error.clear();
+                return;
+            }
             // An edit while waiting belongs to the next message.
             if self.destination.as_ref() == Some(&key) {
                 if self.inputs[5] == text {

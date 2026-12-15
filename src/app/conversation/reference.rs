@@ -59,14 +59,15 @@ pub(super) fn chip(ui: &mut Ui, chat: &mut Chat) -> Option<String> {
         g,
         ink(ui),
     );
-    if link.clicked() {
-        ui.ctx().copy_text(url.clone());
-    }
+    files::links::interact(&link, name, &url);
     link.on_hover_ui(|ui| {
         ui.set_max_width(350.);
         ui.strong(name);
         ui.label(&url);
-        ui.weak(tr("点击复制对话链接", "Click to copy thread link"));
+        ui.weak(tr(
+            "打开对话 · 右键更多操作",
+            "Open chat · Right-click for options",
+        ));
     });
     if !leading {
         return None;
@@ -90,6 +91,14 @@ pub(super) fn chip(ui: &mut Ui, chat: &mut Chat) -> Option<String> {
         .on_hover_text(tr("移除对话引用", "Remove reference"))
         .clicked())
     .then_some(head)
+}
+
+pub(super) fn show(ui: &mut Ui, value: &str) {
+    let body = body(ui, value);
+    let r = ui.add(Label::new(body.clone()).selectable(true));
+    codex_link::plain_links(ui, &body, r.rect.min, r.id, |hit, label, url| {
+        files::links::interact(&hit, label, url)
+    });
 }
 
 /// Keep a right-anchored bubble but typeset its text left-to-right. A narrow

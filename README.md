@@ -12,10 +12,10 @@
 
 <p align="center">
   Native Rust. Pixel sharp. <br>
-  <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.1/codex-rs-windows-x64-upgrade.exe">Windows upgrade (9.34 MiB)</a> ·
-  <a href="https://github.com/demacia1314/codex.rs/tree/main/src">Source</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.8.0/codex-rs-4k.mp4">4K trailer</a> · <a href="link/README.md">Link</a><br>
+  <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/codex-rs-windows-x64-upgrade.exe">Windows upgrade (9.81 MiB)</a> ·
+  <a href="https://github.com/demacia1314/codex.rs/tree/main/src">Source</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.8.0/codex-rs-4k.mp4">4K trailer</a> · <a href="https://github.com/demacia1314/codex.rs/releases/download/v0.9.2/Preview.html">Interactive preview</a> · <a href="link/README.md">Link</a><br>
   <sub>Android ARM64 · Install the APK over the existing app. &nbsp; iPhone and iPad · In Safari, choose Share → Add to Home Screen.</sub><br>
-  <sub>Unofficial Codex client · <a href="GUIDE.md">Guide</a> · <a href="COMMANDS.md">Commands</a> · <a href="https://github.com/demacia1314/codex.rs/releases/tag/v0.9.1">Release 0.9.1</a></sub>
+  <sub>Unofficial Codex client · <a href="GUIDE.md">Guide</a> · <a href="COMMANDS.md">Commands</a> · <a href="https://github.com/demacia1314/codex.rs/releases/tag/v0.9.2">Release 0.9.2</a></sub>
 </p>
 
 <p align="center">

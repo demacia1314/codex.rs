@@ -13,6 +13,18 @@ pub(crate) struct LinkReceipt {
     request: Option<u64>,
     accepted: bool,
     target: Option<String>,
+    early: Option<String>,
+    expected_turn: Option<String>,
+}
+
+fn receipt_key(action: &Value) -> (&'static str, &Value) {
+    if action["kind"] == "fork" {
+        ("forkAck", &action["forkId"])
+    } else if action["attachment"].is_object() {
+        ("uploadAck", &action["attachment"]["id"])
+    } else {
+        ("messageAck", &action["messageId"])
+    }
 }
 
 impl Chat {
@@ -21,13 +33,7 @@ impl Chat {
         if !matches!(action["kind"].as_str(), Some("message" | "fork")) {
             return;
         }
-        let (key, id) = if action["kind"] == "fork" {
-            ("forkAck", &action["forkId"])
-        } else if action["attachment"].is_object() {
-            ("uploadAck", &action["attachment"]["id"])
-        } else {
-            ("messageAck", &action["messageId"])
-        };
+        let (key, id) = receipt_key(action);
         if let (Some(device), Some(pin), Some(id)) = (
             envelope["source"].as_str(),
             envelope["pin"].as_str(),
@@ -38,11 +44,7 @@ impl Chat {
         {
             // A redelivered command must not replace an in-flight (or already
             // confirmed) receipt with an immediate refusal.
-            if let Some(r) = self.link_receipts.get(device)
-                && r.pin == pin
-                && (r.request.is_some() && (r.key == "forkAck" || key == "forkAck")
-                    || key == "forkAck" && r.key == key && r.id == id)
-            {
+            if !self.can_link_command(device, pin, action) {
                 return;
             }
             self.link_receipts.insert(
@@ -54,6 +56,19 @@ impl Chat {
                     request: sent.then_some(self.serial),
                     accepted: false,
                     target: None,
+                    expected_turn: action["turn"]
+                        .as_str()
+                        .filter(|_| action["steer"] == true)
+                        .map(str::to_owned),
+                    early: envelope["receipt"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 128
+                                && action["steer"] == true
+                                && !pin.starts_with("draft-")
+                        })
+                        .map(str::to_owned),
                 },
             );
         }
@@ -92,14 +107,23 @@ impl Chat {
     }
 
     pub(crate) fn can_link_command(&self, source: &str, pin: &str, action: &Value) -> bool {
-        if let Some(r) = self.link_receipts.get(source)
-            && r.pin == pin
-            && r.request.is_some()
-            && (action["kind"] == "fork" || r.key == "forkAck" && action["kind"] == "message")
-        {
-            return false;
+        if !matches!(action["kind"].as_str(), Some("message" | "fork")) {
+            return true;
         }
-        true
+        let (key, id) = receipt_key(action);
+        !self
+            .link_receipts
+            .get(source)
+            .is_some_and(|r| r.pin == pin && (r.request.is_some() || (r.key == key && id == &r.id)))
+    }
+
+    pub(crate) fn mismatched_link_steer(&self, id: u64, result: &Value) -> bool {
+        self.link_receipts.values().any(|r| {
+            r.request == Some(id)
+                && r.expected_turn
+                    .as_ref()
+                    .is_some_and(|turn| result["turnId"].as_str() != Some(turn.as_str()))
+        })
     }
 
     pub(crate) fn start_link_fork(
@@ -151,6 +175,17 @@ impl Chat {
         }
         self.link_forks.push_back((device.into(), id.into()));
         true
+    }
+
+    pub(crate) fn take_steer_receipts(&mut self) -> Vec<Value> {
+        self.link_receipts
+            .values_mut()
+            .filter(|r| r.request.is_none())
+            .filter_map(|r| {
+                let receipt = r.early.take()?;
+                Some(json!({"receipt":receipt,"accepted":r.accepted}))
+            })
+            .collect()
     }
 
     pub(crate) fn attach_link_receipt(&self, device: &str, pin: &str, view: &mut Value) {
@@ -277,6 +312,17 @@ impl Chat {
         load: bool,
         run: impl FnOnce(&mut Chat) -> R,
     ) -> Option<R> {
+        self.with_link_project(device, pin, load, None, run)
+    }
+
+    pub(crate) fn with_link_project<R>(
+        &mut self,
+        device: &str,
+        pin: &str,
+        load: bool,
+        project: Option<&str>,
+        run: impl FnOnce(&mut Chat) -> R,
+    ) -> Option<R> {
         if device.is_empty() || pin.is_empty() || !self.ready || self.managing(pin) {
             return None;
         }
@@ -305,9 +351,12 @@ impl Chat {
             let mut doc = Session::empty();
             doc.link_hold = true;
             if pin.starts_with("draft-") {
-                // The client can name a parent thread, never a directory.
+                // A project reference must have been resolved against the host's
+                // saved settings by the authenticated controller view.
                 let parent = pin.split_once('_').map_or("", |(_, tail)| tail);
-                let cwd = if parent.is_empty() || parent == self.active.id {
+                let cwd = if parent.starts_with("p-") {
+                    project?.to_owned()
+                } else if parent.is_empty() || parent == self.active.id {
                     self.active.cwd.clone()
                 } else {
                     self.history

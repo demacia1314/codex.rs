@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 mod accounts;
 pub(super) mod controls;
+mod peer;
 mod transfer;
 
 pub(super) type Discovery = mpsc::Receiver<(Provider, Result<Vec<String>, String>)>;
@@ -570,15 +571,18 @@ impl App {
         });
     }
 
-    fn save_providers(&mut self, activate: Option<&str>) {
-        if self.chat.busy && self.chat.pool
+    fn provider_busy(&self) -> bool {
+        self.chat.busy && self.chat.pool
             || self.chat.background.iter().any(|s| s.busy && s.pool)
             || self.tools.running.is_some()
             || self
                 .side
                 .as_ref()
                 .is_some_and(|chat| chat.busy && chat.pool)
-        {
+    }
+
+    fn save_providers(&mut self, activate: Option<&str>) {
+        if self.provider_busy() {
             self.notice = crate::i18n::text("请等聚合任务完成再保存").into();
             return;
         }

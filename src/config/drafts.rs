@@ -36,8 +36,39 @@ pub enum Operation {
     Remove(String),
 }
 
-pub fn run(action: Operation) -> Result<Vec<Draft>> {
-    operate(&data_dir()?.join("drafts.dpapi"), action)
+pub fn run(cwd: &str, action: Operation) -> Result<Vec<Draft>> {
+    scoped(cwd, action, &data_dir()?.join("drafts.dpapi"))
+}
+
+fn scoped(cwd: &str, action: Operation, legacy: &Path) -> Result<Vec<Draft>> {
+    let saving = matches!(action, Operation::Save(_));
+    if let Operation::Save(ref draft) = action {
+        ensure!(!cwd.is_empty() && draft.cwd == cwd);
+    }
+    // Keep old encrypted drafts accessible without copying them into a repo.
+    // Newly saved drafts are never serialized to the application drive.
+    let mut old = if legacy.try_exists()? {
+        operate(legacy, Operation::List)?
+    } else {
+        Vec::new()
+    };
+    let deleting_old =
+        matches!(&action,Operation::Remove(key) if old.iter().any(|row|row.key==*key));
+    let action = if deleting_old {
+        old = operate(legacy, action)?;
+        Operation::List
+    } else {
+        action
+    };
+    let mut rows = if cwd.is_empty() {
+        Vec::new()
+    } else if let Some(path) = crate::media::workspace::drafts(cwd, saving)? {
+        operate(&path, action)?
+    } else {
+        Vec::new()
+    };
+    rows.append(&mut old);
+    Ok(rows)
 }
 
 fn operate(path: &Path, action: Operation) -> Result<Vec<Draft>> {
@@ -69,6 +100,31 @@ fn operate(path: &Path, action: Operation) -> Result<Vec<Draft>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projects_keep_local_ciphertext_and_can_read_legacy_drafts() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let legacy = root.path().join("legacy.dpapi");
+        let run = |p: &Path, op| scoped(p.to_str().unwrap(), op, &legacy);
+        let save = |p: &Path, text: &str| {
+            Operation::Save(Draft::new("one", p.to_str().unwrap(), text, &[]))
+        };
+        assert!(run(&a, Operation::List)?.is_empty());
+        assert!(!a.join(".codex.rs").exists());
+        run(&a, save(&a, "alpha"))?;
+        assert!(a.join(".codex.rs/drafts/drafts.dpapi").is_file() && !legacy.exists());
+        assert!(run(&b, Operation::List)?.is_empty());
+        assert!(run(&b, save(&a, "wrong")).is_err());
+        let old = operate(&legacy, save(&a, "legacy"))?;
+        assert_eq!(run(&a, Operation::List)?.len(), 2);
+        assert_eq!(run(&b, Operation::List)?[0].text, "legacy");
+        assert!(run(&b, Operation::Remove(old[0].key.clone()))?.is_empty());
+        assert_eq!(run(&a, Operation::List)?[0].text, "alpha");
+        Ok(())
+    }
     #[test]
     fn draft_shelf_is_encrypted_bounded_and_never_overwrites_a_damaged_file() -> Result<()> {
         let home = tempfile::tempdir()?;

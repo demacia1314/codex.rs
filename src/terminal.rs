@@ -510,7 +510,9 @@ mod tests {
         assert!(session.input(b"Write-Host ('wait' + 10); Start-Sleep 20\r".to_vec()));
         wait_for(&mut session, "wait10");
         assert!(session.input(vec![3]));
-        thread::sleep(Duration::from_millis(350));
+        // PowerShell discards input while processing Ctrl+C. Wait for the
+        // prompt printed *after* the marker, including on a busy build host.
+        wait_for(&mut session, "wait10\nPS ");
         assert!(session.input(b"Write-Host ('ready' + 2)\r".to_vec()));
         wait_for(&mut session, "ready2");
         assert!(session.input(b"exit 12\r".to_vec()));

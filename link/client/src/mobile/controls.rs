@@ -173,6 +173,58 @@ pub(super) enum Tone {
     Danger,
     Text,
 }
+pub(super) fn recent_send(ui: &Ui, started: Instant) -> bool {
+    let delay = Duration::from_millis(300).saturating_sub(started.elapsed());
+    if delay.is_zero() {
+        return false;
+    }
+    ui.ctx().request_repaint_after(delay);
+    true
+}
+
+// Keep the hit target fixed when the in-flight turn changes the primary
+// action. A release on a newly swapped control cannot stop the next turn.
+pub(super) fn compose_action(
+    ui: &Ui,
+    r: Rect,
+    key: impl std::hash::Hash,
+    en: bool,
+    stop: bool,
+    enabled: bool,
+) -> bool {
+    let label = if stop {
+        tr(en, "停止", "Stop")
+    } else {
+        tr(en, "发送", "Send")
+    };
+    let (tap, press) = hit(ui, r, (key, stop), label, enabled);
+    let p = palette(ui);
+    let color = if stop { p.rose } else { p.mint };
+    let bg = if enabled {
+        color.lerp_to_gamma(p.ink, press * 0.14)
+    } else {
+        p.raised
+    };
+    let fg = if !enabled {
+        p.sub
+    } else if stop && ui.visuals().dark_mode {
+        Color32::from_rgb(42, 12, 23)
+    } else {
+        p.ink
+    };
+    let rect = r.shrink2(vec2(1. + press, 5. + press));
+    panel(ui.painter(), rect, bg, Stroke::NONE);
+    let c = rect.left_center() + vec2(13., 0.);
+    if stop {
+        block(ui.painter(), c - vec2(5., 5.), 10., 10., fg);
+    } else {
+        arrow(ui, c - vec2(0., 3.), -Vec2::Y, fg);
+        block(ui.painter(), c - vec2(1., 3.), 2., 10., fg);
+    }
+    center(ui, r.with_min_x(r.left() + 18.), label, 13.5, fg);
+    tap
+}
+
 pub(super) fn action(
     ui: &Ui,
     r: Rect,
@@ -409,4 +461,62 @@ pub(super) fn panel_group(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
             Stroke::new(1_f32, palette(ui).edge),
         ),
     );
+}
+
+pub(super) fn folder_item(
+    ui: &mut Ui,
+    art: Art,
+    title: &str,
+    subtitle: &str,
+    badge: &str,
+    enabled: bool,
+) -> bool {
+    let c = palette(ui);
+    let key = ui.next_auto_id();
+    let r = space(ui, if subtitle.is_empty() { 52. } else { 64. }).shrink2(vec2(0., 3.));
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
+    let (tap, press) = hit(ui, r, (key, title), title, enabled);
+    panel(
+        ui.painter(),
+        r.shrink(press),
+        c.face.lerp_to_gamma(c.mint, press * 0.12),
+        Stroke::NONE,
+    );
+    paint(ui, art, r.left_center() + vec2(24., 0.), 25., press);
+    let right = if badge.is_empty() {
+        24.
+    } else {
+        (badge.chars().count() as f32 * 8.5 + 22.).clamp(52., 93.)
+    };
+    let base = r.left_center() + vec2(47., 0.);
+    line(
+        ui,
+        base - vec2(0., if subtitle.is_empty() { 0. } else { 10. }),
+        r.width() - 47. - right,
+        title,
+        15.5,
+        if enabled { c.text } else { c.sub },
+    );
+    if !subtitle.is_empty() {
+        line(
+            ui,
+            base + vec2(0., 11.),
+            r.width() - 48. - right,
+            subtitle,
+            12.5,
+            c.sub,
+        );
+    }
+    if !badge.is_empty() {
+        let rec = r
+            .with_min_x(r.right() - right)
+            .with_max_x(r.right() - 9.)
+            .shrink2(vec2(0., (r.height() - 23.) / 2.));
+        chip(ui, rec, badge, if enabled { c.mint } else { c.sub });
+    } else if enabled {
+        arrow(ui, r.right_center() - vec2(13., 0.), Vec2::X, c.sub);
+    }
+    tap
 }

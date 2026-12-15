@@ -68,6 +68,7 @@ pub(in crate::app) fn item(ui: &mut Ui, icon: Icon, title: &str, key: &str, dang
         Icon::GitBranch => Some(Art::Network),
         Icon::Copy => Some(Art::Files),
         Icon::FolderOpen => Some(Art::Folder),
+        Icon::Monitor => Some(Art::Monitor),
         _ => None,
     };
     if let Some(art) = art {
@@ -208,7 +209,12 @@ pub(super) fn history_row(
             art,
             &thread.title,
             chat.active.id == thread.id,
-            Some((thread.updated, chat.outcome(&thread.id), locked)),
+            Some((
+                thread.updated,
+                chat.outcome(&thread.id)
+                    .map(|state| thread_badge(ui, state, chat.thread_phase(&thread.id))),
+                locked,
+            )),
         );
         if !ui.is_rect_visible(res.rect) {
             return None;
@@ -377,7 +383,11 @@ impl App {
         for Task { index, state, .. } in rows {
             let current = index.is_none();
             let thread = index.map_or(&self.chat.active, |i| &self.chat.background[i].active);
-            let (status, color) = status_badge(ui, state);
+            let phase = index.map_or_else(
+                || self.chat.phase().map(|(p, _)| p),
+                |i| self.chat.background[i].phase(),
+            );
+            let (status, color) = thread_badge(ui, state, phase);
             let label = status;
             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
             ui.painter().rect_filled(

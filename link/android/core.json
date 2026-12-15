@@ -1,14 +1,13 @@
 {
   "aarch64": [
     {
-      "Filename": "pool/main/c/codex/codex_0.177.4-1_aarch64.deb",
-      "SHA256": "d16cb790993dcdd7989a13d0895625eea2e934bb69e0ac0a8d04bbd50bd4ddec",
+      "release": "v0.9.2",
       "files": [
         {
-          "src": "./data/data/com.termux/files/usr/bin/codex",
-          "hash": "af3fedce771a560f8499d4b38c273682fcff86092e3966962aab3e99c2314345",
+          "src": "lib/arm64-v8a/libcodex_core.so",
+          "hash": "d4ce56cb433d43b5a02327d9b391f392ffc4f19e4cf15d0225cac162485e4175",
           "out": "libcodex_core.so",
-          "cache": "codex__codex"
+          "cache": "codex-0.177.4-compact"
         }
       ],
       "name": "codex"

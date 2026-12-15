@@ -3,6 +3,8 @@
 use super::*;
 use egui::collapsing_header::CollapsingState;
 use skin::hover;
+mod workspaces;
+pub(super) use workspaces::ProjectPicker;
 
 pub(super) fn theme(ui: &mut Ui) {
     let dark = ui.visuals().dark_mode;
@@ -494,6 +496,7 @@ impl Link {
             let old = self.tab;
             tabs(ui, self, en);
             if old != self.tab {
+                self.workspace = None;
                 self.confirm = None;
                 if self.online {
                     self.error.clear();
@@ -503,7 +506,14 @@ impl Link {
                 skin::notice(ui, en, &self.error);
             }
         }
-        let page = Id::new(("link", signed, self.register, self.tab, &self.target));
+        let page = Id::new((
+            "link",
+            signed,
+            self.register,
+            self.tab,
+            &self.target,
+            &self.workspace,
+        ));
         ScrollArea::vertical()
             .id_salt(page)
             .auto_shrink([false, false])
@@ -515,6 +525,7 @@ impl Link {
                     match self.tab {
                         1 => self.friends(ui, en),
                         2 => self.account_tab(ui, en),
+                        _ if self.workspace.is_some() => self.workspace_list(ui, en),
                         _ if self.target.is_empty() => self.devices(ui, en),
                         _ => self.desktop_remote(ui, en),
                     }
@@ -541,7 +552,7 @@ impl Link {
         ui.add_space(3.);
         ui.label(
             RichText::new(if self.register {
-                l("创建 Link 账号", "Create a Link account")
+                l("创建 codex.rs 账号", "Create a codex.rs account")
             } else {
                 l("连接你的设备", "Connect your devices")
             })
@@ -571,7 +582,7 @@ impl Link {
                         if self.register {
                             l("3–32 位字母、数字、_ 或 -", "3–32 letters, digits, _ or -")
                         } else {
-                            l("输入 Link 账号", "Link username")
+                            l("输入 codex.rs 账号", "codex.rs username")
                         },
                     ),
                     (
@@ -637,8 +648,8 @@ impl Link {
         helper(
             ui,
             l(
-                "请使用独立的 Link 密码。不要输入 OpenAI 密码或密钥。中继服务可读取同步内容。",
-                "Use a separate Link password. Never enter an OpenAI password or API key. The relay can read shared data.",
+                "请使用独立的 codex.rs 密码。不要输入 OpenAI 密码或密钥。中继服务可读取同步内容。",
+                "Use a separate codex.rs password. Never enter an OpenAI password or API key. The relay can read shared data.",
             ),
         );
     }
@@ -700,6 +711,9 @@ impl Link {
             return;
         }
         let owner = txt(&self.session["user"]).to_owned();
+        if self.online && self.provider_entry(ui, en) {
+            self.providers.start();
+        }
         for own in [true, false] {
             let group = peers.iter().filter(|d| (d["user"] == owner) == own);
             let count = group.clone().count();
@@ -805,7 +819,11 @@ impl Link {
             let width = (ui.available_width() - if en { 102. } else { 87. }).max(88.);
             let enter = ui
                 .allocate_ui(vec2(width, 36.), |ui| {
-                    self.field(ui, 4, l("好友的 Link 账号", "Friend’s username"))
+                    self.field(
+                        ui,
+                        4,
+                        l("好友的 codex.rs 账号", "Friend’s codex.rs username"),
+                    )
                 })
                 .inner;
             let label = if sending {

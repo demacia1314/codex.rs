@@ -14,8 +14,8 @@ PROBE = r"""async n => {
   let failed = [];
   const check = (v, name) => { if (!v) failed.push(name); };
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-  const sync = async next => {
-    rpc = async () => ({device, pin, devices:[{id:device,online:true,connected:true,level:2}],view:next});
+  const sync = async (next,delivery) => {
+    rpc = async () => ({device, pin, delivery, devices:[{id:device,online:true,connected:true,level:2}],view:next});
     await pollOnce(generation);
     clearTimeout(timer);
   };
@@ -145,8 +145,11 @@ PROBE = r"""async n => {
   timeline.scrollTop=0;await frame();await frame();
   check(!latest.disabled,'jump-reveal');
   const pos=latest.getBoundingClientRect();
-  check(pos.width>=44 && pos.bottom<=timeline.getBoundingClientRect().bottom &&
-    pos.bottom<=$('footer').getBoundingClientRect().top,'jump-position');
+  const footer=$('footer').getBoundingClientRect(), jumpStyle=getComputedStyle(latest);
+  check(pos.width>=44 && pos.height>=44 && pos.bottom<=timeline.getBoundingClientRect().bottom+1 &&
+    pos.bottom<=footer.top+1 && Math.abs(pos.left+pos.width/2-footer.left-footer.width/2)<=1,'jump-position');
+  check(jumpStyle.backgroundColor==='rgba(0, 0, 0, 0)' && jumpStyle.borderTopWidth==='0px' &&
+    jumpStyle.boxShadow==='none','jump-without-box');
   view.rows.push({text:'new while reading'});render();await frame();
   check(timeline.scrollTop<2,'jump-wont-steal');
   latest.click();
@@ -223,7 +226,8 @@ PROBE = r"""async n => {
   let actions=[];
   const captureAction=async b=>{actions.push(b);return {};};
   view=busy;promptBox.value='follow-up';render();await frame();
-  for(const id of ['#halt','#queue','#send']){
+  check(!$('#halt') && !$('#queue') && !$('#fast'),'no-duplicate-actions');
+  for(const id of ['#send']){
     const r=$(id).getBoundingClientRect();
     check(r.height>=44 && r.x>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1,'busy-bounds-'+id);
   }
@@ -232,28 +236,82 @@ PROBE = r"""async n => {
   $('#send').dispatchEvent(new Event('pointerdown'));
   view=beforeBusy;render();$('#send').click();
   check(!pending && !actions.length && promptBox.value==='follow-up','ended-on-pointer');
-  view=busy;render();$('#queue').dispatchEvent(new Event('pointerdown'));
-  view={...busy,turn:'run2'};render();$('#queue').click();
-  check(!pending && !actions.length && promptBox.value==='follow-up','different-turn-on-queue');
-  $('#queue').click();
-  check(pending?.queued && actions.length===1 && actions[0]?.action.queue===true &&
-    actions[0].action.turn==='run2' && !actions[0].action.steer,'queue-explicit');
-  await sync({...view,messageAck:{id:pending.id,accepted:true}});
-  check(!pending && confirmed.lastChild?.querySelector('small').textContent===t('已排队','Queued'),'queue-receipt');
+  view=busy;render();$('#send').dispatchEvent(new Event('pointerdown'));
+  view={...busy,turn:'run2'};render();$('#send').click();
+  check(!pending && !actions.length && promptBox.value==='follow-up','different-turn-steer');
+  $('#send').click();
+  check(!pending?.queued && actions.length===1 && actions[0]?.action.steer===true &&
+    actions[0].action.turn==='run2' && !actions[0].action.queue,'steer-followup');
+  check(!actions[0].action.preferences,'no-stale-settings');
+  await sync(undefined,{messageAck:{id:'older',accepted:true}});
+  check(!!pending,'old-receipt-skipped');
+  await sync(undefined,{messageAck:{id:pending.id,accepted:true}});
+  check(!pending && confirmed.lastChild?.querySelector('small').textContent===t('电脑已接收','Received'),'steer-receipt');
   for(const node of [...confirmed.children])forgetEcho(node);
   promptBox.value='steer';changeDraft();rpc=captureAction;
-  $('#send').click();
+  promptBox.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',metaKey:true}));
   check(actions.length===2 && actions[1]?.action.steer && !actions[1].action.queue,'steer-explicit');
   finish(false);
   view={...busy,turn:''};render();
-  check(primaryMode()==='queue' && $('#queue').hidden,'early-queue');
+  check(primaryMode()==='blocked' && $('#send').disabled,'early-no-queue');
   view={...busy,scope:''};render();
-  check(primaryMode()==='stop' && $('#queue').hidden,'scope-required');
+  check(primaryMode()==='blocked' && $('#send').disabled,'scope-required');
   view={...busy,approval:'old',request:'read'};render();
   $('#deny').dispatchEvent(new Event('pointerdown'));
   view={...view,approval:'new'};render();$('#deny').click();
   check(actions.length===2,'approval-changed');
-  for (const delta of [{turn:'next'},{scope:'changed'},{queueSupported:false},{uploads:false},{busy:false}]) {
+  promptBox.value='';view=busy;render();
+  check(primaryMode()==='stop' && $('#send').classList.contains('stop'),'busy-blank-stop');
+  const ask={answerable:true,turnId:busy.turn,questionId:'q1',text:'Size?\n- L\n- S\n\nTone?\n- A\n- B',
+    questions:[{title:'Size?',options:['L','S']},{title:'Tone?',options:['A','B']}]};
+  const multi={title:'想看哪些内容？',options:['运行结果','改动对比','检查记录','测试报告','性能分析','错误日志','受影响文件','后续建议']};
+  view={...busy,rows:[{...ask,multiAnswer:true,questions:[multi],questionId:'m1',text:multi.title+'\n- '+multi.options.join('\n- ')}]};
+  actions=[];rpc=captureAction;render();
+  const picks=quick.querySelectorAll('.answer');
+  picks[4].click();picks[1].click();
+  const filter=quick.querySelector('.filterOptions input');
+  filter.value='运行';filter.dispatchEvent(new Event('input'));quick.querySelector('.pickAll').click();
+  filter.value='';filter.dispatchEvent(new Event('input'));
+  quick.querySelector('.pickFold').click();quick.querySelector('.pickToggle').click();
+  check(!pending && quick.querySelectorAll('[aria-pressed=true]').length===3,'filtered-choices');
+  quick.querySelector('.pickSend').click();quick.querySelector('.pickSend').click();
+  check(actions.length===1 && actions[0].action.picks.join(',')==='0,1,4' &&
+    actions[0].action.text==='运行结果\n改动对比\n性能分析','multi-choice-order-once');
+  finish(false);
+  const fragment=document.createElement('article');
+  inline(fragment,'[local](http://localhost:3000) [unsafe](javascript:invalid) [file](src/main.rs:25)');
+  check(fragment.querySelectorAll('a').length===1 && fragment.querySelectorAll('button.messageLink').length===2,'link-targets');
+  const bubble=document.createElement('span');
+  const raw='看 [定位](src/lib.rs#L9) 与 `G:\\项目 A\\foo.rs`，http://localhost:4123。';
+  userLinks(bubble,raw);
+  check(bubble.textContent===raw&&bubble.querySelectorAll('.messageLink').length===3&&
+    bubble.querySelector('button').title==='src/lib.rs#L9'&&bubble.querySelector('a').hostname==='localhost','bubble-link-labels');
+  const saved='1. S\n2. A';
+  const originalFile=file=new File([new Uint8Array(3)],'private.txt');
+  promptBox.value=saved;view={...busy,rows:[ask]};render();await frame();
+  let buttons=quick.querySelectorAll('.asyncGroup button');
+  check(!quick.hidden && buttons.length===4 && $('#rows article').hidden && quick.getBoundingClientRect().bottom<=$('footer').getBoundingClientRect().top+1,'live-question-bounds');
+  actions=[];rpc=captureAction;
+  buttons[1].click();
+  check(actions.length===0 && promptBox.value===saved && file===originalFile,'pick-incomplete');
+  render();buttons[2].click();buttons[2].click();
+  check(actions.length===1 && actions[0].action.answerTo==='q1' && actions[0].action.steer &&
+    !actions[0].action.attachment && !actions[0].action.preferences && actions[0].action.text===saved &&
+    actions[0].action.picks.join(',')==='1,0' && pending?.choice && promptBox.value===saved && file===originalFile,'live-question-send-once');
+  finish(false);
+  check(promptBox.value===saved && file===originalFile,'live-question-rejected');
+  view={...busy,rows:[{...ask,questionId:'q2'}]};render();
+  buttons[2].click();
+  check(!pending && actions.length===1 && quick.querySelectorAll('[aria-pressed=true]').length===0,'no-stale-answers');
+  const choices=quick.querySelectorAll('.asyncGroup button');choices[1].click();choices[2].click();
+  const stale={...view,messageAck:{id:pending.id,accepted:true}};
+  await sync(stale);
+  check(!pending && quick.hidden && !rows.querySelector('.asyncGroup'),'accepted-question-not-reactivated');
+  await sync({...busy,rows:[{...ask,questionId:'q2'},{user:true,text:saved}]});
+  check(!rows.querySelector('.asyncGroup') && rows.textContent.includes('Size?'),'answered-question-is-history');
+  check(!pending && quick.hidden && promptBox.value===saved && file===originalFile,'live-question-draft-preserved');
+  for(const node of [...confirmed.children])forgetEcho(node);
+  for (const delta of [{turn:'next'},{scope:'changed'},{steerSupported:false},{uploads:false},{busy:false}]) {
     actions=[];view=busy;file=new File([new Uint8Array(246000)],'queued.txt');promptBox.value='with file';render();
     rpc=async body=>{
       actions.push(body.op);
@@ -263,11 +321,11 @@ PROBE = r"""async n => {
       }
       return {};
     };
-    await send('queue');
+    await send('steer');
     check(actions.join(',')==='upload,discard' && !pending && file?.name==='queued.txt' && promptBox.value==='with file','chunk-change-'+Object.keys(delta)[0]);
   }
   file=null;promptBox.value='';view=beforeBusy;render();
-  check($('#progress').hidden && $('#queue').hidden && $('#halt').hidden,'no-idle-controls');
+  check($('#progress').hidden && !$('#queue') && !$('#halt'),'no-idle-controls');
   const old=++generation;
   let deliver;
   rpc=()=>new Promise(resolve=>deliver=resolve);
@@ -452,7 +510,7 @@ if __name__ == "__main__":
                 p.on("pageerror",lambda e:errors.append(str(e)))
                 p.goto(f'http://127.0.0.1:{server.server_port}/')
                 if flip:
-                    p.click('#swapTheme')
+                    p.evaluate("switchTheme()")
                 result=p.evaluate(PROBE,200+i*37+flip*21)
                 print(browser.name,w,h,json.dumps(result),errors,flush=True)
                 success &= not (errors or result["failed"])

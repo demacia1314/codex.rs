@@ -196,7 +196,10 @@ pub(super) fn web_link(ui: &mut Ui, url: &str, caption: &str) {
         && parsed.scheme() == "https"
         && let Some(host) = parsed.host_str()
     {
-        ui.hyperlink_to(format!("{caption} · {host}"), url);
+        let label = format!("{caption} · {host}");
+        let response = ui.link(label.as_str());
+        files::links::interact(&response, &label, url);
+        response.on_hover_text(url);
     }
 }
 

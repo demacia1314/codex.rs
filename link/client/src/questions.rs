@@ -1,5 +1,5 @@
 //! Non-blocking questions arrive as agent messages, separately from the
-//! request/response approval protocol. They only edit the current composer.
+//! request/response approval protocol. Live quick replies stay outside the draft.
 use super::*;
 use std::{collections::VecDeque, hash::Hash};
 
@@ -40,7 +40,16 @@ pub fn from_core(item: &V) -> Option<Box<V>> {
     Some(Box::new(V::Array(
         questions
             .iter()
-            .map(|q| json!({"title":q["title"],"options":array(&q["options"])}))
+            .map(|q| {
+                let mut clean = json!({"title":q["title"],"options":array(&q["options"])});
+                if let Some(many) = q["multiple"]
+                    .as_bool()
+                    .or_else(|| q["multiSelect"].as_bool())
+                {
+                    clean["multiple"] = many.into();
+                }
+                clean
+            })
             .collect(),
     )))
 }
@@ -71,6 +80,92 @@ fn fallback(mut text: &str, questions: &[V]) -> bool {
     }
     text.is_empty()
 }
+
+/// A plain Markdown list, a clipped result and a historical approval must
+/// never become a one-tap send. Require the exact public Core fallback.
+pub fn actionable(text: &str, questions: &V) -> bool {
+    let list = array(questions);
+    valid(list) && fallback(text, list) && list.iter().all(|q| !array(&q["options"]).is_empty())
+}
+
+// A receipt can arrive while the last transcript containing the question
+// is still on the wire. Keep its full text readable, but never re-arm its
+// buttons. A later user row also makes older choices historical.
+pub(super) fn retire(view: &mut V, answered: Option<&(String, String)>) {
+    let Some(rows) = view.get_mut("rows").and_then(V::as_array_mut) else {
+        return;
+    };
+    let mut replied = false;
+    for row in rows.iter_mut().rev() {
+        replied |= row["user"] == true;
+        if row.get("questions").is_some()
+            && (replied
+                || answered
+                    .is_some_and(|(turn, id)| row["turnId"] == *turn && row["questionId"] == *id))
+            && let Some(obj) = row.as_object_mut()
+        {
+            obj.remove("questions");
+            obj.remove("answerable");
+        }
+    }
+}
+
+pub(super) fn pending(view: &V) -> Option<(usize, &V)> {
+    let turn = txt(&view["turn"]);
+    if turn.is_empty() || view["busy"] != true || view["approval"].is_string() {
+        return None;
+    }
+    let (index, row) = array(&view["rows"])
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, r)| r["user"] == true || r["answerable"] == true)?;
+    (row["user"] != true
+        && row["turnId"] == turn
+        && !txt(&row["questionId"]).is_empty()
+        && actionable(txt(&row["text"]), &row["questions"]))
+    .then_some((index, row))
+}
+
+pub fn assemble(questions: &V, picks: &[usize]) -> Option<String> {
+    let groups = array(questions);
+    if !valid(groups) || picks.is_empty() || picks.len() > 32 {
+        return None;
+    }
+    if let [group] = groups {
+        if picks.len() > 1 && (panel::single_only(group) || picks.windows(2).any(|p| p[0] >= p[1]))
+        {
+            return None;
+        }
+        let options = array(&group["options"]);
+        let mut text = String::new();
+        for &index in picks {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(options.get(index)?.as_str()?);
+        }
+        return (text.len() <= 16000).then_some(text);
+    }
+    if groups.len() != picks.len() {
+        return None;
+    }
+    let mut reply = String::new();
+    for (i, (q, &choice)) in groups.iter().zip(picks).enumerate() {
+        let text = array(&q["options"]).get(choice)?.as_str()?;
+        if i > 0 {
+            reply.push('\n');
+        }
+        if groups.len() > 1 {
+            reply.push_str(&format!("{}. ", i + 1));
+        }
+        reply.push_str(text);
+    }
+    (reply.len() <= 16000).then_some(reply)
+}
+
+mod panel;
+pub use panel::Choices;
 
 #[derive(Clone)]
 struct Selection {
@@ -172,6 +267,7 @@ impl<'a> ReplyDraft<'a> {
                         txt(choice),
                         state.answers[i] == Some(j),
                         touch,
+                        None,
                     ) {
                         self.picked = Some(state.choose(draft, list, i, j));
                         ui.data_mut(|d| {
@@ -185,24 +281,22 @@ impl<'a> ReplyDraft<'a> {
                     }
                 }
             }
-            let hint = if self.input.is_none() {
-                tr(en, "当前不可回复", "Reply unavailable")
-            } else if en {
-                "Pick to edit your reply, or type your own"
-            } else {
-                "点选填入输入框，也可以直接输入"
-            };
-            ui.add(
-                Label::new(RichText::new(hint).size(12.).weak())
-                    .wrap()
-                    .selectable(false),
-            );
+            if self.input.is_none() {
+                ui.weak(tr(en, "当前不可回复", "Reply unavailable"));
+            }
         });
         true
     }
 }
 
-fn option_button(ui: &mut Ui, id: Id, text: &str, selected: bool, touch: bool) -> bool {
+pub fn option_button(
+    ui: &mut Ui,
+    id: Id,
+    text: &str,
+    selected: bool,
+    touch: bool,
+    number: Option<usize>,
+) -> bool {
     let dark = ui.visuals().dark_mode;
     let mint = if dark {
         Color32::from_rgb(99, 232, 178)
@@ -210,9 +304,9 @@ fn option_button(ui: &mut Ui, id: Id, text: &str, selected: bool, touch: bool) -
         Color32::from_rgb(0, 111, 75)
     };
     let face = if dark {
-        Color32::from_rgb(21, 28, 35)
+        Color32::from_rgb(27, 28, 35)
     } else {
-        Color32::from_rgb(240, 246, 248)
+        Color32::from_rgb(245, 246, 251)
     };
     let ink = if selected {
         mint
@@ -224,54 +318,76 @@ fn option_button(ui: &mut Ui, id: Id, text: &str, selected: bool, touch: bool) -
         text.to_owned(),
         FontId::proportional(15.),
         ink,
-        (width - 46.).max(1.),
+        (width - 48.).max(1.),
     );
-    let height = (label.size().y + 14.).max(if touch { 44. } else { 35. });
+    let height = (label.size().y + 12.).max(if touch { 44. } else { 34. });
     let (_, rect) = ui.allocate_space(vec2(width, height));
     let response = ui
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, text)
+        if number.is_some() {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text)
+        } else {
+            WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, text)
+        }
     });
     if ui.is_rect_visible(rect) {
         let hover = response.hovered() || response.has_focus();
         let active = ui.ctx().animate_bool(id.with("select"), selected);
-        let fill = if response.is_pointer_button_down_on() {
-            0.21
-        } else if hover {
-            0.10
+        let hot = ui
+            .ctx()
+            .animate_bool_with_time(id.with("over"), hover, 0.12);
+        let accent = if dark {
+            Color32::from_rgb(197, 172, 255)
         } else {
-            0.
+            Color32::from_rgb(98, 65, 163)
         };
-        let border = if hover { 0.72 } else { 0.19 + active * 0.54 };
+        let accent = accent.lerp_to_gamma(mint, active.max(hot));
+        let fill = if response.is_pointer_button_down_on() {
+            0.20
+        } else {
+            0.067 * hot + active * 0.07
+        };
+        let border = 0.19 + 0.52 * hot.max(active);
         let p = ui.painter();
         panel(
             p,
             rect,
-            face.lerp_to_gamma(mint, fill + active * 0.07),
-            Stroke::new(1_f32, face.lerp_to_gamma(mint, border)),
+            face.lerp_to_gamma(accent, fill),
+            Stroke::new(1_f32, face.lerp_to_gamma(accent, border)),
         );
-        let c = rect.left_center() + vec2(18., 0.);
-        let frame = Rect::from_center_size(c, Vec2::splat(13.));
-        p.rect_stroke(
-            frame,
-            1,
-            Stroke::new(
-                1.4_f32,
-                if selected || hover {
-                    mint
-                } else {
-                    ui.visuals().weak_text_color()
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        if active > 0. {
-            p.rect_filled(Rect::from_center_size(c, Vec2::splat(7. * active)), 0, mint);
+        if let Some(index) = number {
+            let c = rect.left_center() + vec2(18., 0.);
+            let badge = Rect::from_center_size(c, Vec2::splat(20.));
+            p.rect_filled(badge, 4, face.lerp_to_gamma(accent, 0.15 + 0.08 * hot));
+            p.text(
+                c,
+                Align2::CENTER_CENTER,
+                (index + 1).to_string(),
+                FontId::monospace(12.),
+                accent,
+            );
+        } else {
+            let c = rect.left_center() + vec2(18., 0.);
+            p.circle_stroke(
+                c,
+                6.,
+                Stroke::new(
+                    1.4_f32,
+                    if selected || hover {
+                        mint
+                    } else {
+                        ui.visuals().weak_text_color()
+                    },
+                ),
+            );
+            if active > 0. {
+                p.circle_filled(c, 3.5 * active, mint);
+            }
         }
         let y = rect.center().y - label.size().y / 2.;
-        p.galley(pos2(rect.left() + 34., y), label, ink);
+        p.galley(pos2(rect.left() + 36., y), label, ink);
     }
     response.clicked()
 }
@@ -286,6 +402,43 @@ mod tests {
             {"title":"View?", "options":["Compact","Detailed"],"unrelated":"not public"},
             {"title":"Theme?", "options":["Light","Dark"]}],
             "text":"View?\n- Compact\n- Detailed\n\nTheme?\n- Light\n- Dark"})
+    }
+
+    #[test]
+    fn choices_put_the_second_column_after_the_first_and_keep_touch_targets() {
+        let questions = json!([{"title":"Sizes?","multiple":true, "options":["Small","Automatic","Large","Other"]}]);
+        for (width, touch) in [(720., false), (395., true), (236., true)] {
+            let ctx = Context::default();
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 680.))),
+                ..Default::default()
+            };
+            let frame = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(
+                        Choices::new(touch, true, 520., true).show(ui, 7, &questions),
+                        None
+                    );
+                    assert!(ui.min_rect().right() <= width);
+                });
+            });
+            let mut found = std::collections::HashMap::new();
+            for shape in frame.shapes {
+                if let Shape::Text(t) = shape.shape {
+                    found.insert(t.galley.text().to_owned(), t.pos);
+                }
+            }
+            assert!(found.contains_key("Send") && found.contains_key("Clear"));
+            if touch {
+                for pair in ["Small", "Automatic", "Large", "Other"].windows(2) {
+                    assert!(found[pair[1]].y - found[pair[0]].y >= 44.);
+                }
+            } else {
+                assert_eq!(found["Small"].y, found["Large"].y);
+                assert_eq!(found["Small"].x, found["Automatic"].x);
+                assert!(found["Other"].x > found["Automatic"].x);
+            }
+        }
     }
 
     #[test]
@@ -421,4 +574,35 @@ mod tests {
             assert_eq!(s.draft, "My note\n1. Compact with changes\n2. Dark");
         }
     }
+}
+
+#[test]
+fn one_tap_only_accepts_exact_complete_option_groups() {
+    let items = json!([{"title":"Size?","options":["S","L"]},{"title":"Color?","options":["Black","白色"]}]);
+    assert!(actionable(
+        "Size?\n- S\n- L\n\nColor?\n- Black\n- 白色",
+        &items
+    ));
+    assert!(!actionable("Size?\n- S", &items));
+    assert_eq!(assemble(&items, &[0, 1]).unwrap(), "1. S\n2. 白色");
+    assert!(assemble(&items, &[1]).is_none());
+    assert!(assemble(&items, &[1, 3]).is_none());
+    assert!(assemble(&items, &[1, 1, 0]).is_none());
+    assert!(assemble(&json!([]), &[]).is_none());
+    let many = json!([{"title":"Choose any","options":["A","B","C"]}]);
+    assert_eq!(assemble(&many, &[0, 2]).as_deref(), Some("A\nC"));
+    for invalid in [&[][..], &[1, 1], &[1, 0], &[0, 3]] {
+        assert!(assemble(&many, invalid).is_none());
+    }
+    assert!(
+        assemble(
+            &json!([{"title":"One","multiple":false,"options":["A","B"]}]),
+            &[0, 1]
+        )
+        .is_none()
+    );
+    assert!(!actionable(
+        "Text?\n\nWhich?\n- Here",
+        &json!([{"title":"Text?"},{"title":"Which?","options":["Here"]}])
+    ));
 }

@@ -27,7 +27,6 @@
   <button type="button" id="retrySync" hidden></button>
 </section>
 <section id="welcome">
-<div class="homebar"><button id="install"></button><input type="file" id="fontPicker" hidden accept=".ttf,.ttc,font/ttf,font/collection,application/x-font-ttf"><button id="chooseFont" lang="en">Aa</button><button id="swapTheme"></button></div>
 <div class="brand">codex<em>.rs</em><b> LINK</b><span>iOS</span><small id="presence"></small></div>
 <div class="skyline" aria-hidden="true"><i class="px terminal"></i><div class="wire"><i></i></div><i class="px phone"></i></div>
 <h1 id="welcomeTitle"></h1><p id="subtitle"></p>
@@ -38,17 +37,20 @@
 <label><i class="px phone"></i><span id="deviceLabel"></span><input id="deviceName" value="iPhone" maxlength="40" autocomplete="off"></label>
 <button id="login" class="primary"></button></form>
 <button id="register" hidden></button><p id="authNote"></p>
+<button id="install"></button>
 <div id="starts"></div>
 </section>
 <nav id="homeTabs" hidden>
+<button data-tab="chats"><i class="px terminal"></i><span></span></button>
 <button data-tab="devices"><i class="px monitor"></i><span></span></button>
 <button data-tab="friends"><i class="px chat"></i><span></span></button>
 <button data-tab="me"><i class="px avatar"></i><span></span></button>
 </nav>
 <div id="feed"><section id="timeline" hidden><div id="blank" hidden><i class="px terminal"></i><strong id="blankTitle"></strong><span></span></div><div id="rows"></div><div id="pending"></div></section><button id="latest" type="button" disabled aria-label="回到底部"><i class="chevron"></i><i class="chevron"></i></button></div>
-<div id="progress" hidden><i class="px prompt"></i><span></span><i class="dots"></i><button type="button" id="queue" hidden></button><button type="button" id="halt" hidden></button></div>
+<div id="progress" hidden><i class="px prompt"></i><span></span><i class="dots"></i></div>
 <div id="notice" role="status" hidden></div>
 <div id="approval" hidden><span></span><button id="deny"></button><button id="allow"></button></div>
+<section id="quick" aria-live="polite" hidden></section>
 <footer hidden>
 <div id="composer">
 <div id="file" hidden><i class="px files"></i><button id="listen" hidden>▶</button><span></span><button data-icon="close" aria-label="移除"></button></div>
@@ -57,7 +59,6 @@
 <div class="toolbar">
 <button id="model"><i class="px chip"></i><span></span><i class="chevron"></i></button>
 <button id="effort"><span></span><i class="chevron"></i></button>
-<button id="fast" data-icon="fastMark" aria-label="Fast"></button>
 <button id="plan" aria-label="Plan"></button>
 </div></div>
 <div id="metrics"></div>

@@ -291,6 +291,40 @@ async fn first_visible_non_streaming_text_is_timed_once_and_usage_survives_empty
 
 #[cfg(test)]
 #[tokio::test]
+async fn a_reserved_turn_id_becomes_steerable_only_when_core_starts_the_task() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    chat.active.id = "chat".into();
+    chat.link_hold = true;
+    chat.busy = true;
+    chat.ready = true;
+    chat.response("turn/start", &json!({"turn":{"id":"t"}}));
+    assert!(!chat.link_can_follow_up());
+    chat.notify(json!({"method":"turn/started","params":{"threadId":"chat","turn":{"id":"t"}}}));
+    assert!(chat.link_can_follow_up() && chat.link_ready);
+    for task in ["/review", "/compact"] {
+        chat.finish();
+        chat.busy = true;
+        chat.submitted = task.into();
+        assert!(chat.dispatch_thread_command());
+        let req = wire.try_recv().unwrap();
+        chat.notify(
+            json!({"method":"turn/started","params":{"threadId":"chat","turn":{"id":"special"}}}),
+        );
+        chat.dispatch_packet(&Context::default(), json!({"id":req["id"],"result":{}}));
+        assert!(!chat.link_can_follow_up());
+        assert!(!chat.link_follow_up("not a regular turn", None, false));
+        assert!(wire.try_recv().is_err());
+    }
+    chat.finish();
+    chat.notify(
+        json!({"method":"turn/started","params":{"threadId":"chat","turn":{"id":"regular"}}}),
+    );
+    assert!(chat.link_can_follow_up());
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn pinned_first_visible_text_and_completion_wake_link_once_per_boundary() {
     let (engine, _wire) = Engine::test_channel();
     let mut chat = Chat::with_engine(engine, &Settings::default());

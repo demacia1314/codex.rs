@@ -12,12 +12,16 @@ import android.util.Base64;
 final class Responses implements AutoCloseable {
     private static final int MAX = 12 * 1024 * 1024;
     private final ServerSocket server;
+    interface Opener { HttpURLConnection open(URL url) throws IOException; }
+    private final Opener providerConnection;
     private final ExecutorService pool = new ThreadPoolExecutor(0, 3, 10, TimeUnit.SECONDS,
             new SynchronousQueue<Runnable>());
     private final ConcurrentHashMap<Socket,HttpURLConnection> live = new ConcurrentHashMap<>();
     final String token;
     volatile ModelPool.Profile route;
-    Responses() throws IOException {
+    Responses() throws IOException { this(NetworkRoute::open); }
+    Responses(Opener opener) throws IOException {
+        providerConnection=opener;
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
         token = Base64.encodeToString(random, Base64.NO_WRAP | Base64.URL_SAFE);
@@ -57,6 +61,21 @@ final class Responses implements AutoCloseable {
             length -= n;
         }
     }
+    // One request per loopback socket. While the upstream is silent the forwarder
+    // may be asleep inside getResponseCode() or read(). Watch the Core side
+    // independently so a dropped turn releases only its own HTTPS stream.
+    private void watchClient(Socket socket,InputStream input,HttpURLConnection request) throws IOException {
+        socket.setSoTimeout(0);
+        Thread monitor=new Thread(()->{
+            try { input.read(); } catch(IOException closed) { /* EOF or reset */ }
+            if(!socket.isClosed() && live.remove(socket,request)) {
+                try {socket.close();} catch(IOException ignored) {}
+                request.disconnect();
+            }
+        },"Core-peer");
+        monitor.setDaemon(true);
+        monitor.start();
+    }
     private void forward(Socket socket) {
         HttpURLConnection conn = null;
         boolean chat=false;
@@ -84,7 +103,11 @@ final class Responses implements AutoCloseable {
             if (chunked) {
                 for (;;) {
                     int n = Integer.parseInt(line(in),16);
-                    if (n == 0) break;
+                    if (n == 0) {
+                        // Consume the trailers before watching for a disconnect.
+                        for(int j=0;!line(in).isEmpty();j++)if(j>=64)return;
+                        break;
+                    }
                     if (n < 0 || n > MAX - bytes.size()) return;
                     copy(in,bytes,n);
                     if (!line(in).isEmpty()) return;
@@ -101,7 +124,7 @@ final class Responses implements AutoCloseable {
                 }
                 bytes.reset();bytes.write(translated);
             }
-            conn = NetworkRoute.open(new URL(profile.base+(chat?"/chat/completions":"/responses")));
+            conn = providerConnection.open(new URL(profile.base+(chat?"/chat/completions":"/responses")));
             live.put(s,conn);
             if (server.isClosed() || route != profile) return;
             conn.setRequestMethod("POST");
@@ -113,6 +136,7 @@ final class Responses implements AutoCloseable {
             conn.setRequestProperty("Content-Type","application/json");
             conn.setRequestProperty("Accept","text/event-stream");
             conn.setFixedLengthStreamingMode(bytes.size());
+            watchClient(s,in,conn);
             try (OutputStream out = conn.getOutputStream()) { bytes.writeTo(out); }
             int status = conn.getResponseCode();
             OutputStream stream = s.getOutputStream();

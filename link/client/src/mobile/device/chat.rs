@@ -72,7 +72,7 @@ impl OnDevice {
             if locked {
                 self.account_action(link, en);
             } else {
-                self.dispatch(link, json!({"op":"new"}));
+                self.choose_project(link);
             }
         }
         if icon(
@@ -313,6 +313,12 @@ impl OnDevice {
         if r.height() < 10. {
             return;
         }
+        let mut r = r;
+        let (pinned, answer) = remote::pinned(ui, link, &mut r, en, self.accepts_steer(link));
+        if let Some(choice) = answer {
+            self.submit_answer(link, choice);
+            ui.ctx().request_repaint();
+        }
         let mut list = area(ui, r, ("messages", &link.pin));
         let can_fork = link.view["forkSupported"] == true
             && self.available(link)
@@ -342,7 +348,7 @@ impl OnDevice {
                     ui,
                     rows,
                     en,
-                    (can_fork, &mut reply),
+                    (can_fork, &mut reply, pinned),
                     link.destination
                         .as_ref()
                         .map(|key| (&mut link.capture, key)),
@@ -359,7 +365,8 @@ impl OnDevice {
                         remote::message(ui, en, &echo.row, false, &mut ReplyDraft::default(), None);
                     });
                 }
-                if show_status && (self.pending() || link.view["busy"] == true) {
+                if show_status && (self.pending() || pinned.is_none() && link.view["busy"] == true)
+                {
                     let row = space(ui, 40.);
                     self.task_status(ui, row, en);
                 }
@@ -391,19 +398,16 @@ impl OnDevice {
         let pending = self.pending();
         // An automatic queue submission owns its own snapshot. Keep the
         // separate draft and the Android composing span mounted throughout.
-        let lock_draft = pending && self.next_turns.sending.is_none();
+        let lock_draft = pending
+            && self.next_turns.sending.is_none()
+            && self.echo.as_ref().is_none_or(|e| !e.choice);
         let recording = link.capture.voice && !pending;
         let ready = link.capture.ready();
         let busy = link.view["busy"] == true;
         let steer = self.can_steer(link);
-        let offer = steer || self.can_enqueue(link);
         let queued = self.next_turns.count(link) > 0;
-        let show_queue = offer || queued;
-        // With a landscape keyboard the safe area can be shorter than two
-        // touch rows. Keep the actions beside the editor in that case.
-        let side = show_queue && r.height() < 115. && r.width() >= 442.;
-        let bar_h = if show_queue && !side {
-            (r.height() - 63.).clamp(0., 51.)
+        let bar_h = if queued && r.height() >= 170. {
+            48.
         } else {
             0.
         };
@@ -502,14 +506,9 @@ impl OnDevice {
         let toolbar = inner
             .with_min_y(r.bottom() - stats - settings)
             .with_max_y(r.bottom() - stats);
-        let send_w = if recording && !busy { 0. } else { 62. };
+        let send_w = if recording && !busy { 0. } else { 64. };
         let controls = if ready || lock_draft { 46. } else { 92. };
-        let side_w = if side {
-            (inner.width() - 230.).min(262.)
-        } else {
-            0.
-        };
-        let width = (inner.width() - send_w - controls - side_w - 8.).max(20.);
+        let width = (inner.width() - send_w - controls - 8.).max(20.);
         let height = if lock_draft || recording {
             50.
         } else {
@@ -555,6 +554,8 @@ impl OnDevice {
                 link.view["stats"]["elapsed"] = json!(start.elapsed().as_secs());
                 link.view["stats"]["phase"] = json!(if pending {
                     "Sending"
+                } else if questions::pending(&link.view).is_some() {
+                    "Answer"
                 } else if self.first.is_some() {
                     "Writing"
                 } else {
@@ -570,29 +571,17 @@ impl OnDevice {
         let middle = r
             .with_min_y(head.bottom() + 1.)
             .with_max_y(card.top() - bar_h - 4.);
-        self.transcript(link, ui, en, middle, !offer || queued);
+        self.transcript(link, ui, en, middle, true);
         if bar_h > 4. {
             let slot = inner
                 .with_min_y(card.top() - bar_h)
                 .with_max_y(card.top() - 4.);
-            self.queue_bar(link, ui, slot, en, steer, offer);
+            self.queue_bar(link, ui, slot, en);
         }
         if card_h > 0. {
             link.attachment_card(ui, card, en);
         }
         let [mut edit, send] = split(compose, send_w);
-        if side {
-            let [left, slot] = split(edit, side_w - 8.);
-            edit = left;
-            self.queue_bar(
-                link,
-                ui,
-                slot.with_min_y(slot.bottom() - 50.),
-                en,
-                steer,
-                offer,
-            );
-        }
         if !ready && !lock_draft {
             let toggle = edit
                 .with_max_x(edit.left() + 43.)
@@ -655,28 +644,32 @@ impl OnDevice {
             }
         } else if busy {
             let turn = txt(&link.view["turn"]).to_owned();
-            if steer {
-                if action(
+            let stop = recording || lock_draft || (link.inputs[5].trim().is_empty() && !ready);
+            if stop {
+                let guarded = self.echo.as_ref().is_some_and(|e| recent_send(ui, e.start));
+                if compose_action(
                     ui,
                     send,
-                    ("steer", &link.pin, &turn),
-                    l("引导", "Steer"),
-                    Tone::Solid,
+                    ("stop", &link.pin, &turn),
+                    en,
                     true,
+                    !self.switching && !guarded,
                 ) {
-                    self.submit(link);
+                    self.dispatch(link, json!({"op":"stop","turn":turn}));
                 }
-            } else if offer {
-                self.queue_button(link, ui, send, en, true);
-            } else if action(
+            } else if compose_action(
                 ui,
                 send,
-                ("stop", &link.pin, &turn),
-                l("停止", "Stop"),
-                Tone::Danger,
-                true,
+                ("steer", &link.pin, &turn, link.capture.generation()),
+                en,
+                false,
+                steer && (!ready || card_h > 0.),
             ) {
-                self.dispatch(link, json!({"op":"stop","turn":turn}));
+                if link.capture.recorded() {
+                    self.ask_voice(link, en);
+                } else {
+                    self.submit(link);
+                }
             }
         } else if !recording {
             let enabled = self.available(link)
@@ -685,26 +678,41 @@ impl OnDevice {
                 } else {
                     !link.inputs[5].trim().is_empty()
                 });
-            if action(
-                ui,
-                send,
-                ("send", link.capture.generation(), &link.pin),
-                if pending {
-                    l("发送中", "Wait")
-                } else if self.profile["key"] != true {
-                    if txt(&link.view["owner"]).is_empty() {
-                        l("连接", "Setup")
+            let trigger = if !pending
+                && self.profile["key"] == true
+                && (!link.capture.recorded() || !txt(&self.profile["speechId"]).is_empty())
+            {
+                compose_action(
+                    ui,
+                    send,
+                    ("send", link.capture.generation(), &link.pin),
+                    en,
+                    false,
+                    enabled,
+                )
+            } else {
+                action(
+                    ui,
+                    send,
+                    ("setup-send", link.capture.generation(), &link.pin),
+                    if pending {
+                        l("发送中", "Wait")
+                    } else if self.profile["key"] != true {
+                        if txt(&link.view["owner"]).is_empty() {
+                            l("连接", "Setup")
+                        } else {
+                            l("登录", "Login")
+                        }
+                    } else if link.capture.recorded() && txt(&self.profile["speechId"]).is_empty() {
+                        l("转写", "Setup")
                     } else {
-                        l("登录", "Login")
-                    }
-                } else if link.capture.recorded() && txt(&self.profile["speechId"]).is_empty() {
-                    l("转写", "Setup")
-                } else {
-                    l("发送", "Send")
-                },
-                Tone::Solid,
-                enabled,
-            ) {
+                        l("发送", "Send")
+                    },
+                    Tone::Solid,
+                    enabled,
+                )
+            };
+            if trigger {
                 if self.profile["key"] != true {
                     link.commit_edit(None);
                     if txt(&link.view["owner"]).is_empty() {

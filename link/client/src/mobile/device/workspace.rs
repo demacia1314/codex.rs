@@ -3,58 +3,15 @@ use super::*;
 mod extensions;
 mod history;
 
-fn item(ui: &mut Ui, art: Art, title: &str, subtitle: &str, badge: &str, enabled: bool) -> bool {
-    let c = palette(ui);
-    let key = ui.next_auto_id();
-    let r = space(ui, if subtitle.is_empty() { 52. } else { 64. }).shrink2(vec2(0., 3.));
-    if !ui.is_rect_visible(r) {
-        return false;
-    }
-    let (tap, press) = hit(ui, r, (key, title), title, enabled);
-    panel(
-        ui.painter(),
-        r.shrink(press),
-        c.face.lerp_to_gamma(c.mint, press * 0.12),
-        Stroke::NONE,
-    );
-    paint(ui, art, r.left_center() + vec2(24., 0.), 25., press);
-    let right = if badge.is_empty() {
-        24.
-    } else {
-        (badge.chars().count() as f32 * 8.5 + 22.).clamp(52., 93.)
-    };
-    let base = r.left_center() + vec2(47., 0.);
-    line(
-        ui,
-        base - vec2(0., if subtitle.is_empty() { 0. } else { 10. }),
-        r.width() - 47. - right,
-        title,
-        15.5,
-        if enabled { c.text } else { c.sub },
-    );
-    if !subtitle.is_empty() {
-        line(
-            ui,
-            base + vec2(0., 11.),
-            r.width() - 48. - right,
-            subtitle,
-            12.5,
-            c.sub,
-        );
-    }
-    if !badge.is_empty() {
-        let rec = r
-            .with_min_x(r.right() - right)
-            .with_max_x(r.right() - 9.)
-            .shrink2(vec2(0., (r.height() - 23.) / 2.));
-        chip(ui, rec, badge, if enabled { c.mint } else { c.sub });
-    } else if enabled {
-        arrow(ui, r.right_center() - vec2(13., 0.), Vec2::X, c.sub);
-    }
-    tap
-}
+use super::super::controls::folder_item as item;
 
 impl OnDevice {
+    pub(super) fn choose_project(&mut self, link: &mut Link) {
+        self.open(link, Page::NewProject);
+        self.work = V::Null;
+        self.queue(link, json!({"op":"folders"}));
+    }
+
     pub(super) fn load_project(&mut self, link: &mut Link) {
         self.open(link, Page::Project);
         self.queue(link, json!({"op":"files"}));
@@ -76,10 +33,17 @@ impl OnDevice {
                 self.file["staged"] = event["staged"].take();
                 self.open(link, Page::Diff);
             }
+            "folders"
+                if matches!(self.page, Page::NewProject | Page::Folders)
+                    && link.view["project"] == event["workspace"] =>
+            {
+                link.error.clear();
+                self.work = event;
+            }
             "files" => {
                 link.error.clear();
                 self.work = event;
-                if matches!(self.page, Page::File | Page::Folders | Page::Diff) {
+                if matches!(self.page, Page::File | Page::Diff) {
                     self.open(link, Page::Project);
                 }
             }
@@ -98,6 +62,7 @@ impl OnDevice {
             Page::History => l("历史对话", "Chat history"),
             Page::Project => txt(&link.view["project"]),
             Page::Folders => l("切换项目", "Switch project"),
+            Page::NewProject => l("选择项目文件夹", "Choose a project folder"),
             Page::File | Page::Diff => txt(&self.file["file"]),
             Page::Extensions => l("扩展与技能", "Extensions"),
             Page::Catalog => match self.catalog_tab.as_str() {
@@ -168,7 +133,7 @@ impl OnDevice {
                         }
                         self.history(link, ui, en);
                     }
-                    Page::Project | Page::Folders | Page::File | Page::Diff => {
+                    Page::Project | Page::Folders | Page::NewProject | Page::File | Page::Diff => {
                         self.project(link, ui, en)
                     }
                     _ => self.extensions(link, ui, en),
@@ -269,12 +234,21 @@ impl OnDevice {
             ui,
             Art::Phone,
             "Phone Use",
-            l(
-                "逐步确认 · 悬浮控制",
-                "Review each step · Floating controls",
-            ),
+            if phone {
+                l("已连接 · 逐步确认", "Connected · Confirm each step")
+            } else {
+                match txt(&self.profile["phoneStatus"]) {
+                    "connecting" => l("正在连接无障碍服务…", "Connecting…"),
+                    "disconnected" => l("已开启，未连接 · 点按重试", "Service offline · Retry"),
+                    "overlay" => l("悬浮球未显示 · 点按重试", "Overlay unavailable · Retry"),
+                    _ => l(
+                        "开启无障碍 · 每步由你确认",
+                        "Accessibility · Confirm each step",
+                    ),
+                }
+            },
             if phone { "ON" } else { "OFF" },
-            valid || phone,
+            phone || (!self.fatal && !self.switching && self.profile["authPending"] != true),
         ) {
             self.dispatch(link, json!({"op":"phone"}));
         }
@@ -371,11 +345,7 @@ impl OnDevice {
         let retry = self.route == CoreRoute::Failed;
         let route_description =
             if self.route == CoreRoute::Ready && !txt(&self.profile["account"]).is_empty() {
-                if network::system_proxy() {
-                    l("系统 · 切换后可能需重新登录", "System · May need re-login")
-                } else {
-                    l("直连 · 切换后可能需重新登录", "Direct · May need re-login")
-                }
+                l("切换后可能需重新登录", "May need re-login")
             } else if retry {
                 ""
             } else {
@@ -455,33 +425,33 @@ impl OnDevice {
         if !locked {
             self.account_rows(link, ui, en);
         }
-        let light = ui.visuals().dark_mode;
-        if item(
-            ui,
-            Art::Chip,
-            if light {
-                l("切换浅色", "Switch to light")
-            } else {
-                l("切换深色", "Switch to dark")
-            },
-            "",
-            "",
-            true,
-        ) {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(Id::new("light-mode"), light));
-        }
-        if item(ui, Art::Files, l("界面字体", "Typeface"), "", "Aa", true) {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(Id::new("font-selector"), true));
-        }
+        appearance(ui, en);
     }
 
     fn project(&mut self, link: &mut Link, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
         let valid = self.available(link);
         match self.page {
-            Page::Folders => {
+            Page::Folders | Page::NewProject => {
+                let creating = self.page == Page::NewProject;
+                let current = txt(&link.view["project"]);
+                if creating
+                    && item(
+                        ui,
+                        Art::Folder,
+                        if current.is_empty() {
+                            l("当前项目", "Current project")
+                        } else {
+                            current
+                        },
+                        l("在这里新建对话", "Start a chat here"),
+                        l("当前", "Current"),
+                        valid,
+                    )
+                {
+                    self.dispatch(link, json!({"op":"new"}));
+                    return;
+                }
                 if item(
                     ui,
                     Art::MintFolder,
@@ -492,8 +462,34 @@ impl OnDevice {
                 ) {
                     self.queue(link, json!({"op":"input","kind":"project"}));
                 }
+                if item(
+                    ui,
+                    Art::Files,
+                    l("选择手机文件夹", "Choose device folder"),
+                    l(
+                        "复制可见内容，保留原件",
+                        "Copy visible files · keep originals",
+                    ),
+                    "",
+                    valid && self.profile["phone"] != true,
+                ) {
+                    self.queue(link, json!({"op":"pickFolder"}));
+                }
+                if self.work["workspace"] != link.view["project"] {
+                    return;
+                }
+                if !array(&self.work["projects"])
+                    .iter()
+                    .any(|name| !creating || name != &self.work["workspace"])
+                {
+                    return;
+                }
+                section(ui, l("本机项目", "On this device"));
                 for name in array(&self.work["projects"]) {
                     let now = name == &self.work["workspace"];
+                    if creating && now {
+                        continue;
+                    }
                     if item(
                         ui,
                         Art::Folder,
@@ -528,7 +524,38 @@ impl OnDevice {
                     }
                 }
                 section(ui, l("内容", "Contents"));
-                snippet::show(ui, txt(&self.file["text"]), snippet::Kind::Output, en, true);
+                let text = txt(&self.file["text"]);
+                if let Some(line) = self.file["line"].as_u64().filter(|n| *n > 0) {
+                    let start = (line as usize).saturating_sub(4);
+                    let excerpt = text
+                        .lines()
+                        .skip(start)
+                        .take(7)
+                        .enumerate()
+                        .map(|(n, s)| {
+                            format!(
+                                "{} {:>4}  {s}",
+                                if n + start + 1 == line as usize {
+                                    ">"
+                                } else {
+                                    " "
+                                },
+                                n + start + 1
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !excerpt.is_empty() {
+                        snippet::show(ui, &excerpt, snippet::Kind::Source, en, true);
+                        ui.collapsing(l("完整文件", "Full file"), |ui| {
+                            snippet::show(ui, text, snippet::Kind::Source, en, true)
+                        });
+                    } else {
+                        snippet::show(ui, text, snippet::Kind::Source, en, true);
+                    }
+                } else {
+                    snippet::show(ui, text, snippet::Kind::Source, en, true);
+                }
             }
             Page::Diff => {
                 for (key, label) in [

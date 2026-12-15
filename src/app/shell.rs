@@ -5,6 +5,8 @@ use std::path::Path;
 mod actions;
 mod library;
 mod panes;
+mod workspace;
+pub(super) use actions::item as menu_item;
 pub(super) use library::Scope;
 
 fn fork_button(ui: &mut Ui, start: Pos2, wide: bool, enabled: bool) -> Response {
@@ -155,13 +157,40 @@ pub(super) fn status_badge(ui: &Ui, state: crate::chat::Outcome) -> (&'static st
     (label, Color32::from_rgb(r, g, b))
 }
 
-fn row(
-    ui: &mut Ui,
-    art: Art,
-    label: &str,
-    selected: bool,
-    stamp: Option<(i64, Option<crate::chat::Outcome>, bool)>,
-) -> Response {
+fn thread_badge(
+    ui: &Ui,
+    state: crate::chat::Outcome,
+    phase: Option<crate::chat::Phase>,
+) -> (&'static str, Color32) {
+    use crate::chat::{Outcome, Phase};
+    if state != Outcome::Running && state != Outcome::Review {
+        return status_badge(ui, state);
+    }
+    let Some(phase) = phase else {
+        return status_badge(ui, state);
+    };
+    let (caption, dark, light) = match phase {
+        Phase::Answer => (tr("等你回复", "Your reply"), [95, 238, 184], [0, 111, 75]),
+        Phase::Waiting => (
+            tr("等待响应", "Awaiting reply"),
+            [255, 207, 73],
+            [143, 91, 0],
+        ),
+        Phase::Preparing => (tr("准备中", "Preparing"), [158, 195, 255], [34, 86, 167]),
+        Phase::Sending => (tr("发送中", "Sending"), [105, 209, 255], [0, 105, 145]),
+        Phase::Thinking => (tr("思考中", "Thinking"), [191, 158, 255], [108, 62, 173]),
+        Phase::Tool => (tr("使用工具", "Using tools"), [100, 214, 255], [0, 98, 139]),
+        Phase::Writing => (tr("回复中", "Writing"), [98, 231, 183], [0, 110, 80]),
+        Phase::Approval => return status_badge(ui, Outcome::Review),
+        Phase::Retry => (tr("重试中", "Retrying"), [255, 163, 91], [143, 69, 0]),
+        Phase::Stopping => (tr("停止中", "Stopping"), [255, 139, 149], [174, 42, 61]),
+    };
+    let [r, g, b] = if ui.visuals().dark_mode { dark } else { light };
+    (caption, Color32::from_rgb(r, g, b))
+}
+
+type Stamp = (i64, Option<(&'static str, Color32)>, bool);
+fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
@@ -220,7 +249,7 @@ fn row(
     );
     let mut right = rect.right() - if tab { 23.0 } else { 6.0 };
     if let Some((_, Some(status), locked)) = stamp {
-        let (caption, tint) = status_badge(ui, status);
+        let (caption, tint) = status;
         let hover = ui.rect_contains_pointer(rect) && !locked;
         if hover {
             right -= 30.;
@@ -343,7 +372,7 @@ fn sidebar_toggle(ui: &mut Ui, expanded: bool) -> Response {
 
 // A display key only. Never use this lossy comparison for sandbox grants
 // or for the actual working directory passed to the engine.
-fn folder_key(raw: &str) -> String {
+pub(super) fn folder_key(raw: &str) -> String {
     let win = raw.as_bytes().get(1) == Some(&b':') || raw.starts_with(r"\\");
     if !win {
         return raw.to_owned();
@@ -526,69 +555,14 @@ impl App {
             })
             .inner
         };
-        if self.chat.busy && self.chat.turn.is_empty() {
-            response.on_disabled_hover_text(tr(
-                "任务结束后可切换工作区",
-                "Switch workspaces after the turn finishes",
-            ));
-            return;
-        }
-        let tip = tr("切换工作区", "Switch workspace");
-        let response = response.on_hover_text(format!("{tip}\n{cwd}").trim_end());
-        #[cfg(test)]
-        if !sidebar {
-            let probe = (
-                response.rect.center(),
-                Popup::default_response_id(&response),
-            );
-            ui.data_mut(|d| d.insert_temp(Id::new("workspace-picker"), probe));
-        }
-        let mut chosen = None;
-        Popup::menu(&response).show(|ui| {
-            ui.set_width((ui.ctx().content_rect().width() - 40.0).clamp(160.0, 360.0));
-            ui.strong(tip);
-            if self.chat.busy {
-                ui.weak(tr(
-                    "切换后当前任务将在后台继续。",
-                    "Work continues in the background.",
-                ));
-            } else if !self.chat.active.id.is_empty() {
-                ui.weak(tr(
-                    "切换工作区将新建对话并保留草稿。",
-                    "Switching starts a new chat with your draft.",
-                ));
-            }
-            let projects = workspace_choices(cwd, &self.settings.projects, &self.chat.history);
-            if !projects.is_empty() {
-                ui.separator();
-                ScrollArea::vertical().max_height(245.0).show(ui, |ui| {
-                    for project in projects {
-                        if ui
-                            .pixel_selectable_label(project == cwd, project)
-                            .on_hover_text(project)
-                            .clicked()
-                        {
-                            chosen = Some(project.to_owned());
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            ui.separator();
-            if ui.pixel_button(crate::i18n::text("打开项目")).clicked() {
-                chosen = Some(String::new());
-                ui.close();
-            }
-        });
-        if let Some(path) = chosen {
-            if path.is_empty() {
-                self.project();
-            } else {
-                self.select_workspace(path);
-            }
-        }
+        self.workspace_dropdown(ui, response, false);
     }
 
+    pub(super) fn follow_thread(&mut self, thread: Thread) {
+        self.nav.history.push(self.chat.active.clone());
+        self.nav.forward.clear();
+        self.jump(thread);
+    }
     fn jump(&mut self, target: Thread) {
         if target.id.is_empty() {
             self.new_chat(target.cwd);
@@ -1112,9 +1086,7 @@ impl App {
             self.new_project_chat(cwd);
         }
         if let Some(thread) = open {
-            self.nav.history.push(self.chat.active.clone());
-            self.nav.forward.clear();
-            self.jump(thread);
+            self.follow_thread(thread);
             if library && self.chat.loading.is_none() && !self.search.trim().is_empty() {
                 self.find.open(self.search.trim());
             }

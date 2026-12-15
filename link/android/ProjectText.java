@@ -17,6 +17,58 @@ final class ProjectText {
         if(Files.isSymbolicLink(f.toPath()) || !f.getCanonicalFile().equals(new File(parent.getCanonicalFile(),name)))throw new IOException();
         return f;
     }
+    // Project roots remain a single trusted component. Within a selected
+    // project resolve each visible component independently, never a URI or
+    // absolute file name. No symbolic links in the chain are allowed.
+    static File relative(File root,String path) throws IOException {
+        if(path.length()>480)throw new IOException();
+        String[] parts=path.split("/",-1);
+        if(parts.length>25)throw new IOException();
+        File cursor=root;
+        for(String part:parts) {
+            if(part.isEmpty() || part.startsWith(".") || part.endsWith(".") || part.endsWith(" ")
+                || part.length()>200 || part.matches("(?s).*[\\p{Cc}\\p{Cf}\\\\:].*")
+                || !Files.isDirectory(cursor.toPath(),LinkOption.NOFOLLOW_LINKS))throw new IOException();
+            File next=new File(cursor,part);
+            if(Files.isSymbolicLink(next.toPath()) ||
+                !next.getCanonicalFile().equals(new File(cursor.getCanonicalFile(),part)))throw new IOException();
+            cursor=next;
+        }
+        return cursor;
+    }
+    static Map<String,File> candidates(File root,int limit,boolean textOnly)throws IOException {
+        Map<String,File> found=new LinkedHashMap<>();
+        Deque<String> prefixes=new ArrayDeque<>();
+        prefixes.add("");
+        int budget=4096;
+        while(!prefixes.isEmpty() && budget>0 && found.size()<limit) {
+            String prefix=prefixes.remove();
+            File dir=prefix.isEmpty()?root:relative(root,prefix);
+            if(!Files.isDirectory(dir.toPath(),LinkOption.NOFOLLOW_LINKS))continue;
+            List<String> names=new ArrayList<>();
+            try(DirectoryStream<Path> stream=Files.newDirectoryStream(dir.toPath())) {
+                for(Path p:stream) {
+                    if(--budget<0)break;
+                    String name=p.getFileName().toString();
+                    if(!name.startsWith("."))names.add(name);
+                }
+            }
+            Collections.sort(names);
+            for(String part:names) {
+                String name=prefix.isEmpty()?part:prefix+"/"+part;
+                File file;
+                try {file=relative(dir,part);}catch(IOException invalid){continue;}
+                if(name.length()>480)continue;
+                if(Files.isDirectory(file.toPath(),LinkOption.NOFOLLOW_LINKS)) {
+                    if(name.chars().filter(c->c=='/').count()<24)prefixes.add(name);
+                } else if(Files.isRegularFile(file.toPath(),LinkOption.NOFOLLOW_LINKS) && (!textOnly || file.length()<=LIMIT)) {
+                    found.put(name,file);
+                    if(found.size()>=limit)break;
+                }
+            }
+        }
+        return found;
+    }
     static byte[] read(File file) throws IOException {
         if(!Files.isRegularFile(file.toPath(),LinkOption.NOFOLLOW_LINKS) || file.length()>LIMIT)throw new IOException();
         byte[] bytes=new byte[(int)file.length()];
@@ -39,11 +91,11 @@ final class ProjectText {
     }
     static void save(File cwd,String name,byte[] expected,String value) throws IOException {
         byte[] bytes=encode(value);
-        File f=child(cwd,name);
-        File tmp=File.createTempFile(".edit-",".tmp",cwd);
+        File f=relative(cwd,name);
+        File tmp=File.createTempFile(".edit-",".tmp",f.getParentFile());
         try {
             try(FileOutputStream out=new FileOutputStream(tmp)){out.write(bytes);out.getFD().sync();}
-            f=child(cwd,name);
+            f=relative(cwd,name);
             if(expected==null) {
                 // A non-replacing same-directory move works on Android app
                 // storage where the OS disallows creating hard links.

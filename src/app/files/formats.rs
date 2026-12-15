@@ -185,7 +185,7 @@ pub(super) fn decode(
             })
         }
         _ if crate::media::video(name) && size <= 1024 * 1024 * 1024 => {
-            crate::media::video_sheet(normal, true)
+            crate::media::video_sheet(normal, None)
                 .ok()
                 .map(|(img, _)| Visual::new(img, 0, 1))
         }

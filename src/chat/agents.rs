@@ -50,7 +50,7 @@ impl Chat {
     // Format once, when ingesting an activity. Live events and history
     // use the same label for search, the transcript and remote clients.
     pub(crate) fn parse_entry(&self, item: &Value, turn: &str) -> Option<Entry> {
-        let mut entry = Entry::parse(item, turn)?;
+        let mut entry = Entry::in_project(item, turn, &self.active.cwd)?;
         let id = match item["type"].as_str() {
             Some("subAgentActivity") => item["agentThreadId"].as_str(),
             Some("collabAgentToolCall") => {

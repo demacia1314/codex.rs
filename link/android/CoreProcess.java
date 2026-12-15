@@ -146,6 +146,10 @@ final class CoreProcess {
     private final Map<String,StringBuilder> deltas = new HashMap<>();
     private final Set<Integer> dirtyRows=new TreeSet<>();
     private boolean opening, starting, stopping;
+    // The response to turn/start can reserve an id before the task is
+    // listening. Keep the id for cancellation, but wait for the live event
+    // before accepting a follow-up. Either packet can arrive first.
+    private String startedTurn="";
     private Object transfer;
     void cancelTransfer(Object expected) {
         run(()->{if(transfer==expected && expected!=null)stop();});
@@ -156,11 +160,45 @@ final class CoreProcess {
         owner.running(this,transfer);
     }
     private int steering;
+    private JSONObject liveQuestion;
+    private void clearQuestion() {
+        if(liveQuestion!=null) {
+            liveQuestion.remove("answerable");
+            repaint(liveQuestion);
+            liveQuestion=null;
+        }
+    }
+    static boolean matchesAnswer(JSONObject row,JSONObject event) {
+        if(row==null || !row.optBoolean("answerable") || row.optString("questionId").isEmpty()
+                || !row.optString("questionId").equals(event.optString("answerTo"))
+                || !row.optString("turnId").equals(event.optString("turn")) || event.has("token"))return false;
+        JSONArray picks=event.optJSONArray("picks"),groups=row.optJSONArray("questions");
+        if(picks==null || groups==null || picks.length()==0 || groups.length()==0 ||
+                groups.length()>16 || picks.length()>32 || groups.length()!=1 && groups.length()!=picks.length())return false;
+        StringBuilder answer=new StringBuilder();
+        int previous=-1;
+        for(int i=0;i<picks.length();i++) {
+            JSONObject q=groups.optJSONObject(groups.length()==1?0:i);
+            JSONArray options=q==null?null:q.optJSONArray("options");
+            Object choice=picks.opt(i);
+            if(options==null || !(choice instanceof Integer))return false;
+            if(groups.length()==1 && picks.length()>1 &&
+               (!row.optBoolean("multiAnswer") || !q.optBoolean("multiple",q.optBoolean("multiSelect",true))
+                    || (Integer)choice<=previous))return false;
+            previous=(Integer)choice;
+            Object text=options.opt(previous);
+            if(!(text instanceof String) || ((String)text).trim().isEmpty())return false;
+            if(i>0)answer.append('\n');
+            if(groups.length()>1)answer.append(i+1).append(". ");
+            answer.append(text);
+        }
+        return answer.toString().equals(event.optString("text")) &&
+            answer.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length<=16000;
+    }
     // A queued message is a new turn. A late click, handoff or completion
     // from another conversation must not grant permission to run it.
     private String queueAfter="";
     private long queueTicket;
-    private String steerText="";
     private String originalPrompt="",mediaName="";
     private String submitted, lastTurn="", lastText="", restore="";
     private String branchBefore="";
@@ -171,8 +209,9 @@ final class CoreProcess {
     private boolean plan;
     private ScheduledFuture<?> flush;
     interface Task { void run() throws Exception; }
-    CoreProcess(CoreHost owner) {
+    CoreProcess(CoreHost owner,ModelPool pool) {
         this.owner = owner;
+        this.pool=pool;
         marketHome=owner.getNoBackupFilesDir();
         catalog=new Catalog(marketHome);
         run(this::launch);
@@ -227,7 +266,7 @@ final class CoreProcess {
         MarketZip.recoverLater(owner.getCacheDir());
     }
     private static JSONObject identity() throws JSONException {
-        return obj("clientInfo",obj("name","codex_pocket","title","Pocket","version","0.9.1"),
+        return obj("clientInfo",obj("name","codex_pocket","title","Pocket","version","0.9.2"),
             "capabilities",obj("experimentalApi",true));
     }
     private boolean packet(CoreChild source,String data) {
@@ -461,7 +500,24 @@ final class CoreProcess {
         } else params.put("threadId",id);
         return params;
     }
-    private final ModelPool pool=new ModelPool();
+    private final ModelPool pool;
+    void providers(JSONObject job){
+        run(()->{
+            if(!owner.canAdvance() || requested!=null || busy() || opening || account.pending()
+                    || thread.isEmpty() || PhoneUse.active(owner) || catalogBusy || !loginName.isEmpty()){
+                owner.providerResult(job,"busy",null,0);return;
+            }
+            boolean importing=job.has("document");
+            boolean blank=rows.length()==0 && turnOrder.isEmpty() && currentOwner.isEmpty();
+            ProviderTransfer.Result result=ProviderTransfer.perform(pool,job,blank?thread:"");
+            if(importing && result.status.equals("ok")){
+                if(job.optBoolean("replace",true))speech=null;
+                if(currentOwner.isEmpty())bindProfile(pool.resume(thread,false));
+                paint(false);state();
+            }
+            owner.providerResult(job,result.status,result.data,result.count);
+        });
+    }
     void profiles() {
         run(() -> {
             if(requested==null && !busy() && !opening && !account.pending() && currentOwner.isEmpty()) owner.profiles(this,thread,pool.list(),gateway.route,pool.rotation());
@@ -517,7 +573,7 @@ final class CoreProcess {
         run(() -> {
             String route=messageRoute();
             ModelPool.Profile voice=route.isEmpty()?null:transcriber();
-            emit(obj("type","state","thread",thread,"key",!route.isEmpty(),"phone",PhoneUse.active(owner),
+            emit(obj("type","state","thread",thread,"key",!route.isEmpty(),"phone",PhoneUse.active(owner),"phoneStatus",owner.phoneStatus(),
                 "notifications",CoreTransfer.noticesEnabled(owner),
                 "account",ownerKey(account.scope()),"authPending",account.pending(),
                 "speech",pool.transcriptionLabel(voice),"speechId",voice==null?"":voice.id,
@@ -584,8 +640,14 @@ final class CoreProcess {
                 case "console":
                     if (!busy() && !opening && thread.equals(event.optString("thread"))) owner.terminal(this,work);
                     break;
+                case "folders":
+                    if(!opening && thread.equals(event.optString("thread")))
+                        emit(obj("type","folders","thread",thread,"workspace",work.getName(),"projects",projects.directories()));
+                    break;
                 case "project":
-                    if (busy() || opening || !thread.equals(event.optString("thread"))) return;
+                    if (busy() || opening || !thread.equals(event.optString("thread"))) {
+                        error("当前对话已变化，请重试","Chat changed, please retry.");break;
+                    }
                     try {
                         File dir=projects.project(event.getString("name"));
                         previous=work;work=dir;open("");
@@ -593,7 +655,7 @@ final class CoreProcess {
                     break;
                 case "files": case "fileOpen": case "fileSave": case "gitInit":
                 case "gitStage": case "gitUnstage": case "gitCommit": case "gitDiff":
-                    if(opening || busy() || !thread.equals(event.optString("thread"))) return;
+                    if(opening || (busy() && !"fileOpen".equals(event.optString("op"))) || !thread.equals(event.optString("thread"))) return;
                     try {emit(projects.handle(work,event).put("thread",thread));}
                     catch(Exception e) {emit(obj("type","projectError","thread",thread));}
                     break;
@@ -624,16 +686,23 @@ final class CoreProcess {
                     break;
                 case "steer":
                     String note=event.getString("text");
-                    if (steering!=0 || opening || starting || stopping || turn.isEmpty() ||
+                    if((event.has("answerTo") || event.has("picks")) &&
+                            (media!=null || !matchesAnswer(liveQuestion,event))){
+                        error("问题已变化，请重新选择","Question changed. Pick again.");
+                        return;
+                    }
+                    if (steering!=0 || opening || starting || stopping || preparing!=null || turn.isEmpty() ||
+                            !turn.equals(startedTurn) ||
                             !thread.equals(event.optString("thread")) || !turn.equals(event.optString("turn")) ||
-                            !validRoute(event) ||
-                            note.trim().isEmpty() || note.length()>32000 || media!=null || event.has("token")) {
+                            !validRoute(event) || (media==null && (note.trim().isEmpty() || event.has("token"))) ||
+                            (media!=null && requested!=null) || note.length()>32000) {
                         error("任务已改变，回复已保留","Task changed. Your reply is still in the composer.");
                         return;
                     }
-                    call("turn/steer",obj("threadId",thread,"expectedTurnId",turn,"input",
-                        new JSONArray().put(obj("type","text","text",note,"text_elements",new JSONArray()))));
-                    steering=serial;steerText=note;
+                    JSONArray followUp=new JSONArray();
+                    JSONObject steer=obj("threadId",thread,"expectedTurnId",turn,"input",followUp);
+                    if(media!=null) prepareMedia(event,media,followUp,steer,note);
+                    else submitInput(followUp,steer,note,note,"");
                     break;
                 case "send":
                     long ticket=event.optLong("queueTicket",0);
@@ -650,7 +719,7 @@ final class CoreProcess {
                     }
                     String choice=event.optString("model",model);
                     ModelPool.Profile selected=gateway.route;
-                    if(selected!=null && !selected.model.isEmpty() && !selected.model.equals(choice)){
+                    if(selected!=null && !selected.supports(choice)){
                         error("模型服务已变化，请重新选择","Model service changed. Check the selection.");return;
                     }
                     queueAfter="";
@@ -669,32 +738,46 @@ final class CoreProcess {
                     }
                     attachmentId="";
                     dispatched=System.nanoTime();
-                    if(media!=null) {
-                        if(!media.thread.equals(thread)){error("附件所属对话已改变","Attachment belongs to another chat");return;}
-                        ModelPool.Profile service=null;
-                        if("voice".equals(media.kind)){
-                            service=transcriber();
-                            if(service==null || !service.id.equals(event.optString("voiceService"))){
-                                error("请重新确认转写服务，录音已保留","Confirm the transcription service again. Recording kept.");return;
-                            }
-                        }
-                        prepareMedia(event,media,service,inputs,params,text);
-                    } else startTurn(inputs,params,text,text,"");
+                    if(media!=null) prepareMedia(event,media,inputs,params,text);
+                    else submitInput(inputs,params,text,text,"");
                     break;
             }
         });
     }
-    private void startTurn(JSONArray inputs,JSONObject params,String draft,String prompt,String label)throws Exception {
-        mediaName=label;originalPrompt=draft;
-        submitted=prompt;starting=true;
-        publishTransfer();
+    // Only one turn/start or turn/steer may own these fields. Core must
+    // acknowledge the exact turn before we consume the local attachment.
+    private void submitInput(JSONArray inputs,JSONObject params,String draft,String prompt,String label)throws Exception {
+        mediaName=label;originalPrompt=draft;submitted=prompt;
         inputs.put(obj("type","text","text",prompt,"text_elements",new JSONArray()));
-        call("turn/start",params);
+        if(params.has("expectedTurnId")){
+            call("turn/steer",params);
+            steering=serial;
+        } else {
+            startedTurn="";
+            starting=true;
+            call("turn/start",params);
+        }
+        publishTransfer();
+    }
+    private void appendSubmission() throws JSONException {
+        JSONObject row=obj("text",originalPrompt,"user",true,"turnId",turn);
+        if(!mediaName.isEmpty()){
+            row.put("files",new JSONArray().put(mediaName));
+            captions.put(turn,originalPrompt,mediaName,submitted,rows.length()==0 && originalPrompt.isEmpty()?thread:"");
+        }
+        rows.put(row);
+        if(title.isEmpty())title=originalPrompt.isEmpty()?AttachmentLabels.display(mediaName,owner.zh):captions.firstTopic(thread,originalPrompt);
+        mediaName=originalPrompt="";submitted=null;
     }
     // Decode and upload outside the Core actor. It must still be able to
     // cancel, process an account change and service connection handoffs.
-    private void prepareMedia(JSONObject event,LocalMedia media,ModelPool.Profile service,
+    private void prepareMedia(JSONObject event,LocalMedia media,
             JSONArray inputs,JSONObject params,String draft)throws Exception {
+        if(!media.thread.equals(thread)){error("附件所属对话已改变","Attachment belongs to another chat");return;}
+        ModelPool.Profile service="voice".equals(media.kind)?transcriber():null;
+        if("voice".equals(media.kind) && (service==null || !service.id.equals(event.optString("voiceService")))){
+            error("请重新确认转写服务，录音已保留","Confirm the transcription service again. Recording kept.");return;
+        }
         preparing=media;
         attachmentId=media.token;
         emit(obj("type","preparing","id",media.token,"thread",thread));
@@ -709,12 +792,13 @@ final class CoreProcess {
                     run(()->{
                         if(media!=preparing)return;
                         if(requested!=null || !media.thread.equals(thread) || !validRoute(event)
+                                || stopping || !turn.equals(params.optString("expectedTurnId"))
                                 || (service!=null && service!=transcriber())){
                             cancelMedia("对话或服务已改变，附件已保留","Chat or provider changed. Attachment kept.");
                             return;
                         }
                         clearPreparation();
-                        startTurn(inputs,params,draft,prompt,media.name);
+                        submitInput(inputs,params,draft,prompt,media.name);
                     });
                 } catch(Exception failed) {
                     run(()->{
@@ -1018,8 +1102,9 @@ final class CoreProcess {
         emit(obj("type","view","accepted",accepted,"queueTicket",accepted?queueTicket:0,"rewound",rewinding,
                 "before",rewinding?branchBefore:"","restore",rewinding?restore:"","view",obj("rows",rows,"thread",thread,
                 "owner",ownerKey(currentOwner),"forkSupported",!thread.isEmpty() && !lastTurn.isEmpty() && !busy() && !opening,
-                "busy",busy(),"turn",turn,"title",title,"stats",stats,"pinned",pins.getBoolean(thread,false),"project",work.getName(),
-                "choices",models.offered(gateway.route),"fixedModel",gateway.route==null?"":gateway.route.model,
+                "busy",busy(),"turn",turn,"steerSupported",!turn.isEmpty() && turn.equals(startedTurn) && !stopping,
+                "title",title,"stats",stats,"pinned",pins.getBoolean(thread,false),"project",work.getName(),
+                "choices",models.offered(gateway.route),"fixedModel",gateway.route==null || gateway.route.choices.size()!=1?"":gateway.route.model,
                 "prefs",obj("model",model,"effort",effort,"tier",tier,"plan",plan))));
         publishTransfer();
     }
@@ -1090,6 +1175,7 @@ final class CoreProcess {
                         if(!text.isEmpty()) {
                             JSONObject row=captions.row(turnId,text);
                             rememberUser(turnId,row.getString("text"));
+                            if(title.isEmpty() && i<10)title=captions.firstTopic(thread,row.getString("text"));
                             rows.put(row);
                         }
                     }
@@ -1155,14 +1241,15 @@ final class CoreProcess {
         }
         if ("turn/steer".equals(method)) {
             if(msg.optInt("id")!=steering)return;
-            String text=steerText;
-            steering=0;steerText="";
+            steering=0;attachmentId="";
             if(r==null || turn.isEmpty() || !turn.equals(r.optString("turnId"))) {
+                mediaName=originalPrompt="";submitted=null;
                 error("没有送达本轮，回复已保留","Reply not accepted. Your draft has been kept.");
                 return;
             }
-            rows.put(obj("user",true,"turnId",turn,"text",text));
-            rememberUser(turn,text);
+            clearQuestion();
+            rememberUser(turn,originalPrompt);
+            appendSubmission();
             paint(true);
             return;
         }
@@ -1265,15 +1352,7 @@ final class CoreProcess {
                 meter.start(turn,dispatched);
                 replyState=new TurnReply(true);
                 lastTurn=turn;lastText=originalPrompt;turnOrder.add(turn);
-                JSONObject row=obj("text",originalPrompt,"user",true,"turnId",turn);
-                if(!mediaName.isEmpty()){
-                    row.put("files",new JSONArray().put(mediaName));
-                    captions.put(turn,originalPrompt,mediaName,submitted,rows.length()==0 && originalPrompt.isEmpty()?thread:"");
-                }
-                rows.put(row);
-                if(title.isEmpty())title=originalPrompt.isEmpty()?AttachmentLabels.display(mediaName,owner.zh):originalPrompt.split("\n",2)[0];
-                mediaName=originalPrompt="";
-                submitted=null;
+                appendSubmission();
                 paint(true);
                 queueTicket=0;
                 if(stopping) interrupt();
@@ -1308,6 +1387,11 @@ final class CoreProcess {
             return;
         }
         if (!thread.equals(p.optString("threadId")))return;
+        if ("turn/started".equals(method)) {
+            JSONObject live=p.optJSONObject("turn");
+            if(live!=null && !live.isNull("id")) markStarted(live.optString("id"));
+            return;
+        }
         if ("thread/tokenUsage/updated".equals(method)) {
             JSONObject usage=p.optJSONObject("tokenUsage");
             if(usage==null || usage.optJSONObject("last")==null)return;
@@ -1345,14 +1429,16 @@ final class CoreProcess {
             String ended=turn;
             boolean success=!stopping && notice.isEmpty() && "completed".equals(t.optString("status"));
             meter.finish(turn,System.nanoTime(),success);
-            queueAfter=success && requested==null && steering==0 && owner.canAdvance()?turn:"";
+            queueAfter=success && requested==null && steering==0 && preparing==null && owner.canAdvance()?turn:"";
+            if(preparing!=null)cancelMedia("本轮已结束，附件已保留","Task ended. Attachment kept.");
             endNotice(notice,problem);
             if(steering!=0) {
                 calls.remove(steering);
-                steering=0;steerText="";
+                steering=0;submitted=null;mediaName=originalPrompt="";
                 error("任务已结束，未确认的回复已保留","Task ended. Your unconfirmed reply is still in the composer.");
             }
-            turn=""; attachmentId=""; stopping=false;
+            clearQuestion();
+            turn=""; startedTurn=""; attachmentId=""; stopping=false;
             owner.cancelTool(this);
             materialize();
             partial.clear(); deltas.clear();
@@ -1362,6 +1448,7 @@ final class CoreProcess {
             return;
         }
         if (!turn.equals(p.optString("turnId"))) return;
+        if(!turn.equals(startedTurn) && method.startsWith("item/"))markStarted(turn);
         if ("item/agentMessage/delta".equals(method) || "item/plan/delta".equals(method)) {
             if(!p.optString("delta").trim().isEmpty())meter.first(turn,System.nanoTime());
             String id=p.getString("itemId");
@@ -1380,9 +1467,21 @@ final class CoreProcess {
                 if (row==null) rows.put(row=obj("turnId",turn));
                 if(streamed!=null && (item.isNull("text") || item.optString("text").isEmpty()))
                     row.put("text",streamed.toString());
-                repaint(assistant(row,item,replyState));
+                assistant(row,item,replyState);
+                if(row.has("questions") && !id.isEmpty()) {
+                    clearQuestion();
+                    liveQuestion=row.put("answerable",true).put("multiAnswer",true);
+                } else if("final_answer".equals(item.optString("phase"))){
+                    clearQuestion();
+                }
+                repaint(row);
             }
         }
+    }
+    private void markStarted(String id) throws JSONException {
+        if(id.isEmpty() || id.equals(startedTurn) || (!starting && !turn.equals(id)))return;
+        startedTurn=id;
+        if(!starting && !stopping)emit(obj("type","turnReady","thread",thread,"turn",turn));
     }
     private void toolResult(Object id,boolean success,String text) throws Exception {
         write(obj("id",id,"result",obj("success",success,

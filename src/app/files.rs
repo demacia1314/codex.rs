@@ -8,7 +8,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 mod formats;
-mod links;
+pub(super) mod links;
 
 enum Insert {
     Attachment(PathBuf),
@@ -886,6 +886,17 @@ impl App {
                     self.files.rows.push(hit);
                     self.files.chosen = Some(0);
                     self.files.preview = Some(*preview);
+                }
+                Ok(links::Target::Reveal(path, select)) => {
+                    self.files = Browser::default();
+                    let mut explorer = std::process::Command::new("explorer.exe");
+                    if select {
+                        explorer.arg("/select,");
+                    }
+                    if let Err(e) = explorer.arg(path).spawn() {
+                        self.notice = e.to_string();
+                    }
+                    return;
                 }
                 Ok(links::Target::Media(path)) => {
                     self.files = Browser::default();

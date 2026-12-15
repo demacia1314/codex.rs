@@ -32,7 +32,7 @@ final class Projects {
     private static String fingerprint(byte[] bytes) throws Exception {
         return android.util.Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes),android.util.Base64.NO_WRAP);
     }
-    private JSONArray directories() {
+    JSONArray directories() {
         JSONArray names=new JSONArray().put("workspace");
         File[] all=root.listFiles();
         if(all!=null) for(File dir:all) if(dir.isDirectory() && !Files.isSymbolicLink(dir.toPath()) && names.length()<128)
@@ -89,12 +89,24 @@ final class Projects {
     JSONObject handle(File cwd,JSONObject request) throws Exception {
         String action=request.getString("op");
         String name=request.optString("file");
-        File f=name.isEmpty()?null:child(cwd,name);
+        int line=0;
+        if(action.equals("fileOpen") && request.has("link")) {
+            String url=request.getString("link");
+            if(url.length()>4096)throw new IOException();
+            java.util.regex.Matcher suffix=java.util.regex.Pattern.compile("(?:#L?|:)([0-9]{1,7})(?:[-:]L?[0-9]{1,7}|C[0-9]+)?$").matcher(url);
+            if(suffix.find()){line=Integer.parseInt(suffix.group(1));url=url.substring(0,suffix.start());}
+            if(url.startsWith("file:///"))url=url.substring(7);
+            name=android.net.Uri.decode(url);
+            if(name.startsWith(cwd.getAbsolutePath()+"/"))name=name.substring(cwd.getAbsolutePath().length()+1);
+            if(name.startsWith("./"))name=name.substring(2);
+            if(name.startsWith("/") || name.contains(":") || name.isEmpty())throw new IOException();
+        }
+        File f=name.isEmpty()?null:relative(cwd,name);
         if (f!=null && f.exists() && !f.isFile()) throw new IOException();
         switch(action) {
             case "fileOpen":
                 byte[] data=read(f);
-                return obj("type","editor","file",name,"text",text(data),"hash",fingerprint(data));
+                return obj("type","editor","file",name,"text",text(data),"hash",fingerprint(data),"line",line);
             case "fileSave":
                 byte[] expected=f.exists()?read(f):null;
                 if(!request.optString("hash").equals(expected==null?"":fingerprint(expected)))throw new IOException();
@@ -122,15 +134,8 @@ final class Projects {
             default: throw new IOException();
         }
         JSONArray files=new JSONArray();
-        File[] all=cwd.listFiles();
-        if(all!=null) {
-            Arrays.sort(all);
-            for(File candidate:all) {
-                if(!candidate.isFile() || candidate.isHidden() || Files.isSymbolicLink(candidate.toPath())) continue;
-                files.put(obj("name",candidate.getName(),"size",candidate.length()));
-                if(files.length()>=128) break;
-            }
-        }
+        for(Map.Entry<String,File> candidate:candidates(cwd,128,false).entrySet())
+            files.put(obj("name",candidate.getKey(),"size",candidate.getValue().length()));
         boolean repo=repo(cwd);
         JSONObject info=obj("type","files","files",files,"workspace",cwd.getName(),"projects",directories(),"repo",repo);
         if(repo) {

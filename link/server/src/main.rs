@@ -7,6 +7,7 @@ mod monitor;
 mod password;
 mod pocket;
 mod pocket_auth;
+mod providers;
 mod subscriptions;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -101,6 +102,10 @@ struct Live {
     rev: u64,
     view: V,
     pending: VecDeque<Pending>,
+    provider_peer: bool,
+    provider_inbox: VecDeque<providers::Envelope>,
+    // Only the owner's controllers may see this desktop's saved folders.
+    projects: V,
     // Independent snapshots are never part of the public device view.
     watchers: BTreeMap<String, subscriptions::Viewer>,
     watching: Option<String>,
@@ -653,10 +658,22 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         {
             return Err(BUSY);
         }
+        let steer = subscriptions::steer_key(action);
+        if let Some(key) = &steer
+            && let Some(viewer) = peer.watchers.get(&me.id)
+            && viewer.replay(key)?
+        {
+            return Ok(json!({}));
+        }
         if peer.pending.len() >= 16 {
             return Err(BUSY);
         }
         attachments::queue(peer, &me.id, b, &pin)?;
+        if let Some(key) = steer
+            && let Some(viewer) = peer.watchers.get_mut(&me.id)
+        {
+            viewer.remember(key);
+        }
         peer.pending.push_back(Pending {
             sent: now(),
             source: me.id.clone(),
@@ -734,6 +751,12 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     let mut actions = Vec::new();
     let live = h.live.entry(me.id.clone()).or_default();
     live.seen = t;
+    providers::collect(&h.db, me, live, b, &mut actions);
+    if subscriptions::record_deliveries(live, b)
+        && let Some(app) = app
+    {
+        app.wake_viewers(&h.db, me)?;
+    }
     // Long polls can be cancelled while publishing. Retain each command until
     // the receiver acknowledges it. Check the grant again on every delivery.
     live.pending.retain(|p| {
@@ -746,6 +769,7 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
             || !attachments::deliver(&mut live.watchers, p) {
             return false;
         }
+        subscriptions::expect_steer(&mut live.watchers,p);
         actions.push(json!({"from":owner,"source":p.source,"pin":p.pin,"action":p.action,"receipt":p.receipt}));
         true
     });
@@ -775,7 +799,7 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
                 || (&u == user && r.get::<_, bool>(6)?);
             let waiting = consent == Some(false);
             Ok(
-                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"linkedAt":r.get::<_,Option<i64>>(5)?,"mobile":ok&&mobile,"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
+                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"linkedAt":r.get::<_,Option<i64>>(5)?,"mobile":ok&&mobile,"providerPeer":&u==user && active.is_some_and(|l|l.provider_peer),"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
             )
         },
     )?;
@@ -843,10 +867,26 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
         },
     )?;
     let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev)});
+    if let Some(delivery) = view.and_then(|p| subscriptions::delivery(p, &me.id, pin)) {
+        result["delivery"] = delivery;
+    }
     if let Some(p) = view
-        && let Some(snapshot) =
-            subscriptions::snapshot(p, &me.id, pin, changed || refresh || b["revision"] != p.rev)
+        && let Some(mut snapshot) = subscriptions::snapshot(
+            p,
+            &me.id,
+            pin,
+            changed || refresh || pocket::cursor(&b["revision"]) != Some(p.rev),
+        )
     {
+        if visible.is_some_and(|d| d["user"] == me.user && d["level"] == 2)
+            && p.projects["items"].is_array()
+            && snapshot.is_object()
+        {
+            snapshot["projects"] = p.projects["items"].clone();
+            if pin.is_empty() {
+                snapshot["projectId"] = p.projects["current"].clone();
+            }
+        }
         result["view"] = snapshot;
     }
     Ok(result)
@@ -929,6 +969,11 @@ fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Re
     h.limit(format!("session:{}", me.id), 600)?;
     if op == "sync" {
         return synchronize(&mut h, &me, body, Some(app));
+    }
+    if op == "providers" {
+        let response = providers::relay(&mut h, &me, body)?;
+        app.wake(&h.db, &me.user, None)?;
+        return Ok(response);
     }
     if op == "publish" {
         h.limit(format!("publish:{}", me.id), 240)?
@@ -1052,7 +1097,10 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
                 .subscribe()
         };
         let refresh = body["refresh"] == true && !subscriptions::pin(&body)?.is_empty();
-        if !refresh && pocket::cursor(&body["cursor"]) == Some(*rx.borrow_and_update()) {
+        if !refresh
+            && body.get("deliveries").is_none()
+            && pocket::cursor(&body["cursor"]) == Some(*rx.borrow_and_update())
+        {
             let _ = tokio::time::timeout(max_wait, rx.changed()).await;
         }
         cursor = *rx.borrow();
@@ -1061,6 +1109,11 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
     let mut result = tokio::task::spawn_blocking(move || dispatch(&app, &body, &token, &ip, poll))
         .await
         .map_err(|_| DB)??;
+    // The client returns both tokens verbatim. Sending an integer to
+    // JavaScript can round a revision and force a full transcript on every poll.
+    if web && let Some(revision) = result["revision"].as_u64() {
+        result["revision"] = json!(revision.to_string());
+    }
     result["cursor"] = if web {
         json!(cursor.to_string())
     } else {

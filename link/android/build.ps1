@@ -1,5 +1,5 @@
 # Standalone native ARM64 build. Use PowerShell 7 with JDK 21.
-param([string]$Tools,[string]$Platform,[string]$Ndk,[string]$KeyStore)
+param([string]$Tools,[string]$Platform,[string]$Ndk,[string]$KeyStore,[string]$ArmCore)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 # Windows PowerShell lacks PSNativeCommandUseErrorActionPreference.
@@ -34,7 +34,7 @@ $apk = "$root/target/codex-rs-android-arm64.apk"
 if ($emulator) { $apk = "$root/target/codex-rs-emulator.apk" }
 New-Item -ItemType Directory -Force -Path "$work/lib/$abi","$work/classes" | Out-Null
 Copy-Item "$root/target/pocket/$target/release/libcodex_pocket.so" "$work/lib/$abi/"
-& "$PSScriptRoot/core.ps1" -Emulator:$emulator -OutputFile "$work/lib/$abi/libcodex_core.so"
+& "$PSScriptRoot/core.ps1" -ArmCore $ArmCore -Emulator:$emulator -OutputFile "$work/lib/$abi/libcodex_core.so"
 Push-Location $work
 try {
     & "$Tools/aapt2.exe" compile --dir "$PSScriptRoot/res" -o resources.zip
@@ -64,5 +64,7 @@ try {
     Assert-AndroidBuildStep 'packaging'
     & "$Tools/zipalign.exe" -c -P 16 4 $apk
     Assert-AndroidBuildStep 'packaging'
+    # Already-installed 0.8 clients reject full APKs above this limit.
+    if (!$emulator -and (Get-Item -LiteralPath $apk).Length -gt 96MB) { throw 'Signed APK exceeds the 96 MiB legacy updater budget' }
     Get-FileHash $apk
 } finally { Pop-Location }

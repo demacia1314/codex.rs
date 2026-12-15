@@ -7,7 +7,7 @@ from playwright.sync_api import sync_playwright
 
 
 PUBLIC = Path(__file__).resolve().parents[2] / 'pocket'
-ASSETS = ('', 'app.js', 'home.js', 'app.css', 'voice.js', 'typeface.js', 'font.js',
+ASSETS = ('', 'app.js', 'home.js', 'app.css', 'voice.js', 'font.js',
           'pixels.svg', 'theme.js', 'manifest.webmanifest', 'icon.png', 'touch.png')
 
 

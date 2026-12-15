@@ -313,6 +313,8 @@ pub struct Settings {
     pub language: crate::i18n::Language,
     pub disable_update_checks: bool,
     pub disable_proxy: bool,
+    pub use_custom_proxy: bool,
+    pub proxy_address: String,
     pub providers: Vec<Provider>,
     pub strategy: Strategy,
     pub dark: bool,
@@ -353,6 +355,24 @@ pub fn split_model(model: &str) -> Option<(&str, &str)> {
 }
 
 impl Settings {
+    pub fn network_route(&self) -> codex_link::network::Route {
+        use codex_link::network::Route;
+        if self.disable_proxy {
+            Route::Direct
+        } else if self.use_custom_proxy {
+            Route::custom(&self.proxy_address).expect("validated proxy address")
+        } else {
+            Route::System
+        }
+    }
+    pub fn set_network_route(&mut self, route: &codex_link::network::Route) {
+        use codex_link::network::Route;
+        self.disable_proxy = *route == Route::Direct;
+        self.use_custom_proxy = matches!(route, Route::Custom(_));
+        if self.use_custom_proxy {
+            self.proxy_address = route.as_str().into();
+        }
+    }
     pub fn active(&self) -> impl Iterator<Item = &Provider> {
         self.routes(None)
     }
@@ -432,6 +452,11 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (!self.use_custom_proxy && self.proxy_address.is_empty())
+                || codex_link::network::Route::custom(&self.proxy_address).is_some(),
+            "Invalid custom proxy"
+        );
         self.theme.validate()?;
         for provider in &self.providers {
             if crate::i18n::english() {
@@ -825,6 +850,44 @@ pub(crate) mod provider_archive {
             encrypted,
             providers,
         })
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PeerDocument {
+        version: u8,
+        providers: Vec<Row>,
+    }
+
+    // Device IDs, sign-ins, proxy settings and workspace permissions are
+    // never transferable. Use the same strict validation as local backups.
+    pub(crate) fn peer_export(providers: &[Provider]) -> Result<String, Problem> {
+        if providers.is_empty() || providers.len() > 256 {
+            return Err(Problem::Size);
+        }
+        let mut rows = serde_json::to_value(providers).map_err(|_| Problem::Invalid)?;
+        for row in rows.as_array_mut().ok_or(Problem::Invalid)? {
+            row.as_object_mut().ok_or(Problem::Invalid)?.remove("id");
+        }
+        serde_json::to_string(&serde_json::json!({"version":1,"providers":rows}))
+            .map_err(|_| Problem::Invalid)
+    }
+
+    pub(crate) fn peer_import(doc: &str) -> Result<Vec<Provider>, Problem> {
+        let file: PeerDocument = serde_json::from_str(doc).map_err(|_| Problem::Invalid)?;
+        if file.version != 1 || file.providers.iter().any(|p| p._id.is_some()) {
+            return Err(Problem::Invalid);
+        }
+        let enabled: Vec<_> = file
+            .providers
+            .iter()
+            .map(|p| p._enabled.unwrap_or(false))
+            .collect();
+        let mut list = validate(file.providers, true)?.providers;
+        for (row, active) in list.iter_mut().zip(enabled) {
+            row.enabled = active && row.preferred().is_some();
+        }
+        Ok(list)
     }
 
     fn encode(providers: &[Provider], encrypted: bool) -> Result<Vec<u8>, Problem> {

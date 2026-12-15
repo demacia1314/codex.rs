@@ -1,5 +1,8 @@
 use super::*;
-use crate::media::{Media, Preview, audio, file, video};
+use crate::media::{ImageAction, Media, Preview, audio, file, video};
+mod actions;
+use actions::image_menu;
+pub(super) use actions::{Export, copy_shortcut};
 use eframe::egui::emath::GuiRounding;
 fn image(ui: &mut Ui, texture: &TextureHandle, bounds: Vec2) -> Response {
     let size = texture.size_vec2();
@@ -32,10 +35,10 @@ pub(super) fn inline(ui: &mut Ui, media: &mut Media, path: &str) {
         Preview::Ready {
             texture, source, ..
         } => {
-            if image(ui, texture, bounds)
-                .on_hover_text(display_name(path))
-                .clicked()
-            {
+            let response = image(ui, texture, bounds).on_hover_text(display_name(path));
+            if let Some(action) = image_menu(&response, false) {
+                media.image_action = Some((action, source.clone()));
+            } else if response.clicked() {
                 media.expanded = Some(source.clone());
             }
         }
@@ -51,7 +54,7 @@ fn display_name(path: &str) -> &str {
     let name = file_name(path);
     if std::path::Path::new(path)
         .parent()
-        .is_some_and(|dir| dir.ends_with("media/link"))
+        .is_some_and(|dir| dir.ends_with("media/link") || dir.ends_with(".codex.rs/media"))
     {
         codex_link::attachment_label(name)
     } else {
@@ -94,7 +97,7 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
         .lerp_to_gamma(ink(ui), 0.23)
         .lerp_to_gamma(accent(ui), energy);
     crate::widgets::panel(&p, r, base, Stroke::new(1.0_f32, border));
-    let mut zoom = None;
+    let mut request = None;
     let mut error = None;
     match media.preview(ui.ctx(), key) {
         Preview::Loading(_) => Spinner::new().size(18.).paint_at(ui, r),
@@ -130,9 +133,9 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
                     );
                 }
             }
-            if response.clicked() {
-                zoom = Some(source.clone());
-            }
+            let action = image_menu(&response, false)
+                .or_else(|| response.clicked().then_some(ImageAction::Preview));
+            request = action.map(|a| (a, source.clone()));
         }
     }
     let mut over_remove = false;
@@ -168,7 +171,10 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
         let response = response.on_hover_cursor(CursorIcon::ZoomIn);
         // Filename is the only label for this tile. Show it immediately,
         // even when the pointer is still moving inside the image.
-        if ui.rect_contains_pointer(r) && !response.is_pointer_button_down_on() {
+        if ui.rect_contains_pointer(r)
+            && !response.is_pointer_button_down_on()
+            && !response.context_menu_opened()
+        {
             Tooltip::for_widget(&response).gap(6.).show(|ui| {
                 ui.set_max_width(330.);
                 ui.label(name);
@@ -180,8 +186,8 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
                 }
             });
         }
-        if let Some(path) = zoom {
-            media.expanded = Some(path);
+        if let Some(query) = request {
+            media.image_action = Some(query);
         }
     }
     false
@@ -267,7 +273,7 @@ fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
     };
     let (r, response) = ui.allocate_exact_size(
         vec2(width, if removable { 64. } else { 58. }),
-        Sense::hover(),
+        Sense::click(),
     );
     if !ui.is_rect_visible(r) {
         return false;
@@ -381,17 +387,20 @@ fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
             return false;
         }
     }
-    response.on_hover_ui(|ui| {
-        ui.set_max_width((ui.ctx().content_rect().width() - 40.).clamp(1., 400.));
-        ui.strong(name);
-        ui.add(Label::new(path).wrap());
-        if matches!(mark, Mark::Wave) {
-            ui.weak(tr(
-                "音频输入需模型支持",
-                "Requires a model that supports audio input",
-            ));
-        }
-    });
+    files::links::file_card(&response, name, path);
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.set_max_width((ui.ctx().content_rect().width() - 40.).clamp(1., 400.));
+            ui.strong(name);
+            ui.add(Label::new(path).wrap());
+            if matches!(mark, Mark::Wave) {
+                ui.weak(tr(
+                    "音频输入需模型支持",
+                    "Requires a model that supports audio input",
+                ));
+            }
+        });
     false
 }
 
@@ -424,90 +433,6 @@ impl App {
         if let Some(i) = strip(ui, &mut self.chat.media, &self.chat.images) {
             self.chat.images.remove(i);
             self.focus_draft = true;
-        }
-    }
-    pub(super) fn media_dialog(&mut self, ctx: &Context) {
-        if let Some(job) = &self.media_export {
-            match job.try_recv() {
-                Ok(Ok(())) => self.media_export = None,
-                Ok(Err(err)) => {
-                    self.notice = err;
-                    self.media_export = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.notice = tr("另存失败", "Save failed").into();
-                    self.media_export = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let Some(path) = self.chat.media.expanded.clone() else {
-            return;
-        };
-        let mut close = false;
-        let bounds = ctx.content_rect().size() * 0.80;
-        let modal = crate::app::overlay(ctx, Id::new("image-preview")).show(ctx, |ui| {
-            ui.set_width(bounds.x);
-            ui.horizontal(|ui| {
-                ui.strong(tr("预览", "Preview"));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = tool(ui, Icon::X, tr("关闭", "Close")).clicked();
-                    if self.media_export.is_some() {
-                        ui.spinner();
-                    } else if tool(ui, Icon::Download, tr("另存为", "Save as")).clicked() {
-                        let src = path.clone();
-                        self.file_dialog(
-                            FileAction::Save,
-                            |d| d.set_file_name(display_name(&path)),
-                            move |app, dest| {
-                                if dest == std::path::Path::new(&src) {
-                                    return;
-                                }
-                                let ctx = app.ctx.clone();
-                                let (tx, rx) = mpsc::channel();
-                                app.media_export = Some(rx);
-                                tokio::task::spawn_blocking(move || {
-                                    let result = export_image(std::path::Path::new(&src), &dest);
-                                    let _ = tx.send(result.map_err(|err| err.to_string()));
-                                    ctx.request_repaint();
-                                });
-                            },
-                        );
-                    }
-                    if tool(ui, Icon::Copy, tr("复制路径", "Copy path")).clicked() {
-                        ctx.copy_text(path.clone());
-                    }
-                });
-            });
-            ui.separator();
-            let name = display_name(self.chat.media.original(&path)).to_owned();
-            match self.chat.media.zoom(ctx, &path) {
-                Preview::Loading(_) => {
-                    ui.spinner();
-                }
-                Preview::Failed(error) => {
-                    ui.weak(error);
-                }
-                Preview::Ready {
-                    texture,
-                    dimensions,
-                    ..
-                } => {
-                    ui.vertical_centered(|ui| {
-                        if image(ui, texture, bounds - vec2(0., 65.))
-                            .on_hover_cursor(CursorIcon::ZoomOut)
-                            .on_hover_text(name)
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        ui.weak(format!("{} × {}", dimensions.0, dimensions.1));
-                    });
-                }
-            }
-        });
-        if close || modal.should_close() {
-            self.chat.media.close();
         }
     }
 }

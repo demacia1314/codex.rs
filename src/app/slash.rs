@@ -1592,7 +1592,7 @@ impl App {
                     self.find.open(args);
                 }
                 "files" | "grep" => self.open_files(name == "grep", args),
-                "drafts" if args.is_empty() => self.shelf.show(&self.ctx),
+                "drafts" if args.is_empty() => self.shelf.show(&self.ctx, &self.chat.active.cwd),
                 "archived" => self.browse_archive(args),
                 "resume" | "search" => {
                     self.nav.search_scope = shell::Scope::Content;

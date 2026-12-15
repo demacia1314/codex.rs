@@ -211,6 +211,8 @@ impl Link {
             if ui_link.clicked() || ui_link.middle_clicked() {
                 cache.link_hooks_mut().insert(destination, true);
             }
+        } else if let Some(render) = cache.render_link {
+            render(ui, layout_job, &destination);
         } else {
             ui.hyperlink_to(layout_job, destination);
         }
@@ -427,6 +429,8 @@ fn default_theme(ui: &Ui) -> &str {
 pub struct CommonMarkCache {
     /// Optional renderer for fenced and indented blocks, after syntax highlighting.
     pub render_code: Option<fn(&mut Ui, Option<&str>, LayoutJob)>,
+    /// Host handles the same link widget for prose, list items and table cells.
+    pub render_link: Option<fn(&mut Ui, LayoutJob, &str)>,
     // Everything stored in `CommonMarkCache` must take into account that
     // the cache is for multiple `CommonMarkviewer`s with different source_ids.
     #[cfg(feature = "better_syntax_highlighting")]
@@ -450,6 +454,7 @@ impl Default for CommonMarkCache {
             #[cfg(feature = "better_syntax_highlighting")]
             ts: ThemeSet::load_defaults(),
             render_code: None,
+            render_link: None,
             link_hooks: HashMap::new(),
             scroll: Default::default(),
             has_installed_loaders: false,

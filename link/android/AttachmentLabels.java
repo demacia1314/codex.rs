@@ -15,13 +15,27 @@ final class AttachmentLabels {
     private final SharedPreferences store;
     private final LinkedHashMap<String,JSONObject> recent=new LinkedHashMap<>();
     private static final int MAX=256;
+    private static native String suggest(String text);
+    // Keep follow-up labels only in memory. A session may start with a greeting.
+    private final LinkedHashMap<String,String> resolved=new LinkedHashMap<>();
+    String firstTopic(String id,String text) {
+        if(text.isEmpty())return "";
+        if(text.length()>1024)text=text.substring(0,Character.isHighSurrogate(text.charAt(1023))?1023:1024);
+        String topic=suggest(text);
+        if(topic==null)return "";
+        if(!id.isEmpty()){
+            resolved.put(id,topic);
+            if(resolved.size()>MAX)resolved.remove(resolved.keySet().iterator().next());
+        }
+        return topic;
+    }
     AttachmentLabels(Context owner) {
         store=owner.getSharedPreferences("pocket-captions",Context.MODE_PRIVATE);
         try {
             JSONArray data=new JSONArray(store.getString("items","[]"));
             for(int i=Math.max(0,data.length()-MAX);i<data.length();i++){
                 JSONObject item=data.getJSONObject(i);
-                recent.put(item.getString("turn"),item);
+                recent.put(item.getString("turn")+"/"+item.getString("digest"),item);
             }
         }catch(Exception ignored){recent.clear();}
     }
@@ -37,29 +51,35 @@ final class AttachmentLabels {
         return name;
     }
     String title(JSONObject thread,boolean zh) {
-        if(!thread.isNull("name"))return thread.optString("name");
         String id=thread.optString("id");
+        if(!thread.isNull("name") && !thread.optString("name").trim().isEmpty()){
+            resolved.remove(id);
+            return thread.optString("name");
+        }
+        if(resolved.containsKey(id))return resolved.get(id);
         for(JSONObject value:recent.values()){
             if(id.equals(value.optString("first")) && !id.isEmpty())return display(value.optString("name"),zh);
         }
-        return thread.optString("preview","").split("\n",2)[0];
+        return firstTopic(id, thread.optString("preview",""));
     }
     void put(String turn,String caption,String name,String prepared,String first) {
         if(name.isEmpty() || name.length()>256 || turn.isEmpty() || prepared==null ||
             !prepared.startsWith(caption))return;
         try {
-            recent.put(turn,CoreProcess.obj("turn",turn,"name",name,"n",caption.length(),"digest",signature(prepared),"first",first));
+            String digest=signature(prepared);
+            recent.put(turn+"/"+digest,CoreProcess.obj("turn",turn,"name",name,"n",caption.length(),"digest",digest,"first",first));
             while(recent.size()>MAX)recent.remove(recent.keySet().iterator().next());
             store.edit().putString("items",new JSONArray(recent.values()).toString()).apply();
         }catch(Exception ignored){ /* optional presentation metadata */ }
     }
     JSONObject row(String turn,String prepared) throws JSONException {
         JSONObject row=CoreProcess.obj("turnId",turn,"text",prepared,"user",true);
-        JSONObject item=recent.get(turn);
-        if(item==null)return row;
+        if(recent.isEmpty())return row;
         try {
+            JSONObject item=recent.get(turn+"/"+signature(prepared));
+            if(item==null)return row;
             int n=item.getInt("n");
-            if(n>=0 && n<=prepared.length() && item.getString("digest").equals(signature(prepared))) {
+            if(n>=0 && n<=prepared.length()) {
                 row.put("files",new JSONArray().put(item.getString("name")));
                 row.put("text",prepared.substring(0,n));
             }

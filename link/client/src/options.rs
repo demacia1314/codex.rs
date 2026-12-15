@@ -45,6 +45,36 @@ fn choice<'a>(view: &'a V, prefs: &V) -> Option<&'a V> {
         .find(|m| m["id"] == prefs["model"] && m["pool"] == prefs["pool"])
 }
 
+fn lightning(ui: &Ui, at: Pos2, lit: bool) {
+    let color = if lit {
+        Color32::from_rgb(247, 186, 54)
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    for (i, (start, len)) in [
+        (3, 3),
+        (2, 3),
+        (1, 3),
+        (0, 6),
+        (2, 3),
+        (2, 2),
+        (1, 2),
+        (1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                at.round() + vec2((start as f32 - 3.) * 2., (i as f32 - 4.) * 2.),
+                vec2(len as f32 * 2., 2.),
+            ),
+            0,
+            color,
+        );
+    }
+}
+
 fn chip(
     ui: &mut Ui,
     rect: Rect,
@@ -278,11 +308,24 @@ impl Link {
         }
     }
     fn draft_pin(&self) -> String {
+        self.draft_from(txt(&self.view["thread"]))
+    }
+
+    pub(super) fn project_pin(&self, id: &str) -> Option<String> {
+        (id.len() == 32
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+            && array(&self.view["projects"])
+                .iter()
+                .take(64)
+                .any(|p| p["id"] == id && !txt(&p["name"]).is_empty()))
+        .then(|| self.draft_from(&format!("p-{id}")))
+    }
+
+    fn draft_from(&self, parent: &str) -> String {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let parent = txt(&self.view["thread"]);
         let mut id = format!("draft-{nonce:x}");
         if !parent.is_empty() && id.len() + parent.len() < 96 {
             id.push('_');
@@ -437,8 +480,7 @@ impl Link {
         let r = r.shrink2(vec2(1., 3.));
         let compact = w < 293.;
         let plan = if compact { 40. } else { 55. };
-        let level = if compact { 64. } else { 77. };
-        let fast = if compact { 34. } else { 42. };
+        let level = if compact { 75. } else { 95. };
         let mut x = r.left();
         let mut take = |width: f32| {
             let rect =
@@ -452,7 +494,7 @@ impl Link {
         };
         let trigger = chip(
             ui,
-            take((r.width() - plan - level - fast).max(1.)),
+            take((r.width() - plan - level).max(1.)),
             "model",
             model,
             true,
@@ -487,7 +529,9 @@ impl Link {
             });
         }
         let levels = current.map_or(&[][..], |m| array(&m["levels"]));
-        let can_reason = enabled && !levels.is_empty();
+        let speed = current.filter(|m| m["fast"] == true || m["ultra"] == true);
+        let lit = matches!(txt(&prefs["tier"]), "fast" | "ultra");
+        let can_reason = enabled && (!levels.is_empty() || speed.is_some());
         let label = effort(en, txt(&prefs["effort"]));
         let dark = ui.visuals().dark_mode;
         let color = effort_color(txt(&prefs["effort"]), dark);
@@ -522,59 +566,71 @@ impl Link {
                 .width(width)
                 .show(|ui| {
                     ui.set_width(width);
-                    if let Some(next) = effort_slider(ui, en, levels, txt(&prefs["effort"]), dark) {
+                    if !levels.is_empty()
+                        && let Some(next) =
+                            effort_slider(ui, en, levels, txt(&prefs["effort"]), dark)
+                    {
                         prefs["effort"] = json!(next);
                         ui.close();
                     }
+                    if let Some(model) = speed {
+                        if !levels.is_empty() {
+                            ui.separator();
+                        }
+                        let (row, rsp) = ui.allocate_exact_size(vec2(width, 44.), Sense::click());
+                        let on = ui.ctx().animate_bool_with_time(
+                            rsp.id.with("toggle"),
+                            lit,
+                            ui.style().animation_time,
+                        );
+                        let tint = tint(ui);
+                        lightning(ui, row.left_center() + vec2(12., 0.), lit);
+                        let title = tr(en, "快速模式", "Fast mode");
+                        rsp.widget_info(|| {
+                            WidgetInfo::selected(WidgetType::Checkbox, true, lit, title)
+                        });
+                        ui.painter().text(
+                            row.left_center() + vec2(28., 0.),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::proportional(14.),
+                            ui.visuals().text_color(),
+                        );
+                        let rail = Rect::from_center_size(
+                            row.right_center() - vec2(25., 0.),
+                            vec2(40., 20.),
+                        );
+                        panel(
+                            ui.painter(),
+                            rail,
+                            ui.visuals().faint_bg_color.lerp_to_gamma(tint, on * 0.4),
+                            Stroke::new(
+                                1_f32,
+                                ui.visuals().weak_text_color().lerp_to_gamma(tint, on),
+                            ),
+                        );
+                        let dot = rail.left_center() + vec2(10. + 20. * on, 0.);
+                        ui.painter().rect_filled(
+                            Rect::from_center_size(dot, Vec2::splat(12.)),
+                            1,
+                            ui.visuals().weak_text_color().lerp_to_gamma(tint, on),
+                        );
+                        if rsp.clicked() {
+                            prefs["tier"] = json!(if lit {
+                                "default"
+                            } else if model["fast"] == true {
+                                "fast"
+                            } else {
+                                "ultra"
+                            });
+                        }
+                        ui.weak(tr(
+                            en,
+                            "快速模式可能增加用量",
+                            "Fast mode may increase usage",
+                        ));
+                    }
                 });
-        }
-        let can_fast = enabled && current.is_some_and(|m| m["fast"] == true || m["ultra"] == true);
-        let lit = matches!(txt(&prefs["tier"]), "fast" | "ultra");
-        let res = chip(ui, take(fast), "fast", "", lit, can_fast, None);
-        let color = if lit {
-            Color32::from_rgb(247, 186, 54)
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        for (i, (start, len)) in [
-            (3, 3),
-            (2, 3),
-            (1, 3),
-            (0, 6),
-            (2, 3),
-            (2, 2),
-            (1, 2),
-            (1, 1),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            ui.painter().rect_filled(
-                Rect::from_min_size(
-                    res.rect.center().round()
-                        + vec2((start as f32 - 3.) * 2., (i as f32 - 4.) * 2.),
-                    vec2(len as f32 * 2., 2.),
-                ),
-                0,
-                color,
-            );
-        }
-        if can_fast
-            && res
-                .on_hover_text(tr(
-                    en,
-                    "快速模式，可能增加用量",
-                    "Fast mode may increase usage",
-                ))
-                .clicked()
-        {
-            prefs["tier"] = json!(if lit {
-                "default"
-            } else if current.is_some_and(|m| m["fast"] == true) {
-                "fast"
-            } else {
-                "ultra"
-            });
         }
         let planned = prefs["plan"] == true;
         if chip(
@@ -771,17 +827,11 @@ fn metrics(s: &V, en: bool, compact: bool, online: bool) -> Metrics {
     let status = if !online {
         (l("连接", "Status"), l("离线", "Offline").into())
     } else if let Some(t) = s["elapsed"].as_u64() {
-        let phase = match txt(&s["phase"]) {
-            "Sending" => l("发送中", "Sending"),
-            "Thinking" => l("思考中", "Thinking"),
-            "Waiting" => l("等待响应", "Waiting"),
-            "Writing" => l("生成中", "Writing"),
-            "Preparing" => l("准备中", "Preparing"),
-            "Tool" => l("执行工具", "Tool"),
-            "Approval" => l("等待审批", "Approval"),
-            "Retry" => l("重试中", "Retrying"),
-            "Stopping" => l("停止中", "Stopping"),
-            _ => l("工作中", "Working"),
+        let phase = phase_label(txt(&s["phase"]), en);
+        let phase = if phase.is_empty() {
+            l("工作中", "Working")
+        } else {
+            phase
         };
         (phase, span(t))
     } else if let Some(n) = s["count"].as_u64().filter(|&n| n > 0) {

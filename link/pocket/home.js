@@ -1,10 +1,10 @@
 'use strict';
 
-// Native Link's three home tabs. Only mobile presence is published.
+// Native Link's four home tabs. Only mobile presence is published.
 // Notes are text, never commands. The PWA cannot expose a device screen.
 function createHome() {
   const list=$('#starts'), tabs=$('#homeTabs'), title=$('#welcomeTitle'), statusLine=$('#subtitle');
-  const labels={devices:t('设备','Devices'),friends:t('好友','Friends'),me:t('我的','Me')};
+  const labels={chats:t('聊天','Chat'),devices:t('设备','Devices'),friends:t('好友','Friends'),me:t('我的','Me')};
   let tab='devices', signature='', friends=[], links=[], notes=[], receipts=[], publishing, changing;
   const seen=new Set();
   const online=()=>devices.filter(d=>d.online).length;
@@ -78,6 +78,7 @@ function createHome() {
         session.label=body.label;
         remember();
       }
+      if(body.op==='providers')toast(t('已发送请求，请在接收设备确认','Request sent. Confirm on the receiving device.'));
       if(body.op==='send')toast(t('留言已提交','Note submitted'));
       cursor=undefined;
       refresh();
@@ -179,6 +180,67 @@ function createHome() {
         String(group.length),()=>manageOffline(group)).classList.add('offlineGroup');
     }
   }
+  // The PWA opens chats on an authorized host. Never claim that an iPhone
+  // exposes a local Core, and re-check access on the actual connection.
+  const chatHosts=()=>devices.filter(d=>!self(d)&&!phoneIcon(d)&&d.online && (own(d)||d.level>0));
+  function renderChats(){
+    const hosts=chatHosts();
+    if(!hosts.length){
+      const empty=el('div','','emptyChats');
+      const link=el('button',t('查看设备','Show devices'));
+      link.onclick=()=>open('devices');
+      empty.append(el('i','','px terminal'),el('b',t('还没有在线的电脑','No desktops online')),link);
+      list.append(empty);
+      return;
+    }
+    for(const d of hosts){
+      entry('terminal',d.label,own(d)?t('我的电脑','My desktop'):'@'+d.user,
+          d.busy?t('工作中','Working'):t('打开','Open'),()=>d.connected ? select(d.id) : connection(d),true);
+    }
+  }
+  // The PWA can initiate a transfer, but is never a key recipient.
+  const providerPeers=()=>devices.filter(d=>own(d)&&!self(d)&&d.online&&d.providerPeer===true);
+  function providers(){
+    const peers=providerPeers();
+    if(peers.length<2)return toast(t('需要两台在线的电脑或安卓设备','Two online desktops or Android devices are required.'));
+    sheet(t('导入模型服务','Import providers'));
+    const form=el('form','','providerForm');
+    function menu(caption){
+      const label=el('label',caption),select=el('select');
+      for(const peer of peers)select.add(new Option(peer.label+'  ·  #'+peer.id.slice(-6),peer.id));
+      label.append(select);form.append(label);
+      return select;
+    }
+    const source=menu(t('从','From')),dest=menu(t('导入到','To'));
+    dest.selectedIndex=1;
+    for(const [a,b] of [[source,dest],[dest,source]])a.onchange=()=>{
+      if(a.value===b.value)b.value=peers.find(d=>d.id!==a.value).id;
+    };
+    let replace=true;
+    const modes=el('div'),submit=el('button',t('请求导入','Request import'),'primary');
+    for(const value of [true,false]){
+      const button=el('button',value?t('覆盖','Replace'):t('追加','Append'));
+      button.type='button';
+      button.setAttribute('aria-pressed',String(value));
+      button.onclick=()=>{
+        replace=value;
+        for(const item of modes.children)item.setAttribute('aria-pressed',String(item===button));
+      };
+      modes.append(button);
+    }
+    const here=session.id;
+    form.append(modes,el('small',t('在两台设备上确认。密钥不会传给此网页。','Confirm on both devices. Keys stay off this page.')),submit);
+    form.onsubmit=e=>{
+      e.preventDefault();
+      const ids=new Set(providerPeers().map(d=>d.id));
+      if(here!==session.id || !ids.has(source.value) || !ids.has(dest.value) || source.value===dest.value){
+        closeSheet();return toast(t('设备已变化，请重新选择','Devices changed. Choose again.'));
+      }
+      closeSheet();
+      update({op:'providers',kind:'suggest',transfer:uuid(),device:dest.value,peer:source.value,replace});
+    };
+    shade().append(form);
+  }
   function renderDevices(){
     const mine=devices.filter(own), shared=devices.filter(d=>!own(d));
     if(links.length){
@@ -193,10 +255,13 @@ function createHome() {
         });
       }
     }
+    if(providerPeers().length>=2){
+      entry('chip',t('导入模型服务','Import providers'),t('在我的设备间传输','Between my devices'),'',providers,true).id='providerImport';
+    }
     sub(t('我的设备','My devices'));
     ownRows([...mine.filter(d=>!self(d)),...mine.filter(self)],showDevice);
     if(!mine.some(d=>!self(d)&&!phoneIcon(d)))
-      explain(t('在电脑端登录同一 Link 账号','Sign in to Link on your desktop'));
+      explain(t('在电脑端登录同一 codex.rs 账号','Use the same codex.rs account on your computer'));
     if(shared.length) {
       sub(t('好友共享','Shared by friends'));
       explain(t('每次连接都需确认，最长 30 分钟。','Each connection needs approval and lasts up to 30 minutes.'));
@@ -226,7 +291,7 @@ function createHome() {
   }
   function renderFriends(){
     const label=t('添加好友','Add friend');
-    entry('write',label,t('通过 Link 账号添加','Use a Link username'),'+',()=>
+    entry('write',label,t('通过 codex.rs 账号添加','Use a codex.rs username'),'+',()=>
       input(label,t('账号','Username'),'',32,t('发送申请','Send request'),v=>{
         const user=v.toLowerCase();
         if(!/^[a-z0-9_-]{3,32}$/.test(user)||user===session.user||friends.some(f=>f.user===user)){
@@ -287,7 +352,7 @@ function createHome() {
     }catch{toast(t('暂时无法确认版本','Could not check for updates'));}
   }
   function renderMe(){
-    entry('avatar','@'+session.user,t('Link 独立账号','Link account'),t('复制','Copy'),async()=>{
+    entry('avatar','@'+session.user,t('codex.rs 账号','codex.rs account'),t('复制','Copy'),async()=>{
       try{await navigator.clipboard.writeText(session.user);toast(t('账号已复制','Username copied'));}
       catch{toast('@'+session.user);}
     },true);
@@ -295,8 +360,8 @@ function createHome() {
     ownRows(devices.filter(own),d=>entry(self(d)||phoneIcon(d)?'phone':'monitor',d.label,self(d)?t('本机','This iPhone'):states(d),
         '#'+d.id.slice(-6),()=>manageDevice(d)));
     sub(t('偏好','Preferences'));
+    if(!$('#install').hidden)entry('phone',$('#install').textContent,'Safari','',()=>$('#install').click());
     entry('chip',themeTitle(),t('保存在本机','On this device'),'◐',()=>{switchTheme();signature='';paint();});
-    entry('files',t('界面字体','Typeface'),'Microsoft YaHei','Aa',()=>$('#chooseFont').click());
     entry('terminal',t('检查应用更新','Check for updates'),'iOS PWA · '+pocketBuild,'',checkShellUpdate);
     space();
     entry('shield',t('退出登录','Sign out'),t('将清除本机未发出的草稿','Clears unsent drafts on this device'),'',
@@ -322,14 +387,15 @@ function createHome() {
       b.classList.toggle('unread',b.dataset.tab==='friends'&&friends.some(f=>!f.accepted&&f.incoming));
     }
     title.textContent=labels[tab];
-    const summary=tab==='devices'?online()+t(' 台在线',' online')+'  ·  '+devices.filter(d=>d.busy).length+t(' 台工作中',' working'):
+    const summary=tab==='chats'?t('选择电脑继续对话','Choose a desktop to continue'):tab==='devices'?online()+t(' 台在线',' online')+'  ·  '+devices.filter(d=>d.busy).length+t(' 台工作中',' working'):
       tab==='friends'?friends.filter(f=>f.accepted).length+t(' 位好友',' friends'):'@'+session.user;
     statusLine.textContent=connected?summary:t('网络中断，重连中','Offline, reconnecting');
     const next=JSON.stringify([tab,devices,friends,links,notes.length,notes[0]?.id,document.documentElement.dataset.theme]);
     if(signature===next && list.childElementCount)return;
     signature=next;
     list.replaceChildren();
-    if(tab==='devices')renderDevices();
+    if(tab==='chats')renderChats();
+    else if(tab==='devices')renderDevices();
     else if(tab==='friends')renderFriends();
     else renderMe();
   }

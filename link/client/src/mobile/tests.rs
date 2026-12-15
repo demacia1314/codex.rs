@@ -196,6 +196,9 @@ fn compact_chat_keeps_picker_and_send_separate_across_rotation() {
     p.tap("Send");
     assert!(p.rx.try_recv().is_err());
     p.app.view["busy"] = true.into();
+    if let Some(t) = &mut p.app.last_mobile_send {
+        *t -= Duration::from_secs(1);
+    }
     p.tap("Stop");
     p.tap("Cancel");
     assert!(p.rx.try_recv().is_err());
@@ -253,6 +256,55 @@ fn inline_close_and_switch_preserve_drafts_without_crossing_threads() {
     p.app.account(V::Null);
     p.app.inline_changed(&p.ctx, "过期消息".into(), 70, true);
     assert!(p.app.inputs[5].is_empty() && p.app.drafts.is_empty());
+}
+
+#[test]
+fn new_mobile_project_draft_sends_a_scoped_folder_id_and_preserves_current_input() {
+    for width in [320., 412.] {
+        let mut p = Phone::new(vec2(width, 720.));
+        p.signed();
+        p.tap("Studio PC");
+        p.rx.try_recv().unwrap();
+        p.app.pin = "one".into();
+        let id = "4ae725600af934367949df826f354656";
+        p.app.change_view(
+            json!({"title":"Main","thread":"one","independent":true,"rows":[],
+            "projects":[{"id":"00000000000000000000000000000000","name":"Current repo"},
+                        {"id":id,"name":"Notebook","hint":"alex"},
+                        {"id":"../escape","name":"Ignore me"}],
+            "projectId":"00000000000000000000000000000000"}),
+        );
+        p.app.inputs[5] = "draft to keep".into();
+        assert!(p.app.project_pin("../escape").is_none());
+        assert!(
+            p.app
+                .project_pin("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .is_none()
+        );
+        p.tap("New");
+        p.find("Choose a project folder");
+        p.find("Current repo");
+        p.tap("Notebook");
+        let watch = p.rx.try_recv().unwrap();
+        let selected = txt(&watch["pin"]);
+        assert_eq!(watch["op"], "watch");
+        assert_eq!(watch["device"], "pc");
+        assert!(
+            selected.starts_with("draft-")
+                && selected.ends_with(&format!("_p-{id}"))
+                && selected.len() <= 96
+        );
+        assert!(!watch.to_string().contains("Notebook"));
+        assert!(p.rx.try_recv().is_err());
+        p.app.synced_view(
+            &p.ctx,
+            json!({"thread":"","independent":true,"rows":[],"projectId":id}),
+            true,
+        );
+        assert!(p.app.inputs[5].is_empty());
+        switch_chat(&mut p, "one");
+        assert_eq!(p.app.inputs[5], "draft to keep");
+    }
 }
 
 #[test]
@@ -1036,6 +1088,66 @@ fn downgraded_pin_falls_back_to_public_snapshot_without_leaving() {
     assert!(!p.app.has_control() && p.rx.try_recv().is_err());
 }
 
+#[test]
+fn import_provider_picker_defaults_to_replace_and_binds_selected_device() {
+    for (w, append) in [(320., false), (398., true)] {
+        let mut p = Phone::new(vec2(w, 700.));
+        p.signed();
+        p.app.online = true;
+        Arc::make_mut(&mut p.app.data)["devices"][0]["providerPeer"] = true.into();
+        p.tap("Import providers");
+        p.find("Replace");
+        p.find("Append");
+        if append {
+            p.tap("Append")
+        }
+        p.tap("Request import");
+        let req = p.rx.try_recv().unwrap();
+        assert_eq!(req["device"], "pc");
+        assert_eq!(req["op"], "providers");
+        assert_eq!(req["replace"], !append);
+        assert_eq!(req["kind"], "request");
+        assert_eq!(txt(&req["public"]).len(), 64);
+        assert!(p.rx.try_recv().is_err());
+        p.tap("Cancel");
+        assert_eq!(p.rx.try_recv().unwrap()["kind"], "cancel");
+    }
+}
+
+#[test]
+fn pinned_choices_leave_an_identical_draft_untouched_after_ack_or_rejection() {
+    for (w, ok) in [(320., true), (405., false)] {
+        let mut p = attachment_phone();
+        p.size = vec2(w, 750.);
+        let mut view = running_chat();
+        view["rows"] = json!([{"turnId":"turn-1","questionId":"choice-id","answerable":true,
+           "questions":[{"title":"Pick","options":["Tea","Coffee"]}],"text":"Pick\n- Tea\n- Coffee"}]);
+        p.app.change_view(view.clone());
+        p.app.inputs[5] = "My draft".into();
+        let y = p.find("Coffee").y;
+        let send = p.find("Send").y;
+        assert!(y > p.size.y * 0.5 && y < send, "choice {y} send {send}");
+        p.tap("Tea");
+        assert_eq!(p.app.inputs[5], "My draft");
+        let command = p.rx.try_recv().unwrap();
+        let a = &command["action"];
+        assert_eq!(a["answerTo"], "choice-id");
+        assert_eq!(a["picks"], json!([0]));
+        assert_eq!(a["text"], "Tea");
+        assert!(a["preferences"].is_null() && a["attachment"].is_null());
+        p.app.inputs[5] = "Tea".into();
+        view["messageAck"] = json!({"id":a["messageId"],"accepted":ok});
+        network_event(&mut p, pc_snapshot("one", view.clone()));
+        assert_eq!(questions::pending(&p.app.view).is_some(), !ok);
+        view.as_object_mut().unwrap().remove("messageAck");
+        network_event(&mut p, pc_snapshot("one", view));
+        assert_eq!(questions::pending(&p.app.view).is_some(), !ok);
+        assert_eq!(p.app.view["rows"][0]["text"], "Pick\n- Tea\n- Coffee");
+        assert_eq!(p.app.inputs[5], "Tea");
+        assert!(p.app.text_receipt.is_none() && p.rx.try_recv().is_err());
+    }
+}
+
 fn running_chat() -> V {
     json!({"independent":true,"title":"Busy chat","thread":"one","scope":"scope-1",
         "turn":"turn-1","busy":true,"queuedCount":3,"steerSupported":true,"queueSupported":true,
@@ -1083,10 +1195,10 @@ fn busy_attachment_keeps_selected_delivery_mode_or_restores_the_unsent_file() {
 }
 
 #[test]
-fn live_send_and_queue_are_independent_and_acknowledged_only_by_the_selected_host() {
+fn live_send_has_one_primary_action_and_only_the_selected_host_can_acknowledge() {
     for (width, click, flag, other) in [
-        (284., "Queue", "queue", "steer"),
-        (412., "Send now", "steer", "queue"),
+        (284., "Send", "steer", "queue"),
+        (412., "Send", "steer", "queue"),
     ] {
         let mut p = attachment_phone();
         p.size = vec2(width, 650.);
@@ -1112,7 +1224,8 @@ fn live_send_and_queue_are_independent_and_acknowledged_only_by_the_selected_hos
         assert!(a[other].is_null());
         let id = txt(&a["messageId"]);
         assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        p.tap("Wait");
+        p.tap("Stop");
+        assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
         network_event(&mut p, Event::MessageResult(true));
         let mut reply = running_chat();
         reply["busy"] = false.into();
@@ -1135,7 +1248,7 @@ fn unconfirmed_text_keeps_the_draft_and_does_not_replay() {
     p.app.change_view(running_chat());
     p.app.inputs[5] = "keep until receipt".into();
     for rejected in [true, false] {
-        p.tap("Queue");
+        p.tap("Send");
         let msg = p.rx.try_recv().unwrap();
         let mut v = running_chat();
         if rejected {
@@ -1196,7 +1309,6 @@ fn draft_receipt_precedes_repin_and_controls_wait_for_the_confirmed_thread() {
         pc_snapshot("one", json!({"independent":true,"loading":true})),
     );
     p.find("Busy chat");
-    p.tap("Queue");
     p.tap("Wait");
     p.app.action(&p.ctx, "settings", "");
     p.app.action(&p.ctx, "stop", "");
@@ -1205,7 +1317,7 @@ fn draft_receipt_precedes_repin_and_controls_wait_for_the_confirmed_thread() {
     network_event(&mut p, pc_snapshot("one", running_chat()));
     assert!(!p.app.binding_pin());
     assert_eq!(p.app.inputs[5], "next");
-    p.tap("Send now");
+    p.tap("Send");
     let next = p.rx.try_recv().unwrap();
     assert_eq!(next["pin"], "one");
     assert_eq!(next["action"]["steer"], true);
@@ -1477,7 +1589,7 @@ fn mobile_send_shows_one_immediate_echo_until_host_ack() {
     v["rows"] = json!([{"user":true,"text":"repeat"}]);
     p.app.change_view(v.clone());
     p.app.inputs[5] = "repeat".into();
-    p.tap("Send now");
+    p.tap("Send");
     let b = p.rx.try_recv().unwrap();
     let count = |p: &mut Phone| {
         p.draw(vec![])
@@ -1659,7 +1771,7 @@ fn sending_from_scrollback_follows_the_echo_and_growing_reply() {
         };
         scroll_back(&mut p);
         assert!(!visible(&mut p, "Row 79"));
-        p.tap(if busy { "Send now" } else { "Send" });
+        p.tap("Send");
         let command = p.rx.try_recv().unwrap();
         for _ in 0..3 {
             p.draw(vec![]);
@@ -1812,4 +1924,40 @@ fn first_render_does_not_cancel_handoff_before_the_roster_arrives() {
     next.app.update_roster(json!({"devices":[]}));
     next.draw(vec![]);
     assert!(next.app.target.is_empty());
+}
+
+#[test]
+fn early_delivery_keeps_identical_rows_until_the_host_transcript_catches_up() {
+    let mut p = attachment_phone();
+    let mut view = running_chat();
+    view["rows"] = json!([{"user":true,"text":"again"}]);
+    p.app.change_view(view.clone());
+    for count in 1..=2 {
+        p.app.inputs[5] = "again".into();
+        p.tap("Send");
+        let b = p.rx.try_recv().unwrap();
+        assert!(b["action"]["preferences"].is_null() && b["action"]["steer"] == true);
+        for pin in ["two", "one"] {
+            let Event::State(mut state) = pc_snapshot(pin, V::Null) else {
+                unreachable!()
+            };
+            state["delivery"] =
+                json!({"messageAck":{"id":b["action"]["messageId"],"accepted":true}});
+            network_event(&mut p, Event::State(state));
+            assert_eq!(p.app.pending_here(), pin == "two");
+        }
+        assert!(p.app.inputs[5].is_empty());
+        assert_eq!(p.app.confirmed_echoes.len(), count);
+        p.draw(vec![]);
+        p.tap("Stop");
+        assert!(p.app.confirm.is_none() && p.rx.try_recv().is_err());
+    }
+    for count in [1, 0] {
+        view["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"user":true,"text":"again"}));
+        network_event(&mut p, pc_snapshot("one", view.clone()));
+        assert_eq!(p.app.confirmed_echoes.len(), count);
+    }
 }

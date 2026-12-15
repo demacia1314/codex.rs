@@ -82,10 +82,75 @@ impl<'a> Desktop<'a> {
 impl eframe::App for Desktop<'_> {
     #[cfg(feature = "ui-smoke")]
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
+        if std::env::var("VIEW").as_deref() == Ok("questions-multi")
+            && let Some(app) = self.inner.as_ref()
+            && let Some((_, entry)) = app.chat.quick_question()
+            && let Some(qs) = entry.questions.as_deref()
+        {
+            // Exercise the rendered controls, without pre-selecting answers in
+            // the widget or changing how a normal question starts.
+            let scope = (&app.chat.active.id, &entry.turn_id, &entry.id);
+            let panel = Id::new(("choice-panel", scope, qs, true));
+            let step = ctx.cumulative_frame_nr();
+            for (first, j) in [(32_u64, 0_usize), (40, 1), (48, 4)] {
+                if (first..=first + 3).contains(&step)
+                    && let Some(hit) = ctx.read_response(panel.with((0_usize, j)))
+                {
+                    let pos = hit.rect.center();
+                    raw.events.push(Event::PointerMoved(pos));
+                    if step == first + 1 || step == first + 2 {
+                        raw.events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: step == first + 1,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+        }
+        let probe = match std::env::var("VIEW").as_deref() {
+            Ok("workspace-top" | "workspace-top-small") => Some("welcome-workspace-picker"),
+            Ok("workspace-bottom-light") => Some("workspace-picker"),
+            _ => None,
+        };
+        if let Some(name) = probe
+            && let Some((pos, _)) = ctx.data(|d| d.get_temp::<(Pos2, Id)>(Id::new(name)))
+        {
+            let step = ctx.cumulative_frame_nr();
+            raw.events.push(Event::PointerMoved(pos));
+            if matches!(step, 42 | 43) {
+                raw.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: step == 42,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
         if std::env::var("VIEW").as_deref() == Ok("media-hover")
             && let Some(p) = ctx.data(|d| d.get_temp::<Pos2>(Id::new("cover-probe")))
         {
             raw.events.push(Event::PointerMoved(p));
+        }
+        let context_probe = match std::env::var("VIEW").as_deref() {
+            Ok("image-menu" | "image-menu-light") => Some("image-probe"),
+            Ok("link-menu") => Some("link-probe"),
+            _ => None,
+        };
+        if let Some(id) = context_probe
+            && let Some(pos) = ctx.data(|d| d.get_temp::<Pos2>(Id::new(id)))
+        {
+            let step = ctx.cumulative_frame_nr();
+            raw.events.push(Event::PointerMoved(pos));
+            if matches!(step, 42 | 43) {
+                raw.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: step == 42,
+                    modifiers: Modifiers::NONE,
+                });
+            }
         }
     }
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {

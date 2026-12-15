@@ -17,9 +17,36 @@ import org.json.*;
 abstract class CoreHost extends NativeActivity {
     private static final int CORE_EVENT=128;
     private volatile CoreProcess core;
+    // Providers imported before entering the Chat tab have the same lifetime
+    // as local Core. Never put them in restore bundles or Link snapshots.
+    private ModelPool initialProviders=new ModelPool();
+    private String providerReply="";
+    String takeProviderReply(){
+        synchronized(inbox){String data=providerReply;providerReply="";return data;}
+    }
+    void providerResult(JSONObject job,String status,String data,int count){
+        try{
+            String reply=CoreProcess.obj("id",job.getString("id"),"status",status,"document",data,"count",count).toString();
+            synchronized(inbox){providerReply=reply;}
+            LinkActivity.signal(1024);
+        }catch(JSONException ignored){}
+    }
+    void providerJob(JSONObject job){
+        if(!canAdvance() || enabled || busy || secureDialog!=null || PhoneUse.active(this)){
+            providerResult(job,"busy",null,0);return;
+        }
+        CoreProcess current=core;
+        if(current!=null){current.providers(job);return;}
+        ProviderTransfer.Result result=ProviderTransfer.perform(initialProviders,job,"");
+        providerResult(job,result.status,result.data,result.count);
+    }
     final CaptureBridge capture = new CaptureBridge(this);
     private ProjectConsole console;
     private CoreInputs inputs;
+    private FolderPicker folderPicker;
+    boolean ownsFolderPicker(FolderPicker picker,CoreProcess source) {
+        return source==core && folderPicker==picker && !isFinishing() && !isDestroyed();
+    }
     private MarketPicker picker;
     private boolean busy, enabled;
     private volatile boolean paused;
@@ -104,7 +131,7 @@ abstract class CoreHost extends NativeActivity {
             String op=request.getString("op");
             if("start".equals(op)) {
                 if(core==null) {
-                    synchronized(inbox) {inbox.clear();streamKey="";core=new CoreProcess(this);}
+                    synchronized(inbox) {inbox.clear();streamKey="";core=new CoreProcess(this,initialProviders);initialProviders=new ModelPool();}
                     capture.localCore(true);
                 }
                 return;
@@ -112,6 +139,7 @@ abstract class CoreHost extends NativeActivity {
             if("close".equals(op)) {closeCore();return;}
             if(core==null)return;
             switch(op) {
+                case "steer":
                 case "send":
                     JSONArray ready;
                     synchronized (media) { ready = media.get(request.optString("token")); }
@@ -122,6 +150,15 @@ abstract class CoreHost extends NativeActivity {
                 case "key": core.profiles(); break;
                 case "addService": if(!busy)service(core,request.getString("thread"));break;
                 case "phone": if(devicePrompt==null)phoneDialog(); break;
+                case "pickFolder":
+                    if(!busy && (folderPicker==null || !folderPicker.active())) {
+                        if(PhoneUse.active(this)){
+                            toast(tr("请先暂停手机操作","Pause Phone Use first."));break;
+                        }
+                        folderPicker=new FolderPicker(this,core,request.getString("thread"));
+                        folderPicker.open();
+                    }
+                    break;
                 case "pickMarket":
                     if(!busy && (picker==null || !picker.active())){
                         if(PhoneUse.active(this)){
@@ -284,10 +321,10 @@ abstract class CoreHost extends NativeActivity {
             List<String> labels=new ArrayList<>();
             for (int i=0;i<list.size();i++) {
                 ModelPool.Profile profile=list.get(i);
-                labels.add((active==profile?"✓  ":"    ")+(i+1)+"   "+profile.summary());
+                labels.add((active==profile?"✓  ":"    ")+(i+1)+"   "+(profile.automatic()?"":tr("手动 · ","Manual · "))+profile.summary());
             }
             labels.add(tr("＋  添加服务","＋  Add provider"));
-            if(list.size()>1) labels.add((rotating?"✓  ":"    ")+tr("新对话轮换服务","Rotate on new chats"));
+            if(list.stream().filter(ModelPool.Profile::automatic).limit(2).count()>1) labels.add((rotating?"✓  ":"    ")+tr("新对话轮换服务","Rotate on new chats"));
             showSecure(dialog().setTitle(tr("模型服务","Providers"))
                 .setItems(labels.toArray(new String[0]),(d,i)->{
                     if (i<list.size()) approveProfile(source,thread,list.get(i),true);
@@ -429,7 +466,6 @@ abstract class CoreHost extends NativeActivity {
             }
         });
     }
-    private AlertDialog phonePrompt;
     private void service(CoreProcess source,String thread) {
         LinearLayout inputs = new LinearLayout(this);
         inputs.setOrientation(LinearLayout.VERTICAL);
@@ -578,24 +614,71 @@ abstract class CoreHost extends NativeActivity {
             }
         });
     }
+    private final android.os.Handler phoneHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable phoneRetry = this::finishPhoneSetup;
+    private long phoneDeadline;
+    private volatile String phoneStatus = "off";
+    String phoneStatus() {return phoneStatus;}
+
     private void phoneDialog() {
-        if (phonePrompt!=null && phonePrompt.isShowing()) return;
-        if (PhoneUse.active(this)) {disablePhone();return;}
-        phonePrompt=dialog().setTitle("Phone Use")
-            .setMessage(tr("需要你在系统中开启无障碍服务。每次读取可见控件并发给模型，或点击、长按、滚动、填写空搜索框或返回前，都要由你确认。请避开含隐私的界面。点悬浮球可停止。",
-              "Enable accessibility in Settings. Review each step before sharing visible controls with the model, tapping, holding, scrolling, filling an empty search box or going back. Avoid private screens. Tap the floating button to stop."))
-            .setNegativeButton(android.R.string.cancel,null)
-            .setPositiveButton(tr("启用","Enable"),(d,i)-> {
-                enabled=true;
-                if (PhoneUse.attach(this)) {if(core!=null) core.state();}
-                else {
-                    try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-                    catch(Exception missing) { enabled=false; toast(tr("请打开无障碍设置","Open accessibility settings")); }
-                }
-            }).show();
+        if (enabled || PhoneUse.active(this)) { disablePhone(); return; }
+        if (core==null || paused || isFinishing() || isDestroyed()) return;
+        // This explicit tap is the only entry into setup. Binding the system
+        // service by itself must never enable tools for an unrelated session.
+        enabled=true;
+        phoneStatus="connecting";
+        phoneDeadline=0;
+        if (PhoneUse.bound() || PhoneSettings.enabled(this)) {
+            finishPhoneSetup();
+            return;
+        }
+        try {
+            PhoneSettings.open(this);
+        } catch (RuntimeException missing) {
+            disablePhone();
+            toast(tr("请打开无障碍 → Codex · Phone Use","Open Accessibility → Codex · Phone Use"));
+        }
+    }
+
+    // Android may bind the service before or well after onResume. Only wait
+    // in the foreground after the user explicitly asked to use this session.
+    void finishPhoneSetup() {
+        phoneHandler.removeCallbacks(phoneRetry);
+        if (!enabled || paused || isFinishing() || isDestroyed() || core==null) return;
+        if (PhoneUse.active(this)) return;
+        if (PhoneUse.bound()) {
+            PhoneUse.forget(this);
+            if (PhoneUse.attach(this)) {
+                phoneStatus="on";
+            } else {
+                enabled=false;
+                phoneStatus="overlay";
+                toast(tr("悬浮球未显示，点 Phone Use 重试","Overlay unavailable. Tap Phone Use to retry."));
+            }
+            core.state();
+            return;
+        }
+        long now=android.os.SystemClock.uptimeMillis();
+        if (phoneDeadline==0) {
+            phoneDeadline=now+(PhoneSettings.enabled(this)?8000:1500);
+            PhoneUse.awaitConnection(this);
+            core.state();
+        }
+        if (now<phoneDeadline) {
+            phoneHandler.postDelayed(phoneRetry,phoneDeadline-now);
+            return;
+        }
+        PhoneUse.forget(this);
+        enabled=false;
+        phoneStatus=PhoneSettings.enabled(this)?"disconnected":"off";
+        core.state();
     }
     void disablePhone() {
-        enabled=false; PhoneUse.detach(this);
+        enabled=false;
+        phoneHandler.removeCallbacks(phoneRetry);
+        PhoneUse.forget(this);
+        PhoneUse.detach(this);
+        phoneStatus="off";
         if(core!=null) core.state();
     }
     void stopTask() {
@@ -633,11 +716,12 @@ abstract class CoreHost extends NativeActivity {
         super.onResume();
         paused=false;
         CoreTransfer.release(core);
-        if(enabled)PhoneUse.attach(this);
+        if(enabled)finishPhoneSetup();
         if(core!=null)core.state();
     }
     @Override protected void onPause() {
         paused=true;
+        phoneHandler.removeCallbacks(phoneRetry);
         CoreTransfer.protect(core,transfer);
         if(projectPrompt!=null)projectPrompt.cancel();
         if(reviewPrompt!=null)reviewPrompt.cancel();
@@ -648,9 +732,12 @@ abstract class CoreHost extends NativeActivity {
     @Override protected void onActivityResult(int code,int result,Intent data) {
         super.onActivityResult(code,result,data);
         if(code==MarketPicker.PICK && picker!=null)picker.result(result,data);
+        if(code==FolderPicker.PICK && folderPicker!=null)folderPicker.result(result,data);
     }
     private void closeCore() {closeCore(false);}
     private void closeCore(boolean retry) {
+        if(folderPicker!=null)folderPicker.close();
+        folderPicker=null;
         if(picker!=null)picker.close();
         picker=null;
         CoreProcess active=core;
@@ -662,12 +749,11 @@ abstract class CoreHost extends NativeActivity {
         disablePhone();
         if(editingProject!=null)dismissProject(editingProject);
         if(reviewing!=null)dismissReview(reviewing);
-        if(phonePrompt!=null)phonePrompt.dismiss();
         dismissDeviceCode();
         if(secureDialog!=null)secureDialog.dismiss();
         if(console!=null)console.dismiss();
         if(inputs!=null)inputs.dismiss();
-        console=null;inputs=null;secureDialog=phonePrompt=null;
+        console=null;inputs=null;secureDialog=null;
         // A failed Core can be restarted inside the same foreground session.
         // Rust still owns any unsent drafts. Explicit exit revokes everything.
         synchronized (media) {

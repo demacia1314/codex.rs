@@ -1,4 +1,5 @@
 use super::*;
+use codex_link::network::{self, Route};
 
 mod typography;
 
@@ -406,7 +407,6 @@ impl App {
         if !self.chat.ready {
             return;
         }
-        let enabled = !self.settings.disable_proxy;
         // A worker can span several desktop upgrades, holding the previous
         // binary and its MCP children open. Release it only after all work.
         if self.chat.needs_worker_update() {
@@ -415,48 +415,138 @@ impl App {
                 && self.idle_for_network_restart()
             {
                 self.chat.proxy_restart_pending = false;
-                self.chat.restart_network(enabled);
+                self.chat.restart_network();
             }
             return;
         }
         if !self.chat.proxy_restart_pending {
             return;
         }
-        if self.chat.core_system_proxy == Some(enabled) {
+        let route = self.settings.network_route();
+        if self.chat.core_route.as_ref() == Some(&route) {
             self.chat.proxy_restart_pending = false;
         } else if self.idle_for_network_restart() {
             // Request it once. If the worker sees a newer turn or an approval,
             // it can decline and the user can retry from General.
             self.chat.proxy_restart_pending = false;
-            self.chat.restart_network(enabled);
+            self.chat.restart_network();
         }
     }
 
-    fn set_system_proxy(&mut self, enabled: bool) {
+    fn set_proxy(&mut self, route: Route) -> bool {
         let mut next = self.settings.clone();
-        next.disable_proxy = !enabled;
+        next.set_network_route(&route);
         if let Err(error) = next.save() {
             self.notice = error.to_string();
-            return;
+            return false;
         }
         self.settings = next;
-        self.edit.disable_proxy = !enabled;
-        codex_link::network::set_system_proxy(enabled);
+        self.edit.set_network_route(&route);
+        network::set_route(route.clone());
         self.chat.worker_request("network");
         self.chat.proxy_restart_pending = true;
         self.apply_pending_proxy();
         self.devices.refresh(&self.ctx);
-        self.notice = if !enabled && self.chat.core_system_proxy != Some(false) {
+        self.notice = if self.chat.core_route.as_ref() != Some(&route) {
             tr(
-                "已保存直连设置，等待 Core 切换",
-                "Direct setting saved. Waiting for Core.",
+                "网络设置已保存，等待 Core 切换",
+                "Network saved. Waiting for Core.",
             )
-        } else if enabled {
-            tr("已使用系统代理", "Using system proxy settings")
         } else {
-            tr("已关闭代理，直接连接", "Proxy off · Direct connection")
+            match route {
+                Route::System => tr("已跟随系统网络设置", "Using system settings"),
+                Route::Direct => tr("已关闭代理，直接连接", "Proxy off · Direct connection"),
+                Route::Custom(_) => tr("已使用自定义代理", "Using custom proxy"),
+            }
         }
         .into();
+        true
+    }
+
+    fn proxy_controls(&mut self, ui: &mut Ui) {
+        let current = self.settings.network_route();
+        let id = ui.make_persistent_id("custom-proxy-editor");
+        // The draft is deliberately separate from the active settings. A
+        // global Save or unrelated preference must not commit a half URL.
+        let mut editing = ui.data(|d| d.get_temp::<String>(id));
+        let mut mode = match current {
+            Route::System => 0,
+            Route::Direct => 1,
+            Route::Custom(_) => 2,
+        };
+        if editing.is_some() {
+            mode = 2;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in [
+                (0, tr("跟随系统", "System")),
+                (1, tr("直连", "Direct")),
+                (2, tr("自定义代理", "Custom proxy")),
+            ] {
+                if ui.pixel_selectable_value(&mut mode, i, label).changed() {
+                    if i == 2 {
+                        editing = Some(self.settings.proxy_address.clone());
+                    } else {
+                        let route = Route::system(i == 0);
+                        if route == current || self.set_proxy(route) {
+                            editing = None;
+                        }
+                    }
+                }
+            }
+        });
+        let applied = self.settings.network_route();
+        if editing.is_some() || matches!(applied, Route::Custom(_)) {
+            let value = editing.get_or_insert_with(|| self.settings.proxy_address.clone());
+            let mut submit = false;
+            ui.horizontal_wrapped(|ui| {
+                let response = ui.add(
+                    crate::widgets::TextEdit::singleline(value)
+                        .hint_text("127.0.0.1:7890")
+                        .desired_width((ui.available_width() - 90.).clamp(110., 350.)),
+                );
+                let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let valid = Route::custom(value).is_some_and(|r| r != applied);
+                submit = valid && enter
+                    || ui
+                        .add_enabled_ui(valid, |ui| ui.pixel_small_button(tr("应用", "Apply")))
+                        .inner
+                        .clicked();
+            });
+            let route = Route::custom(value);
+            if route.is_none() && !value.trim().is_empty() {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr(
+                        "请填写 HTTP 代理的主机和端口，不含账号或路径",
+                        "Enter an HTTP host and port without credentials or paths",
+                    ),
+                );
+            } else if route.as_ref() == Some(&applied) {
+                ui.weak(tr(
+                    "已启用 · 代理 HTTP 和 HTTPS 请求",
+                    "Active · HTTP and HTTPS traffic",
+                ));
+            } else {
+                ui.weak(tr(
+                    "HTTP 代理 · 填入地址和端口后点「应用」",
+                    "HTTP proxy · Enter host and port, then Apply",
+                ));
+            }
+            if submit
+                && let Some(r) = route
+                && self.set_proxy(r)
+            {
+                editing = None;
+            }
+        }
+        ui.data_mut(|d| {
+            if let Some(value) = editing {
+                d.insert_temp(id, value)
+            } else {
+                d.remove::<String>(id)
+            }
+        });
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
@@ -482,30 +572,13 @@ impl App {
             });
         });
         section(ui, tr("网络", "Network"), |ui| {
-            let mut enabled = !self.settings.disable_proxy;
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .pixel_switch(&mut enabled, tr("使用系统代理", "Use system proxy"))
-                    .changed()
-                {
-                    self.set_system_proxy(enabled);
-                }
-                ui.weak(if self.settings.disable_proxy {
-                    tr("直连", "Direct")
-                } else {
-                    tr("跟随系统", "System default")
-                })
-                .on_hover_text(if self.settings.disable_proxy {
-                    tr(
-                        "忽略系统和环境变量代理",
-                        "Ignore system and environment proxies",
-                    )
-                } else {
-                    tr("未设置代理时直连", "Connect directly if no proxy is set")
-                });
-            });
+            self.proxy_controls(ui);
             if self.chat.worker_update != crate::chat::WorkerUpdate::Current
-                || self.chat.core_system_proxy == Some(self.settings.disable_proxy)
+                || self
+                    .chat
+                    .core_route
+                    .as_ref()
+                    .is_some_and(|r| *r != self.settings.network_route())
             {
                 ui.horizontal_wrapped(|ui| {
                     let idle = self.idle_for_network_restart();
@@ -516,7 +589,7 @@ impl App {
                         .inner
                         .clicked()
                     {
-                        self.chat.restart_network(!self.settings.disable_proxy);
+                        self.chat.restart_network();
                     }
                     ui.weak(if !self.chat.ready {
                         tr("正在启动…", "Starting…")
@@ -553,7 +626,7 @@ impl App {
                         )
                     });
                 });
-            } else if self.chat.core_system_proxy.is_none() {
+            } else if self.chat.core_route.is_none() {
                 ui.weak(tr(
                     "已运行的 Core 和工具重启后生效。",
                     "Restart active Core and tools to apply.",
@@ -910,13 +983,15 @@ async fn general_proxy_applies_once_and_a_failed_save_keeps_the_previous_route()
         crate::engine::Engine::transport(ctx.clone(), gateway, None, true),
         &settings,
     );
-    async fn settled(app: &mut App, expecting: bool) {
+    async fn settled(app: &mut App, expecting: Route) {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 app.chat.poll(&app.ctx);
                 app.apply_pending_proxy();
                 assert!(app.chat.error.is_empty(), "{}", app.chat.error);
-                if app.chat.core_system_proxy == Some(expecting) && app.idle_for_network_restart() {
+                if app.chat.core_route.as_ref() == Some(&expecting)
+                    && app.idle_for_network_restart()
+                {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(12)).await;
@@ -925,38 +1000,45 @@ async fn general_proxy_applies_once_and_a_failed_save_keeps_the_previous_route()
         .await
         .unwrap();
     }
-    settled(&mut app, true).await;
+    settled(&mut app, Route::System).await;
     app.edit.dark = !settings.dark;
     app.chat.draft = "private unsent draft".into();
     app.chat.temporary = true;
-    app.set_system_proxy(false);
+    app.set_proxy(Route::Direct);
     assert!(app.chat.proxy_restart_pending && app.chat.ready);
     app.chat.send();
     assert!(!app.chat.error.is_empty());
     assert!(!app.chat.busy && app.chat.entries.is_empty());
     assert_eq!(app.chat.draft, "private unsent draft");
     app.chat.error.clear();
-    assert!(!codex_link::network::system_proxy());
+    assert!(!network::route().is_system());
     assert!(Settings::load().unwrap().disable_proxy);
     assert_eq!(Settings::load().unwrap().dark, settings.dark);
     assert_ne!(app.edit.dark, settings.dark);
     app.chat.temporary = false;
-    settled(&mut app, false).await;
+    settled(&mut app, Route::Direct).await;
     assert!(!app.chat.proxy_restart_pending);
     assert_eq!(app.chat.draft, "private unsent draft");
-    app.set_system_proxy(true);
-    settled(&mut app, true).await;
-    assert!(codex_link::network::system_proxy());
+    for address in ["127.0.0.1:17234", "127.0.0.1:18346"] {
+        let route = Route::custom(address).unwrap();
+        assert!(app.set_proxy(route.clone()));
+        settled(&mut app, route.clone()).await;
+        assert_eq!(Settings::load().unwrap().network_route(), route);
+        assert_eq!(app.chat.draft, "private unsent draft");
+    }
+    app.set_proxy(Route::System);
+    settled(&mut app, Route::System).await;
+    assert!(network::route().is_system());
     assert!(!Settings::load().unwrap().disable_proxy);
     let mut other = Settings::load().unwrap();
     other.reduced_motion = !settings.reduced_motion;
     other.save().unwrap();
-    app.set_system_proxy(false);
+    app.set_proxy(Route::Direct);
     assert!(!app.notice.is_empty());
     assert!(
         !app.settings.disable_proxy && !app.edit.disable_proxy && !app.chat.proxy_restart_pending
     );
-    assert!(codex_link::network::system_proxy());
+    assert!(network::route().is_system());
     assert_eq!(
         Settings::load().unwrap().reduced_motion,
         other.reduced_motion

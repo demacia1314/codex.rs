@@ -35,7 +35,7 @@ def test(engine,url):
              Object.defineProperty(window,'visualViewport',{get:()=>rect});""")
             p.goto(url)
             p.add_style_tag(content=f""":root{{--safe-t:{top}px;--safe-b:{bottom}px}}
-                main{{--safe-x:{max(side,18)}px}}""")
+                main{{--safe-l:{max(side,18)}px;--safe-r:{max(side//2,18)}px}}""")
             p.evaluate("""()=>{
                 session={user:'alex',id:'here',token:'fixture'};connected=true;
                 devices=[{id:'pc',user:'alex',online:true,connected:true,label:'Studio PC'},
@@ -60,9 +60,14 @@ def test(engine,url):
                 p.screenshot(path=Path(SCREENS)/(engine.name+'-standalone-'+str(w)+'.png'))
             assert all(abs(a-b)<=1 for a,b in zip(before,[0,bottom,0,0,0,0,0,w,h,0])),before
             assert p.locator('#starts .offlineGroup .phone').count()==1
-            for tab in ('friends','me','devices'):
+            assert p.evaluate("""([left,right])=>{
+                const tabs=Array.from(document.querySelectorAll('#homeTabs button'));
+                return tabs.length===4 && tabs[0].getBoundingClientRect().left>=left-1 &&
+                    tabs.at(-1).getBoundingClientRect().right<=innerWidth-right+1;
+            }""",[max(side,18),max(side//2,18)])
+            for tab in ('chats','friends','me','devices'):
                 p.tap('#homeTabs [data-tab="'+tab+'"]')
-                assert probe()==before
+                assert probe()==before,(tab,before,probe())
             assert p.evaluate("""()=>{
                 sheet('Test');const field=el('input');$('#contents').append(field);field.focus();
                 visualViewport.height=innerHeight-210;visualViewport.offsetTop=30;viewport();

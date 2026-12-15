@@ -17,7 +17,7 @@ macro_rules! session_fields {
             $(pub $name:$ty,)+
             pub cached:bool,
             cost:usize,
-            pending:HashMap<u64,&'static str>,
+            pub(super) pending:HashMap<u64,&'static str>,
             pub since:Instant,
         }
         impl Session {
@@ -49,7 +49,7 @@ macro_rules! session_fields {
     }
 }
 session_fields! {
-    link_origin:String, link_hold:bool, link_loading:bool, link_read:Option<(u64,Instant)>,
+    pages:pages::Window, link_origin:String, link_hold:bool, link_loading:bool, link_read:Option<(u64,Instant)>,
     echo:Option<(String,usize)>, progress:progress::Progress,branch:Option<branch::Branch>,focus_rewind:bool,tuning:session::Tuning,tracked:bool,sample:timing::Sample,actual_effort:String,actual_tier:String,restoring:bool, active: Thread, entries:Vec<Entry>, turn:String, busy:bool,
     approvals:VecDeque<Value>, question_answers:HashMap<String,String>, mcp_reply:McpForm,
     child_threads:std::collections::HashSet<String>, delegates:HashMap<String,String>, agents:Vec<Thread>, children:Vec<Thread>, agent_request:Option<u64>,
@@ -62,6 +62,18 @@ session_fields! {
     catalog:catalog::Catalog, skills:Vec<(String,String,String)>, diff:String, diff_stats:(usize,usize,usize),
     plan:Vec<(String,String)>, error:String, search_dirty_from:usize,
 }
+impl Session {
+    pub(crate) fn phase(&self) -> Option<Phase> {
+        self.progress.resolve(
+            self.busy,
+            &self.turn,
+            self.approvals.front(),
+            !self.retry_status.is_empty(),
+            &self.pending,
+        )
+    }
+}
+
 impl Chat {
     // Idle sometimes precedes turn/completed. Only read history if the
     // matching terminal notification never arrived, including parked chats.
@@ -165,12 +177,13 @@ impl Chat {
             if left.is_zero() {
                 let id = read.id;
                 self.pending.remove(&id);
-                self.finish_navigation(id, &Value::Null);
+                self.finish_navigation(id, &Value::Null, None);
             } else {
                 ctx.request_repaint_after(left);
             }
         }
         self.poll_link_reads(ctx);
+        self.poll_pages(ctx);
     }
 
     fn read_failed(&mut self, thread: Thread, message: &Value) {
@@ -222,10 +235,7 @@ impl Chat {
             self.loading = Some((read.id, thread));
             return;
         }
-        self.rpc(
-            "thread/read",
-            json!({"threadId":thread.id,"includeTurns":true}),
-        );
+        self.read_tail(thread.id.clone());
         if self.ready {
             self.pending.insert(self.serial, "history/read");
             self.history_read = Some(HistoryRead {
@@ -236,7 +246,12 @@ impl Chat {
             self.loading = Some((self.serial, thread));
         }
     }
-    pub(super) fn finish_navigation(&mut self, id: u64, message: &Value) {
+    pub(super) fn finish_navigation(
+        &mut self,
+        id: u64,
+        message: &Value,
+        cursor: Option<pages::Cursor>,
+    ) {
         let Some(requested) = self.history_read.take_if(|r| r.id == id) else {
             return;
         };
@@ -257,6 +272,7 @@ impl Chat {
         }
         self.cache_idle();
         self.select_thread(thread);
+        self.pages = pages::Window::new(cursor);
         self.response("thread/read", &message["result"]);
     }
     fn cache_idle(&mut self) {
@@ -273,6 +289,9 @@ impl Chat {
             .iter()
             .map(|e| e.body.capacity() + e.label.capacity() + std::mem::size_of::<Entry>())
             .sum::<usize>();
+        if s.cost > 24 * 1024 * 1024 {
+            return;
+        }
         while self.background.iter().filter(|v| v.cached).count() >= 4
             || self
                 .background
@@ -346,16 +365,18 @@ impl Chat {
     // even after the relay itself has switched. Fail before echo or preparing
     // media. Stop, reject, and approval replies remain available.
     pub(crate) fn check_send_route(&mut self) -> bool {
-        if codex_link::network::system_proxy()
-            || self.core_system_proxy == Some(false)
-            || (!self.engine.persistent && self.core_system_proxy.is_none())
+        use codex_link::network::Route;
+        let desired = codex_link::network::route();
+        if self.core_route.as_ref() == Some(&desired)
+            || (desired == Route::System && !matches!(self.core_route, Some(Route::Custom(_))))
+            || (!self.engine.persistent && self.core_route.is_none())
         {
             return true;
         }
         self.error = if crate::i18n::english() {
-            "Not sent. Core is switching to a direct connection. Check General before retrying."
+            "Not sent. Core is switching network routes. Check General before retrying."
         } else {
-            "未发送。Core 尚未切到直连，请在「通用」查看切换状态后重试。"
+            "未发送。Core 正在切换网络，请在「通用」查看切换状态后重试。"
         }
         .into();
         false
@@ -364,7 +385,7 @@ impl Chat {
     pub(crate) fn can_restart_network(&self) -> bool {
         self.engine.persistent
             && self.ready
-            && (self.core_system_proxy.is_some() || self.needs_worker_update())
+            && (self.core_route.is_some() || self.needs_worker_update())
             && !self.temporary
             && !self.any_busy()
             && self.approvals.is_empty()
@@ -388,7 +409,8 @@ impl Chat {
         )
     }
 
-    pub(crate) fn restart_network(&mut self, system: bool) {
+    pub(crate) fn restart_network(&mut self) {
+        let route = codex_link::network::route();
         if self.needs_worker_update() {
             if self.can_restart_network() && self.engine.send(json!({"worker":"retireIdle"})) {
                 self.worker_update = WorkerUpdate::Renewing;
@@ -396,10 +418,10 @@ impl Chat {
                 self.pending.insert(0, "initialize");
             }
         } else if self.can_restart_network()
-            && self.core_system_proxy != Some(system)
+            && self.core_route.as_ref()!=Some(&route)
             && self
                 .engine
-                .send(json!({"worker":"restartNetwork", "systemProxy":system}))
+                .send(json!({"worker":"restartNetwork", "systemProxy":route.is_system(), "proxyRoute":route.as_str()}))
         {
             self.ready = false;
             self.pending.insert(0, "initialize");
@@ -469,9 +491,22 @@ impl Chat {
         self.search_dirty_from = 0;
     }
     pub(crate) fn dispatch_packet(&mut self, ctx: &Context, message: Value) {
+        let Some((message, cursor)) = self.page_packet(message) else {
+            return;
+        };
         if message["method"] == "client/disconnected" {
             for s in &mut self.background {
-                progress::reject(&mut s.echo, &mut s.entries, &mut s.draft, &mut s.images);
+                if s.progress.external_echo {
+                    progress::reject(
+                        &mut s.echo,
+                        &mut s.entries,
+                        &mut String::new(),
+                        &mut Vec::new(),
+                    );
+                } else {
+                    progress::reject(&mut s.echo, &mut s.entries, &mut s.draft, &mut s.images);
+                }
+                s.progress = Default::default();
                 s.pending.clear();
                 s.branch = None;
                 s.loaded = false;
@@ -535,7 +570,7 @@ impl Chat {
                 bg.swap_document(self);
             } else {
                 bg.exchange(self);
-                self.receive_packet(ctx, message);
+                self.receive_snapshot(ctx, message, cursor);
                 bg.exchange(self);
             }
             if bg.busy || !bg.approvals.is_empty() {
@@ -560,7 +595,7 @@ impl Chat {
                 }
             }
         } else {
-            self.receive_packet(ctx, message);
+            self.receive_snapshot(ctx, message, cursor);
         }
     }
     pub(super) fn trim_finished(&mut self) {

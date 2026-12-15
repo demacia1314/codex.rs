@@ -6,18 +6,114 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-// Low bit = system proxy. A new generation forces even an idle, pooled
-// connection to be reconsidered after a preference or Android network change.
-static ROUTE: AtomicUsize = AtomicUsize::new(1);
+// Only validated proxy origins can cross the native/worker boundary.
+// Never accept userinfo, a path or URL parameters in a proxy setting.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Endpoint(String);
 
-pub fn system_proxy() -> bool {
-    ROUTE.load(Ordering::Acquire) & 1 == 1
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Route {
+    #[default]
+    System,
+    Direct,
+    Custom(Endpoint),
 }
 
-pub fn set_system_proxy(enabled: bool) {
-    let _ = ROUTE.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-        ((old & 1 == 1) != enabled).then(|| old.wrapping_add(1))
-    });
+impl Route {
+    pub fn system(enabled: bool) -> Self {
+        if enabled { Self::System } else { Self::Direct }
+    }
+    pub fn custom(input: &str) -> Option<Self> {
+        let raw = input.trim();
+        if raw.len() > 320
+            || !raw.is_ascii()
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return None;
+        }
+        let plain = raw.strip_suffix('/').unwrap_or(raw);
+        let authority = if plain
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        {
+            &plain[7..]
+        } else {
+            plain
+        };
+        let (host, port) = authority.rsplit_once(':')?;
+        if host.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.len() > 5
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        {
+            return None;
+        }
+        let port = port.parse::<u16>().ok().filter(|p| *p > 0)?;
+        let url = Url::parse(&format!("http://{host}:{port}")).ok()?;
+        let normalized = url.host_str()?;
+        // Reject ambiguous decimal/octal/hex IPv4 abbreviations, which the
+        // Android and Rust URL parsers can interpret differently.
+        if !host.starts_with('[')
+            && (!host.eq_ignore_ascii_case(normalized)
+                || host.len() > 253
+                || host.split('.').any(|s| {
+                    s.is_empty() || s.len() > 63 || s.starts_with('-') || s.ends_with('-')
+                }))
+        {
+            return None;
+        }
+        Some(Self::Custom(Endpoint(format!(
+            "http://{normalized}:{port}"
+        ))))
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "direct" => Some(Self::Direct),
+            "system" => Some(Self::System),
+            url => Self::custom(url),
+        }
+    }
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::System => "system",
+            Self::Direct => "direct",
+            Self::Custom(address) => &address.0,
+        }
+    }
+    pub fn is_system(&self) -> bool {
+        matches!(self, Self::System)
+    }
+    fn builder(&self) -> ClientBuilder {
+        match self {
+            Self::System => system_builder(),
+            Self::Direct => Client::builder().no_proxy(),
+            Self::Custom(endpoint) => {
+                let address = Url::parse(&endpoint.0).expect("validated proxy origin");
+                let proxy =
+                    reqwest::Proxy::custom(move |url| (!local_url(url)).then(|| address.clone()));
+                Client::builder().no_proxy().proxy(proxy)
+            }
+        }
+    }
+}
+
+static ROUTE: Mutex<Route> = Mutex::new(Route::System);
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+pub fn route() -> Route {
+    ROUTE.lock().unwrap().clone()
+}
+
+pub fn set_route(next: Route) {
+    let mut current = ROUTE.lock().unwrap();
+    if *current != next {
+        *current = next;
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -32,7 +128,7 @@ pub fn install_android_selector(select: impl Fn(&str) -> Option<String> + Send +
 
 #[cfg(target_os = "android")]
 pub fn network_changed() {
-    ROUTE.fetch_add(2, Ordering::AcqRel);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 fn system_builder() -> ClientBuilder {
@@ -51,23 +147,21 @@ fn system_builder() -> ClientBuilder {
 
 /// Short-lived jobs (updates and token refresh) take one route per job.
 pub fn builder() -> ClientBuilder {
-    if system_proxy() {
-        system_builder()
-    } else {
-        Client::builder().no_proxy()
-    }
+    route().builder()
+}
+
+fn local_url(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    })
 }
 
 fn local(url: &str) -> bool {
-    Url::parse(url).ok().is_some_and(|url| {
-        url.host_str().is_some_and(|host| {
-            let host = host.trim_matches(['[', ']']).trim_end_matches('.');
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.to_canonical().is_loopback())
-        })
-    })
+    Url::parse(url).ok().is_some_and(|url| local_url(&url))
 }
 
 // reqwest reads the Windows proxy once when a Client is built. Match the
@@ -113,14 +207,19 @@ impl Clients {
     }
 
     pub fn for_url(&self, url: &str) -> reqwest::Result<Client> {
-        let preference = ROUTE.load(Ordering::Acquire);
-        if preference & 1 == 0 || local(url) {
+        let preference = GENERATION.load(Ordering::Acquire);
+        let current = route();
+        if current == Route::Direct || local(url) {
             return Ok(self.direct.clone());
         }
         let route = SystemRoute {
             preference,
             #[cfg(windows)]
-            proxy: windows_proxy(),
+            proxy: if current.is_system() {
+                windows_proxy()
+            } else {
+                None
+            },
         };
         let mut cached = self.system.lock().unwrap();
         if let Some((version, client)) = &*cached
@@ -128,7 +227,7 @@ impl Clients {
         {
             return Ok(client.clone());
         }
-        let client = (self.configure)(system_builder()).build()?;
+        let client = (self.configure)(current.builder()).build()?;
         *cached = Some((route, client.clone()));
         Ok(client)
     }
@@ -141,6 +240,45 @@ mod routing;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_endpoint_is_one_explicit_http_authority() {
+        for (raw, normalized) in [
+            (" 127.0.0.1:7890 ", "http://127.0.0.1:7890"),
+            ("http://Proxy.LAN:80/", "http://proxy.lan:80"),
+            ("HTTP://[::1]:3128", "http://[::1]:3128"),
+        ] {
+            let route = Route::custom(raw).unwrap();
+            assert_eq!(route.as_str(), normalized);
+            assert_eq!(Route::parse(normalized), Some(route));
+        }
+        for raw in [
+            "system",
+            "direct",
+            "",
+            "proxy",
+            "user@pc:80",
+            "a:b@host:80",
+            "http://:80",
+            "localhost:0",
+            "http://host/path:7890",
+            "http://pc:8080?key=x",
+            "socks5://localhost:1080",
+            "file://host:80",
+            "host:80\nX:80",
+            "host:65536",
+            "pc:80#",
+            "localhost..example:80",
+            "0127.0.0.1:80",
+            "0x7f000001:80",
+            "127.1:80",
+            "http://pc:abc",
+            "::1:80",
+            "host:-1",
+        ] {
+            assert!(Route::custom(raw).is_none(), "{raw}");
+        }
+    }
 
     #[test]
     fn bypass_is_limited_to_actual_loopback() {

@@ -39,13 +39,19 @@ final class ModelCatalog {
 
     boolean known(String id){return models.containsKey(id);}
     JSONArray offered(ModelPool.Profile profile)throws JSONException{
-        if(profile==null || profile.model.isEmpty())return choices;
+        if(profile==null || profile.choices.isEmpty())return choices;
+        Map<String,JSONObject> byId=new HashMap<>();
         for(int i=0;i<choices.length();i++){
             JSONObject option=choices.getJSONObject(i);
-            if(profile.model.equals(option.getString("id")))return new JSONArray().put(option);
+            byId.put(option.getString("id"),option);
         }
-        // An explicit service model has no inferred speed or effort settings.
-        return new JSONArray().put(obj("id",profile.model,"levels",new JSONArray(),"saved","","tier","","fast",false,"ultra",false));
+        JSONArray offered=new JSONArray();
+        for(String name:profile.choices){
+            JSONObject option=byId.get(name);
+            // Unknown models have no inferred speed or effort settings.
+            offered.put(option!=null?option:obj("id",name,"levels",new JSONArray(),"saved","","tier","","fast",false,"ultra",false));
+        }
+        return offered;
     }
     private static boolean matches(String label,boolean ultra) {
         return ultra?"ultrafast".equalsIgnoreCase(label)

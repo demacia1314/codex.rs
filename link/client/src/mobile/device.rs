@@ -18,6 +18,7 @@ enum Page {
     History,
     Project,
     Folders,
+    NewProject,
     File,
     Diff,
     Extensions,
@@ -70,6 +71,7 @@ struct Recurring {
 }
 
 struct Echo {
+    choice: bool,
     expected_turn: Option<String>,
     preparing: Option<String>,
     row: V,
@@ -119,7 +121,10 @@ pub(super) struct BlankDrafts {
 
 impl OnDevice {
     pub(super) fn park_blanks(&mut self, link: &mut Link) -> BlankDrafts {
-        if self.pending() && self.next_turns.sending.is_none() {
+        if self.pending()
+            && self.next_turns.sending.is_none()
+            && self.echo.as_ref().is_none_or(|e| !e.choice)
+        {
             if self
                 .echo
                 .as_ref()
@@ -312,8 +317,9 @@ impl OnDevice {
         self.queue(link, request);
     }
 
-    fn can_steer(&self, link: &Link) -> bool {
+    fn accepts_steer(&self, link: &Link) -> bool {
         link.view["busy"] == true
+            && link.view["steerSupported"] != false
             && !txt(&link.view["turn"]).is_empty()
             && !link.pin.is_empty()
             && link.view["thread"] == link.pin
@@ -321,9 +327,43 @@ impl OnDevice {
             && !self.switching
             && !self.fatal
             && !self.pending()
-            && !link.capture.active()
+            && self.profile["thread"] == link.pin
+            && self.profile["authPending"] != true
+            && !txt(&self.profile["route"]).is_empty()
             && !link.capture.voice
-            && !link.inputs[5].trim().is_empty()
+            && (!link.capture.active() || (link.capture.ready() && self.route == CoreRoute::Ready))
+    }
+
+    fn can_steer(&self, link: &Link) -> bool {
+        self.accepts_steer(link) && (!link.inputs[5].trim().is_empty() || link.capture.ready())
+    }
+
+    fn submit_answer(&mut self, link: &mut Link, choice: remote::Answer) {
+        if !self.accepts_steer(link)
+            || questions::pending(&link.view).is_none_or(|(_, r)| {
+                r["questionId"] != choice.id
+                    || questions::assemble(&r["questions"], &choice.picks).as_ref()
+                        != Some(&choice.text)
+            })
+        {
+            return;
+        }
+        let id = txt(&link.view["turn"]).to_owned();
+        self.queue(
+            link,
+            json!({"op":"steer","turn":id,"route":self.profile["route"],"text":choice.text,
+            "answerTo":choice.id,"picks":choice.picks}),
+        );
+        self.echo = Some(Echo {
+            expected_turn: Some(id),
+            preparing: None,
+            choice: true,
+            row: json!({"user":true,"text":choice.text}),
+            start: Instant::now(),
+            turn: None,
+        });
+        self.reveal_sent = true;
+        link.error.clear();
     }
 
     fn account_action(&mut self, link: &mut Link, en: bool) {
@@ -347,9 +387,8 @@ impl OnDevice {
     // This snapshot stays in the local modal. Only the two route identifiers
     // and the normal attachment capability cross the native bridge.
     fn voice_consent(&self, link: &Link) -> Option<V> {
-        let queued = self.can_enqueue(link);
         if !link.capture.recorded()
-            || (!self.available(link) && !queued)
+            || (!self.available(link) && !self.can_steer(link))
             || self.profile["key"] != true
             || self.profile["thread"] != link.pin
             || txt(&self.profile["route"]).is_empty()
@@ -358,13 +397,11 @@ impl OnDevice {
         {
             return None;
         }
-        Some(
-            json!({"op":if queued{"queueVoice"}else{"submit"},"turn":link.view["turn"],
+        Some(json!({"op":"submit","turn":link.view["turn"],
             "thread":link.pin,"route":self.profile["route"],
             "speechId":self.profile["speechId"],"speech":self.profile["speech"],
             "token":link.capture.ready_token()?,"generation":link.capture.generation(),
-            "text":link.inputs[5],"prefs":link.view["prefs"]}),
-        )
+            "text":link.inputs[5],"prefs":link.view["prefs"]}))
     }
 
     fn speech_setup(&mut self, link: &mut Link, en: bool) {
@@ -379,7 +416,15 @@ impl OnDevice {
     fn ask_voice(&mut self, link: &mut Link, en: bool) {
         link.commit_edit(None);
         let Some(consent) = self.voice_consent(link) else {
-            self.speech_setup(link, en);
+            if link.view["busy"] == true {
+                link.error(tr(
+                    en,
+                    "本轮结束后请先设置语音转写",
+                    "Set up transcription after this turn",
+                ));
+            } else {
+                self.speech_setup(link, en);
+            }
             return;
         };
         let destination = txt(&consent["speech"]);
@@ -397,15 +442,7 @@ impl OnDevice {
             )
         };
         self.confirm(
-            if consent["op"] == "queueVoice" {
-                tr(
-                    en,
-                    "排队，轮到后转写并发送？",
-                    "Queue for transcription and sending?",
-                )
-            } else {
-                tr(en, "转写并发送？", "Transcribe and send?")
-            },
+            tr(en, "转写并发送？", "Transcribe and send?"),
             &format!("{destination}\n{note}"),
             consent,
         );
@@ -454,6 +491,7 @@ impl OnDevice {
         }
         self.reveal_sent = true;
         self.echo = Some(Echo {
+            choice: false,
             expected_turn,
             preparing: None,
             row,
@@ -677,8 +715,8 @@ impl OnDevice {
                 if !self.next_turns.receipt(link, src, id, turn) {
                     return;
                 }
-            } else {
-                if echo.expected_turn.is_none() {
+            } else if !echo.choice {
+                if echo.expected_turn.is_none() || echo.row["files"].is_array() {
                     link.capture.accepted(src, turn);
                 }
                 if echo.row["text"] == link.inputs[5] {
@@ -859,6 +897,15 @@ impl OnDevice {
             }
             _ if m["thread"] != link.pin || link.pin.is_empty() => {}
             "turnEnded" => self.advance(link, &m, en),
+            "turnReady"
+                if link.view["busy"] == true
+                    && m["thread"] == link.pin
+                    && link.view["thread"] == link.pin
+                    && !txt(&m["turn"]).is_empty()
+                    && m["turn"] == link.view["turn"] =>
+            {
+                link.view["steerSupported"] = true.into();
+            }
             "preparing"
                 if self.pending()
                     && (link.capture.ready() || self.next_turns.sending.is_some()) =>
@@ -977,7 +1024,7 @@ impl OnDevice {
             return;
         }
         let page = match self.page {
-            Page::History | Page::Menu => Page::Chat,
+            Page::History | Page::Menu | Page::NewProject => Page::Chat,
             Page::File | Page::Folders => Page::Project,
             Page::Diff => Page::File,
             Page::Catalog => Page::Extensions,
@@ -994,11 +1041,61 @@ impl OnDevice {
         let safe = ui.available_rect_before_wrap();
         let bounds =
             Rect::from_center_size(safe.center(), vec2(safe.width().min(720.), safe.height()));
+        let mut bounds = bounds;
+        if self.page == Page::Chat
+            && bounds.height() >= 380.
+            && !link.composing()
+            && (!link.capture.active() || link.capture.ready())
+            && !link.capture.voice
+        {
+            let tab = tab_bar(bounds);
+            bounds.max.y = tab.top();
+            let selected = navigation(ui, tab, en, CHAT_TAB, 0, false);
+            if selected != CHAT_TAB && self.ask.is_none() && !self.next_turns.visible {
+                link.commit_edit(None);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("pocket-home"), selected));
+            }
+        }
         let page = ui.id().with(("on-device", self.page));
         let mut body = area(ui, inset(bounds), page);
         skin::enter(&mut body, page);
         if self.page == Page::Chat {
             self.chat(link, &mut body, en);
+            if let Some(target) = crate::hyperlink::take(ui.ctx()) {
+                if let Some((id, "")) = crate::topic::thread_reference(&target) {
+                    if self.available(link)
+                        && array(&self.directory["threads"])
+                            .iter()
+                            .any(|row| row["id"] == id)
+                    {
+                        self.dispatch(
+                            link,
+                            json!({"op":"resume","id":id,"revision":self.directory["revision"]}),
+                        );
+                    } else {
+                        self.open(link, Page::History);
+                        self.queue(link, json!({"op":"history","direction":0}));
+                        link.error(tr(
+                            en,
+                            "请在当前项目的历史对话中打开",
+                            "Choose a chat from this project's history",
+                        ));
+                    }
+                } else if self.page == Page::Chat
+                    && !self.switching
+                    && !self.fatal
+                    && !link.pin.is_empty()
+                    && self.ask.is_none()
+                    && !self.loading
+                    && !target.starts_with("//")
+                    && !target.contains(['\0', '\r', '\n'])
+                {
+                    self.open(link, Page::Project);
+                    self.work = V::Null;
+                    self.queue(link, json!({"op":"fileOpen","link":target}));
+                }
+            }
         } else {
             self.workspace(link, &mut body, en);
         }

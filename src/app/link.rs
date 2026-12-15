@@ -3,6 +3,8 @@ use crate::config::continuity;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 
+mod projects;
+
 const FILE: &str = "device-link.dpapi";
 pub fn init() -> codex_link::Link {
     let session = if cfg!(any(test, feature = "ui-smoke")) {
@@ -131,6 +133,9 @@ fn controlled_threads(c: &Chat) -> V {
             }
             .into();
         }
+        if let Some(phase) = c.thread_phase(&t.id) {
+            row["phase"] = json!(format!("{phase:?}"));
+        }
         rows.push(row);
         if rows.len() == THREAD_LIMIT {
             break;
@@ -234,6 +239,13 @@ fn transcript(c: &Chat) -> V {
             let mut with_options = row.clone();
             with_options["questionId"] = json!(format!("{digest:x}"));
             with_options["questions"] = (**questions).clone();
+            if c.quick_question()
+                .is_some_and(|(_, e)| std::ptr::eq(entry, e))
+                && c.link_can_follow_up()
+            {
+                with_options["answerable"] = true.into();
+                with_options["multiAnswer"] = true.into();
+            }
             let room = encoded.saturating_sub(with_options.to_string().len() + 1);
             if text_suffix(body, remaining, room).0.len() == body.len() {
                 row = with_options;
@@ -532,34 +544,68 @@ impl App {
                 && a["messageId"].is_null()
                 && apply_link(&mut self.chat, settings, a, None);
         }
-        if !watchers
+        self.on_remote_document(watchers, envelope, |c, settings| {
+            if a["kind"] == "fork" {
+                return file.is_none() && apply_fork(c, source, pin, a);
+            }
+            if let Some(file) = file
+                && !crate::media::workspace::folder(&c.active.cwd)
+                    .is_ok_and(|dir| std::path::Path::new(file).parent() == Some(&dir))
+            {
+                return false;
+            }
+            apply_link(c, settings, a, file)
+        })
+        .unwrap_or(false)
+    }
+
+    // Resolve on the host, both before scheduling the download and on delivery.
+    // A different chat can be visible on the PC throughout the entire transfer.
+    fn on_remote_document<T>(
+        &mut self,
+        watchers: &[V],
+        envelope: &V,
+        run: impl FnOnce(&mut Chat, &Settings) -> T,
+    ) -> Option<T> {
+        let source = envelope["source"].as_str()?;
+        let pin = envelope["pin"].as_str()?;
+        let settings = &self.settings;
+        let watcher = watchers
             .iter()
-            .any(|w| w["id"] == source && w["pin"] == pin)
+            .find(|w| w["id"] == source && w["pin"] == pin)?;
+        if let Some(key) = projects::selected(pin)
+            && (watcher["owner"] != true || projects::Projects::from(settings).path(key).is_none())
         {
-            return false;
+            return None;
         }
-        if !self.chat.can_link_command(source, pin, a) {
-            return false;
+        if !self.chat.can_link_command(source, pin, &envelope["action"]) {
+            return None;
         }
         self.chat
-            .with_link_document(source, pin, false, |c| {
-                if a["kind"] == "fork" {
-                    return file.is_none() && apply_fork(c, source, pin, a);
-                }
-                apply_link(c, settings, a, file)
-            })
-            .unwrap_or(false)
+            .with_link_document(source, pin, false, |c| run(c, settings))
     }
     pub(super) fn link_tick(&mut self, ctx: &Context) {
         let before = self.devices.pending();
+        let importing = self.devices.provider_pending();
         let actions = self.devices.tick(ctx);
+        if let Some(job) = self.devices.take_provider_job() {
+            let result = self.exchange_providers(&job);
+            self.devices.provider_result(ctx, &job.transfer, result);
+            ctx.request_repaint();
+        }
         let watchers = self.devices.watchers().to_vec();
         self.chat.pin_link_documents(&watchers);
         if self.devices.needs_save() && continuity::write(FILE, &self.devices.session).is_err() {
             self.devices
                 .error(tr("登录状态保存失败", "Could not save sign-in state"));
         }
-        if self.devices.pending() > before {
+        if !importing && self.devices.provider_pending() && !self.link_open {
+            self.notice = tr(
+                "收到模型服务导入请求，请在右下角的设备与好友中核对",
+                "Provider request · Check Devices & friends at the bottom right",
+            )
+            .into();
+        } else if self.devices.pending() > before && !self.devices.provider_pending() {
             self.notice = tr(
                 "收到连接请求，请在右下角的设备与好友中确认",
                 "Connection request · Open Devices & friends at the bottom right",
@@ -569,11 +615,16 @@ impl App {
         for action in actions {
             let ok = if action["action"]["attachment"].is_object() {
                 // File jobs run independently of the UI, worker and long poll.
-                if let Ok(home) = crate::runtime::home()
+                if let Some(cwd) =
+                    self.on_remote_document(&watchers, &action, |c, _| c.active.cwd.clone())
                     && self.devices.receive_attachment(
                         ctx,
                         &action,
-                        home.join("media").join("link"),
+                        move || {
+                            let dir = crate::media::workspace::folder(&cwd).ok()?;
+                            crate::media::workspace::prepare(&dir).ok()?;
+                            Some(dir)
+                        },
                         prepare_link_file,
                     )
                 {
@@ -626,6 +677,10 @@ impl App {
             }
         }
         let chat = &mut self.chat;
+        if !watchers.is_empty() {
+            self.devices
+                .report_deliveries(ctx, chat.take_steer_receipts());
+        }
         if std::mem::take(&mut chat.link_ready) && !watchers.is_empty() {
             self.devices.prioritize_publish();
         }
@@ -657,6 +712,11 @@ fn build_snapshot(
     // Keep receipts out of the reusable projection, even for two devices
     // reading the same thread. Draft ids are local to each device.
     let mut private = V::Null;
+    let projects = projects::Projects::from(settings);
+    projects.advertise(
+        &mut private,
+        if chat.temporary { "" } else { &chat.active.cwd },
+    );
     let controllers = if watchers.is_empty() {
         V::Null
     } else {
@@ -666,8 +726,14 @@ fn build_snapshot(
         let (Some(source), Some(pin)) = (w["id"].as_str(), w["pin"].as_str()) else {
             continue;
         };
-        let mut view = chat
-            .with_link_document(source, pin, true, |c| {
+        let owner = w["owner"] == true;
+        let key = projects::selected(pin);
+        let path = key.filter(|_| owner).and_then(|id| projects.path(id));
+        let mut view = if key.is_some() && path.is_none() {
+            // An expired or forged reference must never open the foreground folder.
+            json!({"independent":true,"unavailable":true})
+        } else {
+            chat.with_link_project(source, pin, true, path, |c| {
                 if c.link_loading {
                     return json!({"independent":true,"loading":c.busy,"unavailable":!c.busy});
                 }
@@ -682,6 +748,9 @@ fn build_snapshot(
                         v["rewindTurnId"] = turn.into();
                     }
                 }
+                if owner {
+                    v["projectId"] = projects.current(&c.active.cwd);
+                }
                 options::advertise(c, settings, &mut v, pool_models);
                 v
             })
@@ -691,7 +760,8 @@ fn build_snapshot(
                 } else {
                     json!({"independent":true,"unavailable":true})
                 }
-            });
+            })
+        };
         view["threads"] = controllers.clone();
         chat.attach_link_receipt(source, pin, &mut view);
         private[source] = json!({"pin":pin,"view":view});
@@ -710,7 +780,7 @@ fn prepare_link_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let name = path.to_str()?;
     if crate::media::video(name) {
         // Decode in the transfer thread rather than blocking egui.
-        return crate::media::video_sheet(name, false)
+        return crate::media::video_sheet(name, Some(path.parent()?))
             .ok()
             .map(|(_, file)| file.into());
     }
@@ -808,6 +878,40 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
         return false;
     }
     let text = a["text"].as_str().unwrap_or_default();
+    if a.get("answerTo").is_some() || a.get("picks").is_some() {
+        if a["kind"] != "message"
+            || a["steer"] != true
+            || a["queue"] == true
+            || file.is_some()
+            || !a["attachment"].is_null()
+            || !a["preferences"].is_null()
+            || text.len() > 16000
+        {
+            return false;
+        }
+        let Some((slot, entry)) = c.quick_question() else {
+            return false;
+        };
+        let Some(picks) = a["picks"]
+            .as_array()
+            .filter(|v| v.len() <= 32)
+            .and_then(|v| {
+                v.iter()
+                    .map(|x| x.as_u64().and_then(|n| usize::try_from(n).ok()))
+                    .collect::<Option<Vec<_>>>()
+            })
+        else {
+            return false;
+        };
+        return a["answerTo"] == format!("{:x}", Sha256::digest(entry.id.as_bytes()))
+            && entry
+                .questions
+                .as_deref()
+                .and_then(|q| codex_link::questions::assemble(q, &picks))
+                .as_deref()
+                == Some(text)
+            && c.choose_answer(slot, &picks);
+    }
     match a["kind"].as_str().unwrap_or_default() {
         "message" if a["queue"] == true || a["steer"] == true => {
             if (a["queue"] == true) == (a["steer"] == true)
@@ -853,6 +957,9 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod loopback;
 
 #[cfg(test)]
 mod tests {
@@ -1181,6 +1288,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_picker_can_only_start_in_the_selected_owners_saved_project() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("remote");
+        std::fs::create_dir(&work).unwrap();
+        let work = work.display().to_string();
+        let mut settings = Settings {
+            projects: vec![root.path().display().to_string(), work.clone()],
+            ..Default::default()
+        };
+        let mut c = Chat::with_engine(engine, &settings);
+        c.ready = true;
+        c.active.id = "pc".into();
+        c.draft = "stay on desktop".into();
+        let public = shared_snapshot(&mut c, &settings, &[]);
+        let key = &public["private"]["_projects"]["items"][1]["id"];
+        assert!(public["projects"].is_null());
+        assert!(!public["private"]["_projects"].to_string().contains(&work));
+        let pin = format!("draft-123_p-{}", key.as_str().unwrap());
+        let viewers = [
+            json!({"id":"phone","pin":pin,"owner":true}),
+            json!({"id":"guest","pin":pin}),
+            json!({"id":"stale","pin":"draft-124_p-000","owner":true}),
+        ];
+        c.pin_link_documents(&viewers);
+        let view = shared_snapshot(&mut c, &settings, &viewers);
+        let chosen = &view["private"]["phone"]["view"];
+        assert_eq!(&chosen["projectId"], key);
+        assert_eq!(view["private"]["guest"]["view"]["unavailable"], true);
+        assert_eq!(view["private"]["stale"]["view"]["unavailable"], true);
+        let sent = c.with_link_document("phone",&pin,false,|doc| {
+            assert_eq!(doc.active.cwd,work);
+            apply_link(doc,&settings,&json!({"kind":"message","scope":chosen["scope"],"turn":"","thread":"","text":"in remote project"}),None)
+        });
+        assert_eq!(sent, Some(true));
+        let start = wire.try_recv().unwrap();
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["cwd"], work);
+        assert_eq!(c.active.id, "pc");
+        assert_eq!(c.draft, "stay on desktop");
+        settings.projects.pop();
+        let gone = shared_snapshot(&mut c, &settings, &viewers);
+        assert_eq!(gone["private"]["phone"]["view"]["unavailable"], true);
+    }
+
+    #[tokio::test]
     async fn private_read_and_send_do_not_navigate_or_consume_local_input() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();
         let settings = Settings::default();
@@ -1246,6 +1399,69 @@ mod tests {
         assert_eq!(chat.background.len(), 1);
     }
     #[tokio::test]
+    async fn live_choice_is_bound_to_item_text_turn_and_worker_receipt() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let s = Settings::default();
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.loaded = true;
+        c.active = Thread {
+            id: "one".into(),
+            cwd: "C:/fixture".into(),
+            ..Default::default()
+        };
+        c.turn = "t".into();
+        c.busy = true;
+        c.draft = "draft".into();
+        c.images.push("draft.png".into());
+        let ctx = Context::default();
+        c.dispatch_packet(&ctx,json!({"method":"item/completed","params":{"threadId":"one","turnId":"t",
+            "item":{"type":"agentMessage","delivery":"async","phase":"final_answer","id":"secret-id",
+            "questions":[{"title":"Pick","options":["A","B"]}],"text":"Pick\n- A\n- B"}}}));
+        let watchers = [json!({"id":"phone","pin":"one"})];
+        let before = shared_snapshot(&mut c, &s, &watchers);
+        let view = &before["private"]["phone"]["view"];
+        assert_eq!(view["threads"][0]["phase"], "Answer");
+        assert_eq!(view["rows"][0]["answerable"], true);
+        assert!(!before.to_string().contains("secret-id"));
+        let action = json!({"kind":"message","turn":"t","thread":"one","scope":scope(&c),"text":"B","picks":[1],
+            "answerTo":view["rows"][0]["questionId"],"steer":true,"messageId":"choice-1"});
+        for (key, value) in [
+            ("text", json!("A")),
+            ("picks", json!([0])),
+            ("turn", json!("tx")),
+            ("queue", json!(true)),
+            ("answerTo", json!("wrong")),
+            ("preferences", json!({})),
+            ("attachment", json!({})),
+        ] {
+            let mut changed = action.clone();
+            changed[key] = value;
+            assert!(!apply_link(&mut c, &s, &changed, None));
+        }
+        assert!(!apply_link(&mut c, &s, &action, Some("secret.pdf")));
+        assert!(wire.try_recv().is_err());
+        assert!(apply_link(&mut c, &s, &action, None));
+        c.record_link_result(&json!({"source":"phone","pin":"one","action":action}), true);
+        assert!(!apply_link(&mut c, &s, &action, None));
+        let rpc = wire.try_recv().unwrap();
+        assert_eq!(
+            rpc["params"]["input"],
+            json!([{"type":"text","text":"B","text_elements":[]}])
+        );
+        assert!(wire.try_recv().is_err());
+        c.dispatch_packet(&ctx, json!({"id":rpc["id"],"result":{"turnId":"t"}}));
+        let after = shared_snapshot(&mut c, &s, &watchers);
+        assert_eq!(
+            after["private"]["phone"]["view"]["messageAck"],
+            json!({"id":"choice-1","accepted":true})
+        );
+        assert!(c.quick_question().is_none());
+        assert_eq!(c.draft, "draft");
+        assert_eq!(c.images, ["draft.png"]);
+    }
+
+    #[tokio::test]
     async fn steer_and_queue_are_turn_bound_and_only_acknowledged_by_the_worker() {
         let (engine, mut wire) = crate::engine::Engine::test_channel();
         let s = Settings::default();
@@ -1272,7 +1488,7 @@ mod tests {
             assert_eq!(initial["view"][k], true);
             assert!(before.get(k).is_none());
         }
-        let mut envelope = json!({"source":"phone","pin":"a","action":{"kind":"message","thread":"a","turn":"busy-1","scope":scope(&c),"text":"extra context","steer":true,"messageId":"text-one"}});
+        let mut envelope = json!({"receipt":"nonce","source":"phone","pin":"a","action":{"kind":"message","thread":"a","turn":"busy-1","scope":scope(&c),"text":"extra context","steer":true,"messageId":"text-one"}});
         let mut both = envelope["action"].clone();
         both["queue"] = json!(true);
         assert!(!apply_link(&mut c, &s, &both, None));
@@ -1285,8 +1501,23 @@ mod tests {
         assert!(!steer.to_string().contains("mine.pdf"));
         let pending = shared_snapshot(&mut c, &s, &watchers);
         assert!(pending["private"]["phone"]["view"]["messageAck"].is_null());
+        assert_eq!(
+            pending["private"]["phone"]["view"]["rows"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["text"],
+            "extra context"
+        );
+        assert!(c.take_steer_receipts().is_empty());
         let ctx = Context::default();
-        c.dispatch_packet(&ctx, json!({"id":steer["id"],"result":{}}));
+        assert!(!c.can_link_command("phone", "a", &envelope["action"]));
+        c.record_link_result(&envelope, false);
+        assert!(c.take_steer_receipts().is_empty());
+        c.dispatch_packet(&ctx, json!({"id":steer["id"],"result":{"turnId":"busy-1"}}));
+        assert!(!c.can_link_command("phone", "a", &envelope["action"]));
+        assert!(c.can_link_command("other", "a", &envelope["action"]));
+        c.record_link_result(&envelope, false);
         let after = shared_snapshot(&mut c, &s, &watchers);
         assert_eq!(
             after["private"]["phone"]["view"]["messageAck"],
@@ -1294,6 +1525,48 @@ mod tests {
         );
         assert!(after["private"]["other"]["view"]["messageAck"].is_null());
         assert!(after["messageAck"].is_null());
+        assert_eq!(
+            c.take_steer_receipts(),
+            [json!({"receipt":"nonce","accepted":true})]
+        );
+        assert!(c.take_steer_receipts().is_empty());
+        c.dispatch_packet(&ctx,json!({"method":"item/completed","params":{"threadId":"a","turnId":"busy-1",
+          "item":{"type":"userMessage","id":"original","clientId":steer["params"]["clientUserMessageId"],"content":[{"type":"text","text":"extra context"}]}}}));
+        assert_eq!(
+            c.entries
+                .iter()
+                .filter(|e| e.body == "extra context")
+                .count(),
+            1
+        );
+        envelope["action"]["messageId"] = json!("text-again");
+        assert!(c.can_link_command("phone", "a", &envelope["action"]));
+        assert!(apply_link(&mut c, &s, &envelope["action"], None));
+        c.record_link_result(&envelope, true);
+        let wrong = wire.try_recv().unwrap();
+        c.dispatch_packet(
+            &ctx,
+            json!({"id":wrong["id"],"result":{"turnId":"different"}}),
+        );
+        assert_eq!(
+            c.take_steer_receipts(),
+            [json!({"receipt":"nonce","accepted":false})]
+        );
+        assert!(apply_link(&mut c, &s, &envelope["action"], None));
+        let failed = wire.try_recv().unwrap();
+        c.dispatch_packet(
+            &ctx,
+            json!({"id":failed["id"],"error":{"message":"turn ended"}}),
+        );
+        assert_eq!(
+            c.entries
+                .iter()
+                .filter(|e| e.body == "extra context")
+                .count(),
+            1
+        );
+        assert_eq!(c.draft, "private desktop input");
+        assert_eq!(c.images, ["mine.pdf"]);
         let a = &mut envelope["action"];
         a["steer"] = json!(false);
         a["queue"] = json!(true);

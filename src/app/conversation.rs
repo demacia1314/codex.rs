@@ -1,6 +1,6 @@
 use super::*;
 use crate::chat::{Entry, Phase, TurnEnd};
-use codex_link::questions::ReplyDraft;
+use codex_link::questions;
 
 mod activity;
 mod approval;
@@ -80,6 +80,7 @@ fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
         Phase::Preparing => (tr("准备会话", "Preparing chat"), Art::Prompt),
         Phase::Sending => (tr("正在发送", "Sending"), Art::Prompt),
         Phase::Waiting => (tr("等待响应", "Waiting for response"), Art::Prompt),
+        Phase::Answer => (tr("等待你回复", "Waiting for your reply"), Art::Prompt),
         Phase::Thinking => (tr("思考中", "Thinking"), Art::Prompt),
         Phase::Writing => (tr("正在回复", "Writing"), Art::Prompt),
         Phase::Tool => (tr("正在使用工具", "Using tools"), Art::Terminal),
@@ -125,7 +126,7 @@ fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
         );
     }
     if age >= 20
-        && !matches!(phase, Phase::Approval | Phase::Stopping)
+        && !matches!(phase, Phase::Approval | Phase::Answer | Phase::Stopping)
         && ui.available_width() > 150.
     {
         ui.small(if crate::i18n::english() {
@@ -377,6 +378,36 @@ fn centered_clear_of_dock(ui: &mut Ui, clearance: f32, content: impl FnOnce(&mut
     });
 }
 
+// The centered layout allocates zero initial height. A vertical ScrollArea
+// there otherwise falls back to its minimum (one option), regardless of the
+// free space above the composer. Bound it by the actual remaining transcript.
+fn question_panel(
+    ctx: &Context,
+    name: &'static str,
+    controls: f32,
+    draw: impl FnOnce(&mut Ui, f32),
+) {
+    let remaining = ctx.available_rect().height();
+    let limit = (remaining * 0.60)
+        .clamp(120., 310.)
+        .min((remaining - 66.).max(52.));
+    let scroll = (limit - controls).max(38.);
+    TopBottomPanel::bottom(name)
+        .show_separator_line(false)
+        .default_height(limit)
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let prior = ui.available_height();
+            centered(ui, |ui| {
+                ui.set_max_height(limit);
+                draw(ui, scroll);
+            });
+            if (ui.min_rect().height() - prior).abs() > 1. {
+                ctx.request_discard("fit pinned answers above the editor");
+            }
+        });
+}
+
 impl App {
     pub(super) fn rewind_dialog(&mut self, ctx: &Context) {
         let Some((thread, turn, len)) = &self.rewind else {
@@ -495,6 +526,47 @@ impl App {
                 .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 10)))
                 .show(ctx, |ui| centered(ui, |ui| self.composer(ui, available)));
         }
+        if let Some(request) = self
+            .chat
+            .approvals
+            .front()
+            .filter(|r| r["method"] == "item/tool/requestUserInput")
+            .cloned()
+        {
+            question_panel(ctx, "requested-answer", 40., |ui, height| {
+                self.questions(ui, &request, height)
+            });
+        } else if let Some((index, entry)) = self.chat.quick_question()
+            && let Some(qs) = entry.questions.as_deref()
+        {
+            let enabled = self.chat.link_can_follow_up() && !self.chat.sending_input();
+            let identity = (&self.chat.active.id, &entry.turn_id, &entry.id);
+            let mut picks = None;
+            question_panel(ctx, "live-choices", 0., |ui, height| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt(("choice-scroll", identity))
+                        .max_height(height)
+                        .min_scrolled_height(38.)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            picks = questions::Choices::new(
+                                false,
+                                crate::i18n::english(),
+                                height,
+                                true,
+                            )
+                            .show(ui, identity, qs);
+                        });
+                });
+            });
+            if let Some(picks) = picks
+                && self.chat.choose_answer(index, &picks)
+            {
+                self.find.after_send();
+                ctx.request_repaint();
+            }
+        }
         // Anchor the floating controls to the visible transcript, never the
         // whole window. The composer, scrollbar and footer keep their width.
         let clearance = if empty { 0. } else { self.agent_dock(ctx) };
@@ -540,21 +612,15 @@ impl App {
                                 short(project, 28),
                                 char::from(Icon::ChevronDown)
                             );
-                            if ui
-                                .add(
-                                    crate::widgets::Button::new(
-                                        RichText::new(label)
-                                            .size(
-                                                f32::from(self.settings.typography.interface) + 1.0,
-                                            )
-                                            .color(muted(ui)),
-                                    )
-                                    .frame_when_inactive(false),
+                            let response = ui.add(
+                                crate::widgets::Button::new(
+                                    RichText::new(label)
+                                        .size(f32::from(self.settings.typography.interface) + 1.)
+                                        .color(muted(ui)),
                                 )
-                                .clicked()
-                            {
-                                self.project();
-                            }
+                                .frame_when_inactive(false),
+                            );
+                            self.workspace_dropdown(ui, response, true);
                         });
                         if available >= 340.0 {
                             ui.add_space(20.0);
@@ -652,12 +718,24 @@ impl App {
                 }
                 d.get_temp::<bool>(key).unwrap_or(false)
             });
+            let more = self.chat.pages.more();
+            let inserted = self.chat.pages.inserted;
+            let restore = self
+                .heights
+                .restore_page(&self.chat.entries, inserted, more);
             let timeline = ScrollArea::vertical()
                 .wheel_scroll_multiplier(vec2(1., if detent { 1.75 } else { 1. }))
                 .id_salt(("conversation", &self.chat.active.id))
                 .stick_to_bottom(self.find.following())
                 .animated(false)
                 .auto_shrink([false, false]);
+            let timeline = if let Some(offset) = restore {
+                timeline
+                    .stick_to_bottom(false)
+                    .vertical_scroll_offset(offset)
+            } else {
+                timeline
+            };
             #[cfg(feature = "ui-smoke")]
             let timeline = if let Some(probe) = &self.scroll_probe {
                 timeline
@@ -691,8 +769,43 @@ impl App {
                     } else {
                         None
                     };
-                    let mut reply =
-                        ReplyDraft::new(("desktop", &self.chat.active.id), &self.chat.draft);
+                    if more {
+                        let busy = self.chat.pages.loading();
+                        let label = if self.chat.pages.failed {
+                            tr("读取失败，点击重试", "Retry earlier messages")
+                        } else if busy {
+                            tr("正在读取…", "Loading…")
+                        } else {
+                            tr("查看更早的消息", "Earlier messages")
+                        };
+                        let r = ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 32.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                if busy {
+                                    ui.add(Spinner::new().size(14.));
+                                }
+                                ui.add_enabled(
+                                    !busy && self.chat.ready,
+                                    crate::widgets::Button::new(
+                                        RichText::new(label)
+                                            .color(if self.chat.pages.failed {
+                                                ui.visuals().warn_fg_color
+                                            } else {
+                                                accent(ui)
+                                            })
+                                            .size(13.),
+                                    )
+                                    .frame_when_inactive(false),
+                                )
+                                .clicked()
+                            },
+                        );
+                        if r.inner {
+                            self.chat.load_older();
+                        }
+                    }
+                    let pinned_question = self.chat.quick_question().map(|(i, _)| i);
                     let action = transcript(
                         ui,
                         &mut self.chat.entries,
@@ -700,13 +813,9 @@ impl App {
                         self.slash.raw,
                         &self.find,
                         &mut self.heights,
-                        (&mut self.chat.media, &mut reply),
+                        (&mut self.chat.media, pinned_question),
                     );
-                    if let Some(draft) = reply.picked {
-                        self.chat.draft = draft;
-                        self.focus_draft = true;
-                        ui.ctx().request_repaint();
-                    } else if let Some((index, action)) = action {
+                    if let Some((index, action)) = action {
                         if action == MessageAction::Fork {
                             let turn = self.chat.entries[index].turn_id.clone();
                             self.fork_current(Some(&turn));
@@ -736,6 +845,7 @@ impl App {
                     }
                     if let Some((phase, age)) = stage
                         && !writing
+                        && phase != Phase::Answer
                     {
                         ui.add_space(8.);
                         ui.horizontal(|ui| {
@@ -792,6 +902,12 @@ impl App {
                 });
                 self.find.finish_scroll(ui, start);
             });
+            let upwards = self
+                .heights
+                .track_viewport(inserted, output.state.offset.y, more);
+            if more && !self.chat.pages.failed && (upwards || self.find.needs_history()) {
+                self.chat.load_older();
+            }
             if codex_link::latest::show(
                 ui,
                 &output,
@@ -936,7 +1052,12 @@ impl App {
             return;
         }
         if request["method"] == "item/tool/requestUserInput" {
-            self.questions(ctx, &request);
+            if self.page != Page::Chat {
+                crate::app::overlay(ctx, Id::new("agent-questions")).show(ctx, |ui| {
+                    ui.set_width(500f32.min(ctx.content_rect().width() * 0.8));
+                    self.questions(ui, &request, ctx.content_rect().height() * 0.55);
+                });
+            }
             return;
         }
         self.approval_card(ctx, &request);
@@ -979,7 +1100,7 @@ fn transcript(
     raw: bool,
     find: &Find,
     heights: &mut Heights,
-    (media, reply): (&mut crate::media::Media, &mut ReplyDraft<'_>),
+    (media, pinned): (&mut crate::media::Media, Option<usize>),
 ) -> Option<(usize, MessageAction)> {
     let selected = find.selected();
     let mut reuse = None;
@@ -987,6 +1108,8 @@ fn transcript(
     let clip = ui.clip_rect().expand(120.0);
     let spacing = ui.spacing().item_spacing.y;
     heights.sync(entries, width, spacing);
+    let pinned = pinned.filter(|i| !raw && !selected.is_some_and(|hit| hit.row == *i));
+    heights.pin(pinned);
     let origin = ui.next_widget_position().y;
     let start = heights.first_visible(clip.top() - origin);
     let gap = heights.before(start);
@@ -996,6 +1119,10 @@ fn transcript(
     let mut end = start;
     while end < entries.len() && ui.next_widget_position().y <= clip.bottom() {
         let index = end;
+        if Some(index) == pinned {
+            end += 1;
+            continue;
+        }
         let mut title_height = 0.;
         if let Some(after) = heights.group_end(index) {
             let before = ui.next_widget_position().y;
@@ -1025,7 +1152,7 @@ fn transcript(
             cache,
             raw,
             hit,
-            (media, reply),
+            media,
             (nested, writing, heights.read_only),
         );
         if let Some((_, height)) = entry.size {
@@ -1106,7 +1233,7 @@ fn message(
     cache: &mut CommonMarkCache,
     raw: bool,
     hit: Option<find::Hit>,
-    (media, reply): (&mut crate::media::Media, &mut ReplyDraft<'_>),
+    media: &mut crate::media::Media,
     (nested, writing, read_only): (bool, Option<u64>, bool),
 ) -> (Option<MessageAction>, Option<Rect>) {
     let mut selected = None;
@@ -1147,7 +1274,7 @@ fn message(
                         if let Some(hit) = hit {
                             anchor = Some(hit.highlight(ui, entry, false));
                         } else {
-                            ui.add(Label::new(reference::body(ui, &entry.body)).selectable(true));
+                            reference::show(ui, &entry.body);
                         }
                     })
                     .response
@@ -1220,7 +1347,7 @@ fn message(
             CollapsingHeader::new(RichText::new(title).color(muted(ui)))
                 .id_salt("summary")
                 .show(ui, |ui| {
-                    ui.add(Label::new(reference::body(ui, &entry.body)).selectable(true));
+                    reference::show(ui, &entry.body);
                 });
         } else if !entry.label.is_empty() || entry.activity.is_some() {
             ui.horizontal_top(|ui| {
@@ -1320,18 +1447,6 @@ fn message(
                 anchor = Some(hit.highlight(ui, entry, raw));
             } else if raw {
                 blocks::literal(ui, &entry.body, BlockKind::Source);
-            } else if !read_only
-                && let Some(qs) = entry.questions.as_deref()
-                && reply.show(
-                    ui,
-                    (&entry.turn_id, &entry.id),
-                    &entry.body,
-                    qs,
-                    crate::i18n::english(),
-                    false,
-                )
-            {
-                entry.stream = None;
             } else {
                 let mut shown = entry.body.len();
                 if let Some(motion) = &mut entry.stream {
@@ -1557,7 +1672,7 @@ fn clicking_the_group_reveals_and_refolds_the_original_rows() {
                     false,
                     &Find::default(),
                     &mut heights,
-                    (&mut Default::default(), &mut Default::default()),
+                    (&mut Default::default(), None),
                 );
             });
         });
@@ -1630,7 +1745,7 @@ fn bench_scroll(count: usize) {
                                 false,
                                 &Find::default(),
                                 &mut heights,
-                                (&mut Default::default(), &mut Default::default()),
+                                (&mut Default::default(), None),
                             );
                         });
                     });

@@ -1068,8 +1068,19 @@ async fn linked_follow_ups_reach_the_live_engine_and_keep_the_local_draft() {
     settle(&mut chat, |c| c.link_can_follow_up()).await;
     let turn = chat.turn.clone();
     chat.draft = "unsent desktop notes".into();
+    let start = std::time::Instant::now();
     assert!(chat.link_follow_up("mobile steer", None, false));
+    chat.record_link_result(
+        &json!({"pin":chat.active.id,"source":"phone","receipt":"live",
+        "action":{"kind":"message","messageId":"m1","turn":turn,"steer":true}}),
+        true,
+    );
     settle(&mut chat, |c| !c.waiting("turn/steer")).await;
+    assert_eq!(
+        chat.take_steer_receipts(),
+        [json!({"receipt":"live","accepted":true})]
+    );
+    println!("live Core steer response in {:?}", start.elapsed());
     assert_eq!(chat.turn, turn);
     assert_eq!(chat.draft, "unsent desktop notes");
     assert!(chat.link_follow_up("mobile queue", None, true));
@@ -1920,17 +1931,20 @@ async fn live_worker_proxy_switch_preserves_draft_access_and_exactly_one_turn() 
         &settings,
     );
     settle(&mut chat, |c| c.can_restart_network()).await;
-    assert_eq!(chat.core_system_proxy, Some(true));
+    assert_eq!(
+        chat.core_route,
+        Some(codex_link::network::Route::system(true))
+    );
     chat.draft = "queue-delay-fixture proxy".into();
     chat.send();
     settle(&mut chat, |c| !c.turn.is_empty()).await;
     let thread = chat.active.id.clone();
     settings.disable_proxy = true;
     settings.save().unwrap();
-    codex_link::network::set_system_proxy(false);
+    codex_link::network::set_route(codex_link::network::Route::system(false));
     chat.worker_request("network");
     assert!(!chat.can_restart_network());
-    chat.restart_network(false);
+    chat.restart_network();
     assert!(chat.ready && chat.busy && !chat.turn.is_empty());
     // Even if the UI closes right after changing the setting, reconnecting
     // to the old worker must not submit another message with the old route.
@@ -1940,7 +1954,10 @@ async fn live_worker_proxy_switch_preserves_draft_access_and_exactly_one_turn() 
         &settings,
     );
     settle(&mut chat, |c| c.ready && !c.waiting("thread/read")).await;
-    assert_eq!(chat.core_system_proxy, Some(true));
+    assert_eq!(
+        chat.core_route,
+        Some(codex_link::network::Route::system(true))
+    );
     assert!(chat.proxy_restart_pending);
     assert!(!chat.check_send_route());
     chat.error.clear();
@@ -1959,15 +1976,18 @@ async fn live_worker_proxy_switch_preserves_draft_access_and_exactly_one_turn() 
     chat.temporary = false;
     for system in [false, true] {
         if system {
-            codex_link::network::set_system_proxy(true);
+            codex_link::network::set_route(codex_link::network::Route::system(true));
             settings.disable_proxy = false;
             settings.save().unwrap();
             chat.worker_request("network");
         }
-        chat.restart_network(system);
+        chat.restart_network();
         assert!(!chat.ready);
         settle(&mut chat, |c| c.can_restart_network()).await;
-        assert_eq!(chat.core_system_proxy, Some(system));
+        assert_eq!(
+            chat.core_route,
+            Some(codex_link::network::Route::system(system))
+        );
         assert!(!chat.proxy_restart_pending && chat.check_send_route());
         assert_eq!(chat.draft, "preserve unsent draft");
         assert_eq!(chat.active.id, thread);
@@ -2059,13 +2079,13 @@ async fn live_worker_upgrade_waits_for_old_turn_and_preserves_draft() {
     drop(chat);
     settings.disable_proxy = true;
     settings.save().unwrap();
-    codex_link::network::set_system_proxy(false);
+    codex_link::network::set_route(codex_link::network::Route::system(false));
     let mut chat = create(&settings);
     settle(&mut chat, |c| c.ready && !c.waiting("thread/read")).await;
     assert!(!chat.check_send_route());
     chat.error.clear();
     assert!(chat.busy && chat.turn == turn);
-    chat.restart_network(false);
+    chat.restart_network();
     assert!(chat.ready && chat.busy && owner() == pid);
     settle(&mut chat, |c| c.can_restart_network()).await;
     assert_eq!(
@@ -2081,7 +2101,7 @@ async fn live_worker_upgrade_waits_for_old_turn_and_preserves_draft() {
     assert_eq!(chat.draft, "next draft pending");
     chat.error.clear();
     chat.access = crate::engine::Access::Full;
-    chat.restart_network(false);
+    chat.restart_network();
     assert_eq!(chat.worker_update, WorkerUpdate::Renewing);
     assert!(!chat.ready);
     let start = std::time::Instant::now();
@@ -2093,7 +2113,10 @@ async fn live_worker_upgrade_waits_for_old_turn_and_preserves_draft() {
     assert_eq!(chat.active.id, id);
     assert_eq!(chat.access, crate::engine::Access::Full);
     assert_eq!(chat.draft, "next draft pending");
-    assert_eq!(chat.core_system_proxy, Some(false));
+    assert_eq!(
+        chat.core_route,
+        Some(codex_link::network::Route::system(false))
+    );
     assert!(!chat.loaded);
     assert_eq!(
         chat.entries
@@ -2160,12 +2183,15 @@ async fn live_worker_checks_background_processes_before_switching() {
     settle(&mut chat, |c| c.can_restart_network()).await;
     settings.disable_proxy = true;
     settings.save().unwrap();
-    codex_link::network::set_system_proxy(false);
+    codex_link::network::set_route(codex_link::network::Route::system(false));
     chat.worker_request("network");
-    chat.restart_network(false);
+    chat.restart_network();
     settle(&mut chat, |c| c.can_restart_network()).await;
     assert!(chat.check_terminals);
-    assert_eq!(chat.core_system_proxy, Some(true));
+    assert_eq!(
+        chat.core_route,
+        Some(codex_link::network::Route::system(true))
+    );
     chat.open(thread);
     settle(&mut chat, |c| c.can_restart_network()).await;
     chat.list_processes();
@@ -2183,8 +2209,11 @@ async fn live_worker_checks_background_processes_before_switching() {
     })
     .await
     .unwrap();
-    chat.restart_network(false);
+    chat.restart_network();
     settle(&mut chat, |c| c.can_restart_network()).await;
     assert!(!chat.check_terminals);
-    assert_eq!(chat.core_system_proxy, Some(false));
+    assert_eq!(
+        chat.core_route,
+        Some(codex_link::network::Route::system(false))
+    );
 }

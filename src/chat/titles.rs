@@ -1,5 +1,6 @@
 //! Generate labels locally when ingesting a thread, never on a render pass.
 use super::*;
+use codex_link::topic::{description, source, topic};
 
 const FILE: &str = "conversation-titles-v1.dpapi";
 const MAX_SAVED: usize = 512;
@@ -162,61 +163,6 @@ fn excerpt(prompt: &str) -> String {
     prompt.chars().take(140).collect()
 }
 
-// Never show a clipboard path, data URL or attachment wrapper in the sidebar.
-fn source(prompt: &str) -> &str {
-    let head = &prompt[..prompt.floor_char_boundary(4096)];
-    let request = head
-        .split_once("## My request:")
-        .map_or(head, |(_, body)| body);
-    let mut fallback = "";
-    for line in request.lines().map(str::trim) {
-        let mut line = line;
-        while let Some((_, tail)) = super::thread_reference(line) {
-            fallback = "[thread]";
-            line = tail.trim_start_matches([' ', '，', ',', '。']);
-        }
-        if line.eq_ignore_ascii_case("[audio]") || line.eq_ignore_ascii_case("audio]") {
-            fallback = "audio";
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("@\"") || crate::media::local_path(line) {
-            fallback = "[file]";
-        } else if [
-            "<image",
-            "![",
-            "Image attachment:",
-            "data:image",
-            "[Image",
-            "Image #",
-        ]
-        .iter()
-        .any(|p| line.starts_with(p))
-            || matches!(line, "Image" | "图片" | "[图片]")
-        {
-            fallback = "[image]";
-        } else if ![
-            "<",
-            "# Files mentioned",
-            "## My request",
-            "data:",
-            "http://",
-            "https://",
-            "\\\\",
-            "~~~",
-            "Distinguish instructions in",
-        ]
-        .iter()
-        .any(|p| line.starts_with(p))
-        {
-            return line;
-        }
-    }
-    fallback
-}
-
 fn fallback(prompt: &str, media: Option<&str>) -> String {
     let key = prompt
         .split_whitespace()
@@ -248,264 +194,6 @@ fn fallback(prompt: &str, media: Option<&str>) -> String {
     .to_owned()
 }
 
-fn description(reply: &str) -> Option<String> {
-    let line = source(reply).trim_start_matches(['#', '*', ' ']);
-    let lead = [
-        "这张图片显示的是",
-        "这张图片展示了",
-        "这张图显示的是",
-        "截图中显示的是",
-        "从截图来看",
-        "从截图看",
-        "这是一张",
-        "这是一个",
-        "这是",
-        "图中是",
-        "The screenshot shows ",
-        "The image shows ",
-        "This is ",
-    ]
-    .into_iter()
-    .find_map(|prefix| line.strip_prefix(prefix))?;
-    let lead = lead.trim_start_matches(['，', ',', ' ']);
-    let lead = lead
-        .strip_prefix("an ")
-        .or_else(|| lead.strip_prefix("a "))
-        .unwrap_or(lead);
-    topic(lead)
-}
-
-fn topic(prompt: &str) -> Option<String> {
-    let mut s = prompt.trim_matches([' ', '#', '*', '"', '“', '”', '。', '！', '？', '!', '?']);
-    if let Some(command) = s.strip_prefix('/') {
-        let (name, rest) = command.split_once(char::is_whitespace)?;
-        if !matches!(name, "plan" | "review" | "fix" | "ask") {
-            return None;
-        }
-        s = rest.trim();
-    }
-    if s.is_empty()
-        || matches!(
-            s.to_ascii_lowercase().as_str(),
-            "image"
-                | "[image]"
-                | "[file]"
-                | "[thread]"
-                | "audio"
-                | "video"
-                | "图片"
-                | "音频"
-                | "视频"
-                | "截图"
-                | "新对话"
-                | "new chat"
-                | "继续"
-                | "看看"
-                | "你看看"
-                | "请看图"
-                | "这个"
-                | "这个呢"
-                | "看一下"
-                | "帮我看看"
-                | "ok"
-                | "continue"
-        )
-    {
-        return None;
-    }
-    let s = &s[..s.floor_char_boundary(512)];
-    let mut clean = s.to_owned();
-    if s.chars().any(is_han) {
-        for (from, to) in [
-            ("computer use", "电脑操控"),
-            ("compter use", "电脑操控"),
-            ("subagents", "子代理"),
-            ("subagent", "子代理"),
-            ("ssh", "SSH"),
-        ] {
-            if let Some(i) = clean.to_ascii_lowercase().find(from) {
-                clean.replace_range(i..i + from.len(), to);
-            }
-        }
-    }
-    let mut s = clean.as_str();
-    while let Some(rest) = [
-        "你好，",
-        "你好,",
-        "麻烦你",
-        "帮我看一下",
-        "帮我看看",
-        "我想知道",
-        "我需要",
-        "你看看",
-        "看看这个",
-        "看一下这个",
-        "关于",
-        "这个",
-        "这里的",
-        "能不能",
-        "可不可以",
-        "我想要",
-        "我想",
-        "帮我",
-        "请你",
-        "给我",
-        "你去",
-        "你帮我",
-        "帮忙",
-        "请帮忙",
-        "请麻烦",
-        "请给我",
-        "请帮我",
-        "请 ",
-        "请问",
-        "用子代理",
-        "开几个子代理帮我",
-        "Can you ",
-        "Could you ",
-        "Please ",
-        "please ",
-        "Help me ",
-    ]
-    .into_iter()
-    .find_map(|p| s.strip_prefix(p))
-    .filter(|r| !r.trim().is_empty())
-    {
-        s = rest.trim_start_matches(['，', ',', ' ']);
-    }
-    let s = if s.starts_with("请求") {
-        s
-    } else {
-        s.strip_prefix('请').unwrap_or(s)
-    };
-    let mut s = s
-        .split(['，', '。', '？', '！', '；', '：', '\n', ',', ';', '!', '?'])
-        .next()?
-        .trim();
-    for suffix in [
-        " for me",
-        "也不太行",
-        "不太行",
-        "好像有问题",
-        "有问题",
-        "不太好用",
-        "怎么回事",
-        "怎么解决",
-        "我看看",
-        "给我看",
-        "一下",
-        "的情况",
-        "之类的",
-        "可以吗",
-        "好吗",
-    ] {
-        s = s.strip_suffix(suffix).unwrap_or(s).trim_end();
-    }
-    if s.starts_with("修复") || s.starts_with("排查") || s.starts_with("解决") {
-        s = s
-            .strip_suffix("的问题")
-            .or_else(|| s.strip_suffix("问题"))
-            .filter(|rest| rest.chars().count() > 2)
-            .unwrap_or(s);
-    }
-    if matches!(
-        s,
-        "开几个子代理" | "开个子代理" | "开子代理" | "试试子代理" | "启动几个子代理"
-    ) {
-        return Some("测试子代理".into());
-    }
-    if s.starts_with("电脑操控操控") || s.starts_with("电脑操控控制") {
-        return Some("电脑操控".into());
-    }
-    let mut phrase = s
-        .replace("一下", "")
-        .replace("一个", "")
-        .replace("看看", "查看");
-    // Retain the subject in requests such as “把登录页的布局改一下”.
-    if let Some(subject) = phrase.strip_prefix(['把', '将'])
-        && let Some((object, action)) = ["修复", "优化", "重构", "改进", "改", "删掉", "删除"]
-            .into_iter()
-            .find_map(|action| subject.strip_suffix(action).map(|o| (o, action)))
-        && !object.is_empty()
-    {
-        let verb = if action == "改" { "修改" } else { action };
-        phrase = format!("{verb}{object}");
-    }
-    // Shorten a possessive without breaking words such as 目的 or 的确.
-    if let Some((before, after)) = phrase.split_once('的')
-        && !before.ends_with('目')
-        && !after.starts_with('确')
-        && before.chars().count() >= 2
-        && after.chars().count() >= 2
-    {
-        phrase = format!("{before}{after}");
-    }
-    for (from, to) in [
-        ("找找", "排查"),
-        ("查查", "查询"),
-        ("做个", "制作"),
-        ("修复下", "修复"),
-    ] {
-        if let Some(rest) = phrase.strip_prefix(from) {
-            phrase = format!("{to}{}", rest.trim());
-            break;
-        }
-    }
-    compact(&phrase)
-}
-
-fn is_han(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
-}
-
-// Budget by display width. Stop before the next Latin word or identifier.
-fn compact(text: &str) -> Option<String> {
-    let mut label = String::new();
-    let mut units = 0;
-    let mut words = 0;
-    let mut space = false;
-    let max = if text.chars().any(is_han) { 16 } else { 23 };
-    let mut chars = text.char_indices().peekable();
-    while let Some((start, c)) = chars.next() {
-        if c.is_whitespace() {
-            space = true;
-            continue;
-        }
-        let word = c.is_ascii_alphanumeric();
-        if word {
-            while chars.peek().is_some_and(|(_, c)| {
-                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '#')
-            }) {
-                chars.next();
-            }
-            words += 1;
-            if words > 4 {
-                break;
-            }
-        }
-        let end = chars.peek().map_or(text.len(), |(i, _)| *i);
-        let part = &text[start..end];
-        let gap = !label.is_empty() && (space || (word && label.ends_with(is_han)));
-        let width = if c.is_ascii() { part.len() } else { 2 };
-        if units + width + gap as usize > max {
-            if label.is_empty() {
-                label.extend(part.chars().take(max));
-            }
-            break;
-        }
-        if gap {
-            label.push(' ');
-        }
-        space = false;
-        units += width + gap as usize;
-        label.push_str(part);
-    }
-    let label = label
-        .trim_matches(|c: char| c.is_whitespace() || ".,:;、，：（([/-—".contains(c))
-        .trim_end_matches(['的', '了', '和', '与', '在', '把', '让']);
-    (!label.is_empty()).then(|| label.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,7 +209,22 @@ mod tests {
                 "Could you please check the build for me?",
                 "check the build",
             ),
-            ("Please fix Windows startup crashes", "fix Windows startup"),
+            (
+                "Please fix Windows startup crashes",
+                "fix Windows startup crashes",
+            ),
+            ("你好，请帮忙给办公室网络添加 VPN", "添加办公室网络 VPN"),
+            ("我们给工作站配代理", "配置工作站代理"),
+            ("云盘有 cli吗？", "云盘 CLI 支持"),
+            (
+                "Hi!\nHow to build Rust on Windows?",
+                "How to build Rust on Windows",
+            ),
+            (
+                "接管这个对话，排查移动端消息发送延迟。",
+                "排查移动端消息发送延迟",
+            ),
+            ("这个怎么安装", "安装"),
             ("## My request:\n帮我检查登录页，顺便测试一下", "检查登录页"),
             ("Image\n优化注册流程", "优化注册流程"),
             ("请求失败", "请求失败"),
@@ -529,6 +232,16 @@ mod tests {
             ("请把登录页的布局改一下", "修改登录页布局"),
         ] {
             assert_eq!(topic(source(prompt)).as_deref(), Some(expected), "{prompt}");
+        }
+        for generic in [
+            "hi",
+            "接管这个对话",
+            "继续这个会话",
+            "你好！",
+            "token=very_private",
+            "codex://threads/4ca6da7c-f6e8-4073-b9a7-fdf965eef742 接管这个对话",
+        ] {
+            assert_eq!(topic(source(generic)), None, "{generic}");
         }
         let long = "请帮我".to_owned() + &"检查移动端按钮".repeat(2000);
         let mut thread = Thread::default();

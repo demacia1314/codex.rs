@@ -20,6 +20,38 @@ pub(crate) fn follow<R>(ctx: &Context, output: &ScrollAreaOutput<R>) {
     ctx.request_repaint();
 }
 
+// The input spans the entire pane, including the space the scroll bar may
+// temporarily reserve. Keep the arrow aligned with the input, even when
+// that bar appears. Only shift it if a floating tool would cover the hit area.
+fn target(viewport: Rect, axis: f32, touch: bool, clearance: f32) -> Option<Rect> {
+    let size = if touch { 46. } else { 38. };
+    let gap = if touch { 2. } else { 4. };
+    let usable = viewport.right() - clearance;
+    if viewport.height() < size + gap || usable - viewport.left() < size + 8. {
+        return None;
+    }
+    let half = size * 0.5;
+    let x = axis.clamp(viewport.left() + half + 4., usable - half - 4.);
+    Some(Rect::from_center_size(
+        pos2(x, viewport.bottom() - gap - half),
+        Vec2::splat(size),
+    ))
+}
+
+fn chevrons(p: &Painter, center: Pos2, accent: Color32, contrast: Color32, touch: bool) {
+    // Outline only the two glyphs to keep them legible over an image or code.
+    let step = if touch { 2.7 } else { 2.4 };
+    let center = center.round();
+    for (width, color) in [(step + 3., contrast), (step + 0.6, accent)] {
+        for row in [-3., 0.] {
+            for col in -3_i32..=3 {
+                let pos = center + vec2(col as f32, row + (3 - col.abs()) as f32) * step;
+                p.rect_filled(Rect::from_center_size(pos, Vec2::splat(width)), 0, color);
+            }
+        }
+    }
+}
+
 /// Draw after the scroll area so code blocks cannot steal its pointer. Returns
 /// true once per activation, including keyboard and accessibility activations.
 pub fn show<R>(
@@ -33,7 +65,7 @@ pub fn show<R>(
     let viewport = output.inner_rect.intersect(ui.clip_rect());
     let extent = (output.content_size.y - output.inner_rect.height()).max(0.);
     let remaining = extent - output.state.offset.y;
-    let size = if touch { 46. } else { 38. };
+    let button = target(viewport, ui.max_rect().center().x, touch, clearance);
     let id = output.id.with("jump-to-latest");
     let tween = id.with("travel");
     let (time, interrupt) = ui.input(|input| {
@@ -56,20 +88,14 @@ pub fn show<R>(
         .data_mut(|d| d.remove_temp::<Jump>(tween))
         .filter(|_| !interrupt);
     let duration = ui.style().animation_time;
-    let show = remaining > 24.
-        && viewport.height() > size + 10.
-        && viewport.width() > size + clearance + 14.;
+    let show = remaining > 24. && button.is_some();
     let opacity = ui
         .ctx()
         .animate_bool_with_time(id.with("visible"), show, duration * 0.75);
     let mut clicked = false;
-    if opacity > 0.001 && viewport.height() > size {
-        let corner = viewport.right_bottom()
-            - vec2(
-                clearance + if touch { 6. } else { 12. },
-                if touch { 6. } else { 10. },
-            );
-        let hit = Rect::from_min_size(corner - Vec2::splat(size), Vec2::splat(size));
+    if opacity > 0.001
+        && let Some(hit) = button
+    {
         let hovered = if show {
             let response = ui.interact(hit, id, Sense::click());
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
@@ -89,33 +115,13 @@ pub fn show<R>(
             .animate_bool_with_time(id.with("hover"), hovered, duration * 0.6);
         let mut p = ui.painter().with_clip_rect(viewport);
         p.multiply_opacity(opacity);
-        let r = hit
-            .shrink(if touch { 2. } else { 1. })
-            .translate(vec2(0., (1. - opacity) * 4. - hot * 2.));
-        let fill = if ui.visuals().dark_mode {
-            Color32::from_rgb(18, 35, 38)
+        let center = hit.center() + vec2(0., (1. - opacity) * 4. + hot * 2.);
+        let contrast = if ui.visuals().dark_mode {
+            Color32::from_black_alpha(180)
         } else {
-            Color32::from_rgb(230, 247, 242)
+            Color32::from_white_alpha(210)
         };
-        crate::pixel::panel(
-            &p,
-            r.translate(vec2(0., 3.)),
-            Color32::from_black_alpha(64),
-            Stroke::NONE,
-        );
-        crate::pixel::panel(
-            &p,
-            r,
-            fill.lerp_to_gamma(accent, 0.14 * hot),
-            Stroke::new(1_f32, accent.gamma_multiply(0.67 + 0.33 * hot)),
-        );
-        let center = r.center().round();
-        for y in [-6., 0.] {
-            for x in -3_i32..=3 {
-                let point = center + vec2(x as f32 * 2., y + (3 - x.abs()) as f32 * 2.);
-                p.rect_filled(Rect::from_center_size(point, Vec2::splat(2.6)), 0, accent);
-            }
-        }
+        chevrons(&p, center, accent, contrast, touch);
         if clicked {
             jump = Some(Jump {
                 start: time,
@@ -148,6 +154,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arrow_tracks_input_center_with_scrollbars_cutouts_and_small_viewports() {
+        for (width, height, cutout) in [
+            (320., 54., 0.),
+            (390., 146., 12.),
+            (550., 172., 0.),
+            (1200., 656., 48.),
+        ] {
+            let pane = Rect::from_min_size(pos2(83., 31.), vec2(width, height));
+            let mut visible = pane;
+            visible.min.x += cutout;
+            visible.max.x -= 14.;
+            for touch in [true, false] {
+                let hit = target(visible, pane.center().x, touch, 24.).unwrap();
+                assert!(visible.contains_rect(hit));
+                assert_eq!(hit.center().x, pane.center().x);
+                assert!(hit.width() >= if touch { 44. } else { 38. });
+                assert!((visible.bottom() - hit.bottom()) <= 4.);
+                assert!(!hit.contains(visible.right_bottom() - vec2(32., 32.)));
+                assert!(target(visible, pane.center().x, touch, width - 25.).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn click_rejoins_a_growing_tail_on_desktop_and_touch() {
         for (touch, motion) in [(false, 0.), (false, 0.2), (true, 0.18)] {
             let ctx = Context::default();
@@ -156,7 +186,7 @@ mod tests {
             let mut clicked = 0;
             let mut last = 0.;
             for i in 0..28 {
-                let pos = screen.right_bottom() - vec2(34., 32.);
+                let pos = screen.center_bottom() - vec2(0., 24.);
                 let mut events = vec![Event::PointerMoved(pos)];
                 if i == 7 || i == 8 {
                     events.push(Event::PointerButton {

@@ -1,19 +1,118 @@
 use super::*;
 mod compose;
 
+pub(super) struct Answer {
+    pub(super) id: String,
+    pub(super) picks: Vec<usize>,
+    pub(super) text: String,
+}
+
+/// Reserve space immediately above the editor. The question has its own
+/// scroll area, including when the keyboard leaves only a short viewport.
+pub(super) fn pinned(
+    ui: &mut Ui,
+    link: &mut Link,
+    middle: &mut Rect,
+    en: bool,
+    enabled: bool,
+) -> (Option<usize>, Option<Answer>) {
+    let Some((i, row)) = questions::pending(&link.view) else {
+        return (None, None);
+    };
+    if middle.height() < 78. {
+        return (None, None);
+    }
+    let qs = &row["questions"];
+    let id = txt(&row["questionId"]);
+    let measure = Id::new(("quick-size", middle.width().to_bits(), qs));
+    let wanted = ui.data(|d| d.get_temp::<f32>(measure)).unwrap_or(252.);
+    let cap = (middle.height() * 0.49)
+        .clamp(70., 252.)
+        .min(middle.height() - 12.);
+    let frame = middle.with_min_y(middle.bottom() - wanted.min(cap));
+    middle.max.y = frame.top() - 4.;
+    let key = (
+        &link.target,
+        &link.pin,
+        txt(&link.view["scope"]),
+        txt(&row["turnId"]),
+        id,
+    );
+    let mut body = area(ui, frame.shrink2(vec2(4., 2.)), ("choice", key));
+    if !enabled {
+        body.disable()
+    }
+    let mut panel = questions::Choices::new(true, en, cap - 6., row["multiAnswer"] == true);
+    let scrolled = ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .min_scrolled_height(38.)
+        .show(&mut body, |ui| panel.show(ui, key, qs));
+    if let Some((key, value)) = panel.search {
+        link.choice_filter = Some((ui.ctx().clone(), key));
+        link.edit = Some(Editor {
+            name: tr(en, "筛选选项", "Filter options").into(),
+            value,
+            secret: false,
+            id: 6,
+            destination: None,
+        });
+    }
+    let measured = scrolled.content_size.y.ceil() + 6.;
+    if (wanted - measured).abs() > 1. {
+        ui.data_mut(|d| d.insert_temp(measure, measured));
+        ui.ctx()
+            .request_discard("fit answers above the mobile editor");
+    }
+    let picks = scrolled.inner;
+    let answer = picks.and_then(|picks| {
+        Some(Answer {
+            id: id.to_owned(),
+            text: questions::assemble(qs, &picks)?,
+            picks,
+        })
+    });
+    (Some(i), answer)
+}
+
+#[derive(Clone, Default)]
+struct Picker {
+    target: String,
+    projects: bool,
+}
+fn show_picker(ctx: &Context, target: &str, projects: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            picker_id(),
+            Picker {
+                target: target.into(),
+                projects,
+            },
+        )
+    });
+}
+
+fn current_folder(view: &V) -> &str {
+    array(&view["projects"])
+        .iter()
+        .take(64)
+        .find(|p| p["id"].is_string() && p["id"] == view["projectId"])
+        .map(|p| txt(&p["name"]))
+        .unwrap_or_default()
+}
+
 fn picker_id() -> Id {
     Id::new("link-mobile-picker")
 }
 
 pub(crate) fn dismiss(ctx: &Context) -> bool {
-    capture::dismiss(ctx) || ctx.data_mut(|d| d.remove_temp::<String>(picker_id()).is_some())
+    capture::dismiss(ctx) || ctx.data_mut(|d| d.remove_temp::<Picker>(picker_id()).is_some())
 }
 
 enum PickerAction {
     Open(String),
     Rewind,
 }
-fn picker(ui: &Ui, en: bool, link: &Link) -> Option<PickerAction> {
+fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction> {
     let view = &link.view;
     let rewind = link.rewind_text().is_some();
     let mut choice = None;
@@ -24,12 +123,61 @@ fn picker(ui: &Ui, en: bool, link: &Link) -> Option<PickerAction> {
         .show(ui.ctx(), |ui| {
             ui.set_width((r.width() - 16.).clamp(190., 422.));
             panel_group(ui, |ui| {
-                section(ui, tr(en, "切换对话", "Switch conversation"));
+                section(
+                    ui,
+                    if projects {
+                        tr(en, "选择项目文件夹", "Choose a project folder")
+                    } else {
+                        tr(en, "切换对话", "Switch conversation")
+                    },
+                );
                 ScrollArea::vertical()
-                    .id_salt("thread-list")
+                    .id_salt(("thread-list", &link.target, projects))
                     .max_height((r.height() - 158.).clamp(58., 466.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if projects {
+                            for project in array(&view["projects"]).iter().take(64) {
+                                let id = txt(&project["id"]);
+                                if id.len() != 32
+                                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                                    || txt(&project["name"]).is_empty()
+                                {
+                                    continue;
+                                }
+                                let current = project["id"] == view["projectId"];
+                                if folder_item(
+                                    ui,
+                                    Art::Folder,
+                                    txt(&project["name"]),
+                                    txt(&project["hint"]),
+                                    if current {
+                                        tr(en, "当前", "Open")
+                                    } else {
+                                        ""
+                                    },
+                                    link.online && !link.waiting_for_view(),
+                                ) {
+                                    if let Some(pin) = link.project_pin(id) {
+                                        choice = Some(PickerAction::Open(pin));
+                                    }
+                                    dismiss(ui.ctx());
+                                }
+                            }
+                            return;
+                        }
+                        if !array(&view["projects"]).is_empty()
+                            && folder_item(
+                                ui,
+                                Art::MintFolder,
+                                tr(en, "在项目中新建", "New chat in project"),
+                                current_folder(view),
+                                "+",
+                                link.online,
+                            )
+                        {
+                            show_picker(ui.ctx(), &link.target, true);
+                        }
                         if rewind {
                             let row = space(ui, 44.);
                             if action(
@@ -93,7 +241,7 @@ fn picker(ui: &Ui, en: bool, link: &Link) -> Option<PickerAction> {
                                 detail.push_str(tr(en, "草稿", "Draft"));
                             }
                             let task = txt(&thread["state"]);
-                            let state = task_label(task, en);
+                            let state = task_label(thread, en);
                             if !state.is_empty() {
                                 if detail.is_empty() {
                                     detail = state.into();
@@ -238,8 +386,15 @@ pub(super) fn message(
                     palette(ui).face.lerp_to_gamma(palette(ui).mint, 0.44),
                 ),
             );
-            ui.painter()
-                .galley(bubble.left_top() + vec2(12., 11.), galley, palette(ui).text);
+            let origin = bubble.left_top() + vec2(12., 11.);
+            transcript::plain_links(
+                ui,
+                &galley,
+                origin,
+                ui.next_auto_id().with("bubble"),
+                |r, label, url| crate::hyperlink::handle(r, url, label, en, true),
+            );
+            ui.painter().galley(origin, galley, palette(ui).text);
         }
     } else {
         let header = space(ui, 28.);
@@ -322,6 +477,13 @@ impl Link {
         if !self.pending_here() {
             self.mobile_echo = None;
         }
+        self.confirmed_echoes.retain(|item| {
+            let left = Duration::from_secs(32).saturating_sub(item.started.elapsed());
+            if !left.is_zero() {
+                ctx.request_repaint_after(left);
+            }
+            !left.is_zero()
+        });
         let loaded = self.view.is_object();
         let phone = self.view["mobile"] == true;
         let can_control = self.online && loaded && peer["level"] == 2;
@@ -471,7 +633,10 @@ impl Link {
             } else {
                 format!(
                     "{}  ·  {}",
-                    txt(&peer["label"]),
+                    match current_folder(&self.view) {
+                        "" => txt(&peer["label"]),
+                        folder => folder,
+                    },
                     match txt(&self.view["model"]) {
                         "" => "Codex",
                         model => model,
@@ -544,7 +709,7 @@ impl Link {
                 )
                 .0
                 {
-                    ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
+                    show_picker(&ctx, &self.target, false);
                 }
                 if fork_slot {
                     let rect = head
@@ -591,15 +756,28 @@ impl Link {
                     if self.composing() {
                         self.commit_edit(None);
                     }
-                    self.action(&ctx, "new", "");
+                    if array(&self.view["projects"]).is_empty() {
+                        self.action(&ctx, "new", "");
+                    } else {
+                        show_picker(&ctx, &self.target, true);
+                    }
                 }
             }
             rule(ui, head.left_bottom(), head.width());
         }
         let available = r.height() - head.height() - card_h;
         let approval = control && !binding && !phone && self.view["approval"].is_string();
-        let progress =
-            (approval || busy) && !loading && !unavailable && !phone && available >= 134.;
+        let prompt = control
+            && !binding
+            && !phone
+            && self.view["messageAckSupported"] == true
+            && self.supports_send(SendMode::Steer)
+            && questions::pending(&self.view).is_some();
+        let progress = (approval || busy && !prompt)
+            && !loading
+            && !unavailable
+            && !phone
+            && available >= 134.;
         let tools = control
             && navigation
             && self.view["prefs"].is_object()
@@ -613,15 +791,14 @@ impl Link {
         let stats_h = if stats { options::STATS_HEIGHT } else { 0. };
         let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
         let padding = 13.;
-        let primary = self.primary_send();
-        let both = primary == SendMode::Steer && self.supports_send(SendMode::Queue);
-        let queue_above = both && progress && !approval && r.width() < 420.;
-        let send_width = if primary == SendMode::Steer { 82. } else { 62. };
-        let buttons_width = if voice {
-            0.
+        // A busy turn accepts an immediate, turn-bound follow-up. Never
+        // silently turn a tap on Send into an item for a future turn.
+        let primary = if self.supports_send(SendMode::Steer) {
+            SendMode::Steer
         } else {
-            send_width + if both && !queue_above { 72. } else { 0. }
+            SendMode::Send
         };
+        let buttons_width = if voice && !busy { 0. } else { 64. };
         let can_send = control
             && !waiting
             && !binding
@@ -632,9 +809,12 @@ impl Link {
             } else {
                 !self.inputs[5].trim().is_empty()
             };
-        let mut enqueue = false;
         let echo = self.pending_here();
         let hide_sent = echo
+            && self
+                .text_receipt
+                .as_ref()
+                .is_none_or(|p| p.choice.is_none())
             && self
                 .send_pending
                 .as_ref()
@@ -743,25 +923,7 @@ impl Link {
                     self.action(&ctx, "allow", "");
                 }
             } else {
-                let stop = if queue_above { 57. } else { 78. };
-                let mut end = info.right() - stop;
-                if queue_above {
-                    let queue = info.with_max_x(end - 6.).with_min_x(end - 70.);
-                    end = queue.left();
-                    enqueue = action(
-                        ui,
-                        queue,
-                        (
-                            "queue",
-                            &self.pin,
-                            txt(&self.view["turn"]),
-                            self.capture.generation(),
-                        ),
-                        SendMode::Queue.label(en),
-                        Tone::Subtle,
-                        can_send,
-                    );
-                }
+                let end = info.right();
                 let count = self.view["queuedCount"].as_u64().unwrap_or_default();
                 let status = if count > 0 {
                     format!("{} {count}", l("排队中", "Queued"))
@@ -780,20 +942,19 @@ impl Link {
                     14.,
                     palette(ui).gold,
                 );
-                if control
-                    && action(
-                        ui,
-                        info.with_min_x(info.right() - stop),
-                        ("stop", txt(&self.view["turn"])),
-                        l("停止", "Stop"),
-                        Tone::Danger,
-                        !binding,
-                    )
-                {
-                    self.action(&ctx, "stop", "");
-                }
             }
         }
+        let (pinned, answer) = if prompt {
+            pinned(
+                ui,
+                self,
+                &mut middle,
+                en,
+                !waiting && !voice && self.send_pending.is_none() && uploading.is_none(),
+            )
+        } else {
+            (None, None)
+        };
         let key = (&self.target, txt(&self.view["thread"]));
         let mut list = area(ui, middle, ("history", key));
         let mut from_turn = None;
@@ -839,7 +1000,7 @@ impl Link {
                                 true,
                             )
                         {
-                            ctx.data_mut(|d| d.insert_temp(picker_id(), self.target.clone()));
+                            show_picker(&ctx, &self.target, false);
                         }
                         if action(
                             ui,
@@ -872,7 +1033,7 @@ impl Link {
                     return;
                 }
                 let rows = array(&self.view["rows"]);
-                if rows.is_empty() && !approval && !echo {
+                if rows.is_empty() && !approval && !echo && self.confirmed_echoes.is_empty() {
                     empty(
                         ui,
                         Art::Terminal,
@@ -904,7 +1065,7 @@ impl Link {
                     ui,
                     rows,
                     en,
-                    (show_fork, &mut reply),
+                    (show_fork, &mut reply, pinned),
                     self.destination
                         .as_ref()
                         .filter(|_| control)
@@ -912,16 +1073,13 @@ impl Link {
                     None,
                 );
                 picked = reply.picked;
-                if echo
-                    && let Some((_, text)) = self.send_pending.as_ref()
-                    && let Some(local) = &self.mobile_echo
+                for (local, accepted) in self
+                    .confirmed_echoes
+                    .iter()
+                    .map(|e| (e, true))
+                    .chain(self.mobile_echo.iter().filter(|_| echo).map(|e| (e, false)))
                 {
-                    let matches = |row: &&V| {
-                        row["user"] == true
-                            && row["text"] == text.as_str()
-                            && (local.file.is_none() || row["files"].is_array())
-                    };
-                    if rows.iter().filter(matches).count() <= local.previous {
+                    if accepted || !local.seen(rows) {
                         let t = if ui.style().animation_time > 0. {
                             (local.started.elapsed().as_secs_f32() / 0.18).min(1.)
                         } else {
@@ -940,7 +1098,11 @@ impl Link {
                             center(
                                 ui,
                                 line.with_min_x(line.right() - 122.),
-                                l("正在发送…", "Sending…"),
+                                if accepted {
+                                    l("电脑已接收", "Received")
+                                } else {
+                                    l("正在发送…", "Sending…")
+                                },
                                 12.,
                                 palette(ui).sub,
                             );
@@ -961,6 +1123,23 @@ impl Link {
             true,
             0.,
         );
+        if let Some(choice) = answer {
+            self.submit_bound(
+                &ctx,
+                &choice.text,
+                SendMode::Steer,
+                Some((&choice.id, &choice.picks)),
+            );
+            if self.pending_here()
+                && self
+                    .text_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.choice.is_some())
+            {
+                self.show_echo(None);
+                latest::follow(&ctx, &transcript);
+            }
+        }
         if let Some(text) = picked {
             self.commit_edit(None);
             self.queued = false;
@@ -1061,27 +1240,13 @@ impl Link {
             } else {
                 self.composer(ui, edit, hint);
             }
-            if !voice {
+            if !voice || busy {
                 let send = send.with_min_y(send.bottom() - 50.);
-                let send = if both && !queue_above && uploading.is_none() && !waiting {
-                    let [queue, primary] = split(send, send_width);
-                    enqueue = action(
-                        ui,
-                        queue,
-                        (
-                            "queue",
-                            &self.pin,
-                            txt(&self.view["turn"]),
-                            self.capture.generation(),
-                        ),
-                        SendMode::Queue.label(en),
-                        Tone::Subtle,
-                        can_send,
-                    );
-                    primary
-                } else {
-                    send
-                };
+                let stop = busy
+                    && !phone
+                    && (voice
+                        || hide_sent
+                        || self.inputs[5].trim().is_empty() && !self.capture.ready());
                 if binding {
                     let retry = self.can_retry_view();
                     if action(
@@ -1110,56 +1275,54 @@ impl Link {
                         self.cancel_upload();
                         ctx.request_repaint();
                     }
-                } else if enqueue
-                    || action(
+                } else if stop {
+                    let guarded = self
+                        .last_mobile_send
+                        .is_some_and(|start| recent_send(ui, start));
+                    if compose_action(
                         ui,
                         send,
-                        (
-                            "send",
-                            primary,
-                            &self.target,
-                            &self.pin,
-                            txt(&self.view["turn"]),
-                            self.capture.generation(),
-                        ),
-                        if waiting || self.send_pending.is_some() && !self.pending_here() {
-                            l("请稍候", "Wait")
-                        } else {
-                            primary.label(en)
-                        },
-                        Tone::Solid,
-                        can_send,
-                    )
-                {
-                    let mode = if enqueue { SendMode::Queue } else { primary };
+                        ("stop", &self.target, &self.pin, txt(&self.view["turn"])),
+                        en,
+                        true,
+                        !binding && !guarded,
+                    ) {
+                        self.action(&ctx, "stop", "");
+                    }
+                } else if waiting || self.send_pending.is_some() && !self.pending_here() {
+                    action(
+                        ui,
+                        send,
+                        "await-send",
+                        l("请稍候", "Wait"),
+                        Tone::Subtle,
+                        false,
+                    );
+                } else if compose_action(
+                    ui,
+                    send,
+                    (
+                        "send",
+                        primary,
+                        &self.target,
+                        &self.pin,
+                        txt(&self.view["turn"]),
+                        self.capture.generation(),
+                    ),
+                    en,
+                    false,
+                    can_send,
+                ) {
+                    let mode = primary;
                     let name = self.capture.display_name().map(str::to_owned);
                     if self.capture.ready() {
                         self.send_file(&ctx, en, mode);
                     } else {
                         self.send_message(&ctx, en, mode);
                     }
-                    if let Some((_, text)) = self.send_pending.as_ref()
-                        && self.pending_here()
-                    {
-                        let mut row = json!({"user":true,"text":text});
-                        if let Some(file) = &name {
-                            row["files"] = json!([file]);
-                        }
-                        let previous = array(&self.view["rows"])
-                            .iter()
-                            .filter(|r| {
-                                r["user"] == true
-                                    && r["text"] == *text
-                                    && (name.is_none() || r["files"].is_array())
-                            })
-                            .count();
+                    if self.pending_here() {
+                        self.show_echo(name);
                         latest::follow(&ctx, &transcript);
-                        self.mobile_echo = Some(super::LocalEcho {
-                            row,
-                            file: name,
-                            previous,
-                            started: Instant::now(),
-                        });
                         ctx.request_repaint();
                     }
                     if self.send_pending.is_some() && self.composing() {
@@ -1189,10 +1352,13 @@ impl Link {
             en,
             uploads && !binding && !waiting && self.send_pending.is_none(),
         );
-        let picking = ctx.data(|d| d.get_temp::<String>(picker_id()));
-        if let Some(id) = picking {
-            if switch && self.target == id {
-                match picker(ui, en, self) {
+        let picking = ctx.data(|d| d.get_temp::<Picker>(picker_id()));
+        if let Some(picking) = picking {
+            if switch
+                && self.target == picking.target
+                && (!picking.projects || !array(&self.view["projects"]).is_empty())
+            {
+                match picker(ui, en, self, picking.projects) {
                     Some(PickerAction::Open(id)) => self.action(&ctx, "open", &id),
                     Some(PickerAction::Rewind) => self.request_rewind(&ctx),
                     None => {}
@@ -1200,6 +1366,34 @@ impl Link {
             } else {
                 dismiss(&ctx);
             }
+        }
+    }
+}
+
+impl Link {
+    fn show_echo(&mut self, name: Option<String>) {
+        if let Some((_, text)) = &self.send_pending {
+            let mut row = json!({"user":true,"text":text});
+            if let Some(file) = &name {
+                row["files"] = json!([file]);
+            }
+            let mut local = super::LocalEcho {
+                row,
+                file: name,
+                previous: 0,
+                started: Instant::now(),
+            };
+            local.previous = array(&self.view["rows"])
+                .iter()
+                .filter(|r| local.matches(r))
+                .count()
+                + self
+                    .confirmed_echoes
+                    .iter()
+                    .filter(|e| local.matches(&e.row))
+                    .count();
+            self.last_mobile_send = Some(local.started);
+            self.mobile_echo = Some(local);
         }
     }
 }

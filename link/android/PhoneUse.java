@@ -18,6 +18,10 @@ import static icu.demacia1314.codex.CoreProcess.obj;
 /** Local, one-shot requests. No event logging, coordinates or remote IPC. */
 public final class PhoneUse extends AccessibilityService {
     private static volatile PhoneUse service;
+    private static java.lang.ref.WeakReference<CoreHost> pending=new java.lang.ref.WeakReference<>(null);
+    static boolean bound() {return service!=null;}
+    static void awaitConnection(CoreHost host) {pending=new java.lang.ref.WeakReference<>(host);}
+    static void forget(CoreHost host) {if(pending.get()==host)pending.clear();}
     private volatile CoreHost owner;
     private WindowManager wm;
     private WindowManager.LayoutParams params;
@@ -57,13 +61,22 @@ public final class PhoneUse extends AccessibilityService {
     @Override protected void onServiceConnected() {
         wm=getSystemService(WindowManager.class);
         service=this;
+        CoreHost ready=pending.get();
+        if(ready!=null)ready.finishPhoneSetup();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
     @Override public void onInterrupt() { if(owner!=null) owner.disablePhone(); }
-    @Override public void onDestroy() {
+    private void unbindOwner() {
         if(owner!=null) owner.disablePhone();
-        reader.shutdownNow();
         if(service==this) service=null;
+    }
+    @Override public boolean onUnbind(Intent intent) {
+        unbindOwner();
+        return super.onUnbind(intent);
+    }
+    @Override public void onDestroy() {
+        unbindOwner();
+        reader.shutdownNow();
         super.onDestroy();
     }
     static boolean active(CoreHost a) {
@@ -193,7 +206,8 @@ public final class PhoneUse extends AccessibilityService {
         handler.removeCallbacks(timeout);
         if(hud!=null) {
             hud.animate().cancel();
-            if(hud.isAttachedToWindow())wm.removeViewImmediate(hud);
+            try { if(hud.isAttachedToWindow())wm.removeViewImmediate(hud); }
+            catch(RuntimeException ignored) { /* Display or service already disconnected. */ }
         }
         hud=null;
     }

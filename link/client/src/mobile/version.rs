@@ -1,5 +1,5 @@
 use super::*;
-use crate::updates::Stage;
+use crate::updates::{Failure, Stage};
 
 impl Link {
     pub(super) fn version(&mut self, ui: &mut Ui, en: bool) {
@@ -20,6 +20,11 @@ impl Link {
                 format!("{} v{v}", l("发现新版本", "Available")),
                 l("下载更新", "Download"),
                 palette(ui).mint,
+            ),
+            Stage::Streaming(mib) => (
+                format!("{} {mib} MiB", l("已下载", "Received")),
+                l("取消", "Cancel"),
+                palette(ui).sky,
             ),
             Stage::Downloading(n) => (
                 format!("{} {n}%", l("正在下载", "Downloading")),
@@ -46,8 +51,19 @@ impl Link {
                 l("重试", "Retry"),
                 palette(ui).gold,
             ),
-            Stage::Failed => (
-                l("更新未完成，请重试", "Update failed. Try again.").into(),
+            Stage::Failed(reason) => (
+                match reason {
+                    Failure::Network => l("下载中断", "Download interrupted"),
+                    Failure::Manifest => l("校验清单不可用", "Manifest unavailable"),
+                    Failure::TooLarge => l("更新包超出上限", "APK exceeds size limit"),
+                    Failure::Storage => l("无法写入安装包", "Cannot save APK"),
+                    Failure::Checksum => l("安装包校验失败", "Checksum mismatch"),
+                    Failure::Package => l("安装包或签名不匹配", "APK or signature mismatch"),
+                    Failure::Blocked => l("系统阻止安装", "Install blocked"),
+                    Failure::Incompatible => l("设备不兼容", "Incompatible APK"),
+                    Failure::Installer => l("系统安装失败", "Installation failed"),
+                }
+                .into(),
                 l("重试", "Retry"),
                 palette(ui).rose,
             ),
@@ -100,6 +116,35 @@ impl Link {
             self.updater.act(ui.ctx());
         }
         match &self.updater.stage {
+            Stage::Failed(reason) => {
+                let help = match reason {
+                    Failure::Network | Failure::Manifest => l(
+                        "请检查网络或系统代理，然后重试。",
+                        "Check the connection and system proxy, then retry.",
+                    ),
+                    Failure::TooLarge => l(
+                        "请从 GitHub 发布页下载完整 APK。",
+                        "Download the full APK from GitHub Releases.",
+                    ),
+                    Failure::Storage => l(
+                        "请检查可用存储空间后重试。",
+                        "Check available storage and try again.",
+                    ),
+                    Failure::Checksum | Failure::Package => l(
+                        "已拒绝安装。请重新检查官方版本。",
+                        "Installation stopped. Check the official release again.",
+                    ),
+                    Failure::Blocked | Failure::Installer => l(
+                        "请检查系统的安装权限和设备限制。",
+                        "Check installation permissions and device restrictions.",
+                    ),
+                    Failure::Incompatible => l(
+                        "请确认手机支持 ARM64 和当前 Android 版本。",
+                        "Check ARM64 support and the required Android version.",
+                    ),
+                };
+                body(ui, help, 13., palette(ui).sub);
+            }
             Stage::Ready(_) => {
                 body(
                     ui,

@@ -102,7 +102,7 @@ pub struct App {
     rewind: Option<(String, String, usize)>,
     cache: CommonMarkCache,
     notice: String,
-    media_export: Option<mpsc::Receiver<Result<(), String>>>,
+    media_export: Option<attachments::Export>,
     voice: Option<voice::Session>,
     discovery: Option<providers::Discovery>,
     provider_ui: providers::Editor,
@@ -462,7 +462,16 @@ impl App {
             && !terminal_focus
             && self.page == Page::Chat
             && ctx.memory(|m| m.focused().is_none_or(|id| id == Id::new("draft")));
-        self.chat.media.protect(&self.chat.images);
+        // Consume copy before an editor under the modal can replace the
+        // clipboard with its text selection in the same frame.
+        if let Some(path) = &self.chat.media.expanded
+            && attachments::copy_shortcut(ctx)
+        {
+            self.chat.media.image_action = Some((crate::media::ImageAction::Copy, path.clone()));
+        }
+        self.chat
+            .media
+            .protect(&self.chat.images, &self.chat.active.cwd);
         if crate::media::paste_target(ctx, composer) {
             match self.chat.media.clipboard(ctx) {
                 Ok(files) => self.add_files(files),
@@ -499,7 +508,7 @@ impl App {
                 self.save_draft();
             }
             if ctx.input_mut(|i| i.consume_key(chord, Key::D)) {
-                self.shelf.show(ctx);
+                self.shelf.show(ctx, &self.chat.active.cwd);
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::B)) {
                 self.sidebar = !self.sidebar;
@@ -1064,15 +1073,27 @@ impl App {
                 }
                 Ok(
                     view @ ("settings" | "theme" | "settings-narrow" | "fonts" | "fonts-small"
-                    | "fonts-light" | "fonts-max" | "shortcuts" | "proxy-on" | "proxy-off"),
+                    | "fonts-light" | "fonts-max" | "shortcuts" | "proxy-on" | "proxy-off"
+                    | "proxy-custom" | "proxy-custom-small"),
                 ) => {
+                    if matches!(view, "proxy-custom" | "proxy-custom-small") {
+                        let route = codex_link::network::Route::custom("127.0.0.1:7890").unwrap();
+                        self.chat.core_route = Some(route.clone());
+                        self.settings.set_network_route(&route);
+                        self.edit.set_network_route(&route);
+                        self.settings.dark = view == "proxy-custom";
+                        self.edit.dark = self.settings.dark;
+                        if view == "proxy-custom-small" {
+                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 550.)));
+                        }
+                    }
                     if view == "proxy-on" {
-                        self.chat.core_system_proxy = Some(true);
+                        self.chat.core_route = Some(codex_link::network::Route::System);
                         self.settings.dark = true;
                         self.edit.dark = true;
                     }
                     if view == "proxy-off" {
-                        self.chat.core_system_proxy = Some(true);
+                        self.chat.core_route = Some(codex_link::network::Route::System);
                         self.settings.disable_proxy = true;
                         self.edit.disable_proxy = true;
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(790., 550.)));
@@ -1108,20 +1129,80 @@ impl App {
                     }
                 }
                 Ok(
-                    "thread" | "terminal" | "narrow" | "light" | "summary" | "access" | "agents"
-                    | "find" | "files" | "files-narrow" | "git" | "git-narrow" | "archive"
-                    | "drafts" | "queue" | "media" | "media-hover" | "history-menu" | "background"
-                    | "commands-closed" | "commands-open" | "commands-find" | "commands-small"
-                    | "output" | "output-small" | "output-light" | "mcp-log" | "instructions"
-                    | "activity" | "effort-picker" | "welcome" | "access-picker" | "selector-small"
-                    | "effort-small" | "link-preview" | "approval" | "agent-table"
-                    | "agent-table-light" | "agent-table-small" | "approval-small" | "short-titles"
-                    | "agent-strip" | "agent-cards" | "baseline" | "current" | "skill-create"
-                    | "mcp-create" | "rewind" | "split" | "rename-title" | "interrupted"
-                    | "missing-reply" | "effort-light" | "snippets" | "snippets-light"
-                    | "snippets-small" | "snippets-long" | "references" | "fork" | "fork-small"
-                    | "questions" | "questions-light" | "questions-small" | "fork-light"
-                    | "frame-scroll" | "latest" | "latest-light",
+                    "thread"
+                    | "terminal"
+                    | "narrow"
+                    | "light"
+                    | "summary"
+                    | "access"
+                    | "agents"
+                    | "find"
+                    | "files"
+                    | "files-narrow"
+                    | "git"
+                    | "git-narrow"
+                    | "archive"
+                    | "drafts"
+                    | "queue"
+                    | "media"
+                    | "media-hover"
+                    | "image-menu"
+                    | "image-menu-light"
+                    | "history-menu"
+                    | "background"
+                    | "commands-closed"
+                    | "commands-open"
+                    | "commands-find"
+                    | "commands-small"
+                    | "output"
+                    | "output-small"
+                    | "output-light"
+                    | "mcp-log"
+                    | "instructions"
+                    | "activity"
+                    | "effort-picker"
+                    | "welcome"
+                    | "workspace-top"
+                    | "workspace-top-small"
+                    | "workspace-bottom-light"
+                    | "access-picker"
+                    | "selector-small"
+                    | "effort-small"
+                    | "link-preview"
+                    | "approval"
+                    | "agent-table"
+                    | "agent-table-light"
+                    | "agent-table-small"
+                    | "approval-small"
+                    | "short-titles"
+                    | "agent-strip"
+                    | "agent-cards"
+                    | "baseline"
+                    | "current"
+                    | "skill-create"
+                    | "mcp-create"
+                    | "rewind"
+                    | "split"
+                    | "rename-title"
+                    | "interrupted"
+                    | "missing-reply"
+                    | "effort-light"
+                    | "snippets"
+                    | "snippets-light"
+                    | "snippets-small"
+                    | "snippets-long"
+                    | "references"
+                    | "link-menu"
+                    | "fork"
+                    | "fork-small"
+                    | "questions"
+                    | "questions-multi"
+                    | "questions-light"
+                    | "questions-small"
+                    | "fork-light"
+                    | "frame-scroll"
+                    | "latest"
+                    | "latest-light",
                 ) => {
                     self.settings.dark = !matches!(
                         std::env::var("VIEW").as_deref(),
@@ -1131,6 +1212,8 @@ impl App {
                             | "agent-table-light"
                             | "fork-light"
                             | "questions-light"
+                            | "workspace-bottom-light"
+                            | "image-menu-light"
                             | "output-light"
                             | "latest-light")
                     );
@@ -1144,6 +1227,7 @@ impl App {
                             | "snippets-small"
                             | "fork-small"
                             | "questions-small"
+                            | "workspace-top-small"
                             | "commands-small"
                             | "output-small"
                             | "agent-table-small"
@@ -1273,12 +1357,24 @@ impl App {
                                 )
                                 .into();
                             }
+                            "link-menu" => {
+                                self.chat.entries.truncate(2);
+                                self.chat.entries[0].body = tr(
+                                    "告诉我启动检查写在哪里，顺便给个预览入口。",
+                                    "Where is the startup check? I'd also like the preview link.",
+                                )
+                                .into();
+                                self.chat.entries[1].body=tr(
+                                    "启动检查在 [启动流程](src/startup.rs#L42-L48) 的第 42–48 行。\n\n也可以打开 [本地预览](http://localhost:4173) 或回到 [上次讨论](codex://threads/01234567-89ab-4cde-8fed-123456789abc)。",
+                                    "See [the startup check](src/startup.rs#L42-L48) on lines 42–48.\n\nYou can also open the [local preview](http://localhost:4173) or return to [the previous conversation](codex://threads/01234567-89ab-4cde-8fed-123456789abc)."
+                                ).into();
+                            }
                             "references" => {
                                 self.chat.draft="codex://threads/01234567-89ab-4cde-8fed-123456789abc 接管这个对话，再试一下语音和图片。".into();
                                 self.chat.history[1].id =
                                     "01234567-89ab-4cde-8fed-123456789abc".into();
                                 self.chat.entries.truncate(2);
-                                self.chat.entries[0].body="手机端那个对话框那里可以学一下微信，点小键盘快捷转语音，附件只需要拍照或者文件，UI也重构一下。拍照进去可以录视频。注意一定要高性能，没bug".into();
+                                self.chat.entries[0].body="这张地图需要一条经过车库、充电站和海边灯塔的路线。请把出发点标在车库门口，沿途显示剩余里程，最后再加一段夜间模式的说明。".into();
                                 self.chat.entries[1].body = "已经保留了你的草稿。".into();
                                 self.chat.entries.push(crate::chat::Entry {
                                     user: true,
@@ -1412,7 +1508,8 @@ impl App {
                                         .to_string(),
                                 ]);
                             }
-                            "questions" | "questions-light" | "questions-small" => {
+                            "questions" | "questions-light" | "questions-small"
+                            | "questions-multi" => {
                                 let title = tr(
                                     "这次检查完成后，想先看哪一项？",
                                     "What would you like to review first?",
@@ -1424,13 +1521,42 @@ impl App {
                                 );
                                 self.chat.entries.clear();
                                 self.chat.draft.clear();
+                                self.chat.ready = true;
+                                self.chat.loaded = true;
+                                self.chat.busy = true;
+                                self.chat.turn = "view-question".into();
+                                let (title, options) =
+                                    if std::env::var("VIEW").as_deref() == Ok("questions-multi") {
+                                        (
+                                            "想看哪些内容？",
+                                            vec![
+                                                "运行结果",
+                                                "改动对比",
+                                                "检查记录",
+                                                "测试报告",
+                                                "性能分析",
+                                                "错误日志",
+                                                "受影响文件",
+                                                "后续建议",
+                                            ],
+                                        )
+                                    } else {
+                                        (title, vec![first, second])
+                                    };
                                 for item in [
                                     serde_json::json!({"id":"do","type":"userMessage","content":[{"type":"text","text":tr("检查新版本的启动速度","Check startup time for the new build")}]}),
                                     serde_json::json!({"id":"c1","type":"commandExecution","command":r#"powershell -Command "[Console]::OutputEncoding = [Text.UTF8Encoding]::new(); $OutputEncoding = [Text.UTF8Encoding]::new(); cargo test --release""#,"aggregatedOutput":"startup ... ok\nwarm_start ... ok\n","exitCode":0,"status":"completed"}),
-                                    serde_json::json!({"id":"ask","type":"agentMessage","phase":"final_answer","delivery":"async","text":format!("{title}\n- {first}\n- {second}"),"questions":[{"title":title,"options":[first,second]}]}),
+                                    serde_json::json!({"id":"ask","type":"agentMessage","phase":"final_answer","delivery":"async","text":format!("{title}\n- {}",options.join("\n- ")),"questions":[{"title":title,"options":options}]}),
                                 ] {
-                                    self.chat.entries.push(
-                                        crate::chat::Entry::parse(&item, "view-question").unwrap(),
+                                    self.chat.dispatch_packet(
+                                        ctx,
+                                        serde_json::json!({
+                                            "method":"item/completed","params":{
+                                                "threadId":self.chat.active.id,
+                                                "turnId":self.chat.turn,
+                                                "item":item
+                                            }
+                                        }),
                                     );
                                 }
                             }
@@ -1465,6 +1591,15 @@ impl App {
                                 if view == "commands-find" {
                                     self.find.open("paint_switch");
                                 }
+                            }
+                            "image-menu" | "image-menu-light" => {
+                                self.chat.media.expanded = Some(
+                                    std::env::current_dir()
+                                        .unwrap()
+                                        .join("test.png")
+                                        .display()
+                                        .to_string(),
+                                );
                             }
                             "media" | "media-hover" => {
                                 let base = std::env::current_dir().unwrap();
@@ -1686,7 +1821,23 @@ impl App {
                             }
                         }
                     }
-                    if std::env::var("VIEW").as_deref() == Ok("welcome") {
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("workspace-top" | "workspace-top-small" | "workspace-bottom-light")
+                    ) {
+                        self.chat.active.cwd = r"D:\Projects\game_server".into();
+                        self.settings.projects = [
+                            r"E:\Lab\playground",
+                            r"D:\Projects\Warmpix",
+                            r"G:\experiments\2026\Warmpix",
+                        ]
+                        .map(String::from)
+                        .to_vec();
+                    }
+                    if matches!(
+                        std::env::var("VIEW").as_deref(),
+                        Ok("welcome" | "workspace-top" | "workspace-top-small")
+                    ) {
                         self.chat.active.id.clear();
                         self.chat.entries.clear();
                         self.chat.window = 0;

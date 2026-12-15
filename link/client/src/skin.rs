@@ -67,8 +67,8 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "Message not accepted. Draft kept. Check the chat before retrying.",
         ),
         "Session expired" => l(
-            "登录已失效，请重新登录 Link。",
-            "Your session ended. Sign in to Link again.",
+            "登录已失效，请重新登录 codex.rs 账号。",
+            "Your session ended. Sign in with your codex.rs account again.",
         ),
         transport::OFFLINE => l("连接中断，正在重连…", "Connection lost. Reconnecting…"),
         "Network unavailable" | "Could not reach Link. Check your connection and try again." => l(
@@ -80,8 +80,8 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "Secure connection unavailable. Check your clock and network.",
         ),
         "Check username and password" => l(
-            "登录失败，请检查 Link 账号和密码。",
-            "Sign-in failed. Check your Link username and password.",
+            "登录失败，请检查 codex.rs 账号和密码。",
+            "Sign-in failed. Check your codex.rs username and password.",
         ),
         "Username unavailable" => l(
             "此账号不可用，请换一个账号名。",
@@ -100,8 +100,8 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "Too many attempts. Please wait before trying again.",
         ),
         "Friend request unavailable" => l(
-            "申请未发送，请核对对方的 Link 账号和已有申请。",
-            "Request not sent. Check the Link username and your pending requests.",
+            "申请未发送，请核对对方的 codex.rs 账号和已有申请。",
+            "Request not sent. Check the codex.rs username and your pending requests.",
         ),
         "Device offline" => l(
             "目标设备已离线，请在它上线后重试。",
@@ -242,7 +242,7 @@ pub(super) fn thread_menu(ui: &mut Ui, en: bool, device: &str, view: &V) -> Opti
                 "" => tr(en, "新对话", "New chat"),
                 title => title,
             };
-            let state = task_label(txt(&item["state"]), en);
+            let state = task_label(item, en);
             let named;
             let label = if state.is_empty() {
                 label

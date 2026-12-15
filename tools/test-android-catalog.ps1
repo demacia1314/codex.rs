@@ -1,18 +1,23 @@
 # Run the Android org.json integration checks on a named development AVD.
 param(
     [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$Serial,
-    [string]$Sdk = "$PSScriptRoot/../target/android-tools",
-    [string]$Platform = "$Sdk/android-35/android.jar",
-    [string]$BuildTools = "$Sdk/android-15",
+    [string]$Sdk,
+    [string]$Platform,
+    [string]$BuildTools,
     [string]$Archive,
     [ValidatePattern('^[0-9a-f]{40}([0-9a-f]{24})?$')][string]$Revision
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell can evaluate default parameter expressions before
+# PSScriptRoot is available when started with -File.
+if (!$Sdk) { $Sdk = "$PSScriptRoot/../target/android-tools" }
+if (!$Platform) { $Platform = "$Sdk/android-35/android.jar" }
+if (!$BuildTools) { $BuildTools = "$Sdk/android-15" }
 $adb = (Resolve-Path -LiteralPath "$Sdk/platform-tools/adb.exe").Path
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 if ((& $adb -s $Serial shell getprop ro.kernel.qemu) -ne '1') { throw 'Expected a running emulator' }
 $sources = (Get-ChildItem -LiteralPath "$root/link/android" -Filter '*.java' -File).FullName
-$sources += "$root/link/android/tests/CatalogCheck.java","$root/link/android/tests/AccountCheck.java","$root/link/android/tests/PhoneCheck.java","$root/link/android/tests/MediaCheck.java"
+$sources += "$root/link/android/tests/CatalogCheck.java","$root/link/android/tests/AccountCheck.java","$root/link/android/tests/PhoneCheck.java","$root/link/android/tests/MediaCheck.java","$root/link/android/tests/ProjectImportCheck.java","$root/link/android/tests/ResponsesCheck.java"
 $hash = ((Get-FileHash -LiteralPath $sources).Hash -join '')
 $id = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($hash)))).Hash.Substring(0,16)
 $work = (New-Item -ItemType Directory -Path "$root/target/catalog-check/$id" -Force).FullName

@@ -218,7 +218,9 @@ async fn download(
 ) -> Option<File> {
     let total = meta["size"].as_u64().filter(|n| (1..=MAX).contains(n))?;
     let name = meta["name"].as_str().filter(|n| valid(n))?;
-    fs::create_dir_all(&folder).ok()?;
+    if !folder.is_dir() {
+        return None;
+    }
     let path = folder.join(format!("{}-{}", random_id()?, local_name(name)));
     let mut out = fs::File::create_new(&path).ok()?;
     let mut file = File {
@@ -264,7 +266,7 @@ impl Link {
         &mut self,
         ctx: &Context,
         action: &V,
-        dir: PathBuf,
+        destination: impl FnOnce() -> Option<PathBuf> + Send + 'static,
         prepare: Prepare,
     ) -> bool {
         if self.mobile
@@ -283,7 +285,11 @@ impl Link {
             ctx,
             txt(&self.session["token"]),
             async move |ch: Channel| {
-                let file = download(&ch, &id, &meta, dir, prepare).await;
+                let file = if let Some(dir) = destination() {
+                    download(&ch, &id, &meta, dir, prepare).await
+                } else {
+                    None
+                };
                 ch.discard(id).await;
                 file
             },
@@ -580,6 +586,7 @@ impl Link {
             self.confirm = None;
         }
         let same = self.pending_here() && self.pin == upload.pin;
+        self.confirm_mobile_echo(accepted);
         let pending = self.send_pending.take();
         if accepted == Some(false) {
             if same && self.has_control() {

@@ -407,9 +407,11 @@ impl Chat {
                 self.rpc(method, params);
             }
             "/compact" if args.is_empty() => {
+                self.progress.exclusive_task = true;
                 self.rpc("thread/compact/start", json!({"threadId":thread}))
             }
             "/review" => {
+                self.progress.exclusive_task = true;
                 let target = review_target(args);
                 self.rpc(
                     "review/start",
@@ -435,6 +437,11 @@ impl Chat {
     }
 
     pub(super) fn consume_submission(&mut self) {
+        if std::mem::take(&mut self.progress.external_echo) {
+            self.echo = None;
+            self.progress.choice_in_flight = None;
+            return;
+        }
         self.refine_from_submission();
         if self.echo.take().is_none() {
             if self.draft == self.submitted {
@@ -492,6 +499,8 @@ impl Chat {
     }
     fn can_follow_up(&self) -> bool {
         !self.turn.is_empty()
+            && !self.progress.awaiting_start
+            && self.progress.pending_stop.is_none()
             && self.loading.is_none()
             && self.approvals.is_empty()
             && !self.pending.values().any(|method| {
@@ -514,11 +523,13 @@ impl Chat {
             && self.busy
             && !self.active.id.is_empty()
             && !self.link_loading
+            && !self.progress.exclusive_task
             && self.active.accepts_input != Some(false)
             && self.can_follow_up()
     }
 
-    // Keep a remotely authored follow-up out of local echo, input and undo state.
+    // A steer is echoed immediately and reconciled by the Core client id.
+    // A queue entry is rendered only by the separate queue UI.
     pub(crate) fn link_follow_up(&mut self, text: &str, file: Option<&str>, queue: bool) -> bool {
         if !self.link_can_follow_up()
             || (text.trim().is_empty() && file.is_none())
@@ -527,14 +538,18 @@ impl Chat {
             return false;
         }
         let files: Vec<String> = file.into_iter().map(str::to_owned).collect();
-        let Some(files) = self.media.prepare(&files) else {
+        let Some(prepared) = self.media.prepare(&files) else {
             return false;
         };
-        let mut params = self.follow_up_params(text, &files);
-        params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+        let mut params = self.follow_up_params(text, &prepared);
         if queue {
+            params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
             self.rpc("thread/queue/add", params);
         } else {
+            if self.echo.is_some() {
+                return false;
+            }
+            params["clientUserMessageId"] = json!(self.echo_external(text.to_owned(), files));
             params["expectedTurnId"] = json!(self.turn);
             self.rpc("turn/steer", params);
         }
@@ -542,6 +557,15 @@ impl Chat {
     }
 
     pub fn follow_up(&mut self, queue: bool) {
+        if !queue && self.progress.exclusive_task {
+            self.error = if crate::i18n::english() {
+                "Wait for review or compaction to finish. Your draft is saved."
+            } else {
+                "审查或压缩期间无法追发，草稿已保留。"
+            }
+            .into();
+            return;
+        }
         if !self.can_follow_up() || !self.has_input() || !self.check_send_route() {
             return;
         }

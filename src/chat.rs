@@ -20,6 +20,7 @@ pub(crate) use ending::{Reply, TurnEnd};
 mod form;
 mod library;
 mod live;
+mod pages;
 mod progress;
 pub use progress::Phase;
 pub mod quota;
@@ -90,27 +91,7 @@ pub enum Outcome {
     Stopped,
 }
 
-/// Only a complete, canonical local thread URI is a reference. Do not
-/// consume adjacent prose or treat other Codex routes as file names.
-pub(crate) fn thread_reference(text: &str) -> Option<(&str, &str)> {
-    const PREFIX: &str = "codex://threads/";
-    let uri = if text.starts_with('[') {
-        let (_, link) = text.split_once("](")?;
-        link
-    } else {
-        text
-    };
-    let rest = uri.strip_prefix(PREFIX)?;
-    let id = rest.get(..36)?;
-    uuid::Uuid::parse_str(id).ok()?;
-    let mut tail = &rest[36..];
-    if text.starts_with('[') {
-        tail = tail.strip_prefix(')')?;
-    } else if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || "-_/?#".contains(c)) {
-        return None;
-    }
-    Some((id, tail))
-}
+pub(crate) use codex_link::topic::thread_reference;
 
 #[derive(Clone, Default)]
 pub struct Thread {
@@ -269,7 +250,11 @@ fn error_message(error: &Value) -> String {
 }
 
 impl Entry {
+    #[cfg(any(test, feature = "ui-smoke"))]
     pub(crate) fn parse(item: &Value, turn_id: &str) -> Option<Self> {
+        Self::in_project(item, turn_id, "")
+    }
+    fn in_project(item: &Value, turn_id: &str, cwd: &str) -> Option<Self> {
         let mut entry = Self {
             turn_id: turn_id.to_owned(),
             id: text(&item["id"]),
@@ -284,7 +269,7 @@ impl Entry {
                     .iter()
                     .map(|part| match part["type"].as_str() {
                         Some("localImage" | "image") => {
-                            if let Some(path) = crate::media::image_source(part) {
+                            if let Some(path) = crate::media::image_source(part, cwd) {
                                 entry.media.push(path);
                                 String::new()
                             } else {
@@ -429,7 +414,7 @@ impl Entry {
                     entry.label.push_str(&format!(" · {ms} ms"));
                 }
                 let mut result = item[if mcp { "result" } else { "contentItems" }].clone();
-                crate::media::tool_images(&mut result, &mut entry.media);
+                crate::media::tool_images(&mut result, &mut entry.media, cwd);
                 let mut info = json!({"arguments":item["arguments"], "status":item["status"]});
                 if !result.is_null() {
                     info["result"] = result;
@@ -485,7 +470,7 @@ impl Entry {
                     entry.reply = Reply::Progress;
                 }
                 entry.label = crate::i18n::text("图片").into();
-                if let Some(path) = crate::media::image_source(item) {
+                if let Some(path) = crate::media::image_source(item, cwd) {
                     entry.media.push(path);
                 } else {
                     entry.body = item["failure"]["message"]
@@ -526,7 +511,7 @@ pub struct Chat {
     link_refreshes: HashMap<String, (String, u64)>,
     pending: HashMap<u64, &'static str>,
     pub ready: bool,
-    pub(crate) core_system_proxy: Option<bool>,
+    pub(crate) core_route: Option<codex_link::network::Route>,
     pub(crate) proxy_restart_pending: bool,
     pub(crate) check_terminals: bool,
     pub(crate) worker_update: WorkerUpdate,
@@ -577,6 +562,8 @@ pub struct Chat {
     worker_focus: String,
     pub loading: Option<(u64, Thread)>,
     history_read: Option<live::HistoryRead>,
+    page_reads: HashMap<u64, pages::Fetch>,
+    pub(crate) pages: pages::Window,
     pub(crate) navigation_error: Option<(Thread, String)>,
     pub busy: bool,
     pub tracked: bool,
@@ -652,7 +639,7 @@ impl Chat {
 
     pub fn with_engine(engine: Engine, settings: &Settings) -> Self {
         let mut chat = Self {
-            core_system_proxy: engine.local_system_proxy,
+            core_route: engine.local_route.clone(),
             engine,
             serial: 0,
             link_ready: false,
@@ -710,6 +697,8 @@ impl Chat {
             worker_focus: String::new(),
             loading: None,
             history_read: None,
+            page_reads: HashMap::new(),
+            pages: Default::default(),
             navigation_error: None,
             busy: false,
             tracked: false,
@@ -852,6 +841,8 @@ impl Chat {
             ..Default::default()
         };
         self.entries.clear();
+        self.pending.retain(|_, m| *m != "thread/older");
+        self.pages = Default::default();
         self.search_dirty_from = 0;
         self.diff.clear();
         self.plan.clear();
@@ -981,10 +972,15 @@ impl Chat {
         self.error.clear();
         self.busy = true;
         self.since = Instant::now();
-        self.rpc(
-            "thread/read",
-            json!({"threadId":self.active.id,"includeTurns":true}),
-        );
+        if self.link_loading {
+            self.read_tail(self.active.id.clone());
+        } else {
+            // Rejoining a live worker still needs a complete snapshot.
+            self.rpc(
+                "thread/read",
+                json!({"threadId":self.active.id,"includeTurns":true}),
+            );
+        }
         if self.link_loading && self.pending.contains_key(&self.serial) {
             self.link_read = Some((self.serial, Instant::now()));
         }
@@ -1184,6 +1180,16 @@ impl Chat {
         });
     }
 
+    fn turn_is_live(&mut self) {
+        self.progress.awaiting_start = false;
+        self.link_ready |= self.link_hold;
+        if let Some((id, source)) = self.progress.pending_stop.take()
+            && id == self.turn
+        {
+            self.request_stop(source);
+        }
+    }
+
     fn request_stop(&mut self, source: &'static str) {
         if !self.turn.is_empty() && !self.stopping() {
             if self.progress.awaiting_start {
@@ -1228,7 +1234,10 @@ impl Chat {
     fn disconnected(&mut self, message: String) {
         self.link_read = None;
         self.link_receipts.clear();
+        self.page_reads.clear();
+        self.pages.interrupt();
         for doc in &mut self.background {
+            doc.pages.interrupt();
             doc.link_read = None;
         }
         self.loading = None;
@@ -1244,7 +1253,7 @@ impl Chat {
         self.loaded = false;
         self.instructions = None;
         self.ready = false;
-        self.core_system_proxy = None;
+        self.core_route = None;
         self.proxy_restart_pending = false;
         self.worker_update = WorkerUpdate::Current;
         self.control = Default::default();
@@ -1378,7 +1387,16 @@ impl Chat {
         }
     }
 
-    fn receive_packet(&mut self, ctx: &Context, mut message: Value) {
+    fn receive_packet(&mut self, ctx: &Context, message: Value) {
+        self.receive_snapshot(ctx, message, None);
+    }
+
+    fn receive_snapshot(
+        &mut self,
+        ctx: &Context,
+        mut message: Value,
+        cursor: Option<pages::Cursor>,
+    ) {
         if message["worker"] == "networkDeferred" {
             self.check_terminals = message["checkTerminals"] == true;
             if self.worker_update == WorkerUpdate::Renewing {
@@ -1403,7 +1421,7 @@ impl Chat {
                 }
                 if message["workerState"].is_object() {
                     let renewing = self.worker_update == WorkerUpdate::Renewing;
-                    if self.core_system_proxy.is_some() || renewing {
+                    if self.core_route.is_some() || renewing {
                         self.worker_focus.clear();
                         self.control = Default::default();
                         // A fresh Core has no loaded threads. Keep the transcript,
@@ -1416,17 +1434,25 @@ impl Chat {
                         }
                     }
                     self.check_terminals = false;
-                    self.core_system_proxy = message["workerState"]["systemProxy"].as_bool();
-                    // A client may close between saving a new policy and retiring
-                    // an active Core. Reconcile the actual route on reattachment.
+                    use codex_link::network::Route;
+                    self.core_route = message["workerState"]["proxyRoute"]
+                        .as_str()
+                        .and_then(Route::parse)
+                        .or_else(|| {
+                            message["workerState"]["systemProxy"]
+                                .as_bool()
+                                .map(Route::system)
+                        });
+                    // A process can survive a setting change or an upgrade.
                     self.proxy_restart_pending = self
-                        .core_system_proxy
-                        .is_some_and(|s| s != codex_link::network::system_proxy());
+                        .core_route
+                        .as_ref()
+                        .is_some_and(|route| *route != codex_link::network::route());
                     self.restore = message["workerState"].clone();
                     let outdated = self.restore["version"]
                         .as_str()
                         .and_then(|s| semver::Version::parse(s).ok())
-                        .map_or(self.core_system_proxy.is_none(), |v| {
+                        .map_or(self.core_route.is_none(), |v| {
                             v < semver::Version::parse(crate::update::VERSION).unwrap()
                         });
                     self.worker_update = if !outdated {
@@ -1493,7 +1519,11 @@ impl Chat {
                     return;
                 }
                 if method == "history/read" {
-                    self.finish_navigation(id, &message);
+                    self.finish_navigation(id, &message, cursor);
+                    return;
+                }
+                if method == "thread/older" {
+                    self.prepend(id, &message, cursor);
                     return;
                 }
                 if self.library_response(id, &message) {
@@ -1558,6 +1588,16 @@ impl Chat {
                 let agent_list = self.agent_request == Some(id);
                 if agent_list {
                     self.agent_request = None;
+                }
+                if method == "turn/steer"
+                    && message["error"].is_null()
+                    && self.mismatched_link_steer(id, &message["result"])
+                {
+                    message["error"] = json!({"message": if crate::i18n::english() {
+                        "Core did not confirm this turn. Check the conversation before retrying."
+                    } else {
+                        "Core 未确认当前轮次。请先检查对话，再决定是否重试。"
+                    }});
                 }
                 if !message["error"].is_null() {
                     self.catalog_failed(method);
@@ -1643,6 +1683,11 @@ impl Chat {
                         }
                     }
                 } else {
+                    if method == "thread/read"
+                        && message["result"]["thread"]["id"] == self.active.id
+                    {
+                        self.pages = pages::Window::new(cursor);
+                    }
                     self.accept_response(method, std::borrow::Cow::Owned(message["result"].take()));
                 }
                 if !self.link_receipts.is_empty() {
@@ -1931,6 +1976,7 @@ impl Chat {
                     .or_else(|| result["serviceTier"].as_str())
                     .map(str::to_owned);
                 if method == "thread/fork" {
+                    self.pages = Default::default();
                     self.clear_agent_preview();
                     if let Some(id) = self.agent_request.take() {
                         self.pending.remove(&id);
@@ -1982,24 +2028,10 @@ impl Chat {
                 {
                     self.observe_agent_item(item, false);
                 }
-                self.entries = thread["turns"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|turn| {
-                        let mut entries: Vec<_> = turn["items"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|item| {
-                                self.parse_entry(item, turn["id"].as_str().unwrap_or_default())
-                            })
-                            .collect();
-                        ending::seal(&mut entries, turn, None, "");
-                        entries
-                    })
-                    .collect();
-                self.refine_title();
+                self.entries = self.history_rows(thread);
+                if !self.pages.more() {
+                    self.refine_title();
+                }
                 if branch.as_ref().is_some_and(|b| !b.rewind) {
                     self.name_branch();
                 }
@@ -2087,6 +2119,7 @@ impl Chat {
             }
             "thread/settings/update" => self.start_input(result),
             "turn/start" | "review/start" => {
+                self.link_ready |= self.link_hold && !self.turn.is_empty();
                 // If turn/started arrived first, the listener is already ready.
                 if self.busy && self.turn.is_empty() {
                     self.turn = text(&result["turn"]["id"]);
@@ -2351,6 +2384,28 @@ impl Chat {
         if self.active.id.is_empty() || params["threadId"] != self.active.id {
             return;
         }
+        if method == "turn/started"
+            && (params["turn"]["id"].as_str().is_none_or(str::is_empty)
+                || (self.progress.awaiting_start && params["turn"]["id"] != self.turn))
+        {
+            return;
+        }
+        // Reattaching to a worker can skip turn/started. A model or tool
+        // event on this exact turn proves it is live. Never unlock from an
+        // unrelated notification, a provisional user echo or a stale turn.
+        if self.progress.awaiting_start
+            && params["turnId"] == self.turn
+            && !self.turn.is_empty()
+            && (matches!(
+                method,
+                "item/agentMessage/delta" | "item/plan/delta" | "item/commandExecution/outputDelta"
+            ) || (matches!(method, "item/started" | "item/completed")
+                && params["item"]["type"]
+                    .as_str()
+                    .is_some_and(|t| !t.is_empty() && t != "userMessage")))
+        {
+            self.turn_is_live();
+        }
         self.observe_timing(method, params);
         if self.turn.is_empty() || params["turnId"].as_str().is_none_or(|t| t == self.turn) {
             self.progress.observe(method, params);
@@ -2395,12 +2450,7 @@ impl Chat {
                 self.meter.started(&self.turn);
                 self.busy = true;
                 self.index_current();
-                self.progress.awaiting_start = false;
-                if let Some((id, source)) = self.progress.pending_stop.take()
-                    && id == self.turn
-                {
-                    self.request_stop(source);
-                }
+                self.turn_is_live();
             }
             "turn/completed" => {
                 if !self.turn.is_empty() && params["turn"]["id"] != self.turn {
@@ -2467,7 +2517,7 @@ impl Chat {
                 );
                 let turn_id = params["turnId"].as_str().unwrap_or(&self.turn);
                 if let Some(mut entry) = self.parse_entry(item, turn_id) {
-                    if let Some(slot) = self.entries.iter().rposition(|prior| {
+                    let slot = if let Some(slot) = self.entries.iter().rposition(|prior| {
                         prior.id == entry.id && prior.turn_id == turn_id
                             || entry.user
                                 && prior.user
@@ -2498,9 +2548,32 @@ impl Chat {
                             entry.media = std::mem::take(&mut previous.media);
                         }
                         *previous = entry;
+                        slot
                     } else {
                         entry.born = Some(Instant::now());
                         self.entries.push(entry);
+                        self.entries.len() - 1
+                    };
+                    if self.busy && !self.turn.is_empty() && turn_id == self.turn {
+                        let row = &self.entries[slot];
+                        if row.user || row.reply == Reply::Final {
+                            if self.progress.question.is_some_and(|i| i < slot) {
+                                self.progress.question = None;
+                                self.link_ready = true;
+                            }
+                        } else if method == "item/completed"
+                            && !row.id.is_empty()
+                            && row
+                                .questions
+                                .as_deref()
+                                .is_some_and(|q| codex_link::questions::actionable(&row.body, q))
+                            && !self.entries[slot + 1..]
+                                .iter()
+                                .any(|e| e.user || e.reply == Reply::Final)
+                        {
+                            self.progress.question = Some(slot);
+                            self.link_ready = true;
+                        }
                     }
                 }
             }

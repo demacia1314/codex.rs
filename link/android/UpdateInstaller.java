@@ -77,7 +77,10 @@ public final class UpdateInstaller {
             if (next == null || !pkg.equals(next.packageName) || !version.equals(next.versionName)
                     || next.versionCode <= here.versionCode || here.signatures == null
                     || here.signatures.length == 0 || !Arrays.equals(here.signatures, next.signatures))
-                throw new SecurityException("Invalid upgrade");
+            {
+                finish(c, "package");
+                return;
+            }
 
             PackageInstaller service = pm.getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
@@ -107,7 +110,8 @@ public final class UpdateInstaller {
             }
         } catch (Exception e) {
             abandon(c, id);
-            finish(c,"failed");
+            finish(c, e instanceof java.io.IOException ? "storage" :
+                    e instanceof SecurityException ? "blocked" : "failed");
         } finally {
             file.delete();
         }
@@ -133,7 +137,15 @@ public final class UpdateInstaller {
                 return;
             }
             abandon(c, id);
-            finish(c, result == PackageInstaller.STATUS_FAILURE_ABORTED ? "cancelled" : "failed");
+            switch (result) {
+                case PackageInstaller.STATUS_FAILURE_ABORTED: finish(c,"cancelled"); break;
+                case PackageInstaller.STATUS_FAILURE_STORAGE: finish(c,"storage"); break;
+                case PackageInstaller.STATUS_FAILURE_BLOCKED: finish(c,"blocked"); break;
+                case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE: finish(c,"incompatible"); break;
+                case PackageInstaller.STATUS_FAILURE_INVALID:
+                case PackageInstaller.STATUS_FAILURE_CONFLICT: finish(c,"package"); break;
+                default: finish(c,"failed");
+            }
         }
     }
 }

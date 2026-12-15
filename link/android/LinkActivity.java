@@ -60,6 +60,7 @@ import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 public final class LinkActivity extends CoreHost {
     static { System.loadLibrary("codex_pocket"); }
     static native void signal(int event);
+    private static native String normalizeProxy(String value);
     private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8, INLINE_CHANGED = 32, NETWORK_READY = 256, LANGUAGE = 512;
     private int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
         MINT = 0xff32e7a1, FOCUS = 0xff28a87d, TEXT = 0xffedf5f4, MUTED = 0xff9eafaf;
@@ -108,7 +109,33 @@ public final class LinkActivity extends CoreHost {
         if (Build.VERSION.SDK_INT >= 30) {
             android.graphics.Insets stable = insets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            return new Rect(stable.left, stable.top, stable.right, stable.bottom);
+            Rect safe = new Rect(stable.left, stable.top, stable.right, stable.bottom);
+            android.view.DisplayCutout notch=insets.getDisplayCutout();
+            if (notch!=null) {
+                android.graphics.Insets glass=notch.getWaterfallInsets();
+                safe.set(Math.max(safe.left,glass.left),Math.max(safe.top,glass.top),
+                         Math.max(safe.right,glass.right),Math.max(safe.bottom,glass.bottom));
+            }
+            if (Build.VERSION.SDK_INT>=31) {
+                for(int corner=0; corner<4; corner++){
+                    android.view.RoundedCorner edge=insets.getRoundedCorner(corner);
+                    if(edge==null) continue;
+                    boolean left=corner==android.view.RoundedCorner.POSITION_TOP_LEFT ||
+                        corner==android.view.RoundedCorner.POSITION_BOTTOM_LEFT;
+                    boolean top=corner==android.view.RoundedCorner.POSITION_TOP_LEFT ||
+                        corner==android.view.RoundedCorner.POSITION_TOP_RIGHT;
+                    int x=left?safe.left:safe.right, y=top?safe.top:safe.bottom;
+                    int radius=edge.getRadius();
+                    if(x>=radius || y>=radius)continue;
+                    // Touch the circle at 45° when neither inset is large.
+                    // System bars may already clear most of the arc.
+                    int v=Math.max(y,CurveInsets.clearance(radius,x));
+                    int h=Math.max(x,CurveInsets.clearance(radius,v));
+                    if(top)safe.top=v; else safe.bottom=v;
+                    if(left)safe.left=h; else safe.right=h;
+                }
+            }
+            return safe;
         }
         Rect stable = new Rect(insets.getStableInsetLeft(), insets.getStableInsetTop(),
             insets.getStableInsetRight(), insets.getStableInsetBottom());
@@ -299,6 +326,7 @@ public final class LinkActivity extends CoreHost {
         super.onPause();
     }
     @Override protected void onDestroy() {
+        if(proxyDialog!=null)proxyDialog.dismiss();
         if (editor != null) editor.dismiss();
         closeInline(false);
         capture.destroy();
@@ -962,11 +990,60 @@ public final class LinkActivity extends CoreHost {
         signal(EDIT_CLOSED);
     }
 
+    private android.app.AlertDialog proxyDialog;
+    private void customProxy(){
+        if(isFinishing() || isDestroyed() || proxyDialog!=null)return;
+        LinearLayout box=new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22),dp(12),dp(22),dp(6));
+        EditText field=new EditText(this);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI|
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        field.setHint("127.0.0.1:7890");
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        field.setText(getSharedPreferences("pocket",MODE_PRIVATE).getString("customProxy",""));
+        field.setSelectAllOnFocus(true);
+        styleField(field);
+        box.addView(field,MATCH_PARENT,WRAP_CONTENT);
+        TextView hint=new TextView(this);
+        hint.setText(zh?"HTTP 代理 · 支持 HTTPS 请求":"HTTP proxy · Supports HTTPS traffic");
+        hint.setPadding(dp(2),dp(8),dp(2),0);
+        hint.setTextColor(MUTED);hint.setTypeface(font.current());hint.setTextSize(13);
+        box.addView(hint,MATCH_PARENT,WRAP_CONTENT);
+        android.app.AlertDialog form=dialog().setTitle(zh?"自定义代理":"Custom proxy")
+            .setView(box).setPositiveButton(zh?"应用":"Apply",null)
+            .setNegativeButton(zh?"取消":"Cancel",null).create();
+        proxyDialog=form;
+        form.setOnDismissListener(d->{if(proxyDialog==form)proxyDialog=null;});
+        form.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        form.show();
+        Button apply=form.getButton(android.content.DialogInterface.BUTTON_POSITIVE);
+        apply.setOnClickListener(v->{
+            String route=normalizeProxy(field.getText().toString());
+            if(route==null){
+                hint.setText(zh?"请输入主机和端口，不含账号或路径":"Enter host and port without credentials or paths");
+                hint.setTextColor(lightMode()?0xffa62d44:0xffff849b);
+                return;
+            }
+            NetworkRoute.preference(this,route);
+            refreshCoreRoute();
+            signal(NETWORK_READY);
+            form.dismiss();
+        });
+        field.setOnEditorActionListener((v,action,event)->action==EditorInfo.IME_ACTION_DONE && apply.performClick());
+        field.requestFocus();
+    }
+
     public static String proxyFor(String origin) { return NetworkRoute.select(origin); }
 
     public String bridge(String op,String data){
         if ("draftKey".equals(op)) return draftKey("save".equals(data));
         if ("proxy".equals(op)) {
+            if("custom".equals(data)){runOnUiThread(this::customProxy);return "editing";}
+            if(!data.isEmpty() && !"system".equals(data) && !"direct".equals(data))return "";
             String choice=NetworkRoute.preference(this,data);
             if (!data.isEmpty()) refreshCoreRoute();
             return choice;
@@ -982,6 +1059,13 @@ public final class LinkActivity extends CoreHost {
             if ("fontPath".equals(op))return font.path();
             if ("font".equals(op)){
                 runOnUiThread(()->font.choose("import".equals(data)));return "ok";
+            }
+            if ("providerPoll".equals(op))return takeProviderReply();
+            if ("providers".equals(op)){
+                org.json.JSONObject job=new org.json.JSONObject(data);
+                job.put("expires",android.os.SystemClock.elapsedRealtime()+15000L);
+                runOnUiThread(()->providerJob(job));
+                return "ok";
             }
             if ("corePoll".equals(op)) return corePoll();
             if ("core".equals(op)) {
@@ -1003,6 +1087,18 @@ public final class LinkActivity extends CoreHost {
             if(op.equals("presented")){runOnUiThread(this::firstPresentation);return "ok";}
             if(op.equals("motion")) return android.animation.ValueAnimator.areAnimatorsEnabled()?"on":"off";
             if(op.equals("locale")) return zh ? "zh" : "en";
+            if (op.equals("openWeb")) {
+                java.net.URI parsed=new java.net.URI(data);
+                if(data.length()>8192 || parsed.getHost()==null || parsed.getRawUserInfo()!=null ||
+                  !("https".equalsIgnoreCase(parsed.getScheme()) || "http".equalsIgnoreCase(parsed.getScheme())))return "";
+                android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(parsed.toASCIIString()));
+                intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+                runOnUiThread(()->{
+                    try { startActivity(intent); }
+                    catch(RuntimeException e) { android.widget.Toast.makeText(this,zh?"无法打开浏览器":"Cannot open browser",android.widget.Toast.LENGTH_SHORT).show(); }
+                });
+                return "ok";
+            }
             if (op.equals("copyUser") || op.equals("copyText")) {
                 boolean account = op.equals("copyUser");
                 android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);

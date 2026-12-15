@@ -824,6 +824,9 @@ mod placement {
                 if running {
                     app.chat.active.id = "chat".into();
                     app.chat.turn = "turn".into();
+                } else {
+                    app.chat.active.id.clear();
+                    app.chat.turn.clear();
                 }
                 let mut frame = |events| {
                     let input = RawInput {
@@ -838,7 +841,11 @@ mod placement {
                     "effort-picker",
                     "model-picker",
                     "workspace-picker",
+                    "welcome-workspace-picker",
                 ] {
+                    if name == "welcome-workspace-picker" && running {
+                        continue;
+                    }
                     for _ in 0..3 {
                         frame(vec![]);
                     }

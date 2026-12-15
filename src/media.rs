@@ -1,5 +1,6 @@
 //! File selection and decoding stay separate from RPC. Never interpret arbitrary
 //! text in a model response as a trusted path or fetch a remote image.
+pub(crate) mod workspace;
 use anyhow::{Context as _, Result, ensure};
 use eframe::egui::{self, ColorImage, TextureHandle};
 use image::{DynamicImage, ImageReader};
@@ -25,7 +26,7 @@ const MAX: u64 = 48 * 1024 * 1024;
 const MAX_TEXTURES: usize = 40;
 static DECODE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-pub fn image_source(item: &serde_json::Value) -> Option<String> {
+pub fn image_source(item: &serde_json::Value, cwd: &str) -> Option<String> {
     let path = item["savedPath"].as_str().or_else(|| item["path"].as_str());
     if let Some(p) = path.filter(|v| {
         !v.is_empty()
@@ -42,12 +43,12 @@ pub fn image_source(item: &serde_json::Value) -> Option<String> {
             .as_str()
             .filter(|url| url.starts_with("data:image/"))
     })?;
-    embedded_image(url)
+    embedded_image(url, cwd)
 }
 
 // Extract only protocol-defined image fields. Never follow URLs or paths in
 // tool text, and never send a megabyte of base64 through the text layouter.
-pub fn tool_images(result: &mut serde_json::Value, paths: &mut Vec<String>) {
+pub fn tool_images(result: &mut serde_json::Value, paths: &mut Vec<String>, cwd: &str) {
     let items = if result.is_array() {
         result.as_array_mut()
     } else if result.get("content").is_some() {
@@ -70,7 +71,7 @@ pub fn tool_images(result: &mut serde_json::Value, paths: &mut Vec<String>) {
         };
         if let Some(url) = part[key].as_str() {
             if paths.len() < 12
-                && let Some(file) = embedded_image(url)
+                && let Some(file) = embedded_image(url, cwd)
             {
                 paths.push(file);
                 part[key] = serde_json::json!("[image]");
@@ -80,7 +81,7 @@ pub fn tool_images(result: &mut serde_json::Value, paths: &mut Vec<String>) {
         }
     }
 }
-fn embedded_image(url: &str) -> Option<String> {
+fn embedded_image(url: &str, cwd: &str) -> Option<String> {
     let data = if url.starts_with("data:image/") {
         url.split_once(";base64,")?.1
     } else {
@@ -99,24 +100,26 @@ fn embedded_image(url: &str) -> Option<String> {
         _ => return None,
     };
     let digest = Sha256::digest(data.as_bytes());
-    let dest = crate::runtime::home()
-        .ok()?
-        .join("media")
-        .join(format!("output-{digest:x}.{kind}"));
+    let dir = workspace::folder(cwd).ok()?;
+    let dest = dir.join(format!("output-{digest:x}.{kind}"));
     let output = dest.display().to_string();
     let data = data.to_owned();
     // The visible entry can arrive before the write completes.
     let decode = move || -> Result<()> {
         use base64::Engine as _;
-        if dest.is_file() {
+        if workspace::existing(&dest) {
             return Ok(());
         }
         let raw = base64::engine::general_purpose::STANDARD.decode(data)?;
         ensure!(image::guess_format(&raw).is_ok());
-        std::fs::create_dir_all(dest.parent().unwrap())?;
-        let mut f = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
+        workspace::prepare(&dir)?;
+        let mut f = tempfile::NamedTempFile::new_in(dir)?;
         std::io::Write::write_all(&mut f, &raw)?;
-        f.persist_noclobber(dest)?;
+        if let Err(e) = f.persist_noclobber(&dest)
+            && !workspace::existing(&dest)
+        {
+            return Err(e.into());
+        }
         Ok(())
     };
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -202,20 +205,30 @@ pub fn split_user_text<'a>(mut body: &'a str, media: &mut Vec<String>) -> &'a st
     media[first..].reverse();
     body
 }
-fn temp(name: &str, kind: &str) -> Result<PathBuf> {
-    Ok(crate::runtime::home()?
-        .join("media")
-        .join(format!("{name}-{}.{kind}", uuid::Uuid::new_v4().simple())))
+fn temp(dir: &Path, name: &str, kind: &str) -> PathBuf {
+    dir.join(format!("{name}-{}.{kind}", uuid::Uuid::new_v4().simple()))
+}
+fn save_image(img: &DynamicImage, dest: &Path, format: image::ImageFormat) -> Result<()> {
+    let dir = dest.parent().context("Invalid image destination")?;
+    workspace::prepare(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    img.write_to(&mut file, format)?;
+    file.persist_noclobber(dest)?;
+    Ok(())
 }
 
-pub(crate) fn video_sheet(path: &str, full: bool) -> Result<(DynamicImage, String)> {
-    video_sheet_while_open(path, full, &|| false)
+pub(crate) fn video_sheet(
+    path: &str,
+    destination: Option<&Path>,
+) -> Result<(DynamicImage, String)> {
+    video_sheet_while_open(path, destination, &|| false)
 }
 fn video_sheet_while_open(
     path: &str,
-    full: bool,
+    destination: Option<&Path>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(DynamicImage, String)> {
+    let full = destination.is_none();
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -268,14 +281,21 @@ fn video_sheet_while_open(
         return Ok((image, path.to_owned()));
     }
     ensure!(!cancelled());
-    let dest = temp("frames", "jpg")?;
-    std::fs::create_dir_all(dest.parent().unwrap())?;
-    image.save(&dest)?;
+    let dest = temp(
+        destination.context("Missing video destination")?,
+        "frames",
+        "jpg",
+    );
+    save_image(&image, &dest, image::ImageFormat::Jpeg)?;
     // Keep one clear cover in the composer. The full contact sheet remains
     // the file used for zoom, export and the actual multimodal request.
     Ok((image.crop_imm(0, 0, w, h), dest.display().to_string()))
 }
 pub(crate) fn read(path: &str) -> Result<DynamicImage> {
+    read_image(path, None)
+}
+
+fn read_image(path: &str, rgba_limit: Option<u64>) -> Result<DynamicImage> {
     let p = Path::new(path);
     ensure!(
         p.is_absolute() && !path.starts_with(r"\\") && !path.starts_with("//"),
@@ -290,11 +310,49 @@ pub(crate) fn read(path: &str) -> Result<DynamicImage> {
     let mut d = r.into_decoder()?;
     use image::ImageDecoder;
     ensure!(d.total_bytes() <= 192 * 1024 * 1024);
+    if let Some(limit) = rgba_limit {
+        let (w, h) = d.dimensions();
+        ensure!(
+            u64::from(w) * u64::from(h) * 4 <= limit,
+            "Decoded image exceeds clipboard limit"
+        );
+    }
     let orientation = d.orientation()?;
     let mut img = DynamicImage::from_decoder(d)?;
     img.apply_orientation(orientation);
     Ok(img)
 }
+/// Recover the original oriented pixels. Clipboard content must never be
+/// taken from the (premultiplied, downscaled) GPU texture.
+fn clipboard_pixels(path: &str) -> Result<arboard::ImageData<'static>> {
+    ensure!(local_path(path), "Local paths only");
+    ensure!(
+        std::fs::metadata(path)?.len() <= MAX,
+        "Image exceeds 48 MiB"
+    );
+    let data = read_image(path, Some(160 * 1024 * 1024))?.into_rgba8();
+    Ok(arboard::ImageData {
+        width: data.width() as usize,
+        height: data.height() as usize,
+        bytes: data.into_raw().into(),
+    })
+}
+
+pub(crate) fn copy_image(path: &str) -> Result<()> {
+    let data = clipboard_pixels(path)?;
+    arboard::Clipboard::new()?.set_image(data)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ImageAction {
+    Preview,
+    Copy,
+    Save,
+    CopyPath,
+    Reveal,
+}
+
 pub struct Decoded {
     pixels: ColorImage,
     source: String,
@@ -304,6 +362,7 @@ fn decode(
     path: &str,
     clip: Option<arboard::ImageData<'static>>,
     large: bool,
+    workspace: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Decoded> {
     // A clipboard payload is the only copy until save() succeeds.
@@ -315,11 +374,12 @@ fn decode(
             clip.bytes.into_owned(),
         )
         .context("Invalid clipboard image")?;
-        std::fs::create_dir_all(Path::new(path).parent().unwrap())?;
-        img.save(path)?;
-        (DynamicImage::ImageRgba8(img), path.to_owned())
+        let img = DynamicImage::ImageRgba8(img);
+        save_image(&img, Path::new(path), image::ImageFormat::Png)?;
+        (img, path.to_owned())
     } else if video(path) {
-        video_sheet_while_open(path, large, cancelled)?
+        let dir = (!large).then(|| workspace::folder(workspace)).transpose()?;
+        video_sheet_while_open(path, dir.as_deref(), cancelled)?
     } else {
         if Path::new(path)
             .file_name()
@@ -384,8 +444,10 @@ pub struct Media {
     frame: Option<u64>,
     visible_after: u64,
     protected: Vec<String>,
+    project: String,
     full: Option<Preview>,
     pub expanded: Option<String>,
+    pub(crate) image_action: Option<(ImageAction, String)>,
     large: Option<(String, Preview)>,
 }
 fn launch(
@@ -393,7 +455,13 @@ fn launch(
     path: String,
     clip: Option<arboard::ImageData<'static>>,
     large: bool,
+    cwd: &str,
 ) -> Preview {
+    let project = if !large && video(&path) {
+        cwd.to_owned()
+    } else {
+        String::new()
+    };
     let (tx, rx) = mpsc::channel(1);
     let clipboard = clip.is_some();
     let ctx = ctx.clone();
@@ -408,7 +476,7 @@ fn launch(
         let watch = tx.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            decode(&path, clip, large, &|| watch.is_closed())
+            decode(&path, clip, large, &project, &|| watch.is_closed())
         })
         .await;
         if tx
@@ -457,7 +525,12 @@ impl Media {
         path
     }
     /// Called before drawing or pasting. Omit the copy on steady-state frames.
-    pub fn protect(&mut self, files: &[String]) {
+    pub fn protect(&mut self, files: &[String], cwd: &str) {
+        if self.project != cwd {
+            // Contact sheets are outputs, scoped to the destination project.
+            self.items.retain(|p, _| !video(p));
+            cwd.clone_into(&mut self.project);
+        }
         if self.protected != files {
             files.clone_into(&mut self.protected);
         }
@@ -509,7 +582,10 @@ impl Media {
             }
             self.items.insert(
                 path.into(),
-                (self.serial, launch(ctx, path.into(), None, false)),
+                (
+                    self.serial,
+                    launch(ctx, path.into(), None, false, &self.project),
+                ),
             );
         }
         let (tick, p) = self.items.get_mut(path).unwrap();
@@ -519,7 +595,10 @@ impl Media {
     }
     pub fn zoom(&mut self, ctx: &egui::Context, path: &str) -> &Preview {
         if self.large.as_ref().is_none_or(|(p, _)| p != path) {
-            self.large = Some((path.to_owned(), launch(ctx, path.into(), None, true)));
+            self.large = Some((
+                path.to_owned(),
+                launch(ctx, path.into(), None, true, &self.project),
+            ));
         }
         let (_, preview) = self.large.as_mut().unwrap();
         poll(ctx, preview);
@@ -554,7 +633,7 @@ impl Media {
         }
         let data = clipboard.get_image()?;
         ensure!(data.bytes.len() <= 160 * 1024 * 1024);
-        let dest = temp("paste", "png")?;
+        let dest = temp(&workspace::folder(&self.project)?, "paste", "png");
         let path = dest.display().to_string();
         self.access(ctx.cumulative_frame_nr());
         ensure!(
@@ -563,7 +642,10 @@ impl Media {
         );
         self.items.insert(
             path.clone(),
-            (self.serial, launch(ctx, path, Some(data), false)),
+            (
+                self.serial,
+                launch(ctx, path, Some(data), false, &self.project),
+            ),
         );
         Ok(vec![dest])
     }
@@ -616,6 +698,78 @@ pub fn message(m: &windows_sys::Win32::UI::WindowsAndMessaging::MSG) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_image() -> (tempfile::TempDir, String, image::RgbaImage) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("颜色, sample.png");
+        let original = image::RgbaImage::from_fn(2157, 9, |x, y| {
+            image::Rgba([x as u8, y as u8, 61, (x % 256) as u8])
+        });
+        original.save(&path).unwrap();
+        (dir, path.display().to_string(), original)
+    }
+
+    #[test]
+    fn image_copy_uses_original_pixels_and_rejects_invalid_or_oversized_input() {
+        let (_dir, path, original) = test_image();
+        let pixels = clipboard_pixels(&path).unwrap();
+        assert_eq!((pixels.width, pixels.height), (2157, 9));
+        assert_eq!(pixels.bytes.as_ref(), original.as_raw());
+        assert!(read_image(&path, Some(2157 * 9 * 4 - 1)).is_err());
+        assert!(clipboard_pixels(r"\\example\hidden\image.png").is_err());
+        assert!(clipboard_pixels("data:image/png;base64,a").is_err());
+        std::fs::write(&path, b"not an image").unwrap();
+        assert!(clipboard_pixels(&path).is_err());
+    }
+
+    #[test]
+    #[ignore = "Changes the process window station. Run this test alone."]
+    fn isolated_image_clipboard_round_trip() {
+        use windows_sys::Win32::{
+            System::StationsAndDesktops::{
+                CloseWindowStation, CreateWindowStationW, GetProcessWindowStation,
+                SetProcessWindowStation,
+            },
+            UI::WindowsAndMessaging::{CWF_CREATE_ONLY, WINSTA_ALL_ACCESS},
+        };
+        let (_dir, path, original) = test_image();
+        let name: Vec<_> = format!("codex-test-{}\0", uuid::Uuid::new_v4())
+            .encode_utf16()
+            .collect();
+        // A private station owns a different clipboard from the interactive
+        // user. Never make a clipboard call if either isolation step fails.
+        unsafe {
+            let prior = GetProcessWindowStation();
+            assert!(!prior.is_null());
+            let station = CreateWindowStationW(
+                name.as_ptr(),
+                CWF_CREATE_ONLY,
+                WINSTA_ALL_ACCESS as u32,
+                std::ptr::null(),
+            );
+            assert!(
+                !station.is_null() && prior != station,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            assert_ne!(SetProcessWindowStation(station), 0);
+            assert_eq!(GetProcessWindowStation(), station);
+            let result = std::panic::catch_unwind(|| {
+                copy_image(&path).unwrap();
+                let mut clipboard = arboard::Clipboard::new().unwrap();
+                let data = clipboard.get_image().unwrap();
+                assert_eq!((data.width, data.height), (2157, 9));
+                assert_eq!(data.bytes.as_ref(), original.as_raw());
+                assert!(clipboard.get_text().is_err());
+                assert!(clipboard.get().file_list().is_err());
+                assert!(copy_image(r"C:\missing\file\invalid.png").is_err());
+                assert_eq!(clipboard.get_image().unwrap().bytes, data.bytes);
+            });
+            assert_ne!(SetProcessWindowStation(prior), 0);
+            assert_ne!(CloseWindowStation(station), 0);
+            result.unwrap();
+        }
+    }
+
     fn pending_item(
         media: &mut Media,
         frame: u64,
@@ -639,7 +793,7 @@ mod tests {
             .map(|i| pending_item(&mut media, 10, i, i == 2))
             .collect();
         assert!(!media.reserve(false), "all entries in view");
-        media.protect(&["0".into()]);
+        media.protect(&["0".into()], "");
         media.expanded = Some("1".into());
         // Refresh the oldest evictable entry in the next frame.
         let ctx = egui::Context::default();
@@ -683,14 +837,16 @@ mod tests {
 
     #[test]
     fn cancelling_paste_thumbnail_still_saves_the_original_pixels() {
-        let path = std::env::temp_dir().join(format!("codex-preview-{}.png", uuid::Uuid::new_v4()));
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path().to_str().unwrap();
+        let path = temp(&workspace::folder(cwd).unwrap(), "paste", "png");
         let pixels = vec![21, 34, 57, 255];
         let image = arboard::ImageData {
             width: 1,
             height: 1,
             bytes: std::borrow::Cow::Owned(pixels.clone()),
         };
-        assert!(decode(path.to_str().unwrap(), Some(image), false, &|| true).is_err());
+        assert!(decode(path.to_str().unwrap(), Some(image), false, cwd, &|| true).is_err());
         let saved = image::open(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(saved.unwrap().to_rgba8().into_raw(), pixels);
@@ -743,11 +899,13 @@ mod tests {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
         let mut result = serde_json::json!({"content":[{"type":"image","data":data},{"type":"text","text":"example"},{"type":"image","data":"https://example.invalid/image.png"}]});
         let mut paths = Vec::new();
-        tool_images(&mut result, &mut paths);
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path().to_str().unwrap();
+        tool_images(&mut result, &mut paths, cwd);
         assert_eq!(paths.len(), 1);
         assert_eq!(
             Some(&paths[0]),
-            image_source(&serde_json::json!({"result":data})).as_ref()
+            image_source(&serde_json::json!({"result":data}), cwd).as_ref()
         );
         assert_eq!(result["content"][0]["data"], "[image]");
         assert_eq!(result["content"][1]["text"], "example");
@@ -757,9 +915,11 @@ mod tests {
     #[test]
     fn sampled_video_is_an_image_not_raw_video() {
         if let Ok(file) = std::env::var("CODEX_RS_TEST_VIDEO") {
-            let (full, original) = video_sheet(&file, true).unwrap();
+            let (full, original) = video_sheet(&file, None).unwrap();
             assert_eq!(original, file);
-            let (img, path) = video_sheet(&file, false).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let dir = workspace::folder(project.path().to_str().unwrap()).unwrap();
+            let (img, path) = video_sheet(&file, Some(&dir)).unwrap();
             assert!(full.width() > img.width() && full.height() > img.height());
             assert!(img.width() > 100 && img.height() > 100);
             let sheet = read(&path).unwrap();

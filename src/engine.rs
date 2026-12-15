@@ -19,8 +19,16 @@ pub mod worker;
 
 // Scope proxy overrides to the engine process, never the multithreaded UI or
 // other apps. Keep loopback relay keys off proxies, including on first launch.
-fn core_network(command: &mut Command, system: bool) {
-    if !system {
+fn core_network(command: &mut Command, route: &codex_link::network::Route) {
+    use codex_link::network::Route;
+    if let Route::Custom(_) = route {
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            command.env(name, route.as_str());
+        }
+        command.env("NO_PROXY", "localhost,127.0.0.0/8,127.0.0.1,::1");
+        return;
+    }
+    if *route == Route::Direct {
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
             command.env_remove(name);
         }
@@ -61,7 +69,7 @@ const HIDDEN: u32 = 0x08000000;
 pub struct Engine {
     pub events: mpsc::Receiver<Value>,
     pub persistent: bool,
-    pub(super) local_system_proxy: Option<bool>,
+    pub(super) local_route: Option<codex_link::network::Route>,
     pub(super) sessions: Option<PathBuf>,
     outbound: mpsc::UnboundedSender<Value>,
     handle: JoinHandle<()>,
@@ -85,7 +93,7 @@ impl Engine {
                 outbound,
                 events,
                 persistent: false,
-                local_system_proxy: None,
+                local_route: None,
                 sessions: None,
                 handle: tokio::spawn(async {}),
             },
@@ -110,12 +118,13 @@ impl Engine {
             .clone()
             .or_else(|| crate::runtime::home().ok())
             .map(|dir| dir.join("sessions"));
-        let system_proxy = codex_link::network::system_proxy();
+        let route = codex_link::network::route();
+        let local_route = (!persistent).then(|| route.clone());
         let handle = tokio::spawn(async move {
             let result = if persistent {
                 worker::connect(&ctx, &gateway, recv, &send).await
             } else {
-                run(&ctx, &gateway, home.as_deref(), recv, &send, system_proxy).await
+                run(&ctx, &gateway, home.as_deref(), recv, &send, &route).await
             };
             if let Err(error) = result {
                 let _ = send.send(json!({"method":"client/disconnected","params":{"message":format!("{error:#}")}})).await;
@@ -125,7 +134,7 @@ impl Engine {
         Self {
             events,
             persistent,
-            local_system_proxy: (!persistent).then_some(system_proxy),
+            local_route,
             sessions,
             outbound,
             handle,
@@ -396,7 +405,7 @@ async fn run(
     home: Option<&Path>,
     recv: mpsc::UnboundedReceiver<Value>,
     send: &mpsc::Sender<Value>,
-    system_proxy: bool,
+    route: &codex_link::network::Route,
 ) -> Result<()> {
     let home = match home {
         Some(home) => home.to_owned(),
@@ -417,7 +426,7 @@ async fn run(
     ];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     let mut command = Command::new(executable);
-    core_network(&mut command, system_proxy);
+    core_network(&mut command, route);
     command
         .current_dir(&home)
         .env("CODEX_HOME", &home)

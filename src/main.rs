@@ -81,7 +81,7 @@ fn run() -> anyhow::Result<()> {
         ..settings
     };
     i18n::activate(settings.language);
-    codex_link::network::set_system_proxy(!settings.disable_proxy);
+    codex_link::network::set_route(settings.network_route());
     let gateway = gateway::Gateway::new(settings.clone())?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--session-worker")) {
         let result = runtime.block_on(engine::worker::serve(gateway));

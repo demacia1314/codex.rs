@@ -94,18 +94,15 @@ impl App {
                     Err(error) => self.notice = error.to_string(),
                 }
             }
-            if ui
-                .pixel_small_button(tr("版本记录", "Release notes"))
-                .clicked()
-            {
-                ui.ctx().open_url(OpenUrl::new_tab(concat!(
-                    env!("CARGO_PKG_REPOSITORY"),
-                    "/releases"
-                )));
-            }
-            if ui.pixel_small_button(tr("源代码", "Source code")).clicked() {
-                ui.ctx()
-                    .open_url(OpenUrl::new_tab(env!("CARGO_PKG_REPOSITORY")));
+            for (caption, url) in [
+                (
+                    tr("版本记录", "Release notes"),
+                    concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+                ),
+                (tr("源代码", "Source code"), env!("CARGO_PKG_REPOSITORY")),
+            ] {
+                let hit = ui.pixel_small_button(caption);
+                files::links::interact(&hit, caption, url);
             }
         });
     }

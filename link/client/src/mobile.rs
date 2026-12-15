@@ -25,6 +25,40 @@ pub(super) struct LocalEcho {
     started: Instant,
 }
 
+impl LocalEcho {
+    fn matches(&self, row: &V) -> bool {
+        row["user"] == true
+            && self.row["text"] == row["text"]
+            && self.file.is_some() == row["files"].as_array().is_some_and(|a| !a.is_empty())
+    }
+    pub(super) fn seen(&self, rows: &[V]) -> bool {
+        rows.iter()
+            .filter(|row| self.matches(row))
+            .nth(self.previous)
+            .is_some()
+    }
+}
+
+impl Link {
+    pub(super) fn clear_mobile_echoes(&mut self) {
+        self.confirmed_echoes.clear();
+        self.mobile_echo = None;
+        self.last_mobile_send = None;
+    }
+    pub(super) fn confirm_mobile_echo(&mut self, accepted: Option<bool>) {
+        if let Some(echo) = self.mobile_echo.take()
+            && accepted == Some(true)
+            && self.pending_here()
+            && !echo.seen(array(&self.view["rows"]))
+        {
+            if self.confirmed_echoes.len() >= 12 {
+                self.confirmed_echoes.pop_front();
+            }
+            self.confirmed_echoes.push_back(echo);
+        }
+    }
+}
+
 fn inset(r: Rect) -> Rect {
     let pad = if r.width() < 330. { 12. } else { 18. };
     r.shrink2(vec2(pad, 0.))
@@ -53,6 +87,13 @@ fn brand(ui: &Ui, r: Rect) {
     }
 }
 
+const CHAT_TAB: usize = 3;
+
+fn tab_bar(bounds: Rect) -> Rect {
+    let height = if bounds.height() < 480. { 50. } else { 62. };
+    bounds.with_min_y((bounds.bottom() - height).max(bounds.top()))
+}
+
 fn navigation(
     ui: &Ui,
     r: Rect,
@@ -61,58 +102,121 @@ fn navigation(
     pending: usize,
     update_ready: bool,
 ) -> usize {
-    let row = r.height() < 55.;
+    let row = r.height() < 55. && r.width() > 440.;
     let mut selected = active;
-    let seg = r.width() / 3.;
+    let seg = r.width() / 4.;
     let p = ui.painter();
-    p.rect_filled(r, 0, palette(ui).face);
+    let colors = palette(ui);
+    let mut bg = p.clone();
+    // Paint continuously behind gesture navigation while keeping every
+    // hit target inside the actual non-rectangular display's safe area.
+    let screen = ui.ctx().content_rect();
+    bg.set_clip_rect(screen);
+    bg.rect_filled(screen.with_min_y(r.top()), 0, colors.face);
     rule(ui, r.min, r.width());
     let x = ui.ctx().animate_value_with_time(
-        ui.id().with("nav-x"),
-        active as f32,
+        Id::new("pocket-navigation-position"),
+        ((active + 1) % 4) as f32,
         ui.style().animation_time,
     );
-    block(
-        p,
-        pos2(r.left() + seg * (x + 0.5) - 20., r.top()),
-        40.,
-        3.,
-        palette(ui).mint,
-    );
+    let at = pos2(r.left() + seg * (x + 0.5), r.top());
+    let rail = Rect::from_center_size(at + vec2(0., 1.5), vec2(seg.min(35.), 3.));
+    p.rect_filled(rail, 0, colors.mint);
     let l = |a, b| tr(en, a, b);
-    for (i, (art, label)) in [
-        (Art::Monitor, l("设备", "Devices")),
-        (Art::Chat, l("好友", "Friends")),
-        (Art::Avatar, l("我的", "Me")),
+    for (slot, (tab, art, label)) in [
+        (CHAT_TAB, Art::Terminal, l("聊天", "Chat")),
+        (0, Art::Monitor, l("设备", "Devices")),
+        (1, Art::Chat, l("好友", "Friends")),
+        (2, Art::Avatar, l("我的", "Me")),
     ]
     .into_iter()
     .enumerate()
     {
-        let rec = Rect::from_min_size(r.min + vec2(seg * i as f32, 0.), vec2(seg, r.height()));
-        let (clicked, press) = hit(ui, rec, ("nav", i), label, true);
+        let rec = Rect::from_min_size(r.min + vec2(seg * slot as f32, 0.), vec2(seg, r.height()));
+        let (clicked, press) = hit(ui, rec, ("nav", tab), label, true);
         if clicked {
-            selected = i;
+            selected = tab;
         }
-        let energy = (1. - (i as f32 - x).abs()).clamp(0., 1.);
-        let center_pt = rec.center() + if row { vec2(-25., 0.) } else { vec2(0., -9.) };
-        paint(ui, art, center_pt, 25., energy - press);
+        let energy = (1. - (slot as f32 - x).abs()).clamp(0., 1.);
+        let pt = rec.center()
+            + if row {
+                vec2(-26., 0.)
+            } else {
+                vec2(0., -8. - energy * 1.5)
+            };
+        if energy > 0. || press > 0. {
+            panel(
+                p,
+                rec.shrink2(vec2(5., 4.)),
+                colors.mint.gamma_multiply(0.065 * energy + 0.08 * press),
+                Stroke::NONE,
+            );
+        }
+        paint(
+            ui,
+            art,
+            pt,
+            if r.height() < 55. { 21. } else { 25. },
+            energy - press,
+        );
         let title = if row {
-            rec.with_min_x(rec.left() + 29.)
+            rec.with_min_x(rec.left() + 28.)
         } else {
-            rec.with_min_y(rec.bottom() - 25.)
+            rec.with_min_y(rec.bottom() - 22.)
         };
         center(
             ui,
             title,
             label,
-            13.,
-            palette(ui).sub.lerp_to_gamma(palette(ui).mint, energy),
+            12.5,
+            colors.sub.lerp_to_gamma(colors.mint, energy),
         );
-        if (i == 0 && pending > 0) || (i == 2 && update_ready) {
-            block(p, center_pt + vec2(11., -11.), 7., 7., palette(ui).gold);
+        if (tab == 0 && pending > 0) || (tab == 2 && update_ready) {
+            block(p, pt + vec2(11., -11.), 7., 7., colors.gold);
         }
     }
     selected
+}
+
+fn appearance(ui: &mut Ui, en: bool) {
+    let light = !ui.visuals().dark_mode;
+    let row = space(ui, 56.);
+    let [title, choices] = split(row, (row.width() * 0.59).min(184.));
+    line(
+        ui,
+        title.left_center(),
+        title.width(),
+        tr(en, "主题", "Theme"),
+        15.,
+        palette(ui).text,
+    );
+    for (option, rect) in [false, true].into_iter().zip(pair(choices)) {
+        let selected = light == option;
+        let label = if option {
+            tr(en, "浅色", "Light")
+        } else {
+            tr(en, "深色", "Dark")
+        };
+        let (tap, press) = hit(ui, rect, ("appearance", option), label, true);
+        let t = ui.ctx().animate_bool_with_time(
+            ui.id().with(("appearance", option)),
+            selected,
+            ui.style().animation_time,
+        );
+        let p = palette(ui);
+        let edge = p.edge.lerp_to_gamma(p.mint, t);
+        panel(
+            ui.painter(),
+            rect.shrink2(vec2(1., 7. + press)),
+            p.raised.lerp_to_gamma(p.mint, t * 0.12),
+            Stroke::new(1_f32, edge),
+        );
+        center(ui, rect, label, 14., p.sub.lerp_to_gamma(p.mint, t));
+        if tap && !selected {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new("light-mode"), option));
+        }
+    }
 }
 
 // A small pixel skyline and a moving packet. Every sprite is nearest-neighbour
@@ -212,6 +316,12 @@ impl Link {
         }
     }
 
+    pub fn select_home_tab(&mut self, tab: usize) {
+        if tab < CHAT_TAB {
+            self.tab = tab;
+            self.confirm = None;
+        }
+    }
     pub(super) fn show_mobile(&mut self, ui: &mut Ui, en: bool) {
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         ui.spacing_mut().interact_size.y = 22.;
@@ -221,9 +331,8 @@ impl Link {
         let signed = self.logged_in();
         let remote = signed && !self.target.is_empty();
         let mut content = bounds;
-        if signed && !remote {
-            let nav_h = if bounds.height() < 480. { 48. } else { 66. };
-            let nav = bounds.with_min_y(bounds.bottom() - nav_h);
+        if !remote && bounds.height() >= 280. {
+            let nav = tab_bar(bounds);
             content.max.y = nav.top();
             let choice = navigation(
                 ui,
@@ -233,7 +342,11 @@ impl Link {
                 self.pending(),
                 self.updater.available(),
             );
-            if choice != self.tab {
+            if choice == CHAT_TAB && self.confirm.is_none() {
+                self.commit_edit(None);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("open-core"), true));
+            } else if choice != CHAT_TAB && choice != self.tab {
                 self.tab = choice;
                 self.confirm = None;
                 if self.online {
@@ -263,43 +376,29 @@ impl Link {
                 .id_salt(page)
                 .auto_shrink([false, false])
                 .show(&mut body, |ui| {
-                    #[cfg(target_os = "android")]
-                    {
-                        let [tools, theme] = split(space(ui, 44.), 68.);
-                        let [r, font] = split(tools, 48.);
-                        if action(ui, font, "ui-font", "Aa", Tone::Subtle, true) {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(Id::new("font-selector"), true));
-                        }
-                        let light = ui.visuals().dark_mode;
-                        let target = if light {
-                            tr(en, "浅色", "Light")
-                        } else {
-                            tr(en, "深色", "Dark")
-                        };
-                        if action(ui, theme, "switch-theme", target, Tone::Subtle, true) {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(Id::new("light-mode"), light));
-                        }
-                        let label = if r.width() < 190. {
-                            tr(en, "本机对话", "Codex Core")
-                        } else {
-                            tr(
-                                en,
-                                "本机对话   ·   Codex Core",
-                                "On device   ·   Codex Core",
-                            )
-                        };
-                        if action(ui, r, "local-core", label, Tone::Subtle, true) {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(Id::new("open-core"), true));
-                        }
-                        ui.add_space(8.);
-                    }
                     if signed {
                         self.home(ui, en);
+                    } else if self.tab == 2 {
+                        let top = space(ui, 51.);
+                        brand(ui, top);
+                        section(ui, tr(en, "设置", "Settings"));
+                        appearance(ui, en);
+                        proxy_row(ui, en, "");
+                        self.version(ui, en);
+                        ui.add_space(15.);
+                        let login = space(ui, 48.);
+                        if action(
+                            ui,
+                            login,
+                            "sign-in",
+                            tr(en, "登录", "Sign in"),
+                            Tone::Solid,
+                            true,
+                        ) {
+                            self.tab = 0;
+                        }
                     } else {
-                        self.auth_screen(ui, en, rect.height());
+                        self.auth_screen(ui, en, content.height());
                     }
                     ui.add_space(14.);
                 });
@@ -326,7 +425,9 @@ impl Link {
         body(
             ui,
             if register {
-                l("创建 Link 账号", "Create a Link account")
+                l("创建 codex.rs 账号", "Create a codex.rs account")
+            } else if self.tab == 1 {
+                l("登录后查看好友", "Sign in to see friends")
             } else {
                 l("连接你的设备", "Connect your devices")
             },
@@ -366,8 +467,8 @@ impl Link {
                     )
                 } else {
                     l(
-                        "登录账号 · 输入 Link 账号",
-                        "Username · Enter your Link username",
+                        "登录账号 · 输入 codex.rs 账号",
+                        "Username · Enter your codex.rs username",
                     )
                 },
             );
@@ -430,8 +531,8 @@ impl Link {
         body(
             ui,
             l(
-                "仅使用 Link 独立账号，请勿输入 OpenAI 密码或密钥。中继服务可读取同步内容。",
-                "Use a Link account only. Never enter an OpenAI password or key. The relay can read shared data.",
+                "请使用 codex.rs 账号。请勿输入 OpenAI 密码或密钥。中继服务可读取同步内容。",
+                "Use your codex.rs account. Never enter an OpenAI password or key. The relay can read shared data.",
             ),
             12.5,
             palette(ui).sub,
@@ -444,62 +545,83 @@ impl Link {
 }
 
 fn proxy_row(ui: &mut Ui, en: bool, status: &str) {
-    let r = space(ui, 64.).shrink2(vec2(0., 3.));
+    let r = space(ui, 84.);
     if !ui.is_rect_visible(r) {
         return;
     }
-    let on = network::system_proxy();
-    let label = tr(en, "使用系统代理", "Use system proxy");
-    let description = if !status.is_empty() {
-        status
-    } else if on {
-        tr(en, "跟随系统网络设置", "System default")
-    } else {
-        tr(en, "已关闭 · 直接连接", "Off · Direct connection")
-    };
+    let current = network::route();
     let c = palette(ui);
-    let (tap, press) = hit(ui, r, "network-route", label, true);
-    let p = ui.painter();
-    panel(
-        p,
-        r.shrink(press),
-        c.face.lerp_to_gamma(c.mint, 0.09 * press),
-        Stroke::NONE,
+    let title = tr(en, "网络代理", "Proxy");
+    let header = r.with_max_y(r.top() + 32.);
+    paint(
+        ui,
+        Art::Globe,
+        header.left_center() + vec2(12., 0.),
+        20.,
+        0.,
     );
-    paint(ui, Art::Globe, r.left_center() + vec2(24., 0.), 25., press);
-    let base = r.left_center() + vec2(47., 0.);
     line(
         ui,
-        base - vec2(0., 10.),
-        r.width() - 111.,
-        label,
-        15.5,
+        header.left_center() + vec2(30., 0.),
+        78.,
+        title,
+        14.,
         c.text,
     );
-    line(
-        ui,
-        base + vec2(0., 11.),
-        r.width() - 111.,
-        description,
-        12.5,
-        c.sub,
-    );
-    let t = ui.ctx().animate_bool_with_time(
-        ui.id().with("system-proxy"),
-        on,
-        ui.style().animation_time,
-    );
-    let track = Rect::from_center_size(r.right_center() - vec2(33., 0.), vec2(42., 22.));
-    panel(p, track, c.edge.lerp_to_gamma(c.mint, t), Stroke::NONE);
-    let knob = Rect::from_center_size(
-        track.left_center() + vec2(11. + 20. * t, 0.),
-        vec2(14., 14.),
-    );
-    panel(p, knob, c.text.lerp_to_gamma(c.ink, t), Stroke::NONE);
-    if tap {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(Id::new("system-proxy"), !on));
-        ui.ctx().request_repaint();
+    let suffix = if !status.is_empty() {
+        status
+    } else if matches!(current, network::Route::Custom(_)) {
+        current.as_str().trim_start_matches("http://")
+    } else {
+        ""
+    };
+    if !suffix.is_empty() {
+        line(
+            ui,
+            header.left_center() + vec2(108., 0.),
+            (r.width() - 110.).max(30.),
+            suffix,
+            12.,
+            c.sub,
+        );
+    }
+    let stride = (r.width() + 5.) / 3.;
+    for (i, (choice, label, selected)) in [
+        ("system", tr(en, "系统", "System"), current.is_system()),
+        (
+            "direct",
+            tr(en, "直连", "Direct"),
+            current == network::Route::Direct,
+        ),
+        (
+            "custom",
+            tr(en, "自定义", "Custom"),
+            matches!(current, network::Route::Custom(_)),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let slot =
+            Rect::from_min_size(r.min + vec2(i as f32 * stride, 32.), vec2(stride - 5., 46.));
+        let (tap, press) = hit(ui, slot, ("proxy", choice), label, true);
+        let fill = ui.ctx().animate_bool_with_time(
+            ui.id().with(("proxy-on", choice)),
+            selected,
+            ui.style().animation_time,
+        );
+        panel(
+            ui.painter(),
+            slot.shrink(1. + press),
+            c.raised.lerp_to_gamma(c.mint, 0.16 * fill + press * 0.10),
+            Stroke::new(1_f32, c.edge.lerp_to_gamma(c.mint, fill * 0.76)),
+        );
+        center(ui, slot, label, 14., if selected { c.mint } else { c.text });
+        if tap && (!selected || choice == "custom") {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new("proxy-route"), choice.to_owned()));
+            ui.ctx().request_repaint();
+        }
     }
 }
 

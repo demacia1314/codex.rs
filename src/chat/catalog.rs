@@ -601,7 +601,11 @@ impl Chat {
             "mcpServer/oauth/login" => catalog.oauth = text(&result["authorizationUrl"]),
             "mcpServer/tool/call" | "mcpServer/resource/read" => {
                 catalog.tool_media.clear();
-                crate::media::tool_images(result.to_mut(), &mut catalog.tool_media);
+                crate::media::tool_images(
+                    result.to_mut(),
+                    &mut catalog.tool_media,
+                    &self.active.cwd,
+                );
                 let mut output = serde_json::to_string_pretty(result.as_ref()).unwrap_or_default();
                 if let Some((boundary, _)) = output.char_indices().nth(65536) {
                     output.truncate(boundary);

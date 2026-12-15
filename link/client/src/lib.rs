@@ -2,6 +2,7 @@
 mod access;
 pub mod completions;
 mod desktop;
+pub mod hyperlink;
 pub mod latest;
 pub mod network;
 mod options;
@@ -9,6 +10,8 @@ pub use options::effort_color;
 #[path = "../../password.rs"]
 mod password;
 pub mod pixel;
+mod providers;
+pub use providers::{ProviderJob, ProviderProblem};
 pub mod questions;
 use questions::ReplyDraft;
 mod remote_branch;
@@ -16,9 +19,10 @@ mod remote_send;
 mod remote_sync;
 pub mod snippet;
 mod tokens;
+pub mod topic;
 pub use tokens::Tokens;
 mod transcript;
-pub use transcript::{attachment_label, voice_note};
+pub use transcript::{attachment_label, plain_links, voice_note};
 mod transfer;
 mod transport;
 use egui::*;
@@ -37,8 +41,27 @@ fn array(v: &V) -> &[V] {
 fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
     if english { en } else { zh }
 }
-fn task_label(state: &str, en: bool) -> &'static str {
-    match state {
+fn phase_label(phase: &str, en: bool) -> &'static str {
+    match phase {
+        "Sending" => tr(en, "发送中", "Sending"),
+        "Thinking" => tr(en, "思考中", "Thinking"),
+        "Waiting" => tr(en, "等待响应", "Waiting"),
+        "Answer" => tr(en, "等你回复", "Your reply"),
+        "Writing" => tr(en, "生成中", "Writing"),
+        "Preparing" => tr(en, "准备中", "Preparing"),
+        "Tool" => tr(en, "执行工具", "Tool"),
+        "Approval" => tr(en, "等待审批", "Approval"),
+        "Retry" => tr(en, "重试中", "Retrying"),
+        "Stopping" => tr(en, "停止中", "Stopping"),
+        _ => "",
+    }
+}
+fn task_label(row: &V, en: bool) -> &'static str {
+    let phase = phase_label(txt(&row["phase"]), en);
+    if !phase.is_empty() {
+        return phase;
+    }
+    match txt(&row["state"]) {
         "running" => tr(en, "运行中", "Running"),
         "review" => tr(en, "待确认", "Review"),
         "queued" => tr(en, "已排队", "Queued"),
@@ -98,16 +121,23 @@ pub struct Link {
     #[cfg(any(target_os = "android", test))]
     mobile_echo: Option<mobile::LocalEcho>,
     #[cfg(any(target_os = "android", test))]
+    confirmed_echoes: std::collections::VecDeque<mobile::LocalEcho>,
+    #[cfg(any(target_os = "android", test))]
+    last_mobile_send: Option<Instant>,
+    #[cfg(any(target_os = "android", test))]
     messages: mobile::rows::Cache,
     pub session: V,
+    providers: providers::Exchange,
     data: Arc<V>,
     target: String,
     pin: String,
     view: V,
     sync_wait: Option<remote_sync::Wait>,
     text_receipt: Option<remote_send::Receipt>,
+    answered: Option<(String, String)>,
     branch: Option<remote_branch::Pending>,
     tab: usize,
+    workspace: Option<desktop::ProjectPicker>,
     register: bool,
     inputs: [String; 6],
     busy: bool,
@@ -119,10 +149,10 @@ pub struct Link {
     queued: bool,
     save: bool,
     pub edit: Option<Editor>,
+    choice_filter: Option<(Context, Id)>,
     last: Instant,
     published: V,
     publishing: Option<V>,
-    read_after_publish: bool,
     urgent_publish: bool,
     loading_since: Option<Instant>,
     publish_retry: Option<Instant>,
@@ -152,16 +182,23 @@ impl Link {
             #[cfg(any(target_os = "android", test))]
             mobile_echo: None,
             #[cfg(any(target_os = "android", test))]
+            confirmed_echoes: Default::default(),
+            #[cfg(any(target_os = "android", test))]
+            last_mobile_send: None,
+            #[cfg(any(target_os = "android", test))]
             messages: Default::default(),
             session,
+            providers: Default::default(),
             data: Arc::default(),
             target: String::new(),
             pin: String::new(),
             view: V::Null,
             sync_wait: None,
             text_receipt: None,
+            answered: None,
             branch: None,
             tab: 0,
+            workspace: None,
             register: false,
             inputs,
             busy: false,
@@ -173,10 +210,10 @@ impl Link {
             queued: false,
             save: false,
             edit: None,
+            choice_filter: None,
             last: Instant::now(),
             published: V::Null,
             publishing: None,
-            read_after_publish: false,
             urgent_publish: false,
             loading_since: None,
             publish_retry: None,
@@ -214,11 +251,19 @@ impl Link {
             .iter()
             .filter(|r| r["allowed"] != true)
             .count()
+            + usize::from(self.providers.needs_attention())
     }
     pub fn commit_edit(&mut self, text: Option<String>) {
         if let Some(edit) = self.edit.take()
             && let Some(text) = text
         {
+            if edit.id == 6 {
+                if let Some((ctx, key)) = self.choice_filter.take() {
+                    ctx.data_mut(|d| d.insert_temp(key, text.chars().take(64).collect::<String>()));
+                    ctx.request_repaint();
+                }
+                return;
+            }
             if edit.multiline() && edit.destination != self.destination {
                 if let Some(key) = edit.destination {
                     self.cache_draft(key, text);
@@ -335,8 +380,10 @@ impl Link {
             self.capture.switch_draft(None, next.as_ref());
         }
         if next != self.destination {
+            self.answered = None;
             #[cfg(any(target_os = "android", test))]
             {
+                self.clear_mobile_echoes();
                 // An implicit scope change must not turn an in-flight transfer
                 // into a second sendable attachment. Back/Cancel is explicit.
                 self.abandon_upload();
@@ -380,6 +427,13 @@ impl Link {
         {
             self.queued = false;
         }
+        #[cfg(any(target_os = "android", test))]
+        if self.mobile
+            && let Some(rows) = view["rows"].as_array()
+        {
+            self.confirmed_echoes.retain(|e| !e.seen(rows));
+        }
+        questions::retire(&mut view, self.answered.as_ref());
         self.view = view;
     }
 
@@ -446,6 +500,9 @@ impl Link {
         self.error.clear();
     }
     pub fn back(&mut self, ctx: &Context) -> bool {
+        if self.dismiss_provider(ctx) {
+            return true;
+        }
         if self.confirm.take().is_some() {
             return true;
         }
@@ -476,9 +533,16 @@ impl Link {
         true
     }
     fn account(&mut self, v: V) {
+        if self.logged_in() || !v["token"].is_string() {
+            self.workspace = None;
+        }
+        self.providers = Default::default();
         self.transfers = Default::default();
         #[cfg(any(target_os = "android", test))]
-        self.retain_attachment_devices(|_| false);
+        {
+            self.retain_attachment_devices(|_| false);
+            self.clear_mobile_echoes();
+        }
         self.edit = None;
         self.drafts.clear();
         self.destination = None;
@@ -493,7 +557,6 @@ impl Link {
         self.note.clear();
         self.published = V::Null;
         self.publishing = None;
-        self.read_after_publish = false;
         self.urgent_publish = false;
         self.loading_since = None;
         self.publish_retry = None;
@@ -502,6 +565,7 @@ impl Link {
         self.pin.clear();
         self.sync_wait = None;
         self.text_receipt = None;
+        self.answered = None;
         self.branch = None;
         self.tab = 0;
         self.error.clear();
@@ -562,10 +626,6 @@ impl Link {
                         match result {
                             Ok(()) => {
                                 self.published = snapshot;
-                                // Publishing wakes an immediate sync. On a slow connection
-                                // another publish would cancel that read before the host
-                                // learns about new viewers, actions and pin changes.
-                                self.read_after_publish = true;
                             }
                             Err(after) => {
                                 // The server may have applied a request whose reply
@@ -604,6 +664,7 @@ impl Link {
                     };
                 }
                 Event::Done => self.error.clear(),
+                Event::ProviderFailed(id) => self.provider_failure(&id),
                 Event::ForkRejected(id) => self.reject_fork(&id),
                 Event::TextRejected(id) => self.finish_text(&id, None),
                 Event::FriendResult(ok) => {
@@ -647,7 +708,6 @@ impl Link {
                     }
                 }
                 Event::State(mut data) => {
-                    self.read_after_publish = false;
                     let resuming = !self.online;
                     let selected = data["device"] == self.target && txt(&data["pin"]) == self.pin;
                     if self.target.is_empty() || selected {
@@ -679,6 +739,15 @@ impl Link {
                         let control = array(&data["devices"]).iter().any(|d| {
                             d["id"] == self.target && d["connected"] == true && d["level"] == 2
                         });
+                        if control
+                            && !self.pin.is_empty()
+                            && self.pending_here()
+                            && data["delivery"].is_object()
+                        {
+                            self.text_ack(&data["delivery"]);
+                            #[cfg(any(target_os = "android", test))]
+                            self.upload_ack(&data["delivery"]);
+                        }
                         if !self.pin.is_empty() && !control {
                             // A read-only peer can only fetch the public view.
                             // Never leave or re-request the connection here.
@@ -707,7 +776,14 @@ impl Link {
                         }
                     }
                     for action in array(&data["actions"]) {
-                        if action["action"]["kind"] == "note" {
+                        if action["provider"].is_object() {
+                            self.provider_packet(
+                                ctx,
+                                txt(&action["source"]),
+                                &action["provider"],
+                                array(&data["devices"]),
+                            );
+                        } else if action["action"]["kind"] == "note" {
                             self.note = format!(
                                 "{} · {}",
                                 txt(&action["from"]),
@@ -720,10 +796,15 @@ impl Link {
                             actions.push(action.clone())
                         }
                     }
+                    // Consume private envelopes once. Do not retain them in the UI snapshot.
+                    if let Some(items) = data["actions"].as_array_mut() {
+                        items.retain(|item| !item["provider"].is_object());
+                    }
                     self.update_roster(data);
                 }
             }
         }
+        self.check_provider_time(ctx);
         self.poll_fork(ctx);
         self.poll_view(ctx);
         self.poll_text(ctx);
@@ -734,13 +815,20 @@ impl Link {
         }
         actions
     }
+    // The normal snapshot still carries the same receipt for older relays
+    // and for clients that missed this out-of-band update during reconnect.
+    pub fn report_deliveries(&mut self, ctx: &Context, items: Vec<V>) {
+        if self.logged_in() && self.online && !items.is_empty() {
+            self.send(ctx, json!({"op":"deliveries","items":items}));
+        }
+    }
+
     pub fn prioritize_publish(&mut self) {
         self.urgent_publish = true;
     }
 
     pub fn publish(&mut self, ctx: &Context, build: impl FnOnce() -> V) {
-        if !self.logged_in() || !self.online || self.publishing.is_some() || self.read_after_publish
-        {
+        if !self.logged_in() || !self.online || self.publishing.is_some() {
             return;
         }
         let now = Instant::now();
@@ -939,9 +1027,27 @@ impl Link {
         #[cfg(any(target_os = "android", test))]
         if self.mobile {
             self.show_mobile(ui, en);
-            return;
+        } else {
+            self.show_desktop(ui, en);
         }
+        #[cfg(not(any(target_os = "android", test)))]
         self.show_desktop(ui, en);
+        if let Some(value) = hyperlink::take(ui.ctx()) {
+            if let Some((id, "")) = topic::thread_reference(&value)
+                && array(&self.view["threads"])
+                    .iter()
+                    .any(|row| row["id"] == id)
+            {
+                self.action(ui.ctx(), "open", id);
+            } else {
+                self.error(tr(
+                    en,
+                    "请在原设备上打开此链接，长按可复制地址",
+                    "Open this link on its host or copy the address",
+                ));
+            }
+        }
+        self.provider_dialog(ui, en);
     }
     fn authenticate(&mut self, ctx: &Context, en: bool) {
         let l = |a, b| tr(en, a, b);
@@ -1296,7 +1402,12 @@ impl Link {
                         ui.weak(l("创建分支…", "Forking…"));
                     }
                     if button(ui, l("＋ 新对话", "+ New chat"), false) {
-                        self.action(&ctx, "new", "")
+                        if !shared && !array(&self.view["projects"]).is_empty() {
+                            self.workspace =
+                                Some(desktop::ProjectPicker::Folders(self.target.clone()));
+                        } else {
+                            self.action(&ctx, "new", "")
+                        }
                     }
                     if !self.binding_pin()
                         && self.view["busy"] == true
@@ -1316,6 +1427,12 @@ impl Link {
                 }
                 return;
             }
+            let pinned = (control
+                && !self.binding_pin()
+                && self.view["messageAckSupported"] == true
+                && self.supports_send(SendMode::Steer))
+            .then(|| questions::pending(&self.view).map(|(i, _)| i))
+            .flatten();
             let height = (ui.ctx().content_rect().height() * 0.4).clamp(156., 600.);
             let transcript = ScrollArea::vertical()
                 .id_salt(("remote", &self.target, txt(&self.view["thread"])))
@@ -1345,7 +1462,7 @@ impl Link {
                         ReplyDraft::default()
                     };
                     for (index, row) in rows.iter().enumerate() {
-                        if transcript::notice(ui, row, en) {
+                        if pinned == Some(index) || transcript::notice(ui, row, en) {
                             continue;
                         }
                         let user = row["user"] == true;
@@ -1375,7 +1492,16 @@ impl Link {
                                 }
                                 transcript::files(ui, row, en);
                                 if !txt(&row["text"]).is_empty() {
-                                    ui.add(Label::new(txt(&row["text"])).wrap().selectable(true));
+                                    let body = WidgetText::from(txt(&row["text"])).into_galley(
+                                        ui,
+                                        Some(TextWrapMode::Wrap),
+                                        ui.available_width(),
+                                        TextStyle::Body,
+                                    );
+                                    let r = ui.add(Label::new(body.clone()).selectable(true));
+                                    plain_links(ui, &body, r.rect.min, r.id, |r, label, url| {
+                                        hyperlink::handle(r, url, label, en, false)
+                                    });
                                 }
                             } else {
                                 ui.push_id(("link-message", index, txt(&row["text"])), |ui| {
@@ -1419,6 +1545,43 @@ impl Link {
             }
             if control {
                 self.remote_preferences(ui, en);
+            }
+            if let Some(i) = pinned {
+                let row = &self.view["rows"][i];
+                let key = (
+                    &self.target,
+                    &self.pin,
+                    txt(&row["turnId"]),
+                    txt(&row["questionId"]),
+                );
+                let picked = ScrollArea::vertical()
+                    .id_salt(("link-question", key))
+                    .max_height((ui.ctx().content_rect().height() * 0.30).clamp(112., 266.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(self.send_pending.is_none(), |ui| {
+                            questions::Choices::new(
+                                false,
+                                en,
+                                (ui.ctx().content_rect().height() * 0.30).clamp(112., 266.),
+                                row["multiAnswer"] == true,
+                            )
+                            .show(ui, key, &row["questions"])
+                        })
+                        .inner
+                    })
+                    .inner;
+                if let Some(picks) = picked
+                    && let Some(text) = questions::assemble(&row["questions"], &picks)
+                {
+                    let id = txt(&row["questionId"]).to_owned();
+                    self.submit_bound(&ctx, &text, SendMode::Steer, Some((&id, &picks)));
+                    if self.pending_here()
+                        && let Some(output) = &history
+                    {
+                        latest::follow(&ctx, output);
+                    }
+                }
             }
             if control && !self.binding_pin() && self.view["approval"].is_string() {
                 // Keep the approval buttons close to long requests. The
@@ -1814,26 +1977,17 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap()["view"], views);
     }
     #[test]
-    fn slow_read_after_publish_cannot_be_starved_by_streaming_snapshots() {
+    fn streaming_publishes_coalesce_without_waiting_a_full_poll_for_a_receipt() {
         let (mut l, ctx, emit, mut rx) = fixture();
         l.mobile = false;
-        l.last -= Duration::from_secs(1);
+        l.prioritize_publish();
         l.publish(&ctx, || json!({"sequence":1}));
         assert_eq!(rx.try_recv().unwrap()["view"]["sequence"], 1);
-        emit.send(Event::Published(Ok(()))).unwrap();
-        l.tick(&ctx);
         for _ in 0..8 {
-            l.last -= Duration::from_secs(1);
-            l.publish(&ctx, || panic!("a new snapshot would preempt sync"));
+            l.prioritize_publish();
+            l.publish(&ctx, || panic!("a second upload would race the first"));
         }
-        // User commands still preempt a hanging read. On the following sync
-        // only the latest frame is sent, without buffering intermediate data.
-        l.watch(&ctx, "other");
-        assert_eq!(rx.try_recv().unwrap()["device"], "other");
-        emit.send(Event::State(json!({"device":"other","devices":[
-            {"id":"other","online":true,"connected":true,"level":2}
-        ]})))
-        .unwrap();
+        emit.send(Event::Published(Ok(()))).unwrap();
         l.tick(&ctx);
         l.publish(&ctx, || json!({"sequence":10}));
         assert_eq!(rx.try_recv().unwrap()["view"]["sequence"], 10);

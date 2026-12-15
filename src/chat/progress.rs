@@ -7,6 +7,7 @@ pub enum Phase {
     Sending,
     #[default]
     Waiting,
+    Answer,
     Thinking,
     Tool,
     Writing,
@@ -18,21 +19,69 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Progress {
     phase: Phase,
+    // Only an event from this live turn can arm the reply panel. History
+    // replays, including older pages, never arm an interactive action.
+    pub(super) question: Option<usize>,
+    pub(super) choice_in_flight: Option<usize>,
+    pub(super) external_echo: bool,
     pub(super) idle_since: Option<Instant>,
     pub(super) probe: Option<(u64, String)>,
     last: Option<Instant>,
     // The start RPC can return a reserved ID before the core accepts interrupts.
     pub(super) awaiting_start: bool,
+    // Manual review and manual compaction are distinct Core task kinds.
+    // They cannot accept a steer even after a turn id has been assigned.
+    pub(super) exclusive_task: bool,
     pub(super) pending_stop: Option<(String, &'static str)>,
     // Only report a request sent by this client for this exact turn.
     pub(super) stop_request: Option<(String, &'static str)>,
 }
 
 impl Progress {
+    pub(super) fn resolve(
+        &self,
+        busy: bool,
+        turn: &str,
+        review: Option<&Value>,
+        retry: bool,
+        pending: &HashMap<u64, &'static str>,
+    ) -> Option<Phase> {
+        use Phase::*;
+        let waiting = |name: &str| pending.values().any(|m| *m == name);
+        if !busy && review.is_none() {
+            return None;
+        }
+        Some(
+            if self.pending_stop.is_some() || waiting("turn/interrupt") {
+                Stopping
+            } else if let Some(request) = review {
+                if request["method"] == "item/tool/requestUserInput" {
+                    Answer
+                } else {
+                    Approval
+                }
+            } else if waiting("turn/start") || waiting("turn/steer") {
+                Sending
+            } else if self.question.is_some() && !turn.is_empty() {
+                Answer
+            } else if retry {
+                Retry
+            } else if turn.is_empty() {
+                Preparing
+            } else {
+                self.phase
+            },
+        )
+    }
+
     pub(super) fn observe(&mut self, method: &str, p: &Value) {
         use Phase::*;
         let phase = match method {
             "turn/started" => Waiting,
+            "item/started" | "item/completed" if p["item"]["type"] == "enteredReviewMode" => {
+                self.exclusive_task = true;
+                Waiting
+            }
             "item/started" => match p["item"]["type"].as_str() {
                 Some("reasoning") => Thinking,
                 Some("agentMessage" | "userMessage" | "plan") => Waiting,
@@ -72,27 +121,87 @@ impl Chat {
     }
 
     pub fn phase(&self) -> Option<(Phase, u64)> {
-        use Phase::*;
-        if !self.busy {
-            return None;
+        self.progress
+            .resolve(
+                self.busy,
+                &self.turn,
+                self.approvals.front(),
+                !self.retry_status.is_empty(),
+                &self.pending,
+            )
+            .map(|p| {
+                (
+                    p,
+                    self.progress.last.unwrap_or(self.since).elapsed().as_secs(),
+                )
+            })
+    }
+
+    pub(crate) fn thread_phase(&self, id: &str) -> Option<Phase> {
+        if id == self.active.id {
+            return self.phase().map(|p| p.0);
         }
-        let phase = if !self.approvals.is_empty() {
-            Approval
-        } else if self.stopping() {
-            Stopping
-        } else if !self.retry_status.is_empty() {
-            Retry
-        } else if self.waiting("turn/start") || self.waiting("turn/steer") {
-            Sending
-        } else if self.turn.is_empty() {
-            Preparing
-        } else {
-            self.progress.phase
+        self.background.iter().find(|s| s.active.id == id)?.phase()
+    }
+
+    pub(crate) fn quick_question(&self) -> Option<(usize, &Entry)> {
+        let index = self.progress.question?;
+        let e = self.entries.get(index)?;
+        (self.busy
+            && !self.turn.is_empty()
+            && e.turn_id == self.turn
+            && e.questions.is_some()
+            && self.approvals.is_empty()
+            && !self.stopping())
+        .then_some((index, e))
+    }
+
+    pub(crate) fn choose_answer(&mut self, index: usize, picks: &[usize]) -> bool {
+        let Some((current, e)) = self.quick_question() else {
+            return false;
         };
-        Some((
-            phase,
-            self.progress.last.unwrap_or(self.since).elapsed().as_secs(),
-        ))
+        if index != current || self.echo.is_some() || !self.link_can_follow_up() {
+            return false;
+        }
+        let Some(answer) = e
+            .questions
+            .as_deref()
+            .and_then(|q| codex_link::questions::assemble(q, picks))
+        else {
+            return false;
+        };
+        if !self.check_send_route() {
+            return false;
+        }
+        // Fixed choices are literal text. They must not dispatch a slash
+        // command, resolve mentions, or carry an unfinished file attachment.
+        let mut params = engine::turn_params(&self.active.id, "", "", &answer, &[]);
+        params["clientUserMessageId"] = json!(self.echo_external(answer, Vec::new()));
+        params["expectedTurnId"] = json!(self.turn);
+        self.error.clear();
+        self.rpc("turn/steer", params);
+        self.link_ready = true;
+        self.pending.contains_key(&self.serial)
+    }
+
+    // A choice or a peer owns its input independently of the PC composer.
+    // Keep the row from dispatch through acceptance until Core materializes
+    // the userMessage. The client id reconciles identical messages in order.
+    pub(super) fn echo_external(&mut self, text: String, media: Vec<String>) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.echo = Some((id.clone(), self.entries.len()));
+        self.progress.external_echo = true;
+        self.progress.choice_in_flight = self.progress.question.take();
+        self.progress.last = Some(Instant::now());
+        self.entries.push(Entry {
+            id: id.clone(),
+            body: text,
+            media,
+            user: true,
+            born: Some(Instant::now()),
+            ..Default::default()
+        });
+        id
     }
 
     pub fn sending_input(&self) -> bool {
@@ -119,6 +228,25 @@ impl Chat {
     pub(super) fn reject_echo(&mut self) {
         if let Some((_, i)) = &self.echo {
             self.search_dirty_from = self.search_dirty_from.min(*i);
+        }
+        if std::mem::take(&mut self.progress.external_echo) {
+            if let Some(index) = self.progress.choice_in_flight.take()
+                && self.progress.question.is_none()
+                && self.echo.as_ref().is_some_and(|(id, i)| {
+                    self.entries
+                        .get(*i)
+                        .is_some_and(|e| e.turn_id.is_empty() && e.id == *id)
+                })
+            {
+                self.progress.question = Some(index);
+            }
+            reject(
+                &mut self.echo,
+                &mut self.entries,
+                &mut String::new(),
+                &mut Vec::new(),
+            );
+            return;
         }
         reject(
             &mut self.echo,
@@ -284,4 +412,68 @@ async fn optimistic_send_reconciles_and_preserves_the_next_draft() {
     assert_eq!(c.draft, "hello\nworld");
     assert_eq!(c.entries.len(), 1);
     assert!(c.busy);
+}
+
+#[tokio::test]
+async fn live_answers_are_literal_turn_bound_and_never_take_the_draft() {
+    let (engine, mut wire) = Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.ready = true;
+    c.loaded = true;
+    c.busy = true;
+    c.turn = "t".into();
+    c.active.id = "a".into();
+    c.draft = "unsent note".into();
+    c.images = vec!["C:/my-file.pdf".into()];
+    let ctx = Context::default();
+    let item = json!({"id":"ask","type":"agentMessage","delivery":"async","phase":"final_answer",
+        "text":"Drink?\n- Tea\n- /stop","questions":[{"title":"Drink?","options":["Tea","/stop"]}]});
+    let msg = |thread: &str, turn: &str| json!({"method":"item/completed","params":{"threadId":thread,"turnId":turn,"item":item}});
+    c.dispatch_packet(&ctx, msg("wrong", "t"));
+    c.dispatch_packet(&ctx, msg("a", "old"));
+    assert!(c.quick_question().is_none());
+    c.dispatch_packet(&ctx, msg("a", "t"));
+    let (at, _) = c.quick_question().unwrap();
+    assert_eq!(c.thread_phase("a"), Some(Phase::Answer));
+    assert!(!c.choose_answer(at, &[3]));
+    c.approvals.push_back(json!({"id":1}));
+    assert_eq!(c.phase().unwrap().0, Phase::Approval);
+    assert!(!c.choose_answer(at, &[0]));
+    c.approvals[0]["method"] = json!("item/tool/requestUserInput");
+    assert_eq!(c.phase().unwrap().0, Phase::Answer);
+    assert!(c.quick_question().is_none());
+    c.approvals.clear();
+    assert!(c.choose_answer(at, &[1]));
+    assert!(!c.choose_answer(at, &[1]));
+    let call = wire.try_recv().unwrap();
+    assert!(wire.try_recv().is_err());
+    assert_eq!(call["method"], "turn/steer");
+    assert_eq!(call["params"]["expectedTurnId"], "t");
+    assert_eq!(
+        call["params"]["input"],
+        json!([{"type":"text","text":"/stop","text_elements":[]}])
+    );
+    assert_eq!(c.draft, "unsent note");
+    assert_eq!(c.images, ["C:/my-file.pdf"]);
+    assert_eq!(c.phase().unwrap().0, Phase::Sending);
+    c.dispatch_packet(&ctx, json!({"id":call["id"],"error":{"message":"expired"}}));
+    assert_eq!(c.draft, "unsent note");
+    assert_eq!(c.images, ["C:/my-file.pdf"]);
+    assert_eq!(c.quick_question().unwrap().0, at);
+    c.reset("C:/other".into());
+    assert_eq!(c.thread_phase("a"), Some(Phase::Answer));
+    assert!(c.quick_question().is_none());
+    c.activate(0);
+    assert!(c.choose_answer(at, &[0]));
+    let retry = wire.try_recv().unwrap();
+    c.dispatch_packet(&ctx, json!({"id":retry["id"],"result":{"turnId":"t"}}));
+    c.dispatch_packet(&ctx, msg("a", "t"));
+    assert!(c.quick_question().is_none());
+    assert_eq!(c.draft, "unsent note");
+    assert_eq!(c.images, ["C:/my-file.pdf"]);
+    assert_eq!(c.entries.iter().filter(|e| e.user).count(), 1);
+    c.dispatch_packet(&ctx,json!({"method":"turn/completed","params":{"threadId":"a","turn":{"id":"t","status":"interrupted"}}}));
+    assert!(c.quick_question().is_none());
+    assert_eq!(c.thread_phase("a"), None);
+    assert!(!c.choose_answer(at, &[0]));
 }

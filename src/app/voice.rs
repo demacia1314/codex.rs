@@ -218,7 +218,7 @@ fn save(dir: &Path, clip: &[u8]) -> std::io::Result<tempfile::TempPath> {
     Ok(file.into_temp_path())
 }
 
-fn review(clip: &[u8], rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) {
+fn review(cwd: &str, clip: &[u8], rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) {
     let samples = &clip[HEADER..];
     let duration = Duration::from_secs_f64(samples.len() as f64 / f64::from(BYTES_PER_SEC));
     let mut peaks = [0u16; BARS];
@@ -274,9 +274,10 @@ fn review(clip: &[u8], rx: &mpsc::Receiver<Action>, show: &impl Fn(Phase)) {
                 }
             }
             Action::Attach => {
-                let result = crate::runtime::home()
-                    .ok()
-                    .and_then(|home| save(&home.join("media"), clip).ok());
+                let result = crate::media::workspace::folder(cwd).ok().and_then(|dir| {
+                    crate::media::workspace::prepare(&dir).ok()?;
+                    save(&dir, clip).ok()
+                });
                 if let Some(path) = result {
                     show(Phase::Saved(path));
                     break;
@@ -296,9 +297,12 @@ struct Playing {
 fn play_note(path: &str, stop: mpsc::Receiver<()>) -> Option<()> {
     use std::io::Read;
     let path = Path::new(path);
-    let dir = crate::runtime::home().ok()?.join("media");
-    if !(path.parent() == Some(&dir) || path.parent() == Some(&dir.join("link"))) {
-        return None;
+    if !crate::media::workspace::existing(path) {
+        // Old messages contain absolute paths to voice notes in the private home.
+        let dir = crate::runtime::home().ok()?.join("media");
+        if !(path.parent() == Some(&dir) || path.parent() == Some(&dir.join("link"))) {
+            return None;
+        }
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -487,6 +491,7 @@ impl App {
         }
         let (tx, actions) = mpsc::channel();
         let (events, rx) = mpsc::channel();
+        let cwd = self.chat.active.cwd.clone();
         let ctx = ctx.clone();
         let job = std::thread::Builder::new()
             .name("voice-note".into())
@@ -497,7 +502,7 @@ impl App {
                     }
                 };
                 match capture(&actions, &show) {
-                    Ok(clip) => review(&clip, &actions, &show),
+                    Ok(clip) => review(&cwd, &clip, &actions, &show),
                     Err(issue) => show(Phase::Failed(issue)),
                 }
             });
@@ -876,7 +881,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         drop(tx);
         let (send, events) = mpsc::channel();
-        review(&clip, &rx, &|e| send.send(e).unwrap());
+        review("", &clip, &rx, &|e| send.send(e).unwrap());
         let Phase::Review {
             peaks,
             duration,

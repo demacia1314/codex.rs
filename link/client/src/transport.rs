@@ -22,6 +22,7 @@ pub enum Event {
         definite: bool,
     },
     FriendResult(bool),
+    ProviderFailed(String),
     Error(String),
     Expired,
 }
@@ -99,6 +100,7 @@ async fn run(
     request: impl AsyncFn(&str, &V) -> Result<V, Failure>,
 ) {
     let mut ack: Vec<V> = Vec::new();
+    let mut deliveries: Vec<V> = vec![];
     let mut target = String::new();
     let mut pin = String::new();
     let mut refresh = false;
@@ -110,19 +112,123 @@ async fn run(
     let mut next_wake = resume;
     let mut transient = false;
     let mut recheck = false;
+    // Keep one read and at most one upload alive independently. A large
+    // snapshot must not cancel (or delay starting) the poll carrying a
+    // phone's stop, approval or steer request. No queue of stale snapshots.
+    let mut reading = None;
+    let mut writing = None;
+    let mut steering = None;
+    let mut flight = String::new();
+    let mut file = false;
+    let start_request = |body: V, auth: String, due: Option<tokio::time::Instant>| {
+        let request = &request;
+        Box::pin(async move {
+            if let Some(at) = due {
+                tokio::time::sleep_until(at).await;
+            }
+            request(&auth, &body).await
+        })
+    };
     loop {
-        let mut req = json!({"op":"sync","ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
-        if refresh {
-            req["refresh"] = V::Bool(true);
+        if reading.is_none() && !token.is_empty() {
+            let mut req = json!({"op":"sync","providerProtocol":1,"ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
+            if refresh {
+                req["refresh"] = V::Bool(true);
+            }
+            if !deliveries.is_empty() {
+                req["deliveries"] = json!(deliveries);
+            }
+            reading = Some(start_request(
+                req,
+                token.clone(),
+                (sync.0 > 0).then_some(resume),
+            ));
         }
         let reply = tokio::select! {
-            data = async {
-                if sync.0 > 0 { tokio::time::sleep_until(resume).await; }
-                request(&token, &req).await
-            }, if !token.is_empty() => data,
+            data = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
+                reading=None;
+                data
+            },
+            result=async {steering.as_mut().unwrap().await}, if steering.is_some()=>{
+                steering=None;
+                match result {
+                    Ok(_)=>continue,
+                    Err(Failure::Expired)=>Err(Failure::Expired),
+                    Err(Failure::Temporary)=>{
+                        // The relay may have committed this request. Re-read
+                        // its private receipt without ever replaying the send.
+                        reading=None;
+                        cursor=V::Null;
+                        revision=V::Null;
+                        continue;
+                    }
+                    Err(_)=>{
+                        #[cfg(any(target_os="android",test))]
+                        if file {
+                            emit(Event::UploadRejected{id:flight.clone(),definite:true});
+                            continue;
+                        }
+                        emit(Event::TextRejected(flight.clone()));
+                        continue;
+                    }
+                }
+            },
+            response = async { writing.as_mut().unwrap().await }, if writing.is_some() => {
+                writing=None;
+                match response {
+                    Err(Failure::Expired) => Err(Failure::Expired),
+                    res => {
+                        match res {
+                            Ok(_) => {
+                                publish = Retry::default();
+                                emit(Event::Published(Ok(())));
+                            }
+                            Err(e) => {
+                                emit(Event::Published(Err(publish.delay(&e))));
+                                if let Failure::Rejected(reason) = e {
+                                    emit(Event::Error(reason));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            },
             cmd = rx.recv() => {
                 let Some(body) = cmd else { break };
                 let op = body["op"].as_str().unwrap_or_default();
+                if op=="publish" {
+                    if !token.is_empty() && sync.0==0 && writing.is_none() {
+                        writing=Some(start_request(body,token.clone(),None));
+                    } else {
+                        emit(Event::Published(Err(publish.delay(&Failure::Temporary))));
+                    }
+                    continue;
+                }
+                // A controller has at most one outstanding message. Keep its
+                // receive path live even if the POST reply is delayed or lost.
+                let a=&body["action"];
+                if op=="send" && a["kind"]=="message" && a["steer"]==true
+                    && !token.is_empty() && !pin.is_empty() && body["pin"]==pin && body["device"]==target
+                    && sync.0==0 && !recheck && steering.is_none()
+                    && let Some(id)=a["messageId"].as_str().or_else(||a["attachment"]["id"].as_str())
+                        .filter(|id|!id.is_empty()) {
+                    flight=id.into();
+                    file=a["attachment"].is_object();
+                    steering=Some(start_request(body,token.clone(),None));
+                    continue;
+                }
+                // A change of subscription, foreground wake or explicit RPC
+                // supersedes the saved cursor. Receipts survive cancellation.
+                reading=None;
+                if op=="deliveries" {
+                    if let Some(items)=body["items"].as_array() {
+                        deliveries.extend(items.iter().take(4).cloned());
+                        if deliveries.len()>8 { deliveries.drain(..deliveries.len()-8); }
+                    }
+                    cursor=V::Null;
+                    continue;
+                }
                 if op == "watch" {
                     let device = body["device"].as_str().unwrap_or_default();
                     let chat = body["pin"].as_str().unwrap_or_default();
@@ -155,8 +261,8 @@ async fn run(
                 let message_id = body["action"]["messageId"].as_str().filter(|id| message && !id.is_empty());
                 // Also block commands already queued between the first failed
                 // poll and the UI learning that its last snapshot is stale.
-                let result = if (sync.0 > 0 && matches!(op, "send" | "permit" | "publish"))
-                    || (recheck && matches!(op, "send" | "permit")) {
+                let result = if (sync.0 > 0 && matches!(op, "send" | "permit" | "providers"))
+                    || (recheck && matches!(op, "send" | "permit" | "providers")) {
                     Err(Failure::Temporary)
                 } else {
                     request(&token, &body).await
@@ -174,6 +280,7 @@ async fn run(
                             cursor = V::Null;
                             continue;
                         }
+                        if op=="providers" {cursor=V::Null;continue;}
                         if message {
                             // A queued relay command may still be refused by the host.
                             if message_id.is_none() {
@@ -181,9 +288,6 @@ async fn run(
                             }
                         } else if op == "request" {
                             emit(Event::FriendResult(true));
-                        } else if op == "publish" {
-                            publish = Retry::default();
-                            emit(Event::Published(Ok(())));
                         } else {
                             emit(Event::Done);
                         }
@@ -197,13 +301,8 @@ async fn run(
                     Err(e) => {
                         revision = V::Null;
                         cursor = V::Null;
-                        if op == "publish" {
-                            // The UI rebuilds the newest snapshot on retry. Never
-                            // queue a backlog of stale snapshots while offline.
-                            emit(Event::Published(Err(publish.delay(&e))));
-                            if let Failure::Rejected(reason) = e {
-                                emit(Event::Error(reason));
-                            }
+                        if op=="providers" {
+                            if let Some(id)=body["transfer"].as_str(){emit(Event::ProviderFailed(id.to_owned()));}
                             continue;
                         }
                         #[cfg(any(target_os = "android", test))]
@@ -234,9 +333,12 @@ async fn run(
                         continue;
                     }
                 }
+                writing=None;
+                steering=None;
                 target.clear();
                 pin.clear();
                 refresh = false;
+                deliveries.clear();
                 ack.clear();
                 sync = Retry::default();
                 transient = false;
@@ -251,6 +353,7 @@ async fn run(
             Ok(mut data) => {
                 sync = Retry::default();
                 transient = false;
+                deliveries.clear();
                 cursor = data["cursor"].take();
                 // Never cache a revision for content that the UI must discard.
                 // Retain the cursor to avoid a hot poll while the host is loading.
@@ -263,6 +366,14 @@ async fn run(
                     && !pin.starts_with("draft-")
                     && view["thread"] != pin;
                 if matches {
+                    let key = if file { "uploadAck" } else { "messageAck" };
+                    if steering.is_some()
+                        && [&data["delivery"], view]
+                            .iter()
+                            .any(|r| r[key]["id"] == flight && r[key]["accepted"].is_boolean())
+                    {
+                        steering = None;
+                    }
                     recheck = false;
                     refresh = false;
                 }
@@ -287,10 +398,14 @@ async fn run(
                 emit(Event::State(data));
             }
             Err(Failure::Expired) => {
+                reading = None;
                 token.clear();
+                writing = None;
+                steering = None;
                 target.clear();
                 pin.clear();
                 refresh = false;
+                deliveries.clear();
                 ack.clear();
                 sync = Retry::default();
                 transient = false;
@@ -353,8 +468,8 @@ pub(super) async fn post(clients: &Clients, token: &str, body: &V) -> Result<V, 
     }
 }
 
-#[cfg(test)]
-mod latency;
+#[cfg(any(test, feature = "loopback-fixture"))]
+pub(crate) mod latency;
 
 #[cfg(test)]
 mod tests {

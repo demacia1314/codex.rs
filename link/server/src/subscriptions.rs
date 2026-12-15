@@ -23,7 +23,122 @@ pub(super) struct Viewer {
     last_reminder: Option<Instant>,
     refresh: Option<Refresh>,
     snapshot: Option<V>,
+    delivery: Option<Delivery>,
+    recent_steers: VecDeque<SteerKey>,
     pub(super) inbox: attachments::Inbox,
+}
+
+// A steer can be accepted while an older, large transcript is still
+// uploading. Bind its tiny out-of-band result to the relay's random receipt,
+// the original controller, the exact subscription and the current consent.
+// The host cannot choose a different destination or send arbitrary payloads.
+struct Delivery {
+    receipt: String,
+    key: &'static str,
+    id: String,
+    accepted: Option<bool>,
+}
+
+// Keep bounded identities, never copies of the text or file. This state
+// belongs to the exact watcher, pin and grant and goes away on unsubscribe.
+pub(super) struct SteerKey {
+    file: bool,
+    id: String,
+    digest: [u8; 32],
+}
+
+pub(super) fn steer_key(action: &V) -> Option<SteerKey> {
+    if action["kind"] != "message" || action["steer"] != true {
+        return None;
+    }
+    let file = action["attachment"].is_object();
+    let id = if file {
+        &action["attachment"]["id"]
+    } else {
+        &action["messageId"]
+    };
+    let id = id.as_str().filter(|s| !s.is_empty() && s.len() <= 64)?;
+    Some(SteerKey {
+        file,
+        id: id.into(),
+        digest: Sha256::digest(action.to_string().as_bytes()).into(),
+    })
+}
+
+impl Viewer {
+    pub(super) fn replay(&self, key: &SteerKey) -> Result<bool> {
+        match self
+            .recent_steers
+            .iter()
+            .find(|s| s.file == key.file && s.id == key.id)
+        {
+            Some(s) if s.digest != key.digest => Err(CHANGED),
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn remember(&mut self, key: SteerKey) {
+        if self.recent_steers.len() >= 32 {
+            self.recent_steers.pop_front();
+        }
+        self.recent_steers.push_back(key);
+    }
+}
+
+pub(super) fn expect_steer(watchers: &mut BTreeMap<String, Viewer>, p: &Pending) {
+    if p.action["kind"] != "message" || p.action["steer"] != true || p.pin.starts_with("draft-") {
+        return;
+    }
+    let Some(v) = watchers.get_mut(&p.source) else {
+        return;
+    };
+    if v.delivery.as_ref().is_some_and(|d| d.receipt == p.receipt) {
+        return;
+    }
+    let (key, id) = if p.action["attachment"].is_object() {
+        ("uploadAck", &p.action["attachment"]["id"])
+    } else {
+        ("messageAck", &p.action["messageId"])
+    };
+    if let Some(id) = id.as_str().filter(|s| !s.is_empty() && s.len() <= 64) {
+        v.delivery = Some(Delivery {
+            receipt: p.receipt.clone(),
+            key,
+            id: id.into(),
+            accepted: None,
+        });
+    }
+}
+
+pub(super) fn record_deliveries(host: &mut Live, b: &V) -> bool {
+    let Some(items) = b["deliveries"].as_array() else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items.iter().take(8) {
+        if let Some(accepted) = item["accepted"].as_bool()
+            && let Some(d) = host
+                .watchers
+                .values_mut()
+                .filter_map(|v| v.delivery.as_mut())
+                .find(|d| d.accepted.is_none() && item["receipt"] == d.receipt)
+        {
+            d.accepted = Some(accepted);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn delivery(host: &Live, source: &str, pin: &str) -> Option<V> {
+    let d = host
+        .watchers
+        .get(source)
+        .filter(|v| !pin.is_empty() && v.pin == pin)?
+        .delivery
+        .as_ref()?;
+    Some(json!({(d.key):{"id":d.id,"accepted":d.accepted?}}))
 }
 
 struct Refresh {
@@ -283,6 +398,8 @@ pub(super) fn bind(
         last_reminder: None,
         refresh: None,
         snapshot: None,
+        delivery: None,
+        recent_steers: VecDeque::new(),
         inbox: Default::default(),
     };
     if refresh {
@@ -297,6 +414,7 @@ pub(super) fn bind(
 }
 
 pub(super) fn watchers(live: &mut Live) -> Vec<V> {
+    let projects = live.projects["items"].is_array();
     live.watchers
         .iter_mut()
         .map(|(id, v)| {
@@ -307,6 +425,9 @@ pub(super) fn watchers(live: &mut Live) -> Vec<V> {
             }
             v.announced = true;
             let mut entry = json!({"id":id, "pin":v.pin});
+            if projects && v.consent.is_empty() {
+                entry["owner"] = V::Bool(true);
+            }
             if let Some(refresh) = &v.refresh {
                 entry["refreshId"] = json!(refresh.id);
             }
@@ -350,6 +471,15 @@ pub(super) fn publish(h: &mut Hub, me: &Identity, view: &V) -> Result<()> {
     live.rev = h.seq;
     live.seen = now();
     live.view = public;
+    live.projects = if live.view["independent"] == true
+        && private["_projects"]["items"]
+            .as_array()
+            .is_some_and(|items| items.len() <= 64)
+    {
+        private["_projects"].clone()
+    } else {
+        V::Null
+    };
     if live.view["independent"] != true {
         live.watchers.clear();
         live.pending.retain(|p| p.pin.is_empty());
