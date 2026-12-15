@@ -2,7 +2,8 @@
 
 Run pocket_upgrade.py SERVER [previous/pocket] with a saved pre-cookie web
 bundle for a full UI run. A minimal cache-first shell exercises the same
-login contract if the previous bundle isn't present.
+login contract if the previous bundle isn't present. To test a signed-in
+cookie installation use SERVER previous/pocket --cookie instead.
 """
 from contextlib import closing
 from pathlib import Path
@@ -177,9 +178,82 @@ def check(engine,url,folder,when):
             ctx.close()
 
 
+def check_signed_in(engine, url, folder):
+    """Upgrade a signed-in HTTPS installation, preserving its cookie and ID."""
+    opts = dict(is_mobile=True, has_touch=True, viewport={"width": 402, "height": 874},
+                ignore_https_errors=True, locale="zh-CN")
+    if engine.name == "chromium":
+        opts["args"] = ["--ignore-certificate-errors"]
+    password = secrets.token_hex(16)
+    with relay(Path(sys.argv[1]).resolve(), folder) as secret:
+        operator = rpc({}, "login", user="admin", password=secret, admin=True, label="Upgrade QA")
+        Site.mode = "old"
+        ready = "session.cookie && !!session.id && connected && devices.length===1"
+        for phase in ("register", "update", "restart", "restart_again"):
+            ctx = engine.launch_persistent_context(folder / "profile", **opts)
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page.set_default_timeout(18000)
+                page.goto(url, wait_until="domcontentloaded")
+                if phase == "register":
+                    original = page.evaluate("pocketBuild")
+                    page.tap("#register")
+                    page.fill("#user", "testmember")
+                    page.fill("#pass", password)
+                    page.fill("#invite", rpc(operator, "invite")["code"])
+                    page.tap("#login")
+                    page.wait_for_function(ready)
+                    identity = page.evaluate("[session.id,storage.get('install')]")
+                    page.evaluate("async()=>!!(await navigator.serviceWorker.ready).active")
+                    Site.mode = "current"
+                    continue
+                page.wait_for_function(ready)
+                assert page.evaluate("[session.id,storage.get('install')]") == identity
+                if phase == "update":
+                    # A cache can exist before addAll has finished. Wait until the
+                    # active controller itself reports the replacement version.
+                    replacement = page.evaluate("""async original=>{
+                      const sw=navigator.serviceWorker;
+                      const reg=await sw.ready;
+                      await reg.update();
+                      let confirmed;
+                      function identify(e){
+                        if(e.source===sw.controller && e.data?.newBuild && e.data.newBuild!==original)
+                          confirmed=e.data.newBuild;
+                      }
+                      sw.addEventListener('message',identify);
+                      try{
+                        const start=performance.now();
+                        while(performance.now()-start<15000){
+                          if(sw.controller?.state==='activated' && !reg.installing && !reg.waiting)
+                            sw.controller.postMessage({checkBuild:original});
+                          await new Promise(done=>setTimeout(done,50));
+                          if(confirmed)return confirmed;
+                        }
+                      }finally{sw.removeEventListener('message',identify);}
+                    }""", original)
+                    assert replacement and replacement != original
+                else:
+                    assert page.evaluate("pocketBuild") == replacement
+            finally:
+                ctx.close()
+        assert Gateway.calls.count("register") == 1 and "login" not in Gateway.calls
+        with closing(sqlite3.connect(folder / "link.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM devices WHERE owner='testmember'").fetchone() == (1,)
+        print(engine.name, original, "to", replacement, "two restarts, same device, no sign-in", flush=True)
+
+
 if __name__=='__main__':
     with sync_playwright() as pw:
         for engine in (pw.webkit,pw.chromium):
+            if '--cookie' in sys.argv[3:]:
+                assert PREVIOUS is not None and (PREVIOUS/'sw.js').is_file()
+                Gateway.calls.clear()
+                with tempfile.TemporaryDirectory() as directory:
+                    folder=Path(directory)
+                    with gateway(folder,Site) as url:
+                        check_signed_in(engine,url,folder)
+                continue
             for when in ('cold','before','after','retire'):
                 Gateway.calls.clear()
                 with tempfile.TemporaryDirectory() as directory:

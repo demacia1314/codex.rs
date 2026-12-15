@@ -424,6 +424,9 @@ fn issue_session(app: &App, b: &V, ip: &str, kind: SessionKind<'_>) -> Result<V>
             params![id, binding],
         )
         .map_err(sql)?;
+        if matches!(kind, SessionKind::Pocket(_)) {
+            pocket_auth::enroll(&db, &id, b)?;
+        }
     }
     audit(
         &db,

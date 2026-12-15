@@ -1,5 +1,7 @@
 # Codex Pocket 0.9.1
 
+The hosted PWA build is **0.9.1-10**. Windows and native Android continue to use the 0.9.1 release.
+
 ## iPhone and iPad
 
 Open [codex.rs Link for iOS](https://ios.codex.rs.demacia1314.icu/) in Safari. For the hosted service the PWA runs at the root of this domain. The administrator uses a [separate console](https://cms.codex.rs.demacia1314.icu/). Sign in at the new origin even if a previous bookmark was signed in. If you used an old Home Screen icon, add the new address again.
@@ -17,6 +19,8 @@ When Codex offers choices, tap one to fill the composer. You can edit, send or s
 In a Home Screen window, the navigation surface extends under the home indicator. The buttons stay in the safe area. Find the font, theme and application version under **Me**. Use **Check for updates** there to refresh after a deployment. Save unsent text before reloading. An older installation may first open its cached page. Keep it online while the update finishes. If the older app already lost its login, sign in once from the new Home Screen app. A bookmark installed from a different domain should be replaced.
 
 The service worker caches the public shell only. On HTTPS the browser keeps a Secure, HttpOnly, host-only session cookie. Pocket renews browser retention on launch. Link has no fixed ordinary device expiry. Opening Pocket again restores the same device. Clearing site data, removing the app or browser storage eviction can require another login. Safari and a Home Screen app can have separate storage. Use one installation consistently. A non-secret local selector lets the server replace an old session after a fresh password login on that installation. Clearing all site data removes this selector too.
+
+The installation selector is also committed to IndexedDB before sign-in. If the browser process ends before the first persistent cookie write, Pocket can sign a one-use server challenge with a non-exportable, sign-only Web Crypto key. It cannot use the selector or the device name to authenticate. This extra step is available for the first 24 hours at most. A normal cold launch that returns the cookie retires it. A reload or second tab during the first 90 seconds can still see the in-memory cookie. Neither interval limits the lifetime of a signed-in device. Disabling site storage, removing site data or losing the first cookie on a browser without key storage may require a password again.
 
 Select **Me → Sign out** on a shared phone. If offline, reconnect to complete sign-out or revoke the device from another signed-in client. To review older devices with the same name, open **Devices** or **Me**, tap the group of offline devices and check the login dates and IDs before removing selected devices. Devices are never revoked based on their names alone.
 
@@ -80,6 +84,7 @@ Open the phone icon and enable the accessibility service in Settings if desired.
 - Run **python link/server/tests/pocket_offline.py** to check cold reload with the loopback origin shut down.
 - Run **python link/server/tests/pocket_viewport.py** to check simulated safe areas, keyboard dismissal and rotation sizes. Run **python link/server/tests/pocket_upgrade.py link/target/release/codex-link-server.exe** to replay an old web installation. An optional last argument points at a saved older web bundle.
 - Run **python link/server/tests/pocket_sessions.py link/target/release/codex-link-server.exe** for HTTPS cold starts, offline sign-out, account revocation and roster cleanup. The isolated test needs Playwright, Chromium, WebKit and Python cryptography.
+- On Windows, install psutil in the test environment and run **python link/server/tests/pocket_termination.py link/target/release/codex-link-server.exe --delays 0 500 3000 6000 15000 33000**. This ends only Playwright processes associated with disposable browser profiles. It checks repeated process loss, immediate reload, concurrent windows, online and offline sign-out and revocation. Physical iOS testing is still required.
 - From the repository root, run **python link/server/tests/pocket_fixture.py link/target/release/codex-link-server.exe** with Playwright Chromium and WebKit installed. It creates a temporary account on a disposable local relay. Run **python link/server/tests/pocket_pressure.py** for race, layout, failure and timing checks.
 - Run **javac --release 11 -d target/pool-check link/android/ModelPool.java link/android/tests/ModelPoolCheck.java**, then **java -classpath target/pool-check icu.demacia1314.codex.ModelPoolCheck**.
 - The companion delta generation tools are tools/new-android-delta.py and tools/new-release-delta.ps1. Keep the full artifacts and SHA256SUMS.txt with the published deltas. A missing or incompatible base requires the full package.

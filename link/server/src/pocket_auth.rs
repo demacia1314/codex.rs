@@ -14,6 +14,10 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS device_profiles(
            device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
            linked INTEGER NOT NULL, binding TEXT UNIQUE);
+         CREATE TABLE IF NOT EXISTS pocket_start(
+           device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+           public BLOB NOT NULL, nonce TEXT NOT NULL, issued INTEGER NOT NULL);
+         DELETE FROM pocket_start WHERE issued<=unixepoch()-86400;
          INSERT OR IGNORE INTO device_profiles(device,linked)
            SELECT id,CASE WHEN expires<9223372036854775807 THEN max(0,expires-2592000) ELSE 0 END
            FROM devices d JOIN users u ON u.name=d.owner
@@ -147,8 +151,115 @@ fn reply(token: Option<&str>, data: V) -> Result<(HeaderMap, Json<V>)> {
     Ok((headers, Json(data)))
 }
 
+// Browser cookie stores can commit after the first successful sync. During
+// that first write only, accept a proof from a non-exportable key created by
+// the same HTTPS installation. No bearer is stored in browser script storage.
+fn decode<const N: usize>(encoded: &str) -> Result<[u8; N]> {
+    if encoded.len() != N * 2 || !encoded.is_ascii() {
+        return Err(BAD);
+    }
+    let mut data = [0u8; N];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&encoded[i * 2..i * 2 + 2], 16).map_err(|_| BAD)?;
+    }
+    Ok(data)
+}
+
+pub(super) fn enroll(db: &Connection, id: &str, body: &V) -> Result<()> {
+    if let Some(raw) = body.get("startKey") {
+        let public = decode::<65>(raw.as_str().ok_or(BAD)?)?;
+        if public[0] != 4 {
+            return Err(BAD);
+        }
+        db.execute(
+            "INSERT INTO pocket_start(device,public,nonce,issued) VALUES(?,?,?,unixepoch())",
+            params![id, public.as_slice(), key()],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+fn start_proof(app: &App, body: &V, install: &str) -> Result<(HeaderMap, Json<V>)> {
+    let id = field(body, "startDevice", 24)?;
+    if id.len() != 24 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AUTH);
+    }
+    let mut h = app.lock()?;
+    let (owner, label, selector, public, nonce): (String, String, String, Vec<u8>, String) =
+        h.db.query_row(
+            "SELECT d.owner,d.label,p.binding,s.public,s.nonce FROM pocket_start s
+         JOIN devices d ON d.id=s.device JOIN device_profiles p ON p.device=d.id
+         JOIN users u ON u.name=d.owner WHERE d.id=? AND p.binding IS NOT NULL
+         AND d.expires>unixepoch() AND u.disabled=0 AND u.admin=0
+         AND s.issued>unixepoch()-86400",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(AUTH)?;
+    if selector != binding(&owner, install) {
+        return Err(AUTH);
+    }
+    h.limit(format!("start:{id}"), 60)?;
+    let Some(value) = body.get("startProof") else {
+        return reply(None, json!({"startChallenge":nonce}));
+    };
+    let sig = decode::<64>(value.as_str().ok_or(AUTH)?).map_err(|_| AUTH)?;
+    let cancel = body["op"] == "pocket_forget";
+    let purpose = if cancel { "forget" } else { "start" };
+    let msg = format!("codex.rs/pocket/{purpose}/v1\n{id}\n{install}\n{nonce}");
+    let verifier =
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public);
+    verifier.verify(msg.as_bytes(), &sig).map_err(|_| AUTH)?;
+    if cancel {
+        // A queued sign-out can outlive an unwritten cookie. It may revoke
+        // only this device, and must never create a new session or cookie.
+        let me = Identity {
+            id: id.to_owned(),
+            user: owner,
+            admin: false,
+        };
+        mutate(&mut h, &me, body, "logout")?;
+        attachments::collect(&mut h);
+        app.wake(&h.db, &me.user, None)?;
+        return reply(None, json!({"signedOut":true}));
+    }
+    // Consume the challenge and rotate the cookie atomically. A second crash
+    // before the browser flushes its jar must require a fresh signature.
+    let tx = h.db.transaction().map_err(sql)?;
+    let token = key();
+    if tx
+        .execute(
+            "UPDATE pocket_start SET nonce=? WHERE device=? AND nonce=?",
+            params![key(), id, nonce],
+        )
+        .map_err(sql)?
+        != 1
+    {
+        return Err(AUTH);
+    }
+    tx.execute(
+        "UPDATE devices SET token=? WHERE id=?",
+        params![hash(&token), id],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    reply(
+        Some(&token),
+        json!({"cookie":true,"user":owner,"id":id,"label":label,"startPending":true}),
+    )
+}
+
 fn resume(app: &App, headers: &HeaderMap, body: &V, install: &str) -> Result<(HeaderMap, Json<V>)> {
     let cookie = cookie_token(headers)?;
+    if cookie.is_none()
+        && !headers.contains_key(header::AUTHORIZATION)
+        && body.get("startDevice").is_some()
+    {
+        return start_proof(app, body, install);
+    }
     // Upgrade a live, pre-cookie tab in place. Never replace an existing
     // browser session with an older tab's bearer or exchange an admin token.
     let token = cookie
@@ -205,11 +316,34 @@ fn resume(app: &App, headers: &HeaderMap, body: &V, install: &str) -> Result<(He
         )
         .map_err(sql)?;
     }
+    // A reload or a second tab can see an unflushed cookie in memory.
+    // Neither proves durable storage. Keep the original short write window
+    // only for the same installation and never extend its creation time.
+    let writing = body["writing"] == true
+        && body["startDevice"] == me.id
+        && bound.as_deref() == Some(&selector)
+        && tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pocket_start
+               WHERE device=? AND issued>unixepoch()-90)",
+                [&me.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sql)?;
+    let mut data = json!({"cookie":true,"user":me.user,"id":me.id,"label":label});
+    if bound.is_none() && body.get("startKey").is_some() {
+        // A pre-cookie page handed us its last valid bearer. The replacement
+        // cookie has the same first-write risk as a new password login.
+        enroll(&tx, &me.id, body)?;
+        data["startPending"] = json!(true);
+    } else if writing {
+        data["startPending"] = json!(true);
+    } else {
+        tx.execute("DELETE FROM pocket_start WHERE device=?", [&me.id])
+            .map_err(sql)?;
+    }
     tx.commit().map_err(sql)?;
-    reply(
-        Some(&next),
-        json!({"cookie":true,"user":me.user,"id":me.id,"label":label}),
-    )
+    reply(Some(&next), data)
 }
 
 // A previous cache-first shell may run for one last visit even after
@@ -295,10 +429,16 @@ pub(super) async fn route(
         return bridge(app, headers, body).await;
     }
     let op = field(&body, "op", 24)?;
-    if matches!(op, "pocket_resume" | "login" | "register") {
+    if matches!(op, "pocket_resume" | "pocket_forget" | "login" | "register") {
         let install = field(&body, "install", 64)?.to_owned();
         if !hex64(&install) {
             return Err(BAD);
+        }
+        if op == "pocket_forget" {
+            if headers.contains_key(header::AUTHORIZATION) || cookie_token(&headers)?.is_some() {
+                return Err(AUTH);
+            }
+            return start_proof(&app, &body, &install);
         }
         if op == "pocket_resume" {
             return resume(&app, &headers, &body, &install);

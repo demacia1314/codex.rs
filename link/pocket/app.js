@@ -57,7 +57,7 @@ $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.1-9';
+const pocketBuild='0.9.1-10';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -732,7 +732,7 @@ function finish(ok, message) {
   $('#pending').replaceChildren();
   if (active) render();
 }
-// HTTPS installs keep credentials exclusively in an HttpOnly, host-only cookie.
+// HTTPS installs keep the session token in an HttpOnly, host-only cookie.
 // The random installation selector only deduplicates password-verified logins.
 // A plain HTTP loopback development relay uses its original tab-only bearer.
 const persistent = location.protocol==='https:';
@@ -746,11 +746,122 @@ const storage={
 };
 let installId='', loginAttempt=0, restoring=false, retryLogin, retryDelay=0;
 function installation(){
-  const current=storage.get('install')||installId;
+  const current=installId||storage.get('install');
   if(/^[a-f0-9]{64}$/.test(current))return current;
   installId=Array.from(crypto.getRandomValues(new Uint8Array(32)),x=>x.toString(16).padStart(2,'0')).join('');
   storage.put('install',installId);
   return installId;
+}
+// A new browser profile can lose both its cookie and localStorage on a hard
+// process stop immediately after sign-in. Commit the selector before login.
+// The private CryptoKey is non-exportable and can only sign.
+// Keep no password, bearer or cookie value in script-readable storage.
+function startStore(update){
+  if(!persistent)return Promise.resolve(null);
+  return new Promise(resolve=>{
+    let db,tx,done=false;
+    const finish=value=>{
+      if(done)return;
+      done=true;
+      clearTimeout(timer);
+      db?.close();
+      resolve(value);
+    };
+    const timer=setTimeout(()=>{try{tx?.abort();}catch{}finish(null);},1500);
+    try{
+      const open=indexedDB.open('codex.rs:pocket-start',1);
+      open.onupgradeneeded=()=>open.result.createObjectStore('client');
+      open.onblocked=open.onerror=()=>finish(null);
+      open.onsuccess=()=>{
+        db=open.result;
+        if(done)return db.close();
+        db.onversionchange=()=>db.close();
+        try{
+          try{tx=db.transaction('client','readwrite',{durability:'strict'});}
+          catch{tx=db.transaction('client','readwrite');}
+          const store=tx.objectStore('client'),request=store.get(0);
+          let value;
+          tx.oncomplete=()=>finish(value);
+          tx.onabort=()=>finish(null);
+          request.onsuccess=()=>{
+            try{
+              const previous=request.result||{};
+              value=update(previous);
+              if(value!==previous)store.put(value,0);
+            }catch{tx.abort();}
+          };
+        }catch{finish(null);}
+      };
+    }catch{finish(null);}
+  });
+}
+async function readInstall(){
+  const row=await startStore(row=>/^[a-f0-9]{64}$/.test(row.install)?row:{install:installation()});
+  if(row){
+    installId=row.install;
+    if(storage.get('install')!==installId)storage.put('install',installId);
+    if(row.signout && !storage.get('signout'))storage.put('signout',row.signout);
+  }
+  return row;
+}
+function forgetStart(id,signout=false){
+  return startStore(row=>((row.id && row.id!==id)||(row.signout && row.signout!==id))?row:
+    {install:row.install||installation(),...(signout?{signout:id,privateKey:row.privateKey}:{})});
+}
+// This non-secret, session-only flag distinguishes a reload in the same
+// browser process from a later launch which read its cookie from disk.
+function writeWindow(mark=false){
+  const flag='__Host-codex-rs-writing=1';
+  try{
+    if(mark)document.cookie=flag+'; Path=/; Secure; SameSite=Strict';
+    return document.cookie.split('; ').includes(flag);
+  }catch{return false;}
+}
+async function makeStartKey(){
+  try{
+    const pair=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},false,['sign','verify']);
+    const startKey=hex(new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey)));
+    if(!pair.privateKey.extractable && startKey.length===130){
+      return {startKey,privateKey:pair.privateKey};
+    }
+  }catch{/* Cookies still work when the browser disables key persistence. */}
+  return {};
+}
+async function saveStart(row,id,privateKey){
+  const stored=await startStore(()=>({install:row.install,id,privateKey}));
+  if(!stored)await forgetStart(row.id);
+  else if(privateKey)writeWindow(true);
+}
+async function enrollPocket(body,row){
+  if(!row)return rpc(body);
+  const {startKey,privateKey}=await makeStartKey();
+  const result=await rpc({...body,startKey});
+  await saveStart(row,result.id,privateKey);
+  return result;
+}
+async function proveStart(request,row,old={}){
+  const result=await rpc(request,new AbortController(),old);
+  if(!result.startChallenge || !row?.privateKey || !request.startDevice)return result;
+  let signature;
+  try{
+    const purpose=request.op==='pocket_forget'?'forget':'start';
+    const message=['codex.rs/pocket/'+purpose+'/v1',request.startDevice,row.install,result.startChallenge].join('\n');
+    signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},row.privateKey,new TextEncoder().encode(message));
+  }catch{throw Object.assign(Error('Key unavailable'),{status:401});}
+  return rpc({...request,startProof:hex(new Uint8Array(signature))},new AbortController(),old);
+}
+async function resumePocket(old,row){
+  const legacy=row && (!row.id || old.token)?await makeStartKey():{};
+  const cold={op:'pocket_resume',previous:old.id,startKey:legacy.startKey};
+  if(!old.token && row?.id && row.privateKey && !row.privateKey.extractable){
+    cold.startDevice=row.id;
+    cold.writing=writeWindow();
+  }
+  const result=await proveStart(cold,row,old);
+  if(result.startPending && legacy.privateKey)await saveStart(row,result.id,legacy.privateKey);
+  else if(result.startPending)writeWindow(true);
+  else if(row && (row.privateKey||row.id!==result.id))await saveStart(row,result.id);
+  return result;
 }
 function remember(){
   try {
@@ -766,7 +877,7 @@ function exclusiveAuth(run){
   return persistent && navigator.locks ? navigator.locks.request('pocket-auth',run) : run();
 }
 async function rpc(body, controller = new AbortController(), who = session) {
-  const cold=body.op==='pocket_resume', login=body.op==='login'||body.op==='register';
+  const cancel=body.op==='pocket_forget',cold=body.op==='pocket_resume'||cancel,login=body.op==='login'||body.op==='register';
   const secure=persistent && (cold || login || who.cookie);
   const headers={'Content-Type':'application/json'};
   if(secure){
@@ -782,6 +893,9 @@ async function rpc(body, controller = new AbortController(), who = session) {
       headers,body:JSON.stringify({...body,web:true})});
     if (!reply.ok) throw Object.assign(new Error('HTTP ' + reply.status),{status:reply.status});
     const data=await reply.json();
+    if(secure && cold && body.startDevice && !body.startProof && /^[a-f0-9]{64}$/.test(data.startChallenge) &&
+       !data.token && !data.cookie)return data;
+    if(secure && cancel && data.signedOut===true && !data.token && !data.cookie)return data;
     if(secure && (login || cold) && (!data.cookie || !data.id || !data.user || data.token))
       throw new Error('Incompatible session transport');
     return data;
@@ -964,9 +1078,18 @@ function syncThreadChoices(){
 $('#nav').onclick = menu;
 $('#create').onclick = () => select(device,'draft-' + uuid());
 async function completeLogout(id){
-  if(!id || storage.get('signout')!==id)return;
+  if(!id)return;
   try{await rpc({op:'logout'},new AbortController(),{cookie:true,id});}
-  catch(e){if(e.status!==401)throw e;}
+  catch(e){
+    if(e.status!==401)throw e;
+    const row=await startStore(row=>row);
+    if(row?.signout===id && row.privateKey){
+      try{await proveStart({op:'pocket_forget',startDevice:id},row);}
+      catch(error){if(error.status!==401)throw error;}
+    }
+  }
+  await forgetStart(id);
+  if(storage.get('device')===id)storage.put('device','');
   if(storage.get('signout')===id)storage.put('signout','');
 }
 function logout(remote) {
@@ -976,14 +1099,7 @@ function logout(remote) {
   restoring=false;
   clearTimeout(retryLogin);
   if(persistent && old.id && storage.get('device')===old.id)storage.put('device','');
-  if(remote){
-    // This marker prevents a cold start from undoing an offline sign-out.
-    if(old.cookie)storage.put('signout',old.id);
-    const end=old.cookie ? exclusiveAuth(()=>storage.get('signout')===old.id
-      ?completeLogout(old.id):rpc({op:'logout'},new AbortController(),old))
-      :rpc({op:'logout'},new AbortController(),old);
-    end.catch(()=>toast(t('退出尚未确认，请联网后重试或从其他设备移除','Sign-out not confirmed. Reconnect or revoke this device in Link.')));
-  }
+  if(remote && old.cookie)storage.put('signout',old.id);
   suspendReads();
   upload?.abort();
   clearTimeout(pending?.timer);
@@ -996,7 +1112,23 @@ function logout(remote) {
   remember();
   $('#auth').reset();
   $('#invite').hidden=true;
-  auth();
+  if(!remote)return auth();
+  const attempt=loginAttempt;
+  const showAuth=()=>{if(attempt===loginAttempt && !signedIn())auth();};
+  // Hide private content immediately. Complete the durable local sign-out
+  // before presenting the login form, even if the network is unavailable.
+  home.reset();
+  $('#welcomeTitle').textContent=t('正在退出','Signing out');
+  $('#subtitle').textContent='';
+  status(t('正在退出','Signing out'),true);
+  const end=old.cookie ? exclusiveAuth(async()=>{
+    const marked=await forgetStart(old.id,true);
+    if(marked?.signout===old.id)showAuth();
+    await completeLogout(old.id);
+  }) :rpc({op:'logout'},new AbortController(),old);
+  end.catch(()=>{
+    if(attempt===loginAttempt)toast(t('退出尚未确认，请联网后重试或从其他设备移除','Sign-out not confirmed. Reconnect or revoke this device in Link.'));
+  }).finally(()=>{if($('#auth').hidden)showAuth();});
 }
 function beginSession(result){
   session=result;
@@ -1016,7 +1148,7 @@ function restoreSession(){
   clearTimeout(retryLogin);
   const attempt=++loginAttempt;
   restoring=true;
-  const known=!!(old.token||storage.get('device'));
+  let known=!!(old.token||storage.get('device')),row;
   if(!storage.get('signout') && $('#auth').hidden){
     status(t('连接中','Connecting'),true);
     $('#welcomeTitle').textContent=t('正在连接','Connecting');
@@ -1024,13 +1156,21 @@ function restoreSession(){
   }
   exclusiveAuth(async()=>{
     if(attempt!==loginAttempt)return;
-    const pending=storage.get('signout');
+    row=await readInstall();
+    if(attempt!==loginAttempt)return;
+    known=known||!!row?.id;
+    const pending=storage.get('signout')||row?.signout;
     if(pending){
       auth();
       await completeLogout(pending);
       return;
     }
-    const result=await rpc({op:'pocket_resume',previous:old.id},new AbortController(),old);
+    let result;
+    try{result=await resumePocket(old,row);}
+    catch(error){
+      if(error.status===401 && row?.id)await forgetStart(row.id);
+      throw error;
+    }
     if(attempt===loginAttempt)beginSession(result);
   }).catch(e=>{
     if(attempt!==loginAttempt)return;
@@ -1079,8 +1219,10 @@ $('#auth').onsubmit = async e => {
     const body={op:$('#invite').hidden ? 'login' : 'register',user:$('#user').value.trim(),
       password:$('#pass').value,label:$('#deviceName').value.trim()||'iPhone',invite:$('#invite').value.trim()};
     const result=await exclusiveAuth(async()=>{
-      if(persistent)await completeLogout(storage.get('signout'));
-      if(attempt===loginAttempt)return rpc(body);
+      if(!persistent)return rpc(body);
+      const row=await readInstall();
+      await completeLogout(storage.get('signout')||row?.signout);
+      if(attempt===loginAttempt)return enrollPocket(body,row);
     });
     if(attempt!==loginAttempt)return;
     beginSession(result);

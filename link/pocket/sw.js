@@ -1,7 +1,7 @@
 // Only the public shell may enter Cache Storage. API responses never do.
 const root = new URL('./', self.location.href);
 const prefix = 'pocket:' + root.pathname + ':';
-const version = prefix + '0.9.1-9';
+const version = prefix + '0.9.1-10';
 const files = ['./', 'app.js', 'home.js', 'app.css', 'voice.js', 'typeface.js', 'font.js', 'pixels.svg', 'theme.js', 'manifest.webmanifest', 'icon.png', 'touch.png']
   .map(path => new URL(path, root).href);
 self.addEventListener('install', e => e.waitUntil(
