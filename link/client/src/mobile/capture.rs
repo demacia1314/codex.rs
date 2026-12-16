@@ -455,6 +455,12 @@ impl Capture {
         } else {
             0
         };
+        if self.id >= 1 << 48
+            && let Some(clip) = path.to_str().and_then(crate::voice::Clip::register)
+        {
+            self.live_notes.push_front(clip);
+            self.live_notes.truncate(4);
+        }
         self.stage_file(Attachment {
             path,
             name,
@@ -603,12 +609,19 @@ impl Link {
                             return;
                         }
                         if capture.id >= 1 << 48
-                            && let Some(clip) = crate::voice::Clip::register(txt(&v[2]))
+                            && let Some(clip) =
+                                crate::voice::Clip::register_with_mime(txt(&v[2]), Some(txt(&v[5])))
                         {
                             capture.live_notes.push_front(clip);
                             capture.live_notes.truncate(4);
                         }
                         capture.released_note = Some(capture.id);
+                    } else if capture.id >= 1 << 48
+                        && let Some(clip) =
+                            crate::voice::Clip::register_with_mime(txt(&v[2]), Some(txt(&v[5])))
+                    {
+                        capture.live_notes.push_front(clip);
+                        capture.live_notes.truncate(4);
                     }
                     capture.voice = false;
                     capture.hold = None;

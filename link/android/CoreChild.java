@@ -2,12 +2,20 @@ package icu.demacia1314.codex;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.*;
-import org.json.JSONObject;
+import org.json.*;
 
 // Identify the sender of every packet (including EOF). A retired reader
 // cannot tear down a newer process or deliver an event to its conversation.
 final class CoreChild implements AutoCloseable {
+    private static final String CATALOG_VERSION = "v1";
+    private static final byte[] CATALOG_MARKER = "{\n  \"models\": [".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] CATALOG_COMPACT = "{\"models\":[".getBytes(StandardCharsets.UTF_8);
+    private static final int MAX_CATALOG_BYTES = 2 * 1024 * 1024;
+    private static final Object CATALOG_LOCK = new Object();
+
     interface Receiver { boolean receive(CoreChild child,String line); }
     private final Process process;
     private final BufferedWriter pipe;
@@ -26,6 +34,11 @@ final class CoreChild implements AutoCloseable {
         List<String> launch=pb.command();
         launch.add(launch.size()-1,"-c");
         launch.add(launch.size()-1,"mcp_oauth_credentials_store=\"file\"");
+        File catalog = prepareCatalog(exe, home);
+        if (catalog != null) {
+            launch.add(launch.size()-1,"-c");
+            launch.add(launch.size()-1,"model_catalog_json="+JSONObject.quote(catalog.getAbsolutePath()));
+        }
         pb.directory(work);
         Map<String,String> env=pb.environment();
         env.clear();
@@ -77,5 +90,126 @@ final class CoreChild implements AutoCloseable {
     @Override public void close() {
         closed=true;
         process.destroyForcibly();
+    }
+
+    /**
+     * Android does not ship the desktop V8 codex-code-mode-host helper.
+     * Newer bundled catalogs mark models like gpt-6.3-astra with
+     * tool_mode="code_mode_only" and use_responses_lite=true, which traps
+     * dynamicTools (phone_* and project_*) inside code-mode exec and makes
+     * Phone Use fail to start. Extract the embedded catalog once per binary
+     * and clear tool_mode / use_responses_lite while keeping all modalities.
+     */
+    static File prepareCatalog(File exe, File home) {
+        if (exe == null || !exe.isFile() || home == null) return null;
+        synchronized (CATALOG_LOCK) {
+            try {
+                if (!home.isDirectory() && !home.mkdirs()) return null;
+                File out = new File(home, "android-models.json");
+                File stamp = new File(home, "android-models.stamp");
+                String expected = exe.length() + ":" + exe.lastModified() + ":" + CATALOG_VERSION;
+                if (out.isFile() && out.length() > 64 && stamp.isFile()) {
+                    String saved = new String(Files.readAllBytes(stamp.toPath()), StandardCharsets.UTF_8).trim();
+                    if (expected.equals(saved)) return out;
+                }
+                String raw = extractEmbeddedCatalog(exe);
+                if (raw == null) return null;
+                String patched = patchCatalogJson(raw);
+                if (patched == null) return null;
+                File tmp = new File(home, "android-models.json.tmp");
+                Files.write(tmp.toPath(), patched.getBytes(StandardCharsets.UTF_8));
+                Files.move(tmp.toPath(), out.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                Files.write(stamp.toPath(), expected.getBytes(StandardCharsets.UTF_8));
+                return out;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    static String patchCatalogJson(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JSONObject root = new JSONObject(raw);
+            JSONArray models = root.optJSONArray("models");
+            if (models == null || models.length() == 0) return null;
+            for (int i = 0; i < models.length(); i++) {
+                JSONObject m = models.optJSONObject(i);
+                if (m == null) continue;
+                m.remove("tool_mode");
+                m.put("use_responses_lite", false);
+            }
+            return root.toString();
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private static String extractEmbeddedCatalog(File exe) throws IOException {
+        long offset = findMarker(exe, CATALOG_MARKER);
+        if (offset < 0) offset = findMarker(exe, CATALOG_COMPACT);
+        if (offset < 0) return null;
+        try (RandomAccessFile raf = new RandomAccessFile(exe, "r")) {
+            raf.seek(offset);
+            int max = (int) Math.min(MAX_CATALOG_BYTES, Math.max(0L, raf.length() - offset));
+            if (max < 16) return null;
+            byte[] buf = new byte[max];
+            int total = 0;
+            while (total < max) {
+                int n = raf.read(buf, total, max - total);
+                if (n < 0) break;
+                total += n;
+            }
+            int end = balancedJsonObjectEnd(buf, total);
+            if (end <= 0) return null;
+            return new String(buf, 0, end, StandardCharsets.UTF_8);
+        }
+    }
+
+    private static long findMarker(File file, byte[] marker) throws IOException {
+        final int chunk = 262144;
+        final int overlap = marker.length - 1;
+        byte[] buf = new byte[chunk + overlap];
+        try (FileInputStream in = new FileInputStream(file)) {
+            int carry = 0;
+            long baseOffset = 0;
+            while (true) {
+                int read = in.read(buf, carry, chunk);
+                if (read <= 0) return -1;
+                int limit = carry + read - marker.length;
+                byte first = marker[0];
+                for (int i = 0; i <= limit; i++) {
+                    if (buf[i] != first) continue;
+                    int j = 1;
+                    while (j < marker.length && buf[i + j] == marker[j]) j++;
+                    if (j == marker.length) return baseOffset + i;
+                }
+                int kept = Math.min(overlap, carry + read);
+                System.arraycopy(buf, carry + read - kept, buf, 0, kept);
+                baseOffset += (carry + read) - kept;
+                carry = kept;
+            }
+        }
+    }
+
+    private static int balancedJsonObjectEnd(byte[] buf, int len) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < len; i++) {
+            byte b = buf[i];
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (b == '\\') escaped = true;
+                else if (b == '"') inString = false;
+            } else {
+                if (b == '"') inString = true;
+                else if (b == '{') depth++;
+                else if (b == '}') {
+                    if (--depth == 0) return i + 1;
+                }
+            }
+        }
+        return -1;
     }
 }

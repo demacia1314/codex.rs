@@ -492,21 +492,22 @@ impl OnDevice {
         } else {
             0.
         };
+        let stats_gap = if stats > 0. { 4. } else { 0. };
         let inner = r.shrink2(vec2(if r.width() >= 295. { 6. } else { 3. }, 0.));
         let toolbar = inner
-            .with_min_y(r.bottom() - stats - settings)
-            .with_max_y(r.bottom() - stats);
+            .with_min_y(r.bottom() - stats - stats_gap - settings)
+            .with_max_y(r.bottom() - stats - stats_gap);
         let send_w = if recording && !busy { 0. } else { 64. };
         let controls = if ready || lock_draft { 46. } else { 92. };
         let width = (inner.width() - send_w - controls - 8.).max(20.);
         let height = if lock_draft || recording {
             50.
         } else {
-            link.composer_height(ui, width, available - settings - stats - 30.)
+            link.composer_height(ui, width, available - settings - stats - stats_gap - 30.)
         };
         let compose = inner
-            .with_min_y(toolbar.top() - height - 7.)
-            .with_max_y(toolbar.top() - 7.);
+            .with_min_y(toolbar.top() - height - 6.)
+            .with_max_y(toolbar.top() - 6.);
         let card = inner
             .with_min_y(compose.top() - 6. - card_h)
             .with_max_y(compose.top() - 6.);
@@ -528,8 +529,12 @@ impl OnDevice {
             Stroke::new(1_f32, tone.gamma_multiply(0.9)),
         );
         if settings > 0. {
+            let bar_fill = Rect::from_min_max(
+                pos2(frame.left() + 1., toolbar.top()),
+                pos2(frame.right() - 1., frame.bottom() - 1.),
+            );
             ui.painter().rect_filled(
-                toolbar.shrink2(vec2(0., 2.)),
+                bar_fill,
                 0,
                 (if ui.visuals().dark_mode {
                     Color32::from_rgb(20, 25, 34)
@@ -538,8 +543,12 @@ impl OnDevice {
                 })
                 .lerp_to_gamma(tone, 0.04),
             );
-            rule(ui, toolbar.min, toolbar.width());
-            let mut prefs = area(ui, toolbar, "preferences");
+            rule(
+                ui,
+                pos2(frame.left() + 1., toolbar.top()),
+                (frame.width() - 2.).max(0.),
+            );
+            let mut prefs = area(ui, toolbar.shrink2(vec2(0., 2.)), "preferences");
             if self.switching || pending {
                 prefs.disable();
             }
@@ -562,7 +571,7 @@ impl OnDevice {
                 m.remove("elapsed");
                 m.remove("phase");
             }
-            link.remote_stats(&mut area(ui, r.with_min_y(toolbar.bottom()), "stats"), en);
+            link.remote_stats(&mut area(ui, r.with_min_y(r.bottom() - stats), "stats"), en);
         }
         let middle = r
             .with_min_y(head.bottom() + 1.)

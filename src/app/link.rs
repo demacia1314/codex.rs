@@ -881,12 +881,21 @@ fn build_snapshot(
 }
 
 fn prepare_link_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    static LINK_VIDEOS: std::sync::Mutex<
+        std::collections::VecDeque<std::sync::Arc<codex_link::video::Clip>>,
+    > = std::sync::Mutex::new(std::collections::VecDeque::new());
     let name = path.to_str()?;
     if crate::media::video(name) {
-        // Decode in the transfer thread rather than blocking egui.
-        return crate::media::video_sheet(name, Some(path.parent()?))
-            .ok()
-            .map(|(_, file)| file.into());
+        // Decode in the transfer thread rather than blocking egui, and retain a
+        // bounded handle to the original video so native video models can use it.
+        let (_, file) = crate::media::video_sheet(name, Some(path.parent()?)).ok()?;
+        if let Some(clip) = codex_link::video::Clip::register(&file, name, None)
+            && let Ok(mut ring) = LINK_VIDEOS.lock()
+        {
+            ring.push_front(clip);
+            ring.truncate(4);
+        }
+        return Some(file.into());
     }
     Some(path.into())
 }

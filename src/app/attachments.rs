@@ -182,7 +182,10 @@ pub(super) fn thumbnail(ui: &mut Ui, media: &mut Media, path: &str, removable: b
                 if let Some(message) = error {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                 } else if movie {
-                    ui.weak(tr("视频 · 6 帧 · 不含音轨", "Video · 6 frames · no audio"));
+                    ui.weak(tr(
+                        "视频 · 优先原生视频，不支持时自动回退 6 帧",
+                        "Video · native video when supported, falls back to 6 frames",
+                    ));
                 }
             });
         }
@@ -300,7 +303,7 @@ fn file_card(ui: &mut Ui, path: &str, removable: bool) -> bool {
             tr("压缩包", "Archive"),
             Color32::from_rgb(255, 198, 94),
         ),
-        "mp3" | "wav" => (
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" => (
             Mark::Wave,
             tr("音频", "Audio"),
             Color32::from_rgb(186, 152, 255),

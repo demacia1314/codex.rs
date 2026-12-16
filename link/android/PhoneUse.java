@@ -32,9 +32,7 @@ public final class PhoneUse extends AccessibilityService {
     private WindowManager wm;
     private WindowManager.LayoutParams params;
     private OrbBar hud;
-    private PhoneIsland island;
     private boolean orbEnabled = true;
-    private boolean islandEnabled = true;
 
     private CoreProcess target;
     private Object requestId;
@@ -124,13 +122,13 @@ public final class PhoneUse extends AccessibilityService {
     static boolean attach(CoreHost a) {
         if (service == null) return false;
         if (active(a)) {
-            service.applyOverlayPrefs(a.phoneOrbEnabled(), a.phoneIslandEnabled(), false);
+            service.applyOrbPref(a.phoneOrbEnabled());
             return true;
         }
         if (service.owner != null) service.owner.disablePhone(false);
         service.owner = a;
         service.orbEnabled = a.phoneOrbEnabled();
-        service.islandEnabled = a.phoneIslandEnabled();
+        service.loadOrbPosition(a);
         service.showOverlays();
         return active(a);
     }
@@ -146,9 +144,9 @@ public final class PhoneUse extends AccessibilityService {
         s.currentApp = "";
     }
 
-    static void setOverlays(CoreHost a, boolean orb, boolean islandOn, boolean previewIsland) {
+    static void setOrb(CoreHost a, boolean orb) {
         if (!active(a)) return;
-        service.applyOverlayPrefs(orb, islandOn, previewIsland);
+        service.applyOrbPref(orb);
     }
 
     static void cancel(CoreHost a) {
@@ -168,13 +166,6 @@ public final class PhoneUse extends AccessibilityService {
             s.activityShort = "";
             s.activityDetail = "";
             s.currentApp = "";
-            if (s.island != null) {
-                s.island.setLive(false, "", "", note, ok ? PhoneIsland.Tone.DONE : PhoneIsland.Tone.ERROR, false);
-            }
-        } else if (s.island != null && s.target == null) {
-            s.island.setLive(true, s.currentApp,
-                s.tr("思考", "Think"), s.tr("正在规划操作…", "Planning next step…"),
-                PhoneIsland.Tone.ACTIVE, false);
         }
         if (s.target == null) s.drawOrb();
     }
@@ -198,12 +189,36 @@ public final class PhoneUse extends AccessibilityService {
     private String tr(String cn, String en) { return owner != null ? owner.tr(cn, en) : en; }
 
     // Floating ball dock side and vertical fraction in usable screen space.
+    // Default to lower-middle right thumb zone (0.68), persisted per user drag.
     private boolean dockRight = true;
-    private float dockY = 0.34f;
+    private float dockY = 0.68f;
     private int keyboard;
     private int screenW, screenH, safeLeft, safeTop, safeRight, safeBottom;
     private int minX, maxX, minY, maxY;
     private boolean light;
+
+    private void loadOrbPosition(CoreHost host) {
+        try {
+            SharedPreferences sp = host.getSharedPreferences("pocket", MODE_PRIVATE);
+            dockRight = sp.getBoolean("phone_orb_right", true);
+            float savedY = sp.getFloat("phone_orb_y", 0.68f);
+            dockY = Float.isFinite(savedY) ? Math.max(0.05f, Math.min(0.95f, savedY)) : 0.68f;
+        } catch (RuntimeException ignored) {
+            dockRight = true;
+            dockY = 0.68f;
+        }
+    }
+
+    private void saveOrbPosition() {
+        CoreHost host = owner;
+        if (host == null) return;
+        try {
+            host.getSharedPreferences("pocket", MODE_PRIVATE).edit()
+                .putBoolean("phone_orb_right", dockRight)
+                .putFloat("phone_orb_y", dockY)
+                .apply();
+        } catch (RuntimeException ignored) {}
+    }
 
     static void insets(CoreHost a, int height) {
         if (!active(a) || service.keyboard == height) return;
@@ -213,14 +228,12 @@ public final class PhoneUse extends AccessibilityService {
 
     static void theme(CoreHost a) {
         if (!active(a)) return;
-        if (service.island != null) service.island.refreshTheme();
         if (service.target == null) service.drawOrb();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
         if (owner == null) return;
-        if (island != null) island.onConfigChanged();
         if (hud != null) {
             if (target != null) finish(false, "Display changed");
             else positionOrb(false);
@@ -258,7 +271,7 @@ public final class PhoneUse extends AccessibilityService {
     private void positionOrb(boolean animateSnap) {
         if (hud == null || params == null || owner == null || wm == null || !hud.isAttachedToWindow()) return;
         readBounds();
-        int margin = dp(8);
+        int margin = dp(expanded ? 8 : 3);
         int usableW = Math.max(1, screenW - safeLeft - safeRight - 2 * margin);
         int usableH = Math.max(1, screenH - safeTop - safeBottom);
         hud.measure(View.MeasureSpec.makeMeasureSpec(usableW, View.MeasureSpec.AT_MOST),
@@ -267,12 +280,12 @@ public final class PhoneUse extends AccessibilityService {
         minX = safeLeft + margin;
         maxX = Math.max(minX, screenW - safeRight - w - margin);
         minY = safeTop + dp(46);
-        int bottomLimit = screenH - safeBottom - dp(12);
+        int bottomLimit = screenH - safeBottom - dp(76);
         if (keyboard > 0) bottomLimit = Math.min(bottomLimit, screenH - keyboard - dp(96));
         maxY = Math.max(minY, bottomLimit - h);
 
         int targetX = dockRight ? maxX : minX;
-        int targetY = bound(minY, safeTop + Math.round(dockY * Math.max(1, maxY - minY)), maxY);
+        int targetY = bound(minY, minY + Math.round(dockY * Math.max(1, maxY - minY)), maxY);
         params.y = targetY;
 
         if (animateSnap && ValueAnimator.areAnimatorsEnabled() && Math.abs(params.x - targetX) > dp(2)) {
@@ -309,22 +322,14 @@ public final class PhoneUse extends AccessibilityService {
         } catch (RuntimeException ignored) {}
     }
 
-    private void applyOverlayPrefs(boolean orb, boolean islandOn, boolean previewIsland) {
+    private void applyOrbPref(boolean orb) {
         orbEnabled = orb;
-        islandEnabled = islandOn;
         if (owner == null) return;
         if (orbEnabled) {
             if (hud == null) addOrbWindow();
             drawOrb();
         } else {
             removeOrbWindow();
-        }
-        if (island == null) createIsland();
-        island.setEnabled(islandEnabled);
-        if (islandEnabled && previewIsland) {
-            island.preview();
-        } else if (islandEnabled && (owner.running() || target != null)) {
-            syncIsland(false, PhoneIsland.Tone.ACTIVE);
         }
     }
 
@@ -333,26 +338,11 @@ public final class PhoneUse extends AccessibilityService {
         expanded = false;
         boolean overlayWarning = false;
         if (orbEnabled && !addOrbWindow()) overlayWarning = true;
-        createIsland();
-        if (islandEnabled && !island.attach()) overlayWarning = true;
-        island.setEnabled(islandEnabled);
         if (orbEnabled) drawOrb();
         if (overlayWarning && owner != null) {
             // Never detach owner on overlay failure: accessibility tools remain usable.
             owner.phoneOverlayWarning();
         }
-    }
-
-    private void createIsland() {
-        if (island != null) return;
-        island = new PhoneIsland(this, wm, new PhoneIsland.Callbacks() {
-            @Override public String tr(String cn, String en) { return PhoneUse.this.tr(cn, en); }
-            @Override public Typeface font() {
-                return owner instanceof LinkActivity ? ((LinkActivity) owner).appFont() : null;
-            }
-            @Override public void openApp() { openCodexApp(); }
-            @Override public void stopTask() { stopNow(); }
-        });
     }
 
     private boolean addOrbWindow() {
@@ -405,10 +395,6 @@ public final class PhoneUse extends AccessibilityService {
     private void removeOverlays() {
         handler.removeCallbacks(timeout);
         removeOrbWindow();
-        if (island != null) {
-            island.detach();
-            island = null;
-        }
     }
 
     private final class OrbBar extends LinearLayout {
@@ -543,7 +529,8 @@ public final class PhoneUse extends AccessibilityService {
                     if (moved) {
                         int center = params.x + hud.getWidth() / 2;
                         dockRight = center >= screenW / 2;
-                        dockY = Math.max(0f, Math.min(1f, (params.y - safeTop) / (float) Math.max(1, maxY - minY)));
+                        dockY = Math.max(0.05f, Math.min(0.95f, (params.y - minY) / (float) Math.max(1, maxY - minY)));
+                        saveOrbPosition();
                         positionOrb(true);
                         wakeOrb();
                     } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
@@ -563,14 +550,11 @@ public final class PhoneUse extends AccessibilityService {
         cancel(owner);
     }
 
-    private void syncIsland(boolean countStep, PhoneIsland.Tone tone) {
-        if (island == null || owner == null) return;
+    private void syncIsland(boolean countStep, LiveIsland.Tone tone) {
+        if (owner == null) return;
         boolean live = owner.running() || target != null;
-        if (!live) {
-            island.setLive(false, "", "", "", PhoneIsland.Tone.DONE, false);
-            return;
-        }
-        island.setLive(true, currentApp,
+        if (!live) return;
+        LiveIsland.step(owner, currentApp,
             activityShort.isEmpty() ? tr("运行", "Run") : activityShort,
             activityDetail.isEmpty() ? tr("正在执行…", "Working…") : activityDetail,
             tone, countStep);
@@ -898,13 +882,13 @@ public final class PhoneUse extends AccessibilityService {
                 default: hint = "请重新预览并选择可用操作";
             }
             owner.toast(tr(code + " " + hint, result));
-            if (island != null) island.flashNotice(tr(hint, code), PhoneIsland.Tone.ERROR);
+            LiveIsland.step(owner, currentApp, tr("提示", "Notice"), tr(hint, code), LiveIsland.Tone.ERROR, false);
         }
         c.reply(requestId, ok, result);
         requestId = null;
         activityShort = "";
         activityDetail = "";
-        syncIsland(false, ok ? PhoneIsland.Tone.ACTIVE : PhoneIsland.Tone.ERROR);
+        if (ok) syncIsland(false, LiveIsland.Tone.ACTIVE);
         drawOrb();
     }
 
@@ -912,12 +896,12 @@ public final class PhoneUse extends AccessibilityService {
         target = core;
         requestId = id;
         handler.postDelayed(timeout, 60000);
-        PhoneAction.Request request = PhoneAction.parse(p.optString("tool"), p.optJSONObject("arguments"));
+        PhoneAction.Request request = PhoneAction.parse(p.optString("tool"), p.opt("arguments"));
         if (request == null) { finish(false, "[PHONE_ACTION] Unsupported phone action."); return; }
         if (request.op == PhoneAction.VIEW) last = null;
         activityShort = shortTitle(request.op);
         activityDetail = detailTitle(request.op);
-        syncIsland(true, PhoneIsland.Tone.ACTIVE);
+        syncIsland(true, LiveIsland.Tone.ACTIVE);
         drawOrb();
 
         if (request.op == PhoneAction.APPS) {
@@ -1016,14 +1000,20 @@ public final class PhoneUse extends AccessibilityService {
         }
         String label = appNameFor(pkg);
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-        try {
-            startActivity(launch);
-        } catch (RuntimeException failed) {
+        boolean launched = launchIntent(launch);
+        if (!launched) {
             complete(ticket, false, "[PHONE_ACTION] Could not launch " + pkg);
             return;
         }
-        // Let the launched app enter the foreground before the model calls phone_view.
-        SystemClock.sleep(650);
+        // Wait briefly until the launched app takes the foreground so the next phone_view succeeds immediately.
+        String selfPkg = getPackageName();
+        for (int wait = 0; wait < 10 && ticket == inspection; wait++) {
+            SystemClock.sleep(150);
+            AccessibilityNodeInfo root = findActiveAppRoot();
+            if (root != null && root.getPackageName() != null && !selfPkg.equals(root.getPackageName().toString())) {
+                break;
+            }
+        }
         if (ticket != inspection) return;
         deliver(ticket, () -> {
             last = null;
@@ -1031,6 +1021,45 @@ public final class PhoneUse extends AccessibilityService {
             currentApp = label;
             finish(true, "[PHONE_ACTION] Opened " + label + " (" + pkg + "). Call phone_view to inspect its screen.");
         });
+    }
+
+    private boolean launchIntent(Intent launch) {
+        CoreHost host = owner;
+        if (host != null && host.canAdvance()) {
+            java.util.concurrent.atomic.AtomicBoolean ok = new java.util.concurrent.atomic.AtomicBoolean(false);
+            CountDownLatch latch = new CountDownLatch(1);
+            handler.post(() -> {
+                try {
+                    if (host.canAdvance()) {
+                        host.startActivity(launch);
+                        ok.set(true);
+                    }
+                } catch (RuntimeException ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try { latch.await(1500, TimeUnit.MILLISECONDS); } catch (InterruptedException ignored) {}
+            if (ok.get()) return true;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+                opts.setPendingIntentBackgroundActivityStartMode(
+                    android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    this, 4711, launch,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+                pi.send(this, 0, null, null, null, null, opts.toBundle());
+                return true;
+            }
+        } catch (Exception ignored) { /* fall back to direct service startActivity */ }
+        try {
+            startActivity(launch);
+            return true;
+        } catch (RuntimeException failed) {
+            return false;
+        }
     }
 
     private void goHome(long ticket) {
@@ -1062,7 +1091,7 @@ public final class PhoneUse extends AccessibilityService {
         if (s == null && view && inspectionError.startsWith("[PHONE_FOREGROUND]")) {
             activityShort = tr("切应用", "Switch");
             activityDetail = tr("请切到目标应用", "Switch to target app");
-            syncIsland(false, PhoneIsland.Tone.WAIT);
+            syncIsland(false, LiveIsland.Tone.WAIT);
             long ticket = inspection;
             handler.postDelayed(() -> { if (ticket == inspection && target != null) preview(request); }, 450);
             return;
@@ -1087,7 +1116,7 @@ public final class PhoneUse extends AccessibilityService {
         }
         activityShort = shortTitle(op);
         activityDetail = detailTitle(op);
-        syncIsland(false, PhoneIsland.Tone.ACTIVE);
+        syncIsland(false, LiveIsland.Tone.ACTIVE);
         inspectAsync(ticket -> perform(ticket, request, s));
     }
 

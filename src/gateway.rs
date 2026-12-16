@@ -45,6 +45,8 @@ struct Route {
     name: String,
     model: String,
     url: String,
+    files_url: Option<String>,
+    chat_url: Option<String>,
     slot: usize,
     chat_api: bool,
     key: String,
@@ -93,6 +95,8 @@ impl RouterState {
             let Ok(url) = provider.endpoint(resource) else {
                 continue;
             };
+            let files_url = provider.endpoint("files").ok();
+            let chat_url = provider.endpoint("chat/completions").ok();
             let keys: Vec<_> = provider
                 .keys
                 .iter()
@@ -103,6 +107,8 @@ impl RouterState {
                     name: provider.name.clone(),
                     model: model.to_owned(),
                     url: url.clone(),
+                    files_url: files_url.clone(),
+                    chat_url: chat_url.clone(),
                     slot,
                     chat_api: provider.chat_api,
                     key: key.clone(),
@@ -397,8 +403,7 @@ fn network_reason(err: Option<&reqwest::Error>) -> String {
 }
 
 // Use only a bounded prefix to classify errors. Never log upstream payloads or credentials.
-async fn upstream_reason(response: &mut reqwest::Response) -> String {
-    let status = response.status().as_u16();
+async fn read_error_prefix(response: &mut reqwest::Response) -> Vec<u8> {
     let mut bytes = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(Some(chunk)) = response.chunk().await {
@@ -410,7 +415,30 @@ async fn upstream_reason(response: &mut reqwest::Response) -> String {
         }
     })
     .await;
-    let body = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    bytes
+}
+
+fn is_non_adaptable(bytes: &[u8]) -> bool {
+    let body = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context",
+        "too many tokens",
+        "context window",
+        "insufficient_quota",
+        "insufficient balance",
+        "quota exceeded",
+        "余额不足",
+        "model_not_found",
+        "model not found",
+        "unknown model",
+    ]
+    .iter()
+    .any(|t| body.contains(t))
+}
+
+fn classify_upstream(status: u16, bytes: &[u8]) -> String {
+    let body = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     let has = |terms: &[&str]| terms.iter().any(|t| body.contains(t));
     let (code, zh, en) = match status {
         _ if has(&[
@@ -445,12 +473,17 @@ async fn upstream_reason(response: &mut reqwest::Response) -> String {
             "模型不存在或没有权限",
             "Model missing or inaccessible",
         ),
-        _ if has(&["input_audio", "audio input"]) => (
+        _ if has(&["input_audio", "audio input", "audio_url"]) => (
             "AUDIO_INPUT",
             "模型或接口拒绝音频输入",
             "Model or endpoint rejected audio input",
         ),
-        400 | 422 => (
+        _ if has(&["input_video", "video_read", "video_url"]) => (
+            "VIDEO_INPUT",
+            "模型或接口拒绝视频输入",
+            "Model or endpoint rejected video input",
+        ),
+        400 | 415 | 422 => (
             "INVALID_REQUEST",
             "参数或协议不兼容",
             "Invalid parameters or incompatible protocol",
@@ -493,6 +526,87 @@ async fn upstream_reason(response: &mut reqwest::Response) -> String {
     diagnostic(code, zh, en)
 }
 
+async fn upload_user_data_file(
+    client: &reqwest::Client,
+    route: &Route,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Option<String> {
+    let url = route.files_url.as_deref()?;
+    let (content_type, body) = codex_link::voice::multipart_file_body(filename, mime, bytes);
+    let mut req = client
+        .post(url)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT, "application/json")
+        .body(body)
+        .timeout(Duration::from_secs(45));
+    if !route.key.is_empty() {
+        req = req.bearer_auth(&route.key);
+    }
+    let mut resp = tokio::time::timeout(Duration::from_secs(45), req.send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let n = chunk.len().min(65536 - out.len());
+        out.extend_from_slice(&chunk[..n]);
+        if out.len() == 65536 {
+            break;
+        }
+    }
+    let data: Value = serde_json::from_slice(&out).ok()?;
+    let id = data["id"].as_str()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+async fn send_upstream_json(
+    gateway: &Gateway,
+    route: &Route,
+    client: &reqwest::Client,
+    headers: &HeaderMap,
+    url: &str,
+    payload: &Value,
+    chat_api: bool,
+) -> std::result::Result<reqwest::Response, String> {
+    let mut request = client.post(url).json(payload);
+    if !route.key.is_empty() {
+        request = request.bearer_auth(&route.key);
+    }
+    if let Some(accept) = headers.get(header::ACCEPT) {
+        request = request.header(header::ACCEPT, accept);
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(45),
+        gateway.paths.send(&route.id, client, request, chat_api),
+    )
+    .await
+    {
+        Ok(Ok(response)) => Ok(response),
+        failure => Err(network_reason(
+            failure.as_ref().ok().and_then(|r| r.as_ref().err()),
+        )),
+    }
+}
+
+fn read_inline_video_spans(
+    spans: &[(usize, Arc<codex_link::video::Clip>)],
+) -> Option<Vec<(usize, &'static str, Vec<u8>)>> {
+    let total: u64 = spans.iter().map(|(_, c)| c.size()).sum();
+    if total == 0 || total > codex_link::video::MAX_INLINE_VIDEO_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    for (idx, clip) in spans {
+        out.push((*idx, clip.mime(), clip.read_bytes()?));
+    }
+    Some(out)
+}
+
 fn error(status: StatusCode, message: &str) -> Response {
     (
         status,
@@ -521,6 +635,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
         return error(StatusCode::BAD_REQUEST, crate::i18n::text("无效的 JSON"));
     };
     codex_link::voice::restore(&mut body);
+    let video_spans = codex_link::video::find_registered_spans(&body);
     let Some(alias) = body["model"].as_str() else {
         return error(StatusCode::BAD_REQUEST, crate::i18n::text("未指定模型"));
     };
@@ -550,39 +665,92 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                 reason = diagnostic("URL", "供应商地址无效", "Invalid provider URL");
                 break;
             };
-            let mut request = client.post(&route.url);
+            let fallback_body = body.clone();
+            let mut active_body = body.clone();
+            let mut used_native_video = false;
+            let mut used_video_file_id = false;
+            if !video_spans.is_empty() {
+                if !route.chat_api && codex_link::video::supports_responses_video_read(&route.model)
+                {
+                    let mut uploaded = Vec::with_capacity(video_spans.len());
+                    for (idx, clip) in &video_spans {
+                        if let Some(raw) = clip.read_bytes()
+                            && let Some(fid) = upload_user_data_file(
+                                &client,
+                                &route,
+                                clip.name(),
+                                clip.mime(),
+                                &raw,
+                            )
+                            .await
+                        {
+                            uploaded.push((*idx, fid));
+                        } else {
+                            uploaded.clear();
+                            break;
+                        }
+                    }
+                    if uploaded.len() == video_spans.len()
+                        && codex_link::video::inject_spans_file_ids(&mut active_body, &uploaded)
+                    {
+                        used_native_video = true;
+                        used_video_file_id = true;
+                    }
+                }
+                if !used_native_video
+                    && codex_link::video::supports_inline_video(&route.model)
+                    && let Some(inline) = read_inline_video_spans(&video_spans)
+                    && codex_link::video::inject_spans_inline(&mut active_body, &inline)
+                {
+                    used_native_video = true;
+                }
+            }
+
             let mut tool_names = None;
-            if route.chat_api {
-                let Ok((payload, names)) = crate::compat::request(&body) else {
-                    // Other providers mapped to this alias may support Responses.
-                    reason.clear();
-                    last_status = StatusCode::UNPROCESSABLE_ENTITY;
-                    break;
-                };
-                tool_names = Some(names);
-                request = request.json(&payload);
+            let initial_payload = if route.chat_api {
+                match crate::compat::request(&active_body) {
+                    Ok((payload, names)) => {
+                        tool_names = Some(names);
+                        payload
+                    }
+                    Err(_) if used_native_video => {
+                        active_body = fallback_body.clone();
+                        used_native_video = false;
+                        let Ok((payload, names)) = crate::compat::request(&active_body) else {
+                            reason.clear();
+                            last_status = StatusCode::UNPROCESSABLE_ENTITY;
+                            break;
+                        };
+                        tool_names = Some(names);
+                        payload
+                    }
+                    Err(_) => {
+                        // Other providers mapped to this alias may support Responses.
+                        reason.clear();
+                        last_status = StatusCode::UNPROCESSABLE_ENTITY;
+                        break;
+                    }
+                }
             } else {
-                request = request.json(&body);
-            }
-            if !route.key.is_empty() {
-                request = request.bearer_auth(&route.key);
-            }
-            if let Some(accept) = headers.get(header::ACCEPT) {
-                request = request.header(header::ACCEPT, accept);
-            }
+                active_body.clone()
+            };
+
             let mut attempt = stats::Attempt::start(&gateway, &route);
             let started = Instant::now();
-            let upstream = tokio::time::timeout(
-                Duration::from_secs(45),
-                gateway
-                    .paths
-                    .send(&route.id, &client, request, route.chat_api),
+            let mut response = match send_upstream_json(
+                &gateway,
+                &route,
+                &client,
+                &headers,
+                &route.url,
+                &initial_payload,
+                route.chat_api,
             )
-            .await;
-            let mut response = match upstream {
-                Ok(Ok(response)) => response,
-                failure => {
-                    reason = network_reason(failure.as_ref().ok().and_then(|r| r.as_ref().err()));
+            .await
+            {
+                Ok(response) => response,
+                Err(net_reason) => {
+                    reason = net_reason;
                     attempt.fail();
                     last_status = StatusCode::BAD_GATEWAY;
                     gateway.inner.lock().unwrap().record(
@@ -595,7 +763,194 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
                     break;
                 }
             };
-            let status = response.status();
+
+            let mut status = response.status();
+            let mut err_bytes = Vec::new();
+            if matches!(status.as_u16(), 400 | 415 | 422) {
+                err_bytes = read_error_prefix(&mut response).await;
+                if !is_non_adaptable(&err_bytes) {
+                    // 1. Native video fallback: file_id -> inline -> 6-frame sheet.
+                    if used_native_video {
+                        if used_video_file_id
+                            && !route.chat_api
+                            && let Some(inline) = read_inline_video_spans(&video_spans)
+                        {
+                            let mut inline_body = fallback_body.clone();
+                            if codex_link::video::inject_spans_inline(&mut inline_body, &inline)
+                                && let Ok(retry) = send_upstream_json(
+                                    &gateway,
+                                    &route,
+                                    &client,
+                                    &headers,
+                                    &route.url,
+                                    &inline_body,
+                                    false,
+                                )
+                                .await
+                                && retry.status().is_success()
+                            {
+                                response = retry;
+                                status = response.status();
+                            }
+                        }
+                        if !status.is_success() {
+                            active_body = fallback_body.clone();
+                            let fb_attempt = if route.chat_api {
+                                crate::compat::request(&active_body)
+                                    .ok()
+                                    .map(|(p, n)| (p, Some(n)))
+                            } else {
+                                Some((active_body.clone(), None))
+                            };
+                            if let Some((fb_payload, fb_names)) = fb_attempt
+                                && let Ok(mut retry) = send_upstream_json(
+                                    &gateway,
+                                    &route,
+                                    &client,
+                                    &headers,
+                                    &route.url,
+                                    &fb_payload,
+                                    route.chat_api,
+                                )
+                                .await
+                            {
+                                tool_names = fb_names;
+                                status = retry.status();
+                                if status.is_success() {
+                                    response = retry;
+                                } else {
+                                    err_bytes = read_error_prefix(&mut retry).await;
+                                    response = retry;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Flatten Codex Responses-Lite (gpt-6.3-astra additional_tools / reasoning.context).
+                    if !status.is_success()
+                        && !route.chat_api
+                        && !is_non_adaptable(&err_bytes)
+                        && codex_link::voice::has_responses_lite(&active_body)
+                    {
+                        let mut flattened = active_body.clone();
+                        if codex_link::voice::flatten_responses_lite(&mut flattened)
+                            && let Ok(mut retry) = send_upstream_json(
+                                &gateway, &route, &client, &headers, &route.url, &flattened, false,
+                            )
+                            .await
+                        {
+                            if retry.status().is_success() {
+                                response = retry;
+                                status = response.status();
+                            } else if matches!(retry.status().as_u16(), 400 | 415 | 422) {
+                                active_body = flattened;
+                                status = retry.status();
+                                err_bytes = read_error_prefix(&mut retry).await;
+                                response = retry;
+                            }
+                        }
+                    }
+
+                    // 3. Responses native audio adaptation: nested input_audio -> /files file_id -> flat -> /chat/completions.
+                    if !status.is_success()
+                        && !route.chat_api
+                        && !is_non_adaptable(&err_bytes)
+                        && codex_link::voice::has_input_audio(&active_body)
+                    {
+                        let mut nested = active_body.clone();
+                        if codex_link::voice::to_nested_input_audio(&mut nested)
+                            && let Ok(retry) = send_upstream_json(
+                                &gateway, &route, &client, &headers, &route.url, &nested, false,
+                            )
+                            .await
+                            && retry.status().is_success()
+                        {
+                            response = retry;
+                            status = response.status();
+                        }
+                        if !status.is_success() {
+                            let clips = codex_link::voice::extract_inline_audios(&active_body);
+                            if !clips.is_empty() {
+                                let mut uploaded = Vec::with_capacity(clips.len());
+                                for clip in &clips {
+                                    let name = format!("audio.{}", clip.format);
+                                    if let Some(fid) = upload_user_data_file(
+                                        &client,
+                                        &route,
+                                        &name,
+                                        clip.mime,
+                                        &clip.bytes,
+                                    )
+                                    .await
+                                    {
+                                        uploaded.push((clip.item_index, clip.part_index, fid));
+                                    } else {
+                                        uploaded.clear();
+                                        break;
+                                    }
+                                }
+                                let mut by_id = active_body.clone();
+                                if uploaded.len() == clips.len()
+                                    && codex_link::voice::apply_audio_file_ids(
+                                        &mut by_id, &uploaded,
+                                    )
+                                    && let Ok(retry) = send_upstream_json(
+                                        &gateway, &route, &client, &headers, &route.url, &by_id,
+                                        false,
+                                    )
+                                    .await
+                                    && retry.status().is_success()
+                                {
+                                    response = retry;
+                                    status = response.status();
+                                }
+                            }
+                        }
+                        if !status.is_success() {
+                            let mut flat_audio = active_body.clone();
+                            if codex_link::voice::to_flat_input_audio(&mut flat_audio)
+                                && let Ok(retry) = send_upstream_json(
+                                    &gateway,
+                                    &route,
+                                    &client,
+                                    &headers,
+                                    &route.url,
+                                    &flat_audio,
+                                    false,
+                                )
+                                .await
+                                && retry.status().is_success()
+                            {
+                                response = retry;
+                                status = response.status();
+                            }
+                        }
+                        if !status.is_success()
+                            && let Some(chat_url) = route.chat_url.as_deref()
+                            && let Ok((chat_payload, chat_names)) =
+                                crate::compat::request(&active_body)
+                            && let Ok(retry) = send_upstream_json(
+                                &gateway,
+                                &route,
+                                &client,
+                                &headers,
+                                chat_url,
+                                &chat_payload,
+                                true,
+                            )
+                            .await
+                            && retry.status().is_success()
+                        {
+                            tool_names = Some(chat_names);
+                            response = retry;
+                            status = response.status();
+                        }
+                    }
+                }
+            } else if !status.is_success() {
+                err_bytes = read_error_prefix(&mut response).await;
+            }
+
             attempt.headers(started.elapsed(), status);
             let retry = response
                 .headers()
@@ -606,7 +961,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
             reason = if status.is_success() {
                 String::new()
             } else {
-                upstream_reason(&mut response).await
+                classify_upstream(status.as_u16(), &err_bytes)
             };
             gateway
                 .inner
@@ -698,4 +1053,349 @@ fn weighted_rotation_is_per_alias_and_skips_unavailable_providers() {
     state.settings.providers[0].enabled = false;
     assert!(state.routes(&qualified).is_empty());
     assert_eq!(state.routes("one")[0][0].id, "b");
+}
+
+#[cfg(test)]
+mod multimodal_tests {
+    use super::*;
+    use crate::config::{Mapping, Provider};
+    use axum::{Router, body::Bytes, http::StatusCode, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn start_gateway(
+        base: String,
+        model: &str,
+    ) -> (String, String, tokio::task::JoinHandle<()>) {
+        let mut settings = Settings::default();
+        settings.providers.push(Provider {
+            id: "mock".into(),
+            name: "Mock".into(),
+            enabled: true,
+            base,
+            chat_api: false,
+            weight: 1,
+            keys: vec!["sk-test-key".into()],
+            models: vec![Mapping::parse(model)],
+        });
+        let gw = Gateway::new(settings).unwrap();
+        let token = gw.token.clone();
+        let (addr, task) = gw.serve().await.unwrap();
+        (addr, token, task)
+    }
+
+    #[tokio::test]
+    async fn astra_responses_lite_and_nested_audio_auto_adapt() {
+        let seen_nested = Arc::new(AtomicUsize::new(0));
+        let flag = seen_nested.clone();
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move |bytes: Bytes| {
+                let flag = flag.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&bytes).unwrap();
+                    let has_additional = v["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|i| i["type"] == "additional_tools");
+                    if has_additional || v["reasoning"].get("context").is_some() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"unsupported additional_tools"}})),
+                        )
+                            .into_response();
+                    }
+                    let nested = v["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|i| i["content"].as_array())
+                        .flatten()
+                        .any(|p| p["type"] == "input_audio" && p["input_audio"]["format"] == "wav");
+                    if !nested {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"Unknown parameter: audio_url"}})),
+                        )
+                            .into_response();
+                    }
+                    flag.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let up_task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let (gw_addr, token, gw_task) = start_gateway(up_base, "gpt-6.3-astra").await;
+
+        let req_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "reasoning": {"effort": "low", "context": "all_turns"},
+            "input": [
+                {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [
+                    {"type": "namespace", "name": "functions", "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]}
+                ]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+                ]}
+            ]
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("{gw_addr}/responses"))
+            .bearer_auth(&token)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(seen_nested.load(Ordering::SeqCst), 1);
+        gw_task.abort();
+        up_task.abort();
+    }
+
+    #[tokio::test]
+    async fn astra_native_video_uploads_file_id_and_falls_back_to_frames_on_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("frames-test.jpg");
+        let movie = dir.path().join("demo.mp4");
+        std::fs::write(&sheet, b"\xff\xd8\xff\xd9").unwrap();
+        std::fs::write(&movie, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        let _clip = codex_link::video::Clip::register(
+            sheet.to_str().unwrap(),
+            movie.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+
+        // Case 1: Upstream accepts /v1/files + input_video_reference + video_read tool.
+        let saw_video_read = Arc::new(AtomicUsize::new(0));
+        let flag = saw_video_read.clone();
+        let upstream_ok = Router::new()
+            .route(
+                "/v1/files",
+                post(|bytes: Bytes| async move {
+                    let s = String::from_utf8_lossy(&bytes);
+                    assert!(s.contains("name=\"purpose\"\r\n\r\nuser_data"));
+                    assert!(s.contains("ftypmp42"));
+                    Json(json!({"id": "file-video-99"}))
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |bytes: Bytes| {
+                    let flag = flag.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&bytes).unwrap();
+                        let has_tool = v["tools"].as_array().is_some_and(|t| {
+                            t.iter()
+                                .any(|x| x["type"] == "video_read" && x["execution"] == "server")
+                        });
+                        let has_ref = v["input"][0]["content"].as_array().is_some_and(|c| {
+                            c.iter().any(|p| {
+                                p["type"] == "input_video_reference"
+                                    && p["execution"] == "server"
+                                    && p["file_id"] == "file-video-99"
+                            })
+                        });
+                        if has_tool && has_ref {
+                            flag.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::OK, "ok").into_response();
+                        }
+                        StatusCode::BAD_REQUEST.into_response()
+                    }
+                }),
+            );
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base1 = format!("http://{}/v1", l1.local_addr().unwrap());
+        let t1 = tokio::spawn(async move { axum::serve(l1, upstream_ok).await.unwrap() });
+        let (gw1, tok1, gt1) = start_gateway(base1, "gpt-6.3-astra").await;
+        let req_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": false,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": format!("<image name=[Image #1] path=\"{}\">", sheet.display())},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/"},
+                    {"type": "input_text", "text": "</image>"},
+                    {"type": "input_text", "text": "describe this video"}
+                ]
+            }]
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r1 = client
+            .post(format!("{gw1}/responses"))
+            .bearer_auth(&tok1)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(saw_video_read.load(Ordering::SeqCst), 1);
+        gt1.abort();
+        t1.abort();
+
+        // Case 2: Upstream rejects video_read and inline input_video -> transparently falls back to input_image frames!
+        let saw_fallback = Arc::new(AtomicUsize::new(0));
+        let flag2 = saw_fallback.clone();
+        let upstream_fb = Router::new()
+            .route("/v1/files", post(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/v1/responses",
+                post(move |bytes: Bytes| {
+                    let flag2 = flag2.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&bytes).unwrap();
+                        let parts = v["input"][0]["content"].as_array().unwrap();
+                        if parts.iter().any(|p| p["type"] == "input_video") {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"message":"input_video unsupported"}})),
+                            )
+                                .into_response();
+                        }
+                        if parts.iter().any(|p| p["type"] == "input_image") {
+                            flag2.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::OK, "fallback-ok").into_response();
+                        }
+                        StatusCode::BAD_REQUEST.into_response()
+                    }
+                }),
+            );
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}/v1", l2.local_addr().unwrap());
+        let t2 = tokio::spawn(async move { axum::serve(l2, upstream_fb).await.unwrap() });
+        let (gw2, tok2, gt2) = start_gateway(base2, "gpt-6.3-astra").await;
+        let r2 = client
+            .post(format!("{gw2}/responses"))
+            .bearer_auth(&tok2)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(saw_fallback.load(Ordering::SeqCst), 1);
+        gt2.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn responses_audio_falls_back_to_files_id_and_chat_completions() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let req_body = json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+                ]
+            }]
+        });
+
+        // Case 1: Responses accepts audio only via /v1/files file_id.
+        let saw_file_id = Arc::new(AtomicUsize::new(0));
+        let f1 = saw_file_id.clone();
+        let up_files = Router::new()
+            .route("/v1/files", post(|| async { Json(json!({"id": "file-audio-77"})) }))
+            .route(
+                "/v1/responses",
+                post(move |bytes: Bytes| {
+                    let f1 = f1.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&bytes).unwrap();
+                        if v["input"][0]["content"][0]["file_id"] == "file-audio-77" {
+                            f1.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"use file_id"}})),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b1 = format!("http://{}/v1", l1.local_addr().unwrap());
+        let t1 = tokio::spawn(async move { axum::serve(l1, up_files).await.unwrap() });
+        let (gw1, tok1, gt1) = start_gateway(b1, "gpt-6.3-astra").await;
+        let r1 = client
+            .post(format!("{gw1}/responses"))
+            .bearer_auth(&tok1)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(saw_file_id.load(Ordering::SeqCst), 1);
+        gt1.abort();
+        t1.abort();
+
+        // Case 2: /v1/responses rejects input_audio completely -> adapts to /v1/chat/completions!
+        let saw_chat = Arc::new(AtomicUsize::new(0));
+        let f2 = saw_chat.clone();
+        let up_chat = Router::new()
+            .route("/v1/files", post(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/v1/responses",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"Invalid value: 'input_audio'"}})),
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |bytes: Bytes| {
+                    let f2 = f2.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(v["messages"][0]["content"][0]["input_audio"]["format"], "wav");
+                        f2.fetch_add(1, Ordering::SeqCst);
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"heard you\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            sse,
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = format!("http://{}/v1", l2.local_addr().unwrap());
+        let t2 = tokio::spawn(async move { axum::serve(l2, up_chat).await.unwrap() });
+        let (gw2, tok2, gt2) = start_gateway(b2, "gpt-6.3-astra").await;
+        let r2 = client
+            .post(format!("{gw2}/responses"))
+            .bearer_auth(&tok2)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let text = r2.text().await.unwrap();
+        assert!(text.contains("heard you"));
+        assert!(text.contains("response.completed"));
+        assert_eq!(saw_chat.load(Ordering::SeqCst), 1);
+        gt2.abort();
+        t2.abort();
+    }
 }

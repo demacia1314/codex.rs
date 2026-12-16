@@ -113,14 +113,18 @@ fn navigation(
     let screen = ui.ctx().content_rect();
     bg.set_clip_rect(screen);
     bg.rect_filled(screen.with_min_y(r.top()), 0, colors.face);
-    rule(ui, r.min, r.width());
+    bg.rect_filled(
+        Rect::from_min_size(pos2(screen.left(), r.top()), vec2(screen.width(), 1.)),
+        0,
+        colors.edge,
+    );
     let x = ui.ctx().animate_value_with_time(
         Id::new("pocket-navigation-position"),
         ((active + 1) % 4) as f32,
         ui.style().animation_time,
     );
     let at = pos2(r.left() + seg * (x + 0.5), r.top());
-    let rail = Rect::from_center_size(at + vec2(0., 1.), vec2(seg.min(40.), 2.));
+    let rail = Rect::from_center_size(at + vec2(0., 1.), vec2(seg.min(36.), 2.));
     p.rect_filled(rail, 0, colors.mint);
     let l = |a, b| tr(en, a, b);
     for (slot, (tab, art, label)) in [
@@ -138,41 +142,42 @@ fn navigation(
             selected = tab;
         }
         let energy = (1. - (slot as f32 - x).abs()).clamp(0., 1.);
-        let pt = rec.center()
-            + if row {
-                vec2(-26., 0.)
-            } else {
-                vec2(0., -8. - energy * 1.5)
-            };
+        let pt = if row {
+            rec.center() + vec2(-26., 0.)
+        } else {
+            pos2(
+                rec.center().x,
+                rec.top() + (r.height() * 0.37).round() - energy,
+            )
+        };
         if energy > 0. || press > 0. {
             surface(
                 p,
-                rec.shrink2(vec2(5., 5.)),
-                colors.mint.gamma_multiply(0.08 * energy + 0.08 * press),
-                if energy > 0.05 {
-                    Stroke::new(1_f32, colors.mint.gamma_multiply(0.32 * energy))
-                } else {
-                    Stroke::NONE
-                },
+                rec.shrink2(vec2(6., 5.)),
+                colors.mint.gamma_multiply(0.09 * energy + 0.08 * press),
+                Stroke::NONE,
             );
         }
         paint(
             ui,
             art,
             pt,
-            if r.height() < 55. { 21. } else { 25. },
+            if r.height() < 55. { 20. } else { 23. },
             energy - press,
         );
         let title = if row {
             rec.with_min_x(rec.left() + 28.)
         } else {
-            rec.with_min_y(rec.bottom() - 22.)
+            Rect::from_min_max(
+                pos2(rec.left(), rec.bottom() - 21.),
+                pos2(rec.right(), rec.bottom() - 4.),
+            )
         };
         center(
             ui,
             title,
             label,
-            12.5,
+            12.,
             colors.sub.lerp_to_gamma(colors.mint, energy),
         );
         if (tab == 0 && pending > 0) || (tab == 2 && update_ready) {

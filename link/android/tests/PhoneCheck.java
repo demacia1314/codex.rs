@@ -58,7 +58,61 @@ final class PhoneCheck {
         for(String hint:new String[]{"","Account","搜索登录密码","Send message","Filter credential","Search passwords","地址"}){
             check(!PhoneAction.searchField(hint,InputType.TYPE_CLASS_TEXT));
         }
+        check(PhoneAction.parse("phone_view",(Object)null).op==PhoneAction.VIEW);
+        check(PhoneAction.parse("phone_view",(Object)JSONObject.NULL).op==PhoneAction.VIEW);
+        check(PhoneAction.parse("phone_view","").op==PhoneAction.VIEW);
+        check(PhoneAction.parse("phone_view","{}").op==PhoneAction.VIEW);
+        check("tv.danmaku.bili".equals(PhoneAction.parse("phone_open_app","{\"package\":\"tv.danmaku.bili\"}").query));
+        check(PhoneAction.parse("phone_open_app","not-json")==null);
+        check("".equals(PhoneAction.parse("phone_apps",obj("query","")).query));
+        check("".equals(PhoneAction.parse("phone_apps",obj("query",JSONObject.NULL)).query));
         check("Blue tile".equals(PhoneAction.label("Blue\n\u202e   tile")));
-        System.out.println("Phone controls passed. Schema, stale indices, input classes, hints, hidden characters and query restrictions.");
+
+        // Verify Android model catalog patcher strips code_mode_only & responses_lite while keeping audio modalities.
+        String sampleCatalog="{\n  \"models\": [\n    {\"slug\":\"gpt-6.3-astra\",\"tool_mode\":\"code_mode_only\",\"use_responses_lite\":true,\"input_modalities\":[\"text\",\"image\",\"audio\"]}\n  ]\n}";
+        String patched=CoreChild.patchCatalogJson(sampleCatalog);
+        check(patched!=null);
+        JSONObject patchedObj=new JSONObject(patched);
+        JSONObject astra=patchedObj.getJSONArray("models").getJSONObject(0);
+        check(!astra.has("tool_mode"));
+        check(!astra.getBoolean("use_responses_lite"));
+        check(astra.getJSONArray("input_modalities").length()==3);
+
+        // Verify streaming extraction from binary blob + stamp cache.
+        java.io.File tmpDir=java.nio.file.Files.createTempDirectory("core-cat-check").toFile();
+        try {
+            java.io.File fakeExe=new java.io.File(tmpDir,"libcodex_core.so");
+            byte[] prefix=new byte[300000];
+            byte[] suffix="TRAILING_ELF_DATA".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] catBytes=sampleCatalog.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (java.io.FileOutputStream out=new java.io.FileOutputStream(fakeExe)) {
+                out.write(prefix);
+                out.write(catBytes);
+                out.write(suffix);
+            }
+            java.io.File home=new java.io.File(tmpDir,"home");
+            java.io.File outCatalog=CoreChild.prepareCatalog(fakeExe,home);
+            check(outCatalog!=null && outCatalog.isFile());
+            String cached=new String(java.nio.file.Files.readAllBytes(outCatalog.toPath()),java.nio.charset.StandardCharsets.UTF_8);
+            check(!new JSONObject(cached).getJSONArray("models").getJSONObject(0).has("tool_mode"));
+            check(outCatalog.equals(CoreChild.prepareCatalog(fakeExe,home)));
+        } finally {
+            for(java.io.File f:new java.io.File[]{new java.io.File(tmpDir,"home/android-models.json"),
+                    new java.io.File(tmpDir,"home/android-models.stamp"),
+                    new java.io.File(tmpDir,"home"),
+                    new java.io.File(tmpDir,"libcodex_core.so"),tmpDir}) { f.delete(); }
+        }
+
+        // Verify real system Live Island chip clamping & HyperOS Super Island payload.
+        check("1234567".equals(LiveIsland.clampChip("123456789")));
+        check("识屏中".equals(LiveIsland.clampChip("  识屏中  ")));
+        String miuiParam=LiveIsland.buildHyperOsParam("Codex · 微信","正在读取当前屏幕控件 · 第 3 步","微信","识屏",3,true);
+        check(miuiParam!=null);
+        check(miuiParam.getBytes(java.nio.charset.StandardCharsets.UTF_8).length<3072);
+        JSONObject v2=new JSONObject(miuiParam).getJSONObject("param_v2");
+        check(v2.getJSONObject("param_island").getInt("islandProperty")==1);
+        check(v2.getJSONObject("param_island").has("bigIslandArea"));
+        check(v2.getJSONObject("param_island").has("smallIslandArea"));
+        System.out.println("Phone controls passed. Schema, stale indices, input classes, hints, hidden characters, catalog patcher and Live Island.");
     }
 }

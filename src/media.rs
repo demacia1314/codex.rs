@@ -19,7 +19,7 @@ use windows::{
 
 pub const TYPES: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "mp4", "m4v", "mov", "mkv", "avi", "webm", "wmv",
-    "wav", "mp3",
+    "wav", "mp3", "m4a", "ogg", "flac",
 ];
 pub const MAX_ATTACHMENTS: usize = 16;
 const MAX: u64 = 48 * 1024 * 1024;
@@ -143,7 +143,7 @@ pub fn video(path: &str) -> bool {
     )
 }
 pub fn audio(path: &str) -> bool {
-    matches!(ext(path).as_str(), "wav" | "mp3")
+    matches!(ext(path).as_str(), "wav" | "mp3" | "m4a" | "ogg" | "flac")
 }
 /// Documents and unsupported formats are local path references. Never ask
 /// the image decoder or audio codec to open them.

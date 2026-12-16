@@ -21,18 +21,41 @@ fn content(value: &Value) -> Result<Value> {
             Some("input_image") if part["image_url"].is_string() => {
                 parts.push(json!({"type":"image_url","image_url":{"url":part["image_url"]}}))
             }
-            Some("input_audio") if part["audio_url"].is_string() => {
-                let (header, raw) = part["audio_url"]
-                    .as_str()
-                    .and_then(|url| url.split_once(";base64,"))
-                    .context("Missing inline audio")?;
-                let format = match header {
-                    "data:audio/wav" | "data:audio/x-wav" => "wav",
-                    "data:audio/mpeg" | "data:audio/mp3" => "mp3",
-                    _ => bail!("Unsupported audio format"),
-                };
-                parts
-                    .push(json!({"type":"input_audio","input_audio":{"data":raw,"format":format}}));
+            Some("input_audio") => {
+                if let Some(url) = part["audio_url"].as_str() {
+                    let (_, format, raw) = crate::voice::parse_audio_data_url(url)
+                        .context("Unsupported inline audio")?;
+                    parts.push(
+                        json!({"type":"input_audio","input_audio":{"data":raw,"format":format}}),
+                    );
+                } else if let Some(obj) = part["input_audio"].as_object()
+                    && let (Some(raw), Some(format)) = (
+                        obj.get("data").and_then(Value::as_str),
+                        obj.get("format").and_then(Value::as_str),
+                    )
+                    && !raw.is_empty()
+                    && !format.is_empty()
+                {
+                    parts.push(
+                        json!({"type":"input_audio","input_audio":{"data":raw,"format":format}}),
+                    );
+                } else if let (Some(raw), Some(format)) =
+                    (part["data"].as_str(), part["format"].as_str())
+                    && !raw.is_empty()
+                    && !format.is_empty()
+                {
+                    parts.push(
+                        json!({"type":"input_audio","input_audio":{"data":raw,"format":format}}),
+                    );
+                } else {
+                    bail!("Missing inline audio");
+                }
+            }
+            Some("input_video") if part["video_url"].is_string() => {
+                parts.push(json!({"type":"video_url","video_url":{"url":part["video_url"]}}))
+            }
+            Some("video_url") if part["video_url"]["url"].is_string() => {
+                parts.push(json!({"type":"video_url","video_url":{"url":part["video_url"]["url"]}}))
             }
             _ => bail!("unsupported content"),
         }
@@ -124,25 +147,93 @@ fn callable(tool: &Value) -> bool {
     matches!(tool["type"].as_str(), Some("function" | "custom"))
 }
 
-pub fn request(body: &Value) -> Result<(Value, ToolNames)> {
-    ensure!(body["previous_response_id"].is_null());
-    let mut names = ToolNames::default();
-    let mut tools = Vec::new();
-    let declared = body["tools"].as_array().into_iter().flatten();
-    for tool in declared.clone().filter(|tool| callable(tool)) {
-        tools.push(names.function("", tool)?);
+fn strip_encrypted(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("encrypted");
+            for child in map.values_mut() {
+                strip_encrypted(child);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr.iter_mut() {
+                strip_encrypted(child);
+            }
+        }
+        _ => {}
     }
-    for group in declared.filter(|tool| tool["type"] == "namespace") {
-        let namespace = group["name"]
+}
+
+fn normalize_namespace(ns: &str) -> &str {
+    if ns == "functions" { "" } else { ns }
+}
+
+fn collect_declared_tools(
+    declared: &[Value],
+    names: &mut ToolNames,
+    tools: &mut Vec<Value>,
+) -> Result<()> {
+    for tool in declared.iter().filter(|tool| callable(tool)) {
+        let name = tool["name"].as_str().context("missing tool name")?;
+        if names
+            .aliases
+            .contains_key(&(String::new(), name.to_owned()))
+        {
+            continue;
+        }
+        let mut clean = tool.clone();
+        strip_encrypted(&mut clean);
+        tools.push(names.function("", &clean)?);
+    }
+    for group in declared.iter().filter(|tool| {
+        tool["type"] == "namespace" || (tool["tools"].is_array() && tool["name"].is_string())
+    }) {
+        let raw_ns = group["name"]
             .as_str()
             .filter(|name| !name.is_empty())
             .context("missing namespace")?;
+        let namespace = normalize_namespace(raw_ns);
         for tool in group["tools"]
             .as_array()
             .context("missing namespace tools")?
         {
-            ensure!(callable(tool), "unsupported namespace tool");
-            tools.push(names.function(namespace, tool)?);
+            if !callable(tool) {
+                if tool["type"].is_string() {
+                    ensure!(
+                        matches!(tool["type"].as_str(), Some("web_search" | "video_read")),
+                        "unsupported namespace tool"
+                    );
+                    continue;
+                }
+                bail!("unsupported namespace tool");
+            }
+            let name = tool["name"].as_str().context("missing tool name")?;
+            if names
+                .aliases
+                .contains_key(&(namespace.to_owned(), name.to_owned()))
+            {
+                continue;
+            }
+            let mut clean = tool.clone();
+            strip_encrypted(&mut clean);
+            tools.push(names.function(namespace, &clean)?);
+        }
+    }
+    Ok(())
+}
+
+pub fn request(body: &Value) -> Result<(Value, ToolNames)> {
+    ensure!(body["previous_response_id"].is_null());
+    let mut names = ToolNames::default();
+    let mut tools = Vec::new();
+    if let Some(declared) = body["tools"].as_array() {
+        collect_declared_tools(declared, &mut names, &mut tools)?;
+    }
+    for item in body["input"].as_array().into_iter().flatten() {
+        if item["type"] == "additional_tools"
+            && let Some(declared) = item["tools"].as_array()
+        {
+            collect_declared_tools(declared, &mut names, &mut tools)?;
         }
     }
     let exported = names.exported.len();
@@ -163,10 +254,10 @@ pub fn request(body: &Value) -> Result<(Value, ToolNames)> {
     let mut deferred = Vec::new();
     for item in body["input"].as_array().into_iter().flatten() {
         match item["type"].as_str() {
-            Some("reasoning" | "image_generation_call") => continue,
+            Some("reasoning" | "image_generation_call" | "additional_tools") => continue,
             Some("function_call" | "custom_tool_call") => {
                 let alias = names.alias(
-                    item["namespace"].as_str().unwrap_or_default(),
+                    normalize_namespace(item["namespace"].as_str().unwrap_or_default()),
                     item["name"].as_str().context("missing call name")?,
                 )?;
                 let id = call_id(item)?;
@@ -565,5 +656,54 @@ mod tests {
                 .keys()
                 .all(|name| name.is_ascii() && name.len() <= 64)
         );
+    }
+
+    #[test]
+    fn astra_additional_tools_and_multimodal_audio_video_translate_cleanly() {
+        let body = json!({
+            "model": "gpt-6.3-astra",
+            "tool_choice": "auto",
+            "parallel_tool_calls": false,
+            "reasoning": {"effort": "low", "context": "all_turns"},
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "id": "at_1",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "functions",
+                        "description": "",
+                        "tools": [
+                            {"type": "custom", "name": "exec", "description": "run js", "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}},
+                            {"type": "function", "name": "wait", "description": "wait", "parameters": {"type": "object", "properties": {"id": {"type": "string", "encrypted": true}}}}
+                        ]
+                    }]
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_audio", "audio_url": "data:audio/ogg;base64,T2dnUw=="},
+                        {"type": "input_video", "video_url": "data:video/mp4;base64,AAAA"}
+                    ]
+                }
+            ]
+        });
+        let (payload, names) = request(&body).unwrap();
+        assert_eq!(payload["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["tools"][0]["function"]["name"], "exec");
+        assert_eq!(payload["tools"][1]["function"]["name"], "wait");
+        assert!(
+            payload["tools"][1]["function"]["parameters"]["properties"]["id"]
+                .get("encrypted")
+                .is_none()
+        );
+        assert_eq!(names.exported["exec"], (String::new(), "exec".into()));
+        let content = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_audio");
+        assert_eq!(content[0]["input_audio"]["format"], "ogg");
+        assert_eq!(content[1]["type"], "video_url");
+        assert_eq!(content[1]["video_url"]["url"], "data:video/mp4;base64,AAAA");
     }
 }

@@ -340,7 +340,7 @@ impl Chat {
             }
             return;
         }
-        self.hold_voice(&self.prepared.clone());
+        self.hold_media(&self.submitted_images.clone(), &self.prepared.clone());
         let mut params = engine::turn_params(
             &self.active.id,
             &self.model,
@@ -510,12 +510,21 @@ impl Chat {
             })
     }
 
-    fn hold_voice(&mut self, files: &[String]) {
+    fn hold_media(&mut self, originals: &[String], prepared: &[String]) {
         if self.pool {
-            for name in files.iter().filter(|s| crate::media::audio(s)) {
+            for name in prepared.iter().filter(|s| crate::media::audio(s)) {
                 if let Some(clip) = codex_link::voice::Clip::register(name) {
                     self.live_voice.push_front(clip);
                     self.live_voice.truncate(4);
+                }
+            }
+            for (orig, prep) in originals.iter().zip(prepared.iter()) {
+                if crate::media::video(orig)
+                    && orig != prep
+                    && let Some(clip) = codex_link::video::Clip::register(prep, orig, None)
+                {
+                    self.live_video.push_front(clip);
+                    self.live_video.truncate(4);
                 }
             }
         }
@@ -551,7 +560,7 @@ impl Chat {
         let Some(prepared) = self.media.prepare(&files) else {
             return false;
         };
-        self.hold_voice(&prepared);
+        self.hold_media(&files, &prepared);
         let mut params = self.follow_up_params(text, &prepared);
         if queue {
             params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
@@ -584,7 +593,7 @@ impl Chat {
             return;
         }
         self.submitted_command = false;
-        self.hold_voice(&self.prepared.clone());
+        self.hold_media(&self.images.clone(), &self.prepared.clone());
         let mut params = self.follow_up_params(&self.draft, &self.prepared);
         if queue {
             self.submitted.clone_from(&self.draft);

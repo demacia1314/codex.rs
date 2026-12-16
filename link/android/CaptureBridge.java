@@ -222,6 +222,26 @@ public final class CaptureBridge {
 
     private static final class TooLarge extends IOException {}
 
+    private static String safeMediaSuffix(String name, String type) {
+        String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        for (String ext : new String[]{".wav",".mp3",".m4a",".ogg",".flac",".webm",".mp4",".mov",".mkv",".avi"}) {
+            if (lower.endsWith(ext)) return ext;
+        }
+        String mime = type == null ? "" : type.toLowerCase(java.util.Locale.ROOT);
+        if (mime.equals("audio/wav") || mime.equals("audio/x-wav")) return ".wav";
+        if (mime.equals("audio/mpeg") || mime.equals("audio/mp3")) return ".mp3";
+        if (mime.equals("audio/mp4") || mime.equals("audio/m4a") || mime.equals("audio/x-m4a")) return ".m4a";
+        if (mime.equals("audio/ogg")) return ".ogg";
+        if (mime.equals("audio/flac")) return ".flac";
+        if (mime.equals("audio/webm")) return ".webm";
+        if (mime.equals("video/mp4")) return ".mp4";
+        if (mime.equals("video/quicktime")) return ".mov";
+        if (mime.equals("video/webm")) return ".webm";
+        if (mime.equals("video/x-matroska")) return ".mkv";
+        if (mime.equals("video/x-msvideo")) return ".avi";
+        return ".bin";
+    }
+
     private void importOriginal(Job job, Uri uri) {
         File copy = null;
         try {
@@ -250,7 +270,9 @@ public final class CaptureBridge {
             }
             // Even camera results are copied to a fresh private inode. A late
             // write on a camera's retained descriptor cannot modify the upload.
-            copy = create(".bin");
+            // Preserve known audio/video extensions so Core's localAudio format
+            // detection and native video upload work for picked media files.
+            copy = create(safeMediaSuffix(name, type));
             try (InputStream in = camera ? new FileInputStream(job.output)
                     : app.getContentResolver().openInputStream(uri);
                  FileOutputStream out = new FileOutputStream(copy)) {
@@ -383,7 +405,7 @@ public final class CaptureBridge {
                 if (files == null) return;
                 for (File file : files) {
                     if (file.isFile() && file.lastModified() < startup &&
-                            file.getName().matches("link-[0-9a-f-]+\\.(jpg|mp4|bin|wav)")) {
+                            file.getName().matches("link-[0-9a-f-]+\\.(jpg|mp4|mov|mkv|avi|webm|bin|wav|mp3|m4a|ogg|flac)")) {
                         file.delete();
                     }
                 }

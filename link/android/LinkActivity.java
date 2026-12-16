@@ -246,6 +246,7 @@ public final class LinkActivity extends CoreHost {
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
         capture.permission(code, results);
+        onNotificationPermissionResult(code, results);
     }
     // Wake one read when the default network changes or a captive portal
     // clears. A capabilities update never grants control or resends a turn.

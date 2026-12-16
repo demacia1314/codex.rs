@@ -649,6 +649,7 @@ final class CoreProcess {
             emit(obj("type","state","thread",thread,"key",!route.isEmpty(),"phone",PhoneUse.active(owner),
                 "phoneStatus",owner.phoneStatus(),"phoneService",owner.phoneService(),
                 "phoneOrb",owner.phoneOrbEnabled(),"phoneIsland",owner.phoneIslandEnabled(),
+                "islandReady",LiveIsland.ready(owner),"islandPromoted",LiveIsland.promoted(owner),
                 "notifications",CoreTransfer.noticesEnabled(owner),
                 "account",ownerKey(account.scope()),"authPending",account.pending(),
                 "route",route,"service",serviceLabel(),"rotate",currentOwner.isEmpty() && pool.rotation()));
@@ -869,7 +870,8 @@ final class CoreProcess {
                             cancelMedia("对话或服务已改变，附件已保留","Chat or provider changed. Attachment kept.");
                             return;
                         }
-                        if(media.seconds>0)gateway.hasVoice=true;
+                        if(media.isAudio()) gateway.setVoice(media.file,media.name,media.mime);
+                        else if(media.isVideo()) gateway.setVideo(media.file,media.name,media.mime,4);
                         clearPreparation();
                         submitInput(inputs,params,draft,prompt,media.name);
                     });
@@ -1474,10 +1476,16 @@ final class CoreProcess {
         if (msg.has("id")) {
             Object id=msg.get("id");
             String activeTurn=!turn.isEmpty()?turn:(starting?startedTurn:"");
+            String callTurn=p.optString("turnId");
+            if (activeTurn.isEmpty() && starting && !stopping && "item/tool/call".equals(method) &&
+                    thread.equals(p.optString("threadId")) && !callTurn.isEmpty()) {
+                markStarted(callTurn);
+                activeTurn=startedTurn;
+            }
             if ("mcpServer/elicitation/request".equals(method)){
                 reviewMcp(id,p);
             } else if ("item/tool/call".equals(method) && review==null && projectRequest==null && !activeTurn.isEmpty() && !stopping &&
-                    thread.equals(p.optString("threadId")) && activeTurn.equals(p.optString("turnId"))) {
+                    thread.equals(p.optString("threadId")) && activeTurn.equals(callTurn)) {
                 if(p.optString("tool").startsWith("project_"))projectTool(id,p);
                 else owner.tool(this,id,p);
             } else write(obj("id",id,"error",obj("code",-32601,"message","Unavailable")));
@@ -1534,7 +1542,8 @@ final class CoreProcess {
                 TurnFailure fallback=gateway.lastFailure(gateway.hasVoice);
                 if(fallback!=null)problem=fallback;
             }
-            if(gateway.hasVoice && problem==TurnFailure.INPUT)problem=TurnFailure.AUDIO;
+            if(problem==TurnFailure.INPUT && (gateway.voiceRejected || (gateway.hasVoice && gateway.lastStatus==0)))
+                problem=TurnFailure.AUDIO;
             gateway.clearTurn();
             endNotice(notice,problem);
             if(steering!=0) {
@@ -1555,7 +1564,11 @@ final class CoreProcess {
         if (!turn.equals(p.optString("turnId"))) return;
         if(!turn.equals(startedTurn) && method.startsWith("item/"))markStarted(turn);
         if ("item/agentMessage/delta".equals(method) || "item/plan/delta".equals(method)) {
-            if(!p.optString("delta").trim().isEmpty())meter.first(turn,System.nanoTime());
+            if(!p.optString("delta").trim().isEmpty()) {
+                boolean first=!meter.hasText(turn);
+                meter.first(turn,System.nanoTime());
+                if(first) owner.livePhase(this,"生成中","Writing","正在生成回复…","Writing response…");
+            }
             String id=p.getString("itemId");
             if (!partial.containsKey(id)) {
                 partial.put(id,obj("text","","turnId",turn)); deltas.put(id,new StringBuilder()); rows.put(partial.get(id));

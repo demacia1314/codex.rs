@@ -459,6 +459,21 @@ public final class CatalogCheck {
         check(TurnFailure.classify(obj("codexErrorInfo",obj("httpConnectionFailed",obj("httpStatusCode",403))),false)==TurnFailure.ACCESS);
         check(TurnFailure.classify(obj("codexErrorInfo",obj("responseStreamDisconnected",obj())),true)==TurnFailure.PARTIAL);
         check(TurnFailure.classify(obj("message","unauthorized: token"),false)==TurnFailure.UNKNOWN);
+        {
+            Path mp3=Files.createTempFile(Paths.get("/data/local/tmp"),"picked-",".mp3");
+            try {
+                Files.write(mp3,new byte[]{'I','D','3',3,0,0,0,0,0,0,0,0});
+                JSONArray ev=new JSONArray().put(1).put("ready").put(mp3.toString()).put("sample.mp3").put(12).put("audio/mpeg").put(0);
+                LocalMedia lm=new LocalMedia(ev,"t1","tok1");
+                check(lm.isAudio() && !lm.isVideo() && "audio/mpeg".equals(lm.mime));
+                JSONArray ins=new JSONArray();
+                check("listen".equals(lm.prepare(ins,"listen")));
+                check(ins.length()==1 && "localAudio".equals(ins.getJSONObject(0).getString("type")));
+                JSONArray vev=new JSONArray().put(2).put("ready").put(mp3.toString()).put("clip.mp4").put(12).put("").put(0);
+                LocalMedia vm=new LocalMedia(vev,"t1","tok2");
+                check(vm.isVideo() && !vm.isAudio() && "video/mp4".equals(vm.mime));
+            } finally { Files.deleteIfExists(mp3); }
+        }
         modelChecks();
         checkArchive();
         repositories();

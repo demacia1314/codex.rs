@@ -912,7 +912,8 @@ impl Link {
             && available >= options::STATS_HEIGHT + if progress { 180. } else { 141. };
         let settings_h = if tools { 46. } else { 0. };
         let stats_h = if stats { options::STATS_HEIGHT } else { 0. };
-        let reserved = settings_h + stats_h + if progress { 49. } else { 0. };
+        let stats_gap = if stats { 4. } else { 0. };
+        let reserved = settings_h + stats_h + stats_gap + if progress { 49. } else { 0. };
         let padding = 13.;
         // A busy turn accepts an immediate, turn-bound follow-up. Never
         // silently turn a tap on Send into an item for a future turn.
@@ -968,8 +969,8 @@ impl Link {
         // Keep the cut corners inside the page clip, including on narrow phones.
         let inner = r.shrink2(vec2(if r.width() >= 295. { 6. } else { 3. }, 0.));
         let toolbar = inner
-            .with_min_y(stats_rect.top() - settings_h)
-            .with_max_y(stats_rect.top());
+            .with_min_y(stats_rect.top() - stats_gap - settings_h)
+            .with_max_y(stats_rect.top() - stats_gap);
         let bottom = inner
             .with_min_y(toolbar.top() - foot)
             .with_max_y(toolbar.top());
@@ -996,8 +997,12 @@ impl Link {
                 Stroke::new(1_f32, tone.gamma_multiply(0.9)),
             );
             if tools {
+                let bar_fill = Rect::from_min_max(
+                    pos2(frame.left() + 1., toolbar.top()),
+                    pos2(frame.right() - 1., frame.bottom() - 1.),
+                );
                 ui.painter().rect_filled(
-                    toolbar.expand2(vec2(1., 0.)).shrink2(vec2(0., 2.)),
+                    bar_fill,
                     0,
                     (if ui.visuals().dark_mode {
                         Color32::from_rgb(20, 25, 34)
@@ -1006,7 +1011,11 @@ impl Link {
                     })
                     .lerp_to_gamma(tone, 0.04),
                 );
-                rule(ui, toolbar.min, toolbar.width());
+                rule(
+                    ui,
+                    pos2(frame.left() + 1., toolbar.top()),
+                    (frame.width() - 2.).max(0.),
+                );
             }
         }
         if !loaded {
@@ -1317,7 +1326,7 @@ impl Link {
             return;
         }
         if tools {
-            let mut preferences = area(ui, toolbar, "preferences");
+            let mut preferences = area(ui, toolbar.shrink2(vec2(0., 2.)), "preferences");
             if !switch || waiting {
                 preferences.disable();
             }

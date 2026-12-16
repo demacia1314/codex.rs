@@ -6,6 +6,7 @@ pub mod hyperlink;
 pub mod latest;
 pub mod network;
 mod options;
+pub mod video;
 pub mod voice;
 pub use options::effort_color;
 #[path = "../../password.rs"]

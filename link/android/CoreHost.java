@@ -164,6 +164,10 @@ abstract class CoreHost extends NativeActivity {
                 case "phoneSettings": PhoneSettings.open(this); return;
                 case "phoneOrb": setPhoneOrbEnabled(!phoneOrbEnabled()); return;
                 case "phoneIsland": setPhoneIslandEnabled(!phoneIslandEnabled()); return;
+                case "islandSettings":
+                    if (!LiveIsland.hasNotifyPermission(this)) LiveIsland.requestPermissionIfNeeded(this);
+                    else LiveIsland.openSettings(this);
+                    return;
                 case "phone": if(devicePrompt==null)phoneDialog(); return;
             }
             if(core==null)return;
@@ -633,12 +637,33 @@ abstract class CoreHost extends NativeActivity {
     }
     void setPhoneOrbEnabled(boolean on){
         getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_orb",on).apply();
-        PhoneUse.setOverlays(this,on,phoneIslandEnabled(),false);
+        PhoneUse.setOrb(this,on);
         refreshPhone();
     }
     void setPhoneIslandEnabled(boolean on){
         getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_island",on).apply();
-        PhoneUse.setOverlays(this,phoneOrbEnabled(),on,on);
+        if(on){
+            if(!LiveIsland.hasNotifyPermission(this)){
+                LiveIsland.requestPermissionIfNeeded(this);
+            } else if(busy){
+                LiveIsland.start(this);
+            } else {
+                LiveIsland.preview(this);
+            }
+        } else {
+            LiveIsland.clear(this);
+        }
+        refreshPhone();
+    }
+    void onNotificationPermissionResult(int code, int[] results){
+        if(code!=LiveIsland.PERMISSION_REQUEST)return;
+        boolean granted=results!=null && results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if(granted && phoneIslandEnabled()){
+            if(busy) LiveIsland.start(this);
+            else LiveIsland.preview(this);
+        } else if(!granted && phoneIslandEnabled()){
+            toast(tr("请在系统设置中允许通知以启用系统灵动岛","Allow notifications in settings to enable Live Island"));
+        }
         refreshPhone();
     }
     void phoneOverlayWarning(){phoneStatus="overlay";if(core!=null)core.state();}
@@ -671,7 +696,7 @@ abstract class CoreHost extends NativeActivity {
         phoneStatus="on";
         enabled=PhoneUse.attach(this);
         if(!enabled)phoneStatus="off";
-        else if(phoneIslandEnabled())PhoneUse.setOverlays(this,phoneOrbEnabled(),true,true);
+        else if(phoneIslandEnabled()) LiveIsland.requestPermissionIfNeeded(this);
         refreshPhone();
     }
     void disablePhone() {disablePhone(true);}
@@ -693,6 +718,13 @@ abstract class CoreHost extends NativeActivity {
         });
     }
     void cancelTool(CoreProcess source) {runOnUiThread(()->{if(source==core) PhoneUse.cancel(this);});}
+    void livePhase(CoreProcess source, String cnChip, String enChip, String cnDetail, String enDetail) {
+        runOnUiThread(() -> {
+            if (source == core && busy && phoneIslandEnabled()) {
+                LiveIsland.phase(this, tr(cnChip, enChip), tr(cnDetail, enDetail));
+            }
+        });
+    }
     void running(CoreProcess source,Object request,boolean ok,String note) {
         runOnUiThread(()-> {
             if(source!=core || request==transfer)return;
@@ -701,6 +733,8 @@ abstract class CoreHost extends NativeActivity {
             if(paused && request!=null)CoreTransfer.protect(source,request);
             if(busy!=(request!=null)) {
                 busy=request!=null;
+                if(busy) LiveIsland.start(this);
+                else LiveIsland.finish(this,ok,note);
                 PhoneUse.busy(this,busy,ok,note);
             }
         });
@@ -746,6 +780,7 @@ abstract class CoreHost extends NativeActivity {
         CoreProcess active=core;
         synchronized(inbox) {core=null;}
         CoreTransfer.release(active);
+        LiveIsland.clear(this);
         transfer=null;
         if(active!=null)capture.localCore(false);
         busy=false;

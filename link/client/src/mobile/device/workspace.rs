@@ -292,13 +292,15 @@ impl OnDevice {
         );
         let orb_on = self.profile["phoneOrb"] != false;
         let island_on = self.profile["phoneIsland"] != false;
+        let island_ready = self.profile["islandReady"] == true;
+        let island_promoted = self.profile["islandPromoted"] == true;
         if item(
             ui,
             Art::Prompt,
             l("悬浮球", "Floating ball"),
             l(
-                "边缘磁吸停靠、闲置自动淡化，可随时开关",
-                "Edge-snapping quick orb with idle auto-dim",
+                "默认停靠右下顺手位，拖动自动记住位置，可随时开关",
+                "Thumb-friendly edge orb, remembers position, toggle anytime",
             ),
             if orb_on { "ON" } else { "OFF" },
             true,
@@ -308,21 +310,49 @@ impl OnDevice {
         if item(
             ui,
             Art::Star,
-            l("灵动岛", "Dynamic Island"),
+            l("系统灵动岛 / 实况通知", "System Live Island"),
             l(
-                "贴合挖孔双翼胶囊，点击展开实时卡片（不误触停止）",
-                "Punch-hole split-wing pill, tap to expand live card",
+                "对接 Android 16 实况更新、小米超级岛、流体云、原子岛",
+                "Native Android 16 Live Updates · HyperOS · Fluid Cloud · Atomic Island",
             ),
             if island_on { "ON" } else { "OFF" },
             true,
         ) {
             self.queue(link, json!({"op":"phoneIsland"}));
         }
+        if island_on
+            && item(
+                ui,
+                Art::Clock,
+                l("灵动岛 / 实况窗权限", "Live Island permission"),
+                if island_ready && island_promoted {
+                    l("系统通知与实况展示已就绪", "System Live Updates ready")
+                } else if island_ready {
+                    l(
+                        "请在系统设置中允许实况通知 / 超级岛展示",
+                        "Allow Promoted Live Updates in system settings",
+                    )
+                } else {
+                    l(
+                        "请开启通知权限以在状态栏和锁屏显示真灵动岛",
+                        "Enable notifications for real system Live Island",
+                    )
+                },
+                if island_ready && island_promoted {
+                    l("已就绪", "Ready")
+                } else {
+                    l("设置", "Setup")
+                },
+                true,
+            )
+        {
+            self.queue(link, json!({"op":"islandSettings"}));
+        }
         body(
             ui,
             l(
-                "两者均通过无障碍浮层显示，无需另授「显示在其他应用上层」权限。灵动岛会自动避让前置摄像头挖孔：轻触展开控制卡，上滑收起，长按返回 Codex；关闭悬浮球不影响手机操作工具。",
-                "Both use the accessibility overlay without extra overlay permissions. Dynamic Island wraps your camera cutout cleanly: tap to expand controls, swipe up to fold, long-press to return. Hiding the floating ball keeps all Phone Use tools active.",
+                "真灵动岛直接调用系统实况通知接口（非假遮罩悬浮条）：所有本机对话与手机操作都会实时显示在系统灵动岛、状态栏胶囊与锁屏卡片，支持一键返回 Codex 或停止任务；关闭悬浮球不影响手机操作工具。",
+                "Uses real OS Live Updates APIs instead of a fake overlay pill: active on-device chats and Phone Use steps appear in the system Dynamic Island, status bar chip and lockscreen card with Return and Stop actions. Hiding the floating ball keeps all Phone Use tools active.",
             ),
             14.,
             palette(ui).sub,

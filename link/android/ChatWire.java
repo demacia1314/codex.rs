@@ -11,8 +11,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * only sees message data on the current forwarding worker. */
 final class ChatWire {
     private static final int FINISHING=1,DONE=2,EOF=-1,BROKEN=-2;
+    static final int ADAPT_RESPONSES_LITE=1,ADAPT_NESTED_AUDIO=2,ADAPT_FLAT_AUDIO=3;
     static native byte[] voice(byte[] request);
     static native boolean requiresVoice(byte[] request);
+    static native byte[] adaptResponses(byte[] request,int mode);
+    static native byte[] replaceAudioFileId(byte[] request,String fileId);
+    static native byte[] injectVideoFileId(byte[] request,int frames,String fileId);
+    static native byte[] injectVideoInline(byte[] request,int frames,String mime,byte[] videoBytes);
+    static native boolean supportsVideo(String model,boolean responsesApi);
     static native byte[] begin(byte[] request,boolean zh);
     private static native byte[] feed(byte[] read,int count);
     static native void clear();

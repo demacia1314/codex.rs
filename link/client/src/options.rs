@@ -504,30 +504,26 @@ impl Link {
             && self.view["adjustable"] != false;
         let w = ui.available_width().max(1.);
         let (r, _) = ui.allocate_exact_size(vec2(w, 42.), Sense::hover());
-        let r = r.shrink2(vec2(1., 3.));
+        let r = r.shrink2(vec2(0., 4.));
         let compact = w < 293.;
-        let plan = if compact { 40. } else { 55. };
-        let level = if compact { 75. } else { 95. };
-        let mut x = r.left();
-        let mut take = |width: f32| {
-            let rect =
-                Rect::from_min_size(pos2(x, r.top()), vec2((width - 3.).max(1.), r.height()));
-            x += width;
-            rect
-        };
+        let gap = 4.;
+        let plan = if compact { 42. } else { 56. };
+        let level = if compact { 74. } else { 94. };
+        let model_w = (r.width() - plan - level - 2. * gap).max(1.);
+        let model_rect = Rect::from_min_size(r.min, vec2(model_w, r.height()));
+        let level_rect = Rect::from_min_size(
+            pos2(model_rect.right() + gap, r.top()),
+            vec2(level, r.height()),
+        );
+        let plan_rect = Rect::from_min_size(
+            pos2(level_rect.right() + gap, r.top()),
+            vec2((r.right() - (level_rect.right() + gap)).max(1.), r.height()),
+        );
         let model = match model_label(txt(&prefs["model"])) {
             "" => tr(en, "默认模型", "Default"),
             v => v,
         };
-        let trigger = chip(
-            ui,
-            take((r.width() - plan - level).max(1.)),
-            "model",
-            model,
-            true,
-            enabled,
-            None,
-        );
+        let trigger = chip(ui, model_rect, "model", model, true, enabled, None);
         if enabled {
             menu(&trigger, 295., None, |ui| {
                 let mut last = None;
@@ -564,7 +560,7 @@ impl Link {
         let color = effort_color(txt(&prefs["effort"]), dark);
         let trigger = chip(
             ui,
-            take(level),
+            level_rect,
             "effort",
             label,
             true,
@@ -662,7 +658,7 @@ impl Link {
         let planned = prefs["plan"] == true;
         if chip(
             ui,
-            take(plan),
+            plan_rect,
             "plan",
             tr(en, "计划", "Plan"),
             planned,
@@ -722,8 +718,8 @@ impl Link {
             let left = r.left() + i as f32 * width;
             if i > 0 {
                 ink(
-                    pos2(left, r.top() + 8.),
-                    vec2(1., STATS_HEIGHT - 16.),
+                    pos2(left, r.top() + 9.),
+                    vec2(1., STATS_HEIGHT - 18.),
                     faint.gamma_multiply(0.19),
                 );
             }
@@ -758,7 +754,7 @@ impl Link {
                             let filled = (12. * ratio - n as f64).clamp(0., 1.) as f32;
                             let fill = if ratio < 0.8 { accent } else { color };
                             ink(
-                                pos2(x, r.bottom() - 2.),
+                                pos2(x, r.bottom() - 3.),
                                 vec2(step - 1. / ppp, 1.5),
                                 faint.gamma_multiply(0.19).lerp_to_gamma(fill, filled),
                             );
@@ -780,8 +776,8 @@ impl Link {
                     }
                 }
             }
-            p.galley(mid - vec2(0., 9.) - title.size() * 0.5, title, faint);
-            p.galley(mid + vec2(0., 7.5) - g.size() * 0.5, g, color);
+            p.galley(mid - vec2(0., 8.5) - title.size() * 0.5, title, faint);
+            p.galley(mid + vec2(0., 7.0) - g.size() * 0.5, g, color);
         }
         response.on_hover_ui(|ui| {
             ui.set_max_width(260.);
@@ -800,7 +796,7 @@ impl Link {
     }
 }
 
-pub(super) const STATS_HEIGHT: f32 = 40.;
+pub(super) const STATS_HEIGHT: f32 = 44.;
 
 fn span(t: u64) -> String {
     let (unit, scale, next) = match t {

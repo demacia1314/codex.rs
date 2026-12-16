@@ -52,6 +52,18 @@ enum PhoneAction {
         final String query;
         Request(PhoneAction op,int index,String query){this.op=op;this.index=index;this.query=query;}
     }
+    static Request parse(String name,Object rawArgs) {
+        if(rawArgs==null || rawArgs==JSONObject.NULL) return parse(name,new JSONObject());
+        if(rawArgs instanceof JSONObject) return parse(name,(JSONObject)rawArgs);
+        if(rawArgs instanceof String) {
+            String text=((String)rawArgs).trim();
+            if(text.isEmpty()) return parse(name,new JSONObject());
+            if(!text.startsWith("{")) return null;
+            try { return parse(name,new JSONObject(text)); }
+            catch(JSONException ignored) { return null; }
+        }
+        return null;
+    }
     static Request parse(String name,JSONObject args) {
         if(args==null)return null;
         for(PhoneAction op:values()){
@@ -61,9 +73,12 @@ enum PhoneAction {
             }
             if(op==APPS){
                 if(args.length()==0)return new Request(op,-1,"");
-                if(args.length()!=1 || !(args.opt("query") instanceof String))return null;
+                if(args.length()!=1)return null;
+                if(args.isNull("query"))return new Request(op,-1,"");
+                if(!(args.opt("query") instanceof String))return null;
                 String query=args.optString("query").trim();
-                if(query.isEmpty() || query.length()>80 || query.codePointCount(0,query.length())>40
+                if(query.isEmpty())return new Request(op,-1,"");
+                if(query.length()>80 || query.codePointCount(0,query.length())>40
                         || HIDDEN.matcher(query).find() || privateLabel(query))return null;
                 return new Request(op,-1,query);
             }

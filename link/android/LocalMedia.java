@@ -13,21 +13,53 @@ import static icu.demacia1314.codex.CoreProcess.obj;
 // Only native picker results registered with the current Core host can be submitted.
 final class LocalMedia {
     final File file;
-    final String name, kind, thread, token;
+    final String name, kind, mime, thread, token;
     final int seconds;
     private volatile boolean cancelled;
     void cancel() { cancelled=true; }
     private void check() throws InterruptedIOException {
         if(cancelled || Thread.currentThread().isInterrupted())throw new InterruptedIOException();
     }
+    private static boolean audioName(String n) {
+        String s=n==null?"":n.toLowerCase(java.util.Locale.ROOT);
+        return s.endsWith(".wav") || s.endsWith(".mp3") || s.endsWith(".m4a")
+            || s.endsWith(".ogg") || s.endsWith(".flac") || s.endsWith(".aac");
+    }
+    private static boolean videoName(String n) {
+        String s=n==null?"":n.toLowerCase(java.util.Locale.ROOT);
+        return s.endsWith(".mp4") || s.endsWith(".m4v") || s.endsWith(".mov")
+            || s.endsWith(".webm") || s.endsWith(".mkv") || s.endsWith(".avi");
+    }
+    static String guessMime(String name, String rawMime, String kind) {
+        if(rawMime!=null && !rawMime.isEmpty() && !rawMime.equals("application/octet-stream")) return rawMime;
+        String s=name==null?"":name.toLowerCase(java.util.Locale.ROOT);
+        if(s.endsWith(".wav")) return "audio/wav";
+        if(s.endsWith(".mp3")) return "audio/mpeg";
+        if(s.endsWith(".m4a") || s.endsWith(".aac")) return "audio/mp4";
+        if(s.endsWith(".ogg")) return "audio/ogg";
+        if(s.endsWith(".flac")) return "audio/flac";
+        if(s.endsWith(".mp4") || s.endsWith(".m4v")) return "video/mp4";
+        if(s.endsWith(".mov")) return "video/quicktime";
+        if(s.endsWith(".webm")) return "video/webm";
+        if(s.endsWith(".mkv")) return "video/x-matroska";
+        if(s.endsWith(".avi")) return "video/x-msvideo";
+        if("voice".equals(kind)) return "audio/wav";
+        if("video".equals(kind)) return "video/mp4";
+        return rawMime==null?"":rawMime;
+    }
+    boolean isAudio() { return "voice".equals(kind) || "audio".equals(kind); }
+    boolean isVideo() { return "video".equals(kind); }
     LocalMedia(JSONArray event,String thread,String token) throws JSONException {
         this.thread=thread; this.token=token;
         file=new File(event.getString(2));
         name=event.getString(3);
-        String mime=event.optString(5);
+        String rawMime=event.optString(5);
         seconds=event.optInt(6);
-        kind=seconds>0?"voice":mime.startsWith("video/")?"video":
-            mime.startsWith("image/")?"image":"text";
+        kind=seconds>0?"voice"
+            :(rawMime.startsWith("audio/") || audioName(name))?"audio"
+            :(rawMime.startsWith("video/") || videoName(name))?"video"
+            :rawMime.startsWith("image/")?"image":"text";
+        mime=guessMime(name,rawMime,kind);
     }
     private static void image(JSONArray inputs,Bitmap bitmap) throws Exception {
         if(bitmap==null) throw new IOException();
@@ -43,6 +75,7 @@ final class LocalMedia {
         String label="["+name+"]";
         switch(kind) {
             case "voice":
+            case "audio":
                 inputs.put(obj("type","localAudio","path",file.getAbsolutePath()));
                 return prompt;
             case "video":
