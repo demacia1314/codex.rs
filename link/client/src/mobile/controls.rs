@@ -15,31 +15,34 @@ pub(super) struct Palette {
     pub(super) ink: Color32,
 }
 pub(super) const NIGHT: Palette = Palette {
-    face: Color32::from_rgb(17, 23, 29),
-    raised: Color32::from_rgb(24, 33, 42),
-    edge: Color32::from_rgb(42, 55, 65),
-    text: Color32::from_rgb(237, 245, 244),
-    sub: Color32::from_rgb(158, 175, 175),
-    mint: Color32::from_rgb(50, 231, 161),
-    gold: Color32::from_rgb(255, 202, 97),
-    rose: Color32::from_rgb(255, 125, 147),
-    sky: Color32::from_rgb(106, 198, 255),
-    ink: Color32::from_rgb(6, 29, 24),
+    face: Color32::from_rgb(13, 16, 21),
+    raised: Color32::from_rgb(21, 26, 34),
+    edge: Color32::from_rgb(38, 47, 61),
+    text: Color32::from_rgb(240, 244, 248),
+    sub: Color32::from_rgb(142, 155, 170),
+    mint: Color32::from_rgb(53, 237, 150),
+    gold: Color32::from_rgb(255, 200, 87),
+    rose: Color32::from_rgb(255, 107, 132),
+    sky: Color32::from_rgb(76, 201, 255),
+    ink: Color32::from_rgb(4, 26, 18),
 };
 const DAY: Palette = Palette {
-    face: Color32::from_rgb(249, 251, 252),
-    raised: Color32::from_rgb(230, 237, 241),
-    edge: Color32::from_rgb(188, 205, 212),
-    text: Color32::from_rgb(23, 34, 40),
-    sub: Color32::from_rgb(73, 94, 105),
-    mint: Color32::from_rgb(0, 112, 80),
-    gold: Color32::from_rgb(143, 82, 0),
-    rose: Color32::from_rgb(181, 38, 72),
-    sky: Color32::from_rgb(19, 90, 163),
+    face: Color32::from_rgb(255, 255, 255),
+    raised: Color32::from_rgb(234, 238, 245),
+    edge: Color32::from_rgb(205, 213, 227),
+    text: Color32::from_rgb(20, 25, 38),
+    sub: Color32::from_rgb(85, 97, 120),
+    mint: Color32::from_rgb(0, 120, 90),
+    gold: Color32::from_rgb(154, 88, 0),
+    rose: Color32::from_rgb(196, 37, 72),
+    sky: Color32::from_rgb(21, 96, 184),
     ink: Color32::from_rgb(255, 255, 255),
 };
 pub(super) fn palette(ui: &Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &NIGHT } else { &DAY }
+}
+pub(super) fn surface(p: &Painter, r: Rect, fill: Color32, stroke: Stroke) {
+    desktop::frame(p, r, fill, stroke);
 }
 
 pub(super) fn space(ui: &mut Ui, h: f32) -> Rect {
@@ -158,13 +161,14 @@ pub(super) fn arrow(ui: &Ui, center: Pos2, dir: Vec2, c: Color32) {
     }
 }
 pub(super) fn chip(ui: &Ui, r: Rect, title: &str, c: Color32) {
-    panel(
+    let p = palette(ui);
+    surface(
         ui.painter(),
         r,
-        palette(ui).face.lerp_to_gamma(c, 0.09),
-        Stroke::NONE,
+        p.face.lerp_to_gamma(c, 0.11),
+        Stroke::new(1_f32, c.gamma_multiply(0.45)),
     );
-    center(ui, r.shrink(2.), title, 12.5, c);
+    center(ui, r.shrink(2.), title, 12., c);
 }
 #[derive(Clone, Copy)]
 pub(super) enum Tone {
@@ -213,7 +217,21 @@ pub(super) fn compose_action(
         p.ink
     };
     let rect = r.shrink2(vec2(1. + press, 5. + press));
-    panel(ui.painter(), rect, bg, Stroke::NONE);
+    surface(
+        ui.painter(),
+        rect,
+        bg,
+        Stroke::new(1_f32, if enabled { bg } else { p.edge }),
+    );
+    if enabled {
+        block(
+            ui.painter(),
+            rect.left_bottom() + vec2(1., -2.),
+            (rect.width() - 2.).max(0.),
+            2.,
+            fg.gamma_multiply(0.28),
+        );
+    }
     let c = rect.left_center() + vec2(13., 0.);
     if stop {
         block(ui.painter(), c - vec2(5., 5.), 10., 10., fg);
@@ -234,29 +252,49 @@ pub(super) fn action(
     enabled: bool,
 ) -> bool {
     let (clicked, press) = hit(ui, r, key, label, enabled);
-    let (bg, fg) = match tone {
-        Tone::Solid => (palette(ui).mint, palette(ui).ink),
+    let p = palette(ui);
+    let (bg, fg, border) = match tone {
+        Tone::Solid => (p.mint, p.ink, p.mint),
         Tone::Danger => (
-            palette(ui).face.lerp_to_gamma(palette(ui).rose, 0.10),
-            palette(ui).rose,
+            p.face.lerp_to_gamma(p.rose, 0.12),
+            p.rose,
+            p.rose.gamma_multiply(0.48),
         ),
-        Tone::Subtle => (palette(ui).raised, palette(ui).text),
-        Tone::Text => (Color32::TRANSPARENT, palette(ui).mint),
+        Tone::Subtle => (p.raised, p.text, p.edge),
+        Tone::Text => (Color32::TRANSPARENT, p.mint, Color32::TRANSPARENT),
     };
     let rect = r.shrink2(vec2(press, 1. + press));
-    let (bg, fg) = if enabled {
-        (bg.lerp_to_gamma(fg, press * 0.15), fg)
+    let (bg, fg, stroke) = if enabled {
+        let fill = if bg == Color32::TRANSPARENT {
+            fg.gamma_multiply(press * 0.10)
+        } else {
+            bg.lerp_to_gamma(fg, press * 0.14)
+        };
+        let stroke = if border == Color32::TRANSPARENT {
+            Stroke::NONE
+        } else {
+            Stroke::new(1_f32, border.lerp_to_gamma(fg, press * 0.35))
+        };
+        (fill, fg, stroke)
     } else {
-        (palette(ui).face, palette(ui).sub)
+        (
+            p.face,
+            p.sub,
+            if matches!(tone, Tone::Text) {
+                Stroke::NONE
+            } else {
+                Stroke::new(1_f32, p.edge.gamma_multiply(0.75))
+            },
+        )
     };
-    panel(ui.painter(), rect, bg, Stroke::NONE);
+    surface(ui.painter(), rect, bg, stroke);
     if matches!(tone, Tone::Solid) && enabled {
         block(
             ui.painter(),
-            rect.left_bottom() + vec2(5., -2.),
-            rect.width() - 10.,
+            rect.left_bottom() + vec2(1., -2.),
+            (rect.width() - 2.).max(0.),
             2.,
-            palette(ui).ink.gamma_multiply(0.34),
+            p.ink.gamma_multiply(0.32),
         );
     }
     center(ui, r.shrink2(vec2(4., 0.)), label, 15.5, fg);
@@ -317,23 +355,22 @@ pub(crate) fn input(
     let (clicked, press) = hit(ui, r, ("input", id), hint, ui.is_enabled());
     let rect = r.shrink2(vec2(press, 1. + press));
     if id != 5 {
-        panel(
+        let p = palette(ui);
+        surface(
             ui.painter(),
             rect,
-            palette(ui)
-                .face
-                .lerp_to_gamma(palette(ui).mint, press * 0.07),
+            p.face.lerp_to_gamma(p.mint, press * 0.07),
             Stroke::new(
                 1_f32,
                 if let Some(tone) = accent {
-                    palette(ui).edge.lerp_to_gamma(tone, 0.64 + 0.36 * press)
+                    p.edge.lerp_to_gamma(tone, 0.64 + 0.36 * press)
                 } else {
-                    palette(ui).edge.lerp_to_gamma(palette(ui).mint, press)
+                    p.edge.lerp_to_gamma(p.mint, press)
                 },
             ),
         );
     } else if press > 0. {
-        panel(
+        surface(
             ui.painter(),
             rect,
             accent
@@ -363,9 +400,18 @@ pub(crate) fn input(
     }
     let caption = hint.split(" · ").next().unwrap_or(hint);
     let rich = id <= 3;
-    let mut at = r.left_center() + vec2(46., 0.);
-    let w = r.width() - if rich { 72. } else { 56. };
-    paint(ui, art, r.left_center() + vec2(23., 0.), 24., press);
+    let mut at = r.left_center() + vec2(if rich { 50. } else { 44. }, 0.);
+    let w = r.width() - if rich { 76. } else { 54. };
+    let icon_at = r.left_center() + vec2(if rich { 25. } else { 22. }, 0.);
+    if rich {
+        surface(
+            ui.painter(),
+            Rect::from_center_size(icon_at, vec2(32., 32.)),
+            palette(ui).raised,
+            Stroke::new(1_f32, palette(ui).edge),
+        );
+    }
+    paint(ui, art, icon_at, 22., press);
     if rich {
         line(
             ui,
@@ -407,22 +453,39 @@ pub(crate) fn input(
     clicked
 }
 pub(super) fn section(ui: &mut Ui, title: &str) {
-    let r = space(ui, 36.);
+    let r = space(ui, 34.);
+    let p = palette(ui);
     block(
         ui.painter(),
-        r.left_center() - vec2(0., 7.),
+        r.left_center() - vec2(0., 6.),
         3.,
-        14.,
-        palette(ui).mint,
+        12.,
+        p.mint,
     );
+    let title_w = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), FontId::proportional(13.5), p.sub)
+        .size()
+        .x
+        .min(r.width() - 12.);
     line(
         ui,
-        r.left_center() + vec2(11., 0.),
-        r.width() - 11.,
+        r.left_center() + vec2(10., 0.),
+        r.width() - 10.,
         title,
-        14.,
-        palette(ui).sub,
+        13.5,
+        p.sub,
     );
+    let rule_x = r.left() + title_w + 20.;
+    if r.right() - rule_x > 16. {
+        block(
+            ui.painter(),
+            pos2(rule_x, r.center().y),
+            r.right() - rule_x,
+            1.,
+            p.edge.gamma_multiply(0.7),
+        );
+    }
 }
 pub(super) fn empty(ui: &mut Ui, art: Art, title: &str, detail: &str) {
     let r = space(ui, 100.);
@@ -454,7 +517,7 @@ pub(super) fn panel_group(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
         .rect;
     ui.painter().set(
         slot,
-        pixel::panel_shape(
+        desktop::frame_shape(
             ui.painter(),
             r,
             palette(ui).face,
@@ -473,50 +536,68 @@ pub(super) fn folder_item(
 ) -> bool {
     let c = palette(ui);
     let key = ui.next_auto_id();
-    let r = space(ui, if subtitle.is_empty() { 52. } else { 64. }).shrink2(vec2(0., 3.));
+    let r = space(ui, if subtitle.is_empty() { 54. } else { 66. }).shrink2(vec2(0., 3.));
     if !ui.is_rect_visible(r) {
         return false;
     }
     let (tap, press) = hit(ui, r, (key, title), title, enabled);
-    panel(
+    let card = r.shrink(press * 0.5);
+    let accent = if enabled { c.mint } else { c.edge };
+    surface(
         ui.painter(),
-        r.shrink(press),
-        c.face.lerp_to_gamma(c.mint, press * 0.12),
-        Stroke::NONE,
+        card,
+        c.face.lerp_to_gamma(c.mint, press * 0.10),
+        Stroke::new(1_f32, c.edge.lerp_to_gamma(accent, press * 0.65)),
     );
-    paint(ui, art, r.left_center() + vec2(24., 0.), 25., press);
+    if enabled && (!badge.is_empty() || press > 0.) {
+        block(
+            ui.painter(),
+            card.left_top() + vec2(1., 1.),
+            2.,
+            (card.height() - 2.).max(0.),
+            c.mint.gamma_multiply(0.55 + 0.45 * press),
+        );
+    }
+    let icon_at = card.left_center() + vec2(25., 0.);
+    surface(
+        ui.painter(),
+        Rect::from_center_size(icon_at, vec2(34., 34.)),
+        c.raised,
+        Stroke::new(1_f32, c.edge),
+    );
+    paint(ui, art, icon_at, 23., press);
     let right = if badge.is_empty() {
-        24.
+        26.
     } else {
-        (badge.chars().count() as f32 * 8.5 + 22.).clamp(52., 93.)
+        (badge.chars().count() as f32 * 8.5 + 24.).clamp(52., 94.)
     };
-    let base = r.left_center() + vec2(47., 0.);
+    let base = card.left_center() + vec2(50., 0.);
     line(
         ui,
         base - vec2(0., if subtitle.is_empty() { 0. } else { 10. }),
-        r.width() - 47. - right,
+        (card.width() - 52. - right).max(1.),
         title,
-        15.5,
+        15.,
         if enabled { c.text } else { c.sub },
     );
     if !subtitle.is_empty() {
         line(
             ui,
             base + vec2(0., 11.),
-            r.width() - 48. - right,
+            (card.width() - 52. - right).max(1.),
             subtitle,
             12.5,
             c.sub,
         );
     }
     if !badge.is_empty() {
-        let rec = r
-            .with_min_x(r.right() - right)
-            .with_max_x(r.right() - 9.)
-            .shrink2(vec2(0., (r.height() - 23.) / 2.));
+        let rec = card
+            .with_min_x(card.right() - right)
+            .with_max_x(card.right() - 10.)
+            .shrink2(vec2(0., (card.height() - 22.) / 2.));
         chip(ui, rec, badge, if enabled { c.mint } else { c.sub });
     } else if enabled {
-        arrow(ui, r.right_center() - vec2(13., 0.), Vec2::X, c.sub);
+        arrow(ui, card.right_center() - vec2(14., 0.), Vec2::X, c.sub);
     }
     tap
 }
@@ -579,7 +660,7 @@ pub(super) fn delete_row(ui: &Ui, row: Rect, id: &str, en: bool, enabled: bool) 
             let width = (delta.x / 90.).min(1.) * row.width();
             ui.painter().rect_filled(
                 row.with_max_x(row.left() + width).shrink2(vec2(0., 3.)),
-                3.,
+                0.,
                 palette(ui).rose.gamma_multiply(0.24),
             );
             if released && delta.x >= 90. {

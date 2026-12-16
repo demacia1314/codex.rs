@@ -1,1 +1,4 @@
-<resources><string name="phone_description">每次确认后才将当前应用的可见控件分享给模型，或执行一次点击、长按、滚动、填写空搜索框或返回。点悬浮球可随时停止。</string></resources>
+<resources>
+    <string name="phone_name">Codex Phone Use</string>
+    <string name="phone_description">在 Codex 内启用 Full Access 后，模型可读取当前页面可用控件，自动点击、长按、滚动、搜索或返回。点悬浮球或顶部状态条可随时停止。</string>
+</resources>

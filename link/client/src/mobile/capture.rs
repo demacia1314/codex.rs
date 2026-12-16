@@ -84,6 +84,7 @@ pub(crate) struct Capture {
     drafts: VecDeque<(DraftKey, Attachment)>,
     recent: Option<(DraftKey, String, Attachment)>,
     notes: VecDeque<(DraftKey, Attachment)>,
+    live_notes: VecDeque<std::sync::Arc<crate::voice::Clip>>,
     replaying: Option<(u64, String)>,
 }
 
@@ -600,6 +601,12 @@ impl Link {
                             discard(&path);
                             capture.clear();
                             return;
+                        }
+                        if capture.id >= 1 << 48
+                            && let Some(clip) = crate::voice::Clip::register(txt(&v[2]))
+                        {
+                            capture.live_notes.push_back(clip);
+                            capture.live_notes.truncate(4);
                         }
                         capture.released_note = Some(capture.id);
                     }

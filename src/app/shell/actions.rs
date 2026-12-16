@@ -13,6 +13,7 @@ pub(super) enum Action {
     Open,
     Pin,
     Fork,
+    ToggleFork,
     Rename,
     Archive,
     Delete,
@@ -31,8 +32,172 @@ impl Navigation {
         if let Some(items) = &mut self.selection {
             items.remove(id);
         }
+        self.collapsed_forks.remove(id);
         self.history.retain(|s| s.id != id);
         self.forward.retain(|s| s.id != id);
+    }
+}
+
+const DELETE_DURATION: f32 = 0.44;
+
+fn smootherstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+}
+
+impl VanishingRow {
+    fn progress(&self) -> f32 {
+        let elapsed = self.started.elapsed();
+        if elapsed < self.delay {
+            return 0.0;
+        }
+        ((elapsed - self.delay).as_secs_f32() / DELETE_DURATION).clamp(0.0, 1.0)
+    }
+
+    fn finished(&self) -> bool {
+        self.started.elapsed() >= self.delay + Duration::from_secs_f32(DELETE_DURATION)
+    }
+
+    pub(super) fn slot_height(&self) -> f32 {
+        let t = self.progress();
+        let collapse = ((t - 0.36) / 0.64).clamp(0.0, 1.0);
+        33.0 * (1.0 - smootherstep(collapse))
+    }
+}
+
+fn cyber_box(p: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
+    use eframe::egui::emath::GuiRounding;
+    let rect = rect.round_to_pixels(p.pixels_per_point());
+    if !rect.is_positive() {
+        return;
+    }
+    p.add(epaint::RectShape::new(
+        rect,
+        CornerRadius::ZERO,
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    ));
+}
+
+pub(super) fn paint_vanishing_row(ui: &Ui, r: Rect, g: &VanishingRow) {
+    if !r.is_positive() || !ui.is_rect_visible(r) {
+        return;
+    }
+    let t = g.progress();
+    let p = ui.painter();
+    let neon = accent(ui);
+    let coral = ui.visuals().error_fg_color;
+    let fg = ink(ui);
+    let bg = ui.visuals().selection.bg_fill;
+
+    // Stage 1 (0..0.58): luminous cyber scanline sweeps cleanly from left to right.
+    let v = (t / 0.58).clamp(0.0, 1.0);
+    let sweep = 1.0 - (1.0 - v).powi(3);
+    let laser_x = r.left() + r.width() * sweep;
+
+    // Remaining ghost card right of the scanline, fading smoothly as it is swept away.
+    if r.right() - laser_x > 1.5 && v < 0.99 {
+        let rem = Rect::from_min_max(pos2(laser_x, r.top()), r.max);
+        let alpha = (1.0 - v).powf(0.85);
+        cyber_box(
+            p,
+            rem,
+            bg.lerp_to_gamma(coral, 0.14).gamma_multiply(0.55 * alpha),
+            Stroke::new(1.0_f32, coral.gamma_multiply(0.32 * alpha)),
+        );
+        if rem.height() > 14.0 && !g.title.is_empty() {
+            let clip = p.with_clip_rect(ui.clip_rect().intersect(rem.shrink2(vec2(2.0, 0.0))));
+            let galley = p.layout_no_wrap(
+                g.title.clone(),
+                FontId::proportional(13.0),
+                fg.gamma_multiply(0.65 * alpha),
+            );
+            clip.galley(
+                pos2(r.left() + 34.0, r.center().y - galley.size().y * 0.5),
+                galley,
+                fg.gamma_multiply(0.65 * alpha),
+            );
+        }
+    }
+
+    // Crisp luminous scanline beam + trailing glow during sweep.
+    if v > 0.0 && v < 0.97 && r.height() > 2.0 {
+        let beam_alpha = (1.0 - (v - 0.65).max(0.0) / 0.32).clamp(0.0, 1.0);
+        let beam_color = neon.lerp_to_gamma(coral, v * 0.72);
+        let glow_w = 14.0_f32.min((laser_x - r.left()).max(2.0));
+        p.rect_filled(
+            Rect::from_min_max(pos2(laser_x - glow_w, r.top()), pos2(laser_x, r.bottom())),
+            0,
+            beam_color.gamma_multiply(0.16 * beam_alpha),
+        );
+        p.rect_filled(
+            Rect::from_min_max(
+                pos2(laser_x - 1.5, r.top()),
+                pos2(laser_x + 0.5, r.bottom()),
+            ),
+            0,
+            beam_color.gamma_multiply(0.9 * beam_alpha),
+        );
+    }
+
+    // Floating cyber-pixel motes released precisely as the scanline passes each mote's X.
+    let mut state = g.seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_unit = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state & 0xFFFF) as f32 / 65535.0
+    };
+    for i in 0..22 {
+        let trigger = (i as f32 + 0.35 + next_unit() * 0.5) / 22.5;
+        let ry = next_unit();
+        let drift_scale = 0.6 + next_unit() * 0.9;
+        let rise_scale = 0.4 + next_unit() * 1.1;
+        let phase = next_unit() * std::f32::consts::TAU;
+        let base_sz = if i % 3 == 0 { 3.0 } else { 2.0 };
+        if sweep < trigger {
+            continue;
+        }
+        // Invert cubic ease-out to find the exact time t when sweep crossed `trigger`.
+        let spawn_t = 0.58 * (1.0 - (1.0 - trigger.min(0.999)).cbrt());
+        let life = (1.0 - spawn_t).max(0.26);
+        let u = ((t - spawn_t) / life).clamp(0.0, 1.0);
+        if u >= 1.0 {
+            continue;
+        }
+        let ease_x = 1.0 - (1.0 - u).powi(3);
+        let ease_y = 1.0 - (1.0 - u).powi(2);
+        let fade = (1.0 - u).powi(2);
+        let x0 = r.left() + r.width() * trigger;
+        let y0 = r.top() + 3.0 + ry * (r.height() - 6.0).max(2.0);
+        let dx = ease_x * (10.0 + 14.0 * drift_scale);
+        let dy = -ease_y * (6.0 + 10.0 * rise_scale) + (u * 5.2 + phase).sin() * 2.2;
+        let sz = (base_sz * (1.0 - 0.55 * u)).max(1.25);
+        let tone = match i % 4 {
+            0 => neon,
+            1 | 2 => coral,
+            _ => fg.gamma_multiply(0.75),
+        };
+        p.rect_filled(
+            Rect::from_center_size(pos2(x0 + dx, y0 + dy), Vec2::splat(sz)),
+            0,
+            tone.gamma_multiply(0.88 * fade),
+        );
+    }
+
+    // Stage 2 (0.36..1.0): silky center-converging hairline shimmer as slot glides shut.
+    if t > 0.36 && t < 0.96 {
+        let c = ((t - 0.36) / 0.60).clamp(0.0, 1.0);
+        let span = r.width() * (1.0 - smootherstep(c)) * 0.5;
+        let line_color = neon
+            .lerp_to_gamma(coral, 0.45)
+            .gamma_multiply((1.0 - c) * 0.48);
+        p.hline(
+            r.center().x - span..=r.center().x + span,
+            r.center().y,
+            Stroke::new(1.0_f32, line_color),
+        );
     }
 }
 
@@ -210,8 +375,12 @@ pub(super) fn history_row(
     chat: &Chat,
     thread: &Thread,
     pinned: bool,
+    branch_meta: (bool, Option<(usize, bool)>),
+    slot_meta: (&str, usize, usize),
     selection: Option<&HashMap<String, Thread>>,
 ) -> Option<Action> {
+    let (is_fork, fork_group) = branch_meta;
+    let (cwd_key, depth, row_idx) = slot_meta;
     ui.push_id((&thread.id, &thread.draft_key), |ui| {
         if thread.ephemeral || thread.id.is_empty() {
             let label = if thread.ephemeral {
@@ -226,7 +395,7 @@ pub(super) fn history_row(
                 Art::Write,
                 &thread.title,
                 selected,
-                Some((thread.updated, Some((label, accent(ui))), true)),
+                Some((thread.updated, Some((label, accent(ui))), true, 0.0)),
             );
             if !chat.running(&thread.id) {
                 let mut close = false;
@@ -251,43 +420,164 @@ pub(super) fn history_row(
         }
         let locked = chat.running(&thread.id) || chat.managing(&thread.id);
         if let Some(items) = selection {
-            let mut checked = items.contains_key(&thread.id);
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::hover());
-            let mut child = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(r)
-                    .layout(Layout::left_to_right(Align::Center)),
+            let checked = items.contains_key(&thread.id);
+            let (r, res) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 31.),
+                if locked {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
             );
-            if locked {
-                child.disable();
-            }
-            let hit = child.pixel_checkbox(&mut checked, "");
-            let title = child
-                .add(Label::new(&thread.title).truncate().sense(Sense::click()))
-                .on_hover_text(&thread.title);
             if ui.is_rect_visible(r) {
                 ui.data_mut(|d| {
-                    d.insert_temp(Id::new(("delete-rect", &thread.id)), (r, Instant::now()))
+                    d.insert_temp(
+                        Id::new(("delete-rect", &thread.id)),
+                        RowMeta {
+                            rect: r,
+                            cwd_key: cwd_key.to_owned(),
+                            title: thread.title.clone(),
+                            depth,
+                            index: row_idx,
+                            seen: Instant::now(),
+                        },
+                    );
                 });
+                let hover = ui.ctx().animate_bool_with_time(
+                    res.id.with("sel-hover"),
+                    !locked && res.hovered(),
+                    ui.style().animation_time * 0.55,
+                );
+                let sel = ui.ctx().animate_bool_with_time(
+                    res.id.with("sel-on"),
+                    checked,
+                    ui.style().animation_time * 0.65,
+                );
+                let danger = ui.visuals().error_fg_color;
+                let p = ui.painter();
+                let bg = if sel > 0.01 {
+                    danger.gamma_multiply(0.11 * sel + 0.04 * hover)
+                } else if hover > 0.01 {
+                    ink(ui).gamma_multiply(0.055 * hover)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = if sel > 0.01 {
+                    Stroke::new(1.0_f32, danger.gamma_multiply(0.45 * sel))
+                } else if hover > 0.01 {
+                    Stroke::new(1.0_f32, muted(ui).gamma_multiply(0.28 * hover))
+                } else {
+                    Stroke::NONE
+                };
+                if bg != Color32::TRANSPARENT || stroke != Stroke::NONE {
+                    cyber_box(p, r.shrink2(vec2(0., 1.)), bg, stroke);
+                }
+                if sel > 0.01 {
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            r.left_top() + vec2(1., 2.),
+                            vec2(2., (r.height() - 4.).max(0.) * sel),
+                        ),
+                        0,
+                        danger.gamma_multiply(sel),
+                    );
+                }
+                let box_center = r.left_center() + vec2(15., 0.);
+                let check_rect = Rect::from_center_size(box_center, Vec2::splat(15.));
+                if locked {
+                    p.circle_stroke(
+                        box_center,
+                        4.5,
+                        Stroke::new(1.25_f32, muted(ui).gamma_multiply(0.55)),
+                    );
+                } else {
+                    let box_fill = ui.visuals().extreme_bg_color.lerp_to_gamma(danger, sel);
+                    let box_edge = muted(ui)
+                        .gamma_multiply(0.55)
+                        .lerp_to_gamma(accent(ui), hover * (1. - sel))
+                        .lerp_to_gamma(danger, sel);
+                    cyber_box(p, check_rect, box_fill, Stroke::new(1.0_f32, box_edge));
+                    if sel > 0.05 {
+                        let mark = Color32::WHITE.gamma_multiply(sel);
+                        let stroke = Stroke::new(1.7_f32, mark);
+                        let p1 = box_center + vec2(-3.5, 0.2);
+                        let p2 = box_center + vec2(-0.8, 2.8);
+                        let p3 = box_center + vec2(3.8, -2.6);
+                        p.line_segment([p1, p2], stroke);
+                        p.line_segment([p2, p3], stroke);
+                    }
+                }
+                let clock = chrono::DateTime::from_timestamp(thread.updated, 0)
+                    .map(|date| {
+                        date.with_timezone(&chrono::Local)
+                            .format("%H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let time_bounds = p.text(
+                    r.right_center() - vec2(7.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    clock,
+                    FontId::proportional(11.5),
+                    muted(ui).gamma_multiply(if locked { 0.45 } else { 0.78 }),
+                );
+                let title_start = r.left() + 30.0;
+                let title_w = (time_bounds.left() - title_start - 8.0).max(1.0);
+                let title_color = if locked {
+                    muted(ui).gamma_multiply(0.55)
+                } else if checked {
+                    ink(ui)
+                } else {
+                    ink(ui).gamma_multiply(0.88 + 0.12 * hover)
+                };
+                let galley = WidgetText::from(RichText::new(&thread.title).size(13.0)).into_galley(
+                    ui,
+                    Some(TextWrapMode::Truncate),
+                    title_w,
+                    TextStyle::Body,
+                );
+                p.galley(
+                    pos2(title_start, r.center().y - galley.size().y * 0.5),
+                    galley,
+                    title_color,
+                );
             }
-            return (!locked && (hit.changed() || title.clicked())).then_some(Action::Select);
+            let res = if locked {
+                res.on_hover_text(tr(
+                    "运行中的会话暂不可删除",
+                    "Running conversations cannot be deleted",
+                ))
+            } else {
+                res.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&thread.title)
+            };
+            return (!locked && res.clicked()).then_some(Action::Select);
         }
         let art = if pinned {
             Art::Star
+        } else if is_fork {
+            Art::Fork
         } else {
             thread_art(&thread.title)
         };
+        let badge = chat
+            .outcome(&thread.id)
+            .map(|state| thread_badge(ui, state, chat.thread_phase(&thread.id)));
+        let fork_pill_text = fork_group
+            .map(|(count, collapsed)| format!("{} {count}", if collapsed { "▸" } else { "▾" }));
+        let fork_pill_w = fork_pill_text.as_ref().map_or(0.0, |text| {
+            ui.painter()
+                .layout_no_wrap(text.clone(), FontId::proportional(11.0), muted(ui))
+                .size()
+                .x
+                + 14.0
+        });
         let res = row(
             ui,
             art,
             &thread.title,
             chat.active.id == thread.id,
-            Some((
-                thread.updated,
-                chat.outcome(&thread.id)
-                    .map(|state| thread_badge(ui, state, chat.thread_phase(&thread.id))),
-                locked,
-            )),
+            Some((thread.updated, badge, locked, fork_pill_w)),
         );
         if !ui.is_rect_visible(res.rect) {
             return None;
@@ -295,8 +585,15 @@ pub(super) fn history_row(
         ui.data_mut(|d| {
             d.insert_temp(
                 Id::new(("delete-rect", &thread.id)),
-                (res.rect, Instant::now()),
-            )
+                RowMeta {
+                    rect: res.rect,
+                    cwd_key: cwd_key.to_owned(),
+                    title: thread.title.clone(),
+                    depth,
+                    index: row_idx,
+                    seen: Instant::now(),
+                },
+            );
         });
         if chat
             .loading
@@ -311,6 +608,60 @@ pub(super) fn history_row(
         }
         let mut choice = None;
         let hover = ui.rect_contains_pointer(res.rect);
+        let mut trailing_left = res.rect.right() - if locked { 0. } else { 30. };
+        if let (Some((count, collapsed)), Some(pill_text)) = (fork_group, fork_pill_text) {
+            let right_anchor = if hover && !locked {
+                res.rect.right() - 34.
+            } else if badge.is_some() {
+                res.rect.right() - 78.
+            } else {
+                res.rect.right() - 45.
+            };
+            let pill_rect = Rect::from_min_max(
+                pos2(
+                    (right_anchor - fork_pill_w + 4.).max(res.rect.left() + 40.),
+                    res.rect.center().y - 9.,
+                ),
+                pos2(right_anchor, res.rect.center().y + 9.),
+            );
+            if pill_rect.width() >= 22.0 && pill_rect.left() > res.rect.left() + 56.0 {
+                let toggle = ui.interact(pill_rect, res.id.with("fork-fold"), Sense::click());
+                let lit = collapsed || toggle.hovered();
+                let tone = if lit { accent(ui) } else { muted(ui) };
+                cyber_box(
+                    ui.painter(),
+                    pill_rect,
+                    tone.gamma_multiply(if collapsed {
+                        0.15
+                    } else if toggle.hovered() {
+                        0.14
+                    } else {
+                        0.07
+                    }),
+                    Stroke::new(1.0_f32, tone.gamma_multiply(if lit { 0.52 } else { 0.28 })),
+                );
+                ui.painter().text(
+                    pill_rect.center(),
+                    Align2::CENTER_CENTER,
+                    pill_text,
+                    FontId::proportional(11.0),
+                    tone,
+                );
+                trailing_left = trailing_left.min(pill_rect.left() - 2.0);
+                let tip = if collapsed {
+                    format!("{} ({count})", tr("展开分支", "Expand forks"))
+                } else {
+                    format!("{} ({count})", tr("收起分支", "Collapse forks"))
+                };
+                if toggle
+                    .on_hover_text(tip)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    choice = Some(Action::ToggleFork);
+                }
+            }
+        }
         if hover && !locked {
             let r =
                 Rect::from_center_size(res.rect.right_center() - vec2(17., 0.), Vec2::splat(26.));
@@ -335,10 +686,9 @@ pub(super) fn history_row(
                 choice = Some(Action::Delete)
             }
         }
-        // Reserve the trailing delete hit box even when the pointer has
+        // Reserve the trailing delete & fork-toggle hit boxes even when the pointer has
         // already moved away by the end of this frame.
-        let limit = res.rect.right() - if locked { 0. } else { 30. };
-        if res.navigated_left_of(limit) && choice.is_none() {
+        if res.navigated_left_of(trailing_left) && choice.is_none() {
             choice = Some(Action::Open)
         }
         res.context_menu(|ui| {
@@ -633,6 +983,11 @@ impl App {
             return;
         }
         match action {
+            Action::ToggleFork => {
+                if !self.nav.collapsed_forks.remove(&thread.id) {
+                    self.nav.collapsed_forks.insert(thread.id);
+                }
+            }
             Action::Select => {
                 let items = self.nav.selection.get_or_insert_with(HashMap::new);
                 if !self.chat.running(&thread.id) && items.remove(&thread.id).is_none() {
@@ -659,6 +1014,7 @@ impl App {
                 if action == Action::Open {
                     self.jump(thread)
                 } else if self.chat.ready {
+                    self.nav.collapsed_forks.remove(&thread.id);
                     self.new_chat(thread.cwd);
                     self.chat.pool = thread.provider == crate::engine::POOL;
                     self.chat.active.provider = thread.provider;
@@ -693,6 +1049,11 @@ impl App {
             }
         }
     }
+    #[cfg(feature = "ui-smoke")]
+    pub(in crate::app) fn start_selection_preview(&mut self) {
+        self.nav.selection.get_or_insert_with(HashMap::new);
+    }
+
     pub(super) fn selection_bar(&mut self, ui: &mut Ui) {
         if !self.chat.library.failures.is_empty() {
             ui.horizontal(|ui| {
@@ -716,90 +1077,322 @@ impl App {
         let Some(items) = &mut self.nav.selection else {
             return;
         };
-        let mut done = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.pixel_small_button(tr("取消", "Cancel")).clicked() {
-                done = true;
-            }
-            if ui
-                .pixel_small_button(tr("全选已加载", "Select loaded"))
-                .clicked()
-            {
-                for t in &self.chat.history {
-                    if !self.chat.running(&t.id) && !self.chat.managing(&t.id) {
-                        items.insert(t.id.clone(), t.clone());
+        let mut done = self.nav.manage.is_none()
+            && !self.nav.searching
+            && ui.input(|i| i.key_pressed(Key::Escape));
+        let selectable: Vec<_> = self
+            .chat
+            .history
+            .iter()
+            .filter(|t| !t.id.is_empty() && !self.chat.running(&t.id) && !self.chat.managing(&t.id))
+            .collect();
+        let total = selectable.len();
+        let count = items.len();
+        let all_selected = total > 0 && count >= total;
+        let danger = ui.visuals().error_fg_color;
+        let neon = accent(ui);
+        let strip_color = if count > 0 { danger } else { neon };
+        let card_fill = ui
+            .visuals()
+            .panel_fill
+            .lerp_to_gamma(ink(ui), if ui.visuals().dark_mode { 0.055 } else { 0.02 });
+        let card_edge = line(ui).color.lerp_to_gamma(strip_color, 0.35);
+
+        ui.add_space(4.0);
+        let slot = ui.painter().add(Shape::Noop);
+        let bar_rect = Frame::NONE
+            .inner_margin(Margin {
+                left: 10,
+                right: 8,
+                top: 7,
+                bottom: 7,
+            })
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 18.0).max(1.0));
+                // Row 1: selected count + select all / clear toggle + compact close icon.
+                let (head, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(
+                    Rect::from_center_size(head.left_center() + vec2(4.0, 0.0), Vec2::splat(5.0)),
+                    0,
+                    strip_color,
+                );
+                let summary = if crate::i18n::english() {
+                    format!("{count} / {total} selected")
+                } else {
+                    format!("已选 {count} / {total}")
+                };
+                p.text(
+                    head.left_center() + vec2(13.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    summary,
+                    FontId::proportional(12.5),
+                    if count > 0 { ink(ui) } else { muted(ui) },
+                );
+                let close_rect =
+                    Rect::from_min_max(pos2(head.right() - 22.0, head.top()), head.max);
+                let close_res = ui.interact(close_rect, Id::new("bulk-close"), Sense::click());
+                if close_res.hovered() {
+                    cyber_box(
+                        ui.painter(),
+                        close_rect,
+                        ink(ui).gamma_multiply(0.08),
+                        Stroke::NONE,
+                    );
+                }
+                symbol(
+                    ui,
+                    close_rect.center(),
+                    Icon::X,
+                    if close_res.hovered() {
+                        ink(ui)
+                    } else {
+                        muted(ui)
+                    },
+                );
+                if close_res
+                    .on_hover_text(tr("退出批量删除 · Esc", "Exit bulk delete · Esc"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    done = true;
+                }
+                let toggle_label = if all_selected {
+                    tr("清空", "Clear")
+                } else {
+                    tr("全选", "All")
+                };
+                let toggle_w = ui
+                    .painter()
+                    .layout_no_wrap(toggle_label.to_owned(), FontId::proportional(11.5), neon)
+                    .size()
+                    .x
+                    + 14.0;
+                let toggle_rect = Rect::from_min_max(
+                    pos2(close_rect.left() - toggle_w - 4.0, head.top() + 1.0),
+                    pos2(close_rect.left() - 4.0, head.bottom() - 1.0),
+                );
+                let toggle_res = ui.interact(
+                    toggle_rect,
+                    Id::new("bulk-select-all"),
+                    if total > 0 {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let toggle_tone = if all_selected { muted(ui) } else { neon };
+                cyber_box(
+                    ui.painter(),
+                    toggle_rect,
+                    toggle_tone.gamma_multiply(if toggle_res.hovered() && total > 0 {
+                        0.16
+                    } else {
+                        0.08
+                    }),
+                    Stroke::new(1.0_f32, toggle_tone.gamma_multiply(0.45)),
+                );
+                ui.painter().text(
+                    toggle_rect.center(),
+                    Align2::CENTER_CENTER,
+                    toggle_label,
+                    FontId::proportional(11.5),
+                    if total > 0 { toggle_tone } else { muted(ui) },
+                );
+                if total > 0
+                    && toggle_res
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                {
+                    if all_selected {
+                        items.clear();
+                    } else {
+                        for t in &selectable {
+                            items.insert(t.id.clone(), (*t).clone());
+                        }
                     }
                 }
-            }
-            if ui
-                .pixel_small_button(format!("{} ({})", tr("删除", "Delete"), items.len()))
-                .clicked()
-                && let Some(first) = items.values().next()
-            {
-                self.nav.manage = Some(Manage {
-                    thread: first.clone(),
-                    name: String::new(),
-                    action: Action::Delete,
-                    focus: false,
-                    batch: items.values().cloned().collect(),
-                });
-            }
-        });
+
+                ui.add_space(6.0);
+                // Row 2: crisp single-line Cancel + Delete action bar (zero ugly wrap).
+                let (actions_rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::hover());
+                let gap = 6.0;
+                let cancel_w = ((actions_rect.width() - gap) * 0.36).clamp(52.0, 86.0);
+                let cancel_rect = actions_rect.with_max_x(actions_rect.left() + cancel_w);
+                let del_rect = actions_rect.with_min_x(cancel_rect.right() + gap);
+
+                let cancel_res = ui.interact(cancel_rect, Id::new("bulk-cancel"), Sense::click());
+                cyber_box(
+                    ui.painter(),
+                    cancel_rect,
+                    ui.visuals()
+                        .extreme_bg_color
+                        .lerp_to_gamma(ink(ui), if cancel_res.hovered() { 0.08 } else { 0.0 }),
+                    Stroke::new(
+                        1.0_f32,
+                        line(ui)
+                            .color
+                            .lerp_to_gamma(ink(ui), if cancel_res.hovered() { 0.35 } else { 0.0 }),
+                    ),
+                );
+                ui.painter().text(
+                    cancel_rect.center(),
+                    Align2::CENTER_CENTER,
+                    tr("取消", "Cancel"),
+                    FontId::proportional(12.5),
+                    ink(ui),
+                );
+                if cancel_res
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    done = true;
+                }
+
+                let enabled = count > 0;
+                let del_res = ui.interact(
+                    del_rect,
+                    Id::new("bulk-delete"),
+                    if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let del_fill = if enabled {
+                    let base = if ui.visuals().dark_mode {
+                        Color32::from_rgb(198, 46, 68)
+                    } else {
+                        Color32::from_rgb(186, 36, 58)
+                    };
+                    if del_res.hovered() {
+                        base.lerp_to_gamma(Color32::WHITE, 0.10)
+                    } else {
+                        base
+                    }
+                } else {
+                    ui.visuals().extreme_bg_color
+                };
+                let del_stroke = if enabled {
+                    Stroke::new(1.0_f32, danger)
+                } else {
+                    Stroke::new(1.0_f32, line(ui).color.gamma_multiply(0.75))
+                };
+                cyber_box(ui.painter(), del_rect, del_fill, del_stroke);
+                let del_label = format!("{} ({count})", tr("删除", "Delete"));
+                ui.painter().text(
+                    del_rect.center(),
+                    Align2::CENTER_CENTER,
+                    del_label,
+                    FontId::proportional(12.5),
+                    if enabled {
+                        Color32::WHITE
+                    } else {
+                        muted(ui).gamma_multiply(0.65)
+                    },
+                );
+                if enabled
+                    && del_res.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    && let Some(first) = items.values().next()
+                {
+                    self.nav.manage = Some(Manage {
+                        thread: first.clone(),
+                        name: String::new(),
+                        action: Action::Delete,
+                        focus: false,
+                        batch: items.values().cloned().collect(),
+                    });
+                }
+            })
+            .response
+            .rect;
+        ui.painter().set(
+            slot,
+            epaint::RectShape::new(
+                bar_rect,
+                CornerRadius::ZERO,
+                card_fill,
+                Stroke::new(1.0_f32, card_edge),
+                StrokeKind::Inside,
+            ),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                bar_rect.left_top() + vec2(1.0, 1.0),
+                vec2(2.0, (bar_rect.height() - 2.0).max(0.0)),
+            ),
+            0,
+            strip_color,
+        );
+        ui.add_space(4.0);
         if done {
             self.nav.selection = None;
         }
     }
 
+    pub(super) fn prepare_deletions(&mut self, ui: &Ui) {
+        if ui.style().animation_time <= 0.0 {
+            self.nav.vanishing.clear();
+            return;
+        }
+        self.nav.vanishing.retain(|g| !g.finished());
+        for g in &mut self.nav.vanishing {
+            g.painted = false;
+        }
+    }
+
     pub(in crate::app) fn deleted_row(&mut self, ctx: &Context, id: &str) {
         if ctx.style().animation_time > 0.
-            && self.nav.fades.len() < 16
-            && let Some((rect, seen)) = ctx.data_mut(|d| {
+            && self.nav.vanishing.len() < 24
+            && let Some(meta) = ctx.data_mut(|d| {
                 let key = Id::new(("delete-rect", id));
-                let v = d.get_temp::<(Rect, Instant)>(key);
-                d.remove::<(Rect, Instant)>(key);
+                let v = d.get_temp::<RowMeta>(key);
+                d.remove::<RowMeta>(key);
                 v
             })
-            && seen.elapsed() < Duration::from_secs(2)
+            && meta.seen.elapsed() < Duration::from_secs(2)
         {
-            self.nav.fades.push((rect, Instant::now()));
+            let recent = self
+                .nav
+                .vanishing
+                .iter()
+                .filter(|g| g.started.elapsed() < Duration::from_millis(160))
+                .count();
+            let stagger = Duration::from_millis((recent as u64).min(8) * 28);
+            let mut seed = 0x517C_C1B7_2722_0A95_u64;
+            for b in id.bytes() {
+                seed = seed.wrapping_mul(1099511628211).wrapping_add(u64::from(b));
+            }
+            self.nav.vanishing.push(VanishingRow {
+                cwd_key: meta.cwd_key,
+                title: meta.title,
+                depth: meta.depth,
+                index: meta.index,
+                rect: meta.rect,
+                started: Instant::now(),
+                delay: stagger,
+                seed,
+                painted: false,
+            });
+            ctx.request_repaint();
         }
     }
 
     pub(super) fn paint_deletions(&mut self, ui: &Ui) {
-        if ui.style().animation_time == 0. {
-            self.nav.fades.clear();
-        }
-        self.nav
-            .fades
-            .retain(|(_, t)| t.elapsed().as_secs_f32() < 0.29);
-        if self.nav.fades.is_empty() {
+        if ui.style().animation_time <= 0. {
+            self.nav.vanishing.clear();
             return;
         }
-        let p = ui
-            .painter()
-            .with_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-        let tint = ui.visuals().error_fg_color;
-        for (r, start) in &self.nav.fades {
-            let t = (start.elapsed().as_secs_f32() / 0.29).min(1.);
-            let k = (1. - t).powi(3);
-            let center = r.center() + vec2(r.width() * (1. - k) * 0.43, 0.);
-            p.rect_filled(
-                Rect::from_center_size(center, r.size() * vec2(k, 1. - t)),
-                4,
-                tint.gamma_multiply(0.24 * (1. - t)),
-            );
-            for i in 0..14 {
-                let phase = (i as f32 * 2.4).sin();
-                let at = center
-                    + vec2(
-                        (i as f32 - 7.) * r.width() / 16. * k,
-                        phase * (4. + 16. * t),
-                    );
-                p.rect_filled(
-                    Rect::from_center_size(at, Vec2::splat((1. - t) * 4.)),
-                    0,
-                    tint.gamma_multiply(0.75 * (1. - t)),
-                );
+        if self.nav.vanishing.is_empty() {
+            return;
+        }
+        for g in &self.nav.vanishing {
+            if !g.painted {
+                let h = (g.slot_height() - 2.0).max(0.0);
+                let r = Rect::from_center_size(g.rect.center(), vec2(g.rect.width(), h));
+                paint_vanishing_row(ui, r, g);
             }
         }
         ui.ctx().request_repaint();

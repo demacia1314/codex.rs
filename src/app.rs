@@ -1197,6 +1197,7 @@ impl App {
                     | "agent-cards"
                     | "baseline"
                     | "current"
+                    | "batch-selection"
                     | "skill-create"
                     | "mcp-create"
                     | "rewind"
@@ -1281,6 +1282,10 @@ impl App {
                         ..Default::default()
                     })
                     .collect();
+                    if std::env::var("VIEW").as_deref() == Ok("batch-selection") {
+                        self.settings.panel_widths[0] = 280;
+                        self.start_selection_preview();
+                    }
                     self.settings.pinned = vec!["5".into(), "6".into()];
                     if matches!(
                         std::env::var("VIEW").as_deref(),

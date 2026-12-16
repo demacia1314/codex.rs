@@ -1,1 +1,4 @@
-<resources><string name="phone_description">Share selected controls with your model and perform a single tap, long press, scroll, search field entry or back action only after your confirmation. Stop at any time using the floating button.</string></resources>
+<resources>
+    <string name="phone_name">Codex Phone Use</string>
+    <string name="phone_description">When you enable Full Access in Codex, visible controls are shared with your model for automatic tap, long press, scroll, search and back actions. Stop with the floating button or top pill.</string>
+</resources>

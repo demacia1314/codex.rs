@@ -112,6 +112,8 @@ impl App {
                                 &self.chat,
                                 thread,
                                 self.settings.pinned.contains(&thread.id),
+                                (false, None),
+                                ("", 0, 0),
                                 self.nav.selection.as_ref(),
                             ) {
                                 if choice == actions::Action::Open {

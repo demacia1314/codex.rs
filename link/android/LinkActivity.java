@@ -62,8 +62,8 @@ public final class LinkActivity extends CoreHost {
     static native void signal(int event);
     private static native String normalizeProxy(String value);
     private static final int BACK = 1, RESUME = 2, EDIT_CLOSED = 4, INSETS = 8, INLINE_CHANGED = 32, NETWORK_READY = 256, LANGUAGE = 512;
-    private int BASE = 0xff090c10, PANEL = 0xff11171d, EDGE = 0xff2a393f,
-        MINT = 0xff32e7a1, FOCUS = 0xff28a87d, TEXT = 0xffedf5f4, MUTED = 0xff9eafaf;
+    private int BASE = 0xff050608, PANEL = 0xff0d1015, EDGE = 0xff262f3d,
+        MINT = 0xff35ed96, FOCUS = 0xff35ed96, TEXT = 0xfff0f4f8, MUTED = 0xff8e9baa;
     private volatile String safeArea = "";
     private EditorDialog editor;
     private final Rect systemArea = new Rect();
@@ -76,10 +76,10 @@ public final class LinkActivity extends CoreHost {
     private boolean light;
     private void palette() {
         light="light".equals(getSharedPreferences("pocket",MODE_PRIVATE).getString("theme","dark"));
-        BASE=light?0xfff2f5f8:0xff090c10; PANEL=light?0xfff9fbfc:0xff11171d;
-        EDGE=light?0xffbccdd4:0xff2a393f; MINT=light?0xff007050:0xff32e7a1;
-        FOCUS=light?0xff00785a:0xff28a87d; TEXT=light?0xff172228:0xffedf5f4;
-        MUTED=light?0xff495e69:0xff9eafaf;
+        BASE=light?0xfff4f6fa:0xff050608; PANEL=light?0xffffffff:0xff0d1015;
+        EDGE=light?0xffcdd5e3:0xff262f3d; MINT=light?0xff00785a:0xff35ed96;
+        FOCUS=light?0xff00785a:0xff35ed96; TEXT=light?0xff141926:0xfff0f4f8;
+        MUTED=light?0xff556178:0xff8e9baa;
     }
     private void styleBars(Window window, boolean isDialog) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -334,12 +334,13 @@ public final class LinkActivity extends CoreHost {
     }
     private static final String ALIAS = "codex.link.1";
     private final AtomicReference<String> result = new AtomicReference<>("");
-    private SecretKey key() throws Exception {
+    private SecretKey key() throws Exception {return storageKey(ALIAS);}
+    static synchronized SecretKey storageKey(String alias) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (store.containsAlias(ALIAS)) return (SecretKey)store.getKey(ALIAS,null);
+        if (store.containsAlias(alias)) return (SecretKey)store.getKey(alias,null);
         KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        g.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        g.init(new KeyGenParameterSpec.Builder(alias,KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return g.generateKey();
@@ -353,22 +354,19 @@ public final class LinkActivity extends CoreHost {
         return java.util.Locale.getDefault().getLanguage().equals("zh");
     }
 
-    // Draw the corners on whole physical pixels, even at fractional screen density.
+    // Draw crisp pixel-aligned cyber surfaces on whole physical pixels.
     private final class Surface extends Drawable {
         private final Paint paint = new Paint();
         private final int fill, border;
-        private final int step = Math.max(1, dp(2)), stroke = Math.max(1, dp(1));
+        private final int stroke = Math.max(1, dp(1));
         Surface(int fill, int border) {
             this.fill = fill;
             this.border = border;
         }
         private void layer(Canvas canvas, int inset, int color) {
             Rect b = getBounds();
-            int l = b.left + inset, t = b.top + inset, r = b.right - inset, end = b.bottom - inset;
             paint.setColor(color);
-            canvas.drawRect(l + 2 * step, t, r - 2 * step, end, paint);
-            canvas.drawRect(l + step, t + step, r - step, end - step, paint);
-            canvas.drawRect(l, t + 2 * step, r, end - 2 * step, paint);
+            canvas.drawRect(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset, paint);
         }
         @Override public void draw(Canvas canvas) {
             layer(canvas, 0, border);
@@ -380,7 +378,7 @@ public final class LinkActivity extends CoreHost {
     }
 
     private Drawable pressable(int fill, int border) {
-        return new RippleDrawable(ColorStateList.valueOf(0x4028a87d),
+        return new RippleDrawable(ColorStateList.valueOf((MINT & 0x00ffffff) | 0x38000000),
             new Surface(fill, border), new Surface(Color.WHITE, Color.WHITE));
     }
 
@@ -419,9 +417,9 @@ public final class LinkActivity extends CoreHost {
             b.setLetterSpacing(0);
             b.setTextSize(14);
             b.setMinHeight(dp(46));
-            b.setTextColor(main?(light?Color.WHITE:0xff061f17):which==android.content.DialogInterface.BUTTON_NEGATIVE?TEXT:MINT);
+            b.setTextColor(main?(light?Color.WHITE:0xff041a12):which==android.content.DialogInterface.BUTTON_NEGATIVE?TEXT:MINT);
             b.setBackground(new android.graphics.drawable.InsetDrawable(
-                main?pressable(MINT,MINT):pressable(PANEL,PANEL),dp(3),dp(3),dp(3),dp(3)));
+                main?pressable(MINT,MINT):pressable(light?0xffeaeef5:0xff151a22,EDGE),dp(3),dp(3),dp(3),dp(3)));
             b.setPadding(dp(16),dp(8),dp(16),dp(8));
         }
     }
@@ -569,7 +567,7 @@ public final class LinkActivity extends CoreHost {
             if (color == 0) color = FOCUS;
             if (color != outline) {
                 outline = color;
-                setBackgroundColor(light ? 0xffffffff : 0xff181818);
+                setBackgroundColor(light ? 0xffffffff : 0xff0f1319);
                 setHighlightColor(0x60000000 | (color & 0x00ffffff));
             }
             frame.x = bounds.optInt(0);
@@ -855,11 +853,11 @@ public final class LinkActivity extends CoreHost {
             button.setTextSize(15);
             button.setSingleLine(true);
             button.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-            button.setTextColor(primary ? BASE : TEXT);
+            button.setTextColor(primary ? (light ? Color.WHITE : 0xff041a12) : TEXT);
             button.setTypeface(font.current());
             button.setStateListAnimator(null);
             button.setPadding(dp(4), 0, dp(4), 0);
-            button.setBackground(primary ? pressable(MINT, MINT) : pressable(light ? 0xffe7edf0 : 0xff192229, EDGE));
+            button.setBackground(primary ? pressable(MINT, MINT) : pressable(light ? 0xffeaeef5 : 0xff151a22, EDGE));
             return button;
         }
 

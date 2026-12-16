@@ -38,19 +38,19 @@ footer{flex-wrap:wrap;font-size:13px}
 @media(prefers-reduced-motion:no-preference){.action{transition:transform .17s ease,filter .17s ease}.action:hover{transform:translateY(-2px);filter:brightness(1.06)}.action:active{transform:translateY(1px)}}
 </style>
 <main>
-<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.5</small></header>
-<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.5/SHA256SUMS.txt" download>SHA-256</a></nav></div>
+<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.7</small></header>
+<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.7/SHA256SUMS.txt" download>SHA-256</a></nav></div>
 <div class="tiles">
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 4h8v6H1zm10-1 8-1v8h-8zM1 11h8v6H1zm10 0h8v8l-8-1z"/></svg>Windows x64</h2>
-  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0–0.8.12、0.9.0–0.9.4。</p>
-  <a class="action" href="v0.9.5/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>9.81 MiB ↓</span></a>
-  <a class="more" href="v0.9.5/codex-rs-windows-x64.exe" download>首次安装 · 完整版 187.49 MiB</a>
+  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0–0.8.12、0.9.0–0.9.6。</p>
+  <a class="action" href="v0.9.7/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>9.85 MiB ↓</span></a>
+  <a class="more" href="v0.9.7/codex-rs-windows-x64.exe" download>首次安装 · 完整版 187.59 MiB</a>
 </article>
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M4 1h2v2H4zm10 0h2v2h-2zM6 3h8v2h2v2h2v3H2V7h2V5h2zm0 4v2h2V7zm6 0v2h2V7zM4 11h12v5h-2v3h-2v-3H8v3H6v-3H4zm-3 0h2v4H1zm16 0h2v4h-2z"/></svg>Android ARM64</h2>
   <p>原生应用内置本地 Core。更新时直接覆盖安装，保留对话和设置。请勿先卸载。</p>
-  <a class="action" href="v0.9.5/codex-rs-android-arm64.apk" download>下载 APK <span>77.82 MiB ↓</span></a>
+  <a class="action" href="v0.9.7/codex-rs-android-arm64.apk" download>下载 APK <span>77.83 MiB ↓</span></a>
   <small class="more">已签名 · 支持断点续传</small>
 </article>
 <article>
@@ -61,20 +61,22 @@ footer{flex-wrap:wrap;font-size:13px}
 </article>
 </div>
 <details id="notes">
-  <summary>0.9.5 更新记录</summary>
-  <p>切换供应商可沿用原对话，草稿按会话保留。新增临时对话、语音松手发送、分支层级和批量删除。手机端右滑即永久删除。点击双箭头可持续跟随最新回复。</p>
+  <summary>0.9.7 更新记录</summary>
+  <p>修复侧栏状态闪烁与 Awaiting reply 抖动，统一会话内阶段配色并移除已结束任务的 Stopped 残留；Fork 分支支持本地持久化与任意多层嵌套树形折叠。</p>
+  <p>重塑批量删除界面与赛博扫描粒子消融动画；Windows Link 窗口跟随主界面深浅/自定义主题、采用利落像素边框并缩小默认尺寸；同账号跨设备导入 Provider 自动端到端加密完成，免双端确认。</p>
+  <p>Android 与 iOS Pocket 全面升级为暗黑赛博像素风与对应浅色主题；同时包含 0.9.6 的全部改进（自定义模型录音保留、Android 密钥加密持久化、Phone Use 完全访问等）。</p>
   <p>0.9.2 及更早版本如果查不到更新，请先使用离线升级工具或覆盖安装 APK。0.9.3 起可通过签名清单获取增量更新。</p>
-  <a href="v0.9.5/codex-rs-stable.txt" download>签名清单</a>
+  <a href="v0.9.7/codex-rs-stable.txt" download>签名清单</a>
   <a href="v0.8.0/codex-rs-4k.mp4" download>4K 演示 · 0.8 版</a>
 </details>
 <details>
   <summary>源码与自托管</summary>
-  <a href="v0.9.5/codex.rs-v0.9.5-source.zip" download>项目源码</a>
+  <a href="v0.9.7/codex.rs-v0.9.7-source.zip" download>项目源码</a>
   <a href="v0.9.3/android-third-party-source.zip" download>Android 组件源码</a>
-  <a href="v0.9.5/codex-link-server-linux-x64" download>Linux x64 服务端</a>
-  <a href="v0.9.5/codex-link-web.tar.gz" download>Web 客户端</a>
-  <a href="v0.9.5/codex-link-web.sha256" download>Web 校验值</a>
-  <a href="v0.9.5/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
+  <a href="v0.9.7/codex-link-server-linux-x64" download>Linux x64 服务端</a>
+  <a href="v0.9.7/codex-link-web.tar.gz" download>Web 客户端</a>
+  <a href="v0.9.7/codex-link-web.sha256" download>Web 校验值</a>
+  <a href="v0.9.7/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
 </details>
 <footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.16</span></footer>
 </main>

@@ -6,6 +6,7 @@ pub mod hyperlink;
 pub mod latest;
 pub mod network;
 mod options;
+pub mod voice;
 pub use options::effort_color;
 #[path = "../../password.rs"]
 mod password;
@@ -94,8 +95,7 @@ fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
 fn phase_label(phase: &str, en: bool) -> &'static str {
     match phase {
         "Sending" => tr(en, "发送中", "Sending"),
-        "Thinking" => tr(en, "思考中", "Thinking"),
-        "Waiting" => tr(en, "等待响应", "Waiting"),
+        "Thinking" | "Waiting" => tr(en, "思考中", "Thinking"),
         "Answer" => tr(en, "等你回复", "Your reply"),
         "Writing" => tr(en, "生成中", "Writing"),
         "Preparing" => tr(en, "准备中", "Preparing"),
@@ -117,7 +117,6 @@ fn task_label(row: &V, en: bool) -> &'static str {
         "queued" => tr(en, "已排队", "Queued"),
         "finished" => tr(en, "已完成", "Done"),
         "failed" => tr(en, "失败", "Failed"),
-        "stopped" => tr(en, "已停止", "Stopped"),
         _ => "",
     }
 }
@@ -128,10 +127,20 @@ fn valid_username(user: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 fn tint(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(85, 236, 183)
+    let dark = ui.visuals().dark_mode;
+    let link = ui.visuals().hyperlink_color;
+    let default = if dark {
+        Visuals::dark().hyperlink_color
     } else {
-        Color32::from_rgb(0, 109, 79)
+        Visuals::light().hyperlink_color
+    };
+    if link != default {
+        return link;
+    }
+    if dark {
+        Color32::from_rgb(53, 237, 150)
+    } else {
+        Color32::from_rgb(0, 120, 90)
     }
 }
 #[cfg(any(target_os = "android", test))]

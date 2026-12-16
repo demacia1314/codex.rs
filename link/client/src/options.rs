@@ -1,6 +1,14 @@
 //! The host advertises model capabilities. Never infer tiers from model names.
 use super::*;
 
+// Keep the qualified identifier in prefs and commands for exact routing.
+pub(crate) fn model_label(id: &str) -> &str {
+    id.strip_prefix("cpx-")
+        .and_then(|s| s.split_once('/'))
+        .filter(|(key, name)| uuid::Uuid::try_parse(key).is_ok() && !name.is_empty())
+        .map_or(id, |(_, name)| name)
+}
+
 pub(crate) fn effort(en: bool, id: &str) -> &str {
     match id {
         "" => tr(en, "自动", "Auto"),
@@ -108,7 +116,7 @@ fn chip(
         ui.visuals().text_color()
     };
     let p = ui.painter();
-    panel(
+    desktop::frame(
         p,
         rect.shrink(1.),
         fg.gamma_multiply(if active {
@@ -121,7 +129,7 @@ fn chip(
             fg.gamma_multiply(if tone.is_some() {
                 0.52 + k * 0.28
             } else {
-                0.14 + k * 0.24
+                0.18 + k * 0.24
             }),
         ),
     );
@@ -507,7 +515,7 @@ impl Link {
             x += width;
             rect
         };
-        let model = match txt(&prefs["model"]) {
+        let model = match model_label(txt(&prefs["model"])) {
             "" => tr(en, "默认模型", "Default"),
             v => v,
         };
@@ -533,7 +541,7 @@ impl Link {
                         });
                         last = Some(pool);
                     }
-                    let label = match txt(&entry["id"]) {
+                    let label = match model_label(txt(&entry["id"])) {
                         "" => tr(en, "默认模型", "Default"),
                         s => s,
                     };
@@ -696,8 +704,14 @@ impl Link {
             Some(v) if v >= 0.8 => gold,
             _ => ui.visuals().text_color(),
         };
-        if !self.online || s["elapsed"].is_number() {
+        if !self.online {
             colors[3] = gold;
+        } else if s["elapsed"].is_number() {
+            colors[3] = match txt(&s["phase"]) {
+                "Thinking" | "Waiting" | "Writing" | "Answer" => accent,
+                "Stopping" => ui.visuals().error_fg_color,
+                _ => gold,
+            };
         }
         let p = ui.painter();
         let ppp = p.pixels_per_point();

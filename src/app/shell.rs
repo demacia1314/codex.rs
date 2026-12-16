@@ -81,11 +81,34 @@ fn fork_button(ui: &mut Ui, start: Pos2, wide: bool, enabled: bool) -> Response 
     }
 }
 
+pub(super) struct VanishingRow {
+    pub cwd_key: String,
+    pub title: String,
+    pub depth: usize,
+    pub index: usize,
+    pub rect: Rect,
+    pub started: Instant,
+    pub delay: Duration,
+    pub seed: u64,
+    pub painted: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct RowMeta {
+    pub rect: Rect,
+    pub cwd_key: String,
+    pub title: String,
+    pub depth: usize,
+    pub index: usize,
+    pub seen: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub manage: Option<actions::Manage>,
     selection: Option<HashMap<String, Thread>>,
-    fades: Vec<(Rect, Instant)>,
+    vanishing: Vec<VanishingRow>,
+    collapsed_forks: HashSet<String>,
     avatar_login: bool,
     pub search_scope: Scope,
     search_time: Option<Instant>,
@@ -153,10 +176,19 @@ pub(super) fn status_badge(ui: &Ui, state: crate::chat::Outcome) -> (&'static st
         Error => (tr("出错", "Error"), [255, 103, 118], [192, 36, 58]),
         Finished => (tr("已完成", "Finished"), [76, 232, 154], [0, 118, 71]),
         Queued => (tr("排队中", "Queued"), [136, 190, 255], [26, 93, 170]),
-        Stopped => return (tr("已停止", "Stopped"), muted(ui)),
     };
     let [r, g, b] = if ui.visuals().dark_mode { dark } else { light };
     (label, Color32::from_rgb(r, g, b))
+}
+
+pub(super) fn phase_color(ui: &Ui, phase: crate::chat::Phase) -> Color32 {
+    use crate::chat::{Outcome, Phase};
+    match phase {
+        Phase::Thinking | Phase::Waiting | Phase::Writing | Phase::Answer => accent(ui),
+        Phase::Preparing | Phase::Sending | Phase::Tool => status_badge(ui, Outcome::Running).1,
+        Phase::Approval | Phase::Retry => status_badge(ui, Outcome::Review).1,
+        Phase::Stopping => status_badge(ui, Outcome::Error).1,
+    }
 }
 
 fn thread_badge(
@@ -171,27 +203,21 @@ fn thread_badge(
     let Some(phase) = phase else {
         return status_badge(ui, state);
     };
-    let (caption, dark, light) = match phase {
-        Phase::Answer => (tr("等你回复", "Your reply"), [95, 238, 184], [0, 111, 75]),
-        Phase::Waiting => (
-            tr("等待响应", "Awaiting reply"),
-            [255, 207, 73],
-            [143, 91, 0],
-        ),
-        Phase::Preparing => (tr("准备中", "Preparing"), [158, 195, 255], [34, 86, 167]),
-        Phase::Sending => (tr("发送中", "Sending"), [105, 209, 255], [0, 105, 145]),
-        Phase::Thinking => (tr("思考中", "Thinking"), [191, 158, 255], [108, 62, 173]),
-        Phase::Tool => (tr("使用工具", "Using tools"), [100, 214, 255], [0, 98, 139]),
-        Phase::Writing => (tr("回复中", "Writing"), [98, 231, 183], [0, 110, 80]),
+    let caption = match phase {
+        Phase::Answer => tr("等你回复", "Your reply"),
+        Phase::Waiting | Phase::Thinking => tr("思考中", "Thinking"),
+        Phase::Preparing => tr("准备中", "Preparing"),
+        Phase::Sending => tr("发送中", "Sending"),
+        Phase::Tool => tr("使用工具", "Using tools"),
+        Phase::Writing => tr("回复中", "Writing"),
         Phase::Approval => return status_badge(ui, Outcome::Review),
-        Phase::Retry => (tr("重试中", "Retrying"), [255, 163, 91], [143, 69, 0]),
-        Phase::Stopping => (tr("停止中", "Stopping"), [255, 139, 149], [174, 42, 61]),
+        Phase::Retry => tr("重试中", "Retrying"),
+        Phase::Stopping => tr("停止中", "Stopping"),
     };
-    let [r, g, b] = if ui.visuals().dark_mode { dark } else { light };
-    (caption, Color32::from_rgb(r, g, b))
+    (caption, phase_color(ui, phase))
 }
 
-type Stamp = (i64, Option<(&'static str, Color32)>, bool);
+type Stamp = (i64, Option<(&'static str, Color32)>, bool, f32);
 fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>) -> Response {
     let (rect, response) = ui.allocate_exact_size(
         vec2(
@@ -249,8 +275,9 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>)
         if stamp.is_some() { 22.0 } else { 25.0 },
         hover,
     );
+    let extra_right = stamp.map_or(0.0, |(_, _, _, extra)| extra);
     let mut right = rect.right() - if tab { 23.0 } else { 6.0 };
-    if let Some((_, Some(status), locked)) = stamp {
+    if let Some((_, Some(status), locked, _)) = stamp {
         let (caption, tint) = status;
         let hover = ui.rect_contains_pointer(rect) && !locked;
         if hover {
@@ -277,7 +304,7 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>)
         p.circle_filled(pos2(left + 8., rect.center().y + 7.), 3., tint);
     } else if stamp.is_some() && ui.rect_contains_pointer(rect) {
         right -= 30.;
-    } else if let Some((time, _, _)) = stamp {
+    } else if let Some((time, _, _, _)) = stamp {
         let clock = chrono::DateTime::from_timestamp(time, 0)
             .map(|date| {
                 date.with_timezone(&chrono::Local)
@@ -294,6 +321,7 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>)
         );
         right = bounds.left() - 10.0;
     }
+    right -= extra_right;
     let size = TextStyle::Body.resolve(ui.style()).size - if stamp.is_some() { 1.0 } else { 0.0 };
     let start = left + 20.0;
     let galley = WidgetText::from(RichText::new(label).size(size)).into_galley(
@@ -308,6 +336,95 @@ fn row(ui: &mut Ui, art: Art, label: &str, selected: bool, stamp: Option<Stamp>)
         ink(ui),
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+struct TreeRow<'a> {
+    thread: &'a Thread,
+    depth: usize,
+    total_descendants: usize,
+    ancestors_continue: u32,
+    is_last_sibling: bool,
+    in_active_branch: bool,
+    collapsed: bool,
+}
+
+fn build_tree_rows<'a>(
+    raw: &[&'a Thread],
+    active_id: &str,
+    collapsed_forks: &HashSet<String>,
+    force_expand: bool,
+) -> Vec<TreeRow<'a>> {
+    let ordered = crate::chat::thread_tree(raw);
+    let n = ordered.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut descendants = vec![0usize; n];
+    let mut active_branch = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let d = ordered[i].1;
+        while let Some(&top) = stack.last() {
+            if ordered[top].1 >= d {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        let is_active = !active_id.is_empty() && ordered[i].0.id == active_id;
+        if is_active {
+            active_branch[i] = true;
+        }
+        for &anc in &stack {
+            descendants[anc] += 1;
+            if is_active {
+                active_branch[anc] = true;
+            }
+        }
+        stack.push(i);
+    }
+
+    let mut visible: Vec<(usize, bool)> = Vec::with_capacity(n);
+    let mut skip_depth: Option<usize> = None;
+    for i in 0..n {
+        let (thread, d) = ordered[i];
+        if let Some(sd) = skip_depth {
+            if d > sd {
+                continue;
+            }
+            skip_depth = None;
+        }
+        let is_collapsed =
+            !force_expand && descendants[i] > 0 && collapsed_forks.contains(&thread.id);
+        visible.push((i, is_collapsed));
+        if is_collapsed {
+            skip_depth = Some(d);
+        }
+    }
+
+    let mut rows: Vec<TreeRow<'a>> = visible
+        .iter()
+        .map(|&(idx, collapsed)| TreeRow {
+            thread: ordered[idx].0,
+            depth: ordered[idx].1,
+            total_descendants: descendants[idx],
+            ancestors_continue: 0,
+            is_last_sibling: true,
+            in_active_branch: active_branch[idx],
+            collapsed,
+        })
+        .collect();
+
+    let mut active_levels: u32 = 0;
+    for row in rows.iter_mut().rev() {
+        let cap = row.depth.min(31);
+        let bit = 1u32 << cap;
+        row.is_last_sibling = (active_levels & bit) == 0;
+        row.ancestors_continue = active_levels & (bit.saturating_sub(1));
+        active_levels &= (bit << 1).saturating_sub(1);
+        active_levels |= bit;
+    }
+    rows
 }
 
 fn thread_art(title: &str) -> Art {
@@ -872,6 +989,7 @@ impl App {
                 }
             });
         }
+        self.prepare_deletions(ui);
         self.selection_bar(ui);
         let library = self.history_modes(ui);
         let available = (ui.available_height() - 61.0).max(70.0);
@@ -973,6 +1091,8 @@ impl App {
                                 &self.chat,
                                 thread,
                                 true,
+                                (false, None),
+                                ("", 0, 0),
                                 self.nav.selection.as_ref(),
                             ) {
                                 action = Some((thread.clone(), choice));
@@ -1023,10 +1143,33 @@ impl App {
                         .copied()
                         .or_else(|| aliases.get(&folder_key(&self.chat.active.cwd)).copied());
                     for (index, (cwd, threads)) in groups.into_iter().enumerate() {
+                        let cwd_key = folder_key(&cwd);
+                        let has_vanishing = self.nav.vanishing.iter().any(|v| v.cwd_key == cwd_key);
                         if !query.is_empty() && threads.is_empty() {
                             continue;
                         }
-                        let threads = crate::chat::thread_tree(&threads);
+                        if let Some((ref target_id, _)) = reveal {
+                            // Uncollapse any ancestor fork containing the reveal target.
+                            let parents: HashMap<&str, &str> = threads
+                                .iter()
+                                .filter(|t| !t.id.is_empty() && !t.forked_from.is_empty())
+                                .map(|t| (t.id.as_str(), t.forked_from.as_str()))
+                                .collect();
+                            let mut cur = target_id.as_str();
+                            for _ in 0..32 {
+                                let Some(&parent) = parents.get(cur) else {
+                                    break;
+                                };
+                                self.nav.collapsed_forks.remove(parent);
+                                cur = parent;
+                            }
+                        }
+                        let rows = build_tree_rows(
+                            &threads,
+                            &self.chat.active.id,
+                            &self.nav.collapsed_forks,
+                            !query.is_empty() || self.nav.selection.is_some(),
+                        );
                         let expanded = self
                             .nav
                             .expanded
@@ -1034,7 +1177,7 @@ impl App {
                             .or_insert(index == 0 || Some(index) == active_group);
                         let locate = reveal
                             .as_ref()
-                            .and_then(|(id, _)| threads.iter().position(|(t, _)| &t.id == id));
+                            .and_then(|(id, _)| rows.iter().position(|r| &r.thread.id == id));
                         if locate.is_some() {
                             *expanded = true;
                         }
@@ -1082,7 +1225,7 @@ impl App {
                                     *expanded = !*expanded;
                                 }
                                 if folder_row.clicked() {
-                                    if threads.is_empty() {
+                                    if rows.is_empty() {
                                         project = Some(cwd.clone());
                                     } else {
                                         *expanded = !*expanded;
@@ -1097,8 +1240,20 @@ impl App {
                                 });
                             });
                             let amount = ease(ui.ctx().animate_bool(ui.id().with("fold"), visible));
-                            if amount > 0.0 && !threads.is_empty() {
-                                let height = threads.len() as f32 * 33.0 - 2.0;
+                            if amount > 0.0 && (!rows.is_empty() || has_vanishing) {
+                                let mut ghost_extra = 0.0_f32;
+                                let mut ghosts: Vec<usize> = Vec::new();
+                                if has_vanishing {
+                                    for (gi, g) in self.nav.vanishing.iter().enumerate() {
+                                        if g.cwd_key == cwd_key {
+                                            ghosts.push(gi);
+                                            ghost_extra += g.slot_height();
+                                        }
+                                    }
+                                    ghosts.sort_by_key(|&gi| self.nav.vanishing[gi].index);
+                                }
+                                let height =
+                                    (rows.len() as f32 * 33.0 + ghost_extra - 2.0).max(0.0);
                                 let (rect, _) = ui.allocate_exact_size(
                                     vec2(ui.available_width(), height * amount),
                                     Sense::hover(),
@@ -1120,50 +1275,177 @@ impl App {
                                 let mut tree =
                                     ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
                                         rect.min + vec2(11.0, 0.0),
-                                        vec2(rect.width() - 11.0, height),
+                                        vec2(rect.width() - 11.0, height.max(1.0)),
                                     )));
                                 tree.set_clip_rect(ui.clip_rect().intersect(rect));
                                 tree.multiply_opacity(amount);
-                                // Keep the group's full extent for scrolling, but create
-                                // widgets only for rows in the viewport (plus one guard row).
                                 let clip = tree.clip_rect();
-                                let first = (((clip.top() - rect.top()) / 33.).floor() as usize)
-                                    .saturating_sub(1)
-                                    .min(threads.len());
-                                let end = (((clip.bottom() - rect.top()) / 33.).ceil() as usize)
-                                    .saturating_add(1)
-                                    .min(threads.len())
-                                    .max(first);
-                                tree.add_space(first as f32 * 33.);
-                                for &(thread, depth) in &threads[first..end] {
-                                    let indent = (depth.min(8) as f32 * 15.)
-                                        .min(tree.available_width() * 0.42);
-                                    let at = tree.next_widget_position();
-                                    if depth != 0 {
-                                        let x = at.x + indent - 8.;
-                                        let stroke =
-                                            Stroke::new(1_f32, muted(&tree).gamma_multiply(0.7));
-                                        tree.painter().vline(x, at.y - 2. ..=at.y + 15., stroke);
-                                        tree.painter().hline(x..=at.x + indent, at.y + 15., stroke);
+                                let step = 14.0_f32;
+                                let max_indent = tree.available_width() * 0.44;
+                                let dim_guide =
+                                    Stroke::new(1_f32, muted(&tree).gamma_multiply(0.38));
+                                let lit_guide =
+                                    Stroke::new(1_f32, accent(&tree).gamma_multiply(0.68));
+                                let mut paint_tree_row =
+                                    |tree: &mut Ui, row_idx: usize, entry: &TreeRow<'_>| {
+                                        let indent =
+                                            (entry.depth.min(8) as f32 * step).min(max_indent);
+                                        let at = tree.next_widget_position();
+                                        let row_y = at.y;
+                                        let active_lineage = entry.in_active_branch
+                                            || self.chat.active.id == entry.thread.id;
+                                        for lvl in 1..entry.depth.min(8) {
+                                            if (entry.ancestors_continue & (1u32 << lvl)) != 0 {
+                                                let x =
+                                                    at.x + (lvl as f32 * step).min(max_indent) - 7.;
+                                                tree.painter().vline(
+                                                    x,
+                                                    row_y - 2. ..=row_y + 31.,
+                                                    dim_guide,
+                                                );
+                                            }
+                                        }
+                                        if entry.depth > 0 {
+                                            let x = at.x + indent - 7.;
+                                            let mid_y = row_y + 15.5;
+                                            let stroke =
+                                                if active_lineage { lit_guide } else { dim_guide };
+                                            let bottom_y = if entry.is_last_sibling {
+                                                mid_y
+                                            } else {
+                                                row_y + 31.
+                                            };
+                                            tree.painter().vline(x, row_y - 2. ..=bottom_y, stroke);
+                                            tree.painter().hline(
+                                                x..=at.x + indent - 1.,
+                                                mid_y,
+                                                stroke,
+                                            );
+                                            if active_lineage {
+                                                tree.painter().rect_filled(
+                                                    Rect::from_center_size(
+                                                        pos2(x, mid_y),
+                                                        Vec2::splat(3.),
+                                                    ),
+                                                    0,
+                                                    accent(tree),
+                                                );
+                                            }
+                                        }
+                                        if entry.total_descendants > 0 && !entry.collapsed {
+                                            let child_x = at.x
+                                                + ((entry.depth + 1).min(8) as f32 * step)
+                                                    .min(max_indent)
+                                                - 7.;
+                                            let stem_stroke = if entry.in_active_branch {
+                                                lit_guide
+                                            } else {
+                                                dim_guide
+                                            };
+                                            tree.painter().vline(
+                                                child_x,
+                                                row_y + 25. ..=row_y + 31.,
+                                                stem_stroke,
+                                            );
+                                        }
+                                        let rect = Rect::from_min_size(
+                                            at + vec2(indent, 0.),
+                                            vec2((tree.available_width() - indent).max(1.), 31.),
+                                        );
+                                        let mut child = tree.new_child(
+                                            UiBuilder::new().max_rect(rect).id_salt((
+                                                &entry.thread.id,
+                                                &entry.thread.draft_key,
+                                            )),
+                                        );
+                                        tree.advance_cursor_after_rect(rect);
+                                        let fork_group = (entry.total_descendants > 0)
+                                            .then_some((entry.total_descendants, entry.collapsed));
+                                        if let Some(choice) = actions::history_row(
+                                            &mut child,
+                                            &self.chat,
+                                            entry.thread,
+                                            pins.contains(entry.thread.id.as_str()),
+                                            (entry.depth > 0, fork_group),
+                                            (&cwd_key, entry.depth, row_idx),
+                                            self.nav.selection.as_ref(),
+                                        ) {
+                                            action = Some((entry.thread.clone(), choice));
+                                        }
+                                    };
+                                if ghosts.is_empty() {
+                                    // Keep the group's full extent for scrolling, but create
+                                    // widgets only for rows in the viewport (plus one guard row).
+                                    let first = (((clip.top() - rect.top()) / 33.).floor()
+                                        as usize)
+                                        .saturating_sub(1)
+                                        .min(rows.len());
+                                    let end = (((clip.bottom() - rect.top()) / 33.).ceil()
+                                        as usize)
+                                        .saturating_add(1)
+                                        .min(rows.len())
+                                        .max(first);
+                                    tree.add_space(first as f32 * 33.);
+                                    for (offset, entry) in rows[first..end].iter().enumerate() {
+                                        paint_tree_row(&mut tree, first + offset, entry);
                                     }
-                                    let rect = Rect::from_min_size(
-                                        at + vec2(indent, 0.),
-                                        vec2(tree.available_width() - indent, 31.),
-                                    );
-                                    let mut child = tree.new_child(
-                                        UiBuilder::new()
-                                            .max_rect(rect)
-                                            .id_salt((&thread.id, &thread.draft_key)),
-                                    );
-                                    tree.advance_cursor_after_rect(rect);
-                                    if let Some(choice) = actions::history_row(
-                                        &mut child,
-                                        &self.chat,
-                                        thread,
-                                        pins.contains(thread.id.as_str()),
-                                        self.nav.selection.as_ref(),
-                                    ) {
-                                        action = Some((thread.clone(), choice));
+                                } else {
+                                    let mut next_ghost = 0usize;
+                                    for (row_idx, entry) in rows.iter().enumerate() {
+                                        while next_ghost < ghosts.len()
+                                            && self.nav.vanishing[ghosts[next_ghost]].index
+                                                <= row_idx
+                                        {
+                                            let gi = ghosts[next_ghost];
+                                            next_ghost += 1;
+                                            let g = &mut self.nav.vanishing[gi];
+                                            let h = g.slot_height();
+                                            let at = tree.next_widget_position();
+                                            let slot = Rect::from_min_size(
+                                                at,
+                                                vec2(tree.available_width(), h),
+                                            );
+                                            tree.advance_cursor_after_rect(slot);
+                                            let indent =
+                                                (g.depth.min(8) as f32 * step).min(max_indent);
+                                            let visual = Rect::from_min_size(
+                                                at + vec2(indent, 0.),
+                                                vec2(
+                                                    (tree.available_width() - indent).max(1.),
+                                                    (h - 2.0).max(0.0),
+                                                ),
+                                            );
+                                            actions::paint_vanishing_row(&tree, visual, g);
+                                            g.painted = true;
+                                        }
+                                        let at = tree.next_widget_position();
+                                        if at.y + 33. < clip.top() || at.y > clip.bottom() + 33. {
+                                            tree.add_space(33.);
+                                        } else {
+                                            paint_tree_row(&mut tree, row_idx, entry);
+                                        }
+                                    }
+                                    while next_ghost < ghosts.len() {
+                                        let gi = ghosts[next_ghost];
+                                        next_ghost += 1;
+                                        let g = &mut self.nav.vanishing[gi];
+                                        let h = g.slot_height();
+                                        let at = tree.next_widget_position();
+                                        let slot = Rect::from_min_size(
+                                            at,
+                                            vec2(tree.available_width(), h),
+                                        );
+                                        tree.advance_cursor_after_rect(slot);
+                                        let indent = (g.depth.min(8) as f32 * step).min(max_indent);
+                                        let visual = Rect::from_min_size(
+                                            at + vec2(indent, 0.),
+                                            vec2(
+                                                (tree.available_width() - indent).max(1.),
+                                                (h - 2.0).max(0.0),
+                                            ),
+                                        );
+                                        actions::paint_vanishing_row(&tree, visual, g);
+                                        g.painted = true;
                                     }
                                 }
                             }
@@ -1177,11 +1459,15 @@ impl App {
                 },
             );
             if select {
-                self.nav.selection.get_or_insert_with(HashMap::new);
-                self.nav.searching = false;
-                if panes.folded[3] {
-                    panes.folded[3] = false;
-                    panes.save = true;
+                if self.nav.selection.is_some() {
+                    self.nav.selection = None;
+                } else {
+                    self.nav.selection = Some(HashMap::new());
+                    self.nav.searching = false;
+                    if panes.folded[3] {
+                        panes.folded[3] = false;
+                        panes.save = true;
+                    }
                 }
             }
             self.nav.reveal = reveal;
@@ -1301,6 +1587,7 @@ impl App {
             return;
         }
         let source = self.chat.active.clone();
+        self.nav.collapsed_forks.remove(&source.id);
         let started = if let Some(turn) = after {
             self.chat.fork_after(turn)
         } else {

@@ -79,20 +79,15 @@ fn phase_badge(ui: &mut Ui, phase: Phase, age: u64) {
     let (label, art) = match phase {
         Phase::Preparing => (tr("准备会话", "Preparing chat"), Art::Prompt),
         Phase::Sending => (tr("正在发送", "Sending"), Art::Prompt),
-        Phase::Waiting => (tr("等待响应", "Waiting for response"), Art::Prompt),
+        Phase::Waiting | Phase::Thinking => (tr("思考中", "Thinking"), Art::Prompt),
         Phase::Answer => (tr("等待你回复", "Waiting for your reply"), Art::Prompt),
-        Phase::Thinking => (tr("思考中", "Thinking"), Art::Prompt),
         Phase::Writing => (tr("正在回复", "Writing"), Art::Prompt),
         Phase::Tool => (tr("正在使用工具", "Using tools"), Art::Terminal),
         Phase::Approval => (tr("等待确认", "Needs input"), Art::Shield),
         Phase::Retry => (tr("正在重试", "Retrying"), Art::Network),
         Phase::Stopping => (tr("正在停止", "Stopping"), Art::Clock),
     };
-    let tint = if matches!(phase, Phase::Writing | Phase::Thinking) {
-        accent(ui)
-    } else {
-        ui.visuals().warn_fg_color
-    };
+    let tint = super::shell::phase_color(ui, phase);
     let (r, _) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
     let motion = ui.style().animation_time > 0. && ui.is_rect_visible(r);
     let t = if motion {

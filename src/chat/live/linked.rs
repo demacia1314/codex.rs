@@ -294,14 +294,16 @@ impl Chat {
         for (key, id, turn, busy) in expired {
             if !busy {
                 self.close_temporary(&key);
-            } else if !id.is_empty() && !turn.is_empty() && !self.waiting("turn/interrupt") {
-                if let Some(doc) = self.background.iter_mut().find(|d| {
+            } else if !id.is_empty()
+                && !turn.is_empty()
+                && !self.waiting("turn/interrupt")
+                && let Some(doc) = self.background.iter_mut().find(|d| {
                     d.active.draft_key == key && !d.pending.values().any(|m| *m == "turn/interrupt")
-                }) {
-                    self.serial += 1;
-                    doc.pending.insert(self.serial, "turn/interrupt");
-                    self.engine.send(json!({"id":self.serial,"method":"turn/interrupt","params":{"threadId":id,"turnId":turn}}));
-                }
+                })
+            {
+                self.serial += 1;
+                doc.pending.insert(self.serial, "turn/interrupt");
+                self.engine.send(json!({"id":self.serial,"method":"turn/interrupt","params":{"threadId":id,"turnId":turn}}));
             }
         }
         let watching = |device: &String, pin: &String| {

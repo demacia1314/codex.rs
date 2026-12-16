@@ -89,7 +89,6 @@ pub enum Outcome {
     Queued,
     Finished,
     Error,
-    Stopped,
 }
 
 pub(crate) use codex_link::topic::thread_reference;
@@ -113,14 +112,48 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub(super) fn strip_fork_prefix(&mut self) {
+        if self.forked_from.is_empty() {
+            return;
+        }
+        let mut s = self.title.as_str();
+        loop {
+            let next = s
+                .strip_prefix("Fork · ")
+                .or_else(|| s.strip_prefix("分支 · "));
+            match next {
+                Some(rest) if !rest.is_empty() => s = rest,
+                _ => break,
+            }
+        }
+        if s.len() != self.title.len() {
+            self.title = s.to_owned();
+        }
+    }
+
     fn from(value: &Value) -> Self {
-        let forked_from = text(&value["forkedFromId"]);
+        let forked_from = value["forkedFromId"]
+            .as_str()
+            .or_else(|| value["forked_from_id"].as_str())
+            .or_else(|| value["source"]["forkedFromId"].as_str())
+            .or_else(|| value["source"]["forked_from_id"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         let mut title = text(&value["name"]);
         if !forked_from.is_empty() {
-            title = title
-                .trim_start_matches("Fork · ")
-                .trim_start_matches("分支 · ")
-                .to_owned();
+            let mut s = title.as_str();
+            loop {
+                let next = s
+                    .strip_prefix("Fork · ")
+                    .or_else(|| s.strip_prefix("分支 · "));
+                match next {
+                    Some(rest) if !rest.is_empty() => s = rest,
+                    _ => break,
+                }
+            }
+            if s.len() != title.len() {
+                title = s.to_owned();
+            }
         }
         if title.is_empty() {
             title = value["preview"]
@@ -648,6 +681,7 @@ pub struct Chat {
     pub images: Vec<String>,
     pub media: crate::media::Media,
     prepared: Vec<String>,
+    live_voice: std::collections::VecDeque<std::sync::Arc<codex_link::voice::Clip>>,
     meter: context_meter::Meter,
     recent_usage: VecDeque<(String, String, codex_link::Tokens)>,
     pub usage: u64,
@@ -786,6 +820,7 @@ impl Chat {
             images: Vec::new(),
             media: Default::default(),
             prepared: Vec::new(),
+            live_voice: Default::default(),
             recent_usage: Default::default(),
             meter: Default::default(),
             usage: 0,
@@ -1259,10 +1294,18 @@ impl Chat {
 
     fn completed_status(&mut self, status: &Value, end: Option<TurnEnd>) {
         let kind = match status.as_str() {
-            Some("completed") if end == Some(TurnEnd::MissingReply) => Outcome::Stopped,
+            Some("completed") if end == Some(TurnEnd::MissingReply) => {
+                self.outcomes.remove(&self.active.id);
+                self.tracked = false;
+                return;
+            }
             Some("completed") => Outcome::Finished,
             Some("failed") => Outcome::Error,
-            Some("interrupted") => Outcome::Stopped,
+            Some("interrupted") => {
+                self.outcomes.remove(&self.active.id);
+                self.tracked = false;
+                return;
+            }
             _ => return,
         };
         if !self.active.id.is_empty() && (self.tracked || !self.turn.is_empty()) {
@@ -1322,6 +1365,7 @@ impl Chat {
     }
 
     fn finish(&mut self) {
+        self.live_voice.clear();
         self.reject_echo();
         self.branch = None;
         self.progress = Default::default();
@@ -1938,25 +1982,38 @@ impl Chat {
                 if self.cursor.is_none() {
                     self.history.clear();
                 }
-                self.history
-                    .extend(result["data"].as_array().into_iter().flatten().map(|v| {
+                let rows: Vec<_> = result["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| {
                         let mut row = self.titles.thread(v);
-                        // An attachment-only thread can be listed without its preview.
-                        if row.provisional
-                            && !row.id.is_empty()
-                            && let Some(open) = std::iter::once(&self.active)
-                                .chain(self.background.iter().map(|s| &s.active))
-                                .find(|t| {
-                                    t.id == row.id
-                                        && !t.title.is_empty()
-                                        && t.title != crate::i18n::text("新对话")
-                                })
+                        // Preserve live fork lineage or provisional titles not yet in thread/list.
+                        if let Some(open) = std::iter::once(&self.active)
+                            .chain(self.background.iter().map(|s| &s.active))
+                            .find(|t| !row.id.is_empty() && t.id == row.id)
                         {
-                            row.title.clone_from(&open.title);
-                            row.provisional = open.provisional;
+                            if row.forked_from.is_empty() && !open.forked_from.is_empty() {
+                                row.forked_from.clone_from(&open.forked_from);
+                                row.strip_fork_prefix();
+                            }
+                            if row.provisional
+                                && !open.title.is_empty()
+                                && open.title != crate::i18n::text("新对话")
+                            {
+                                row.title.clone_from(&open.title);
+                                row.provisional = open.provisional;
+                            }
                         }
                         row
-                    }));
+                    })
+                    .collect();
+                for row in &rows {
+                    if !row.forked_from.is_empty() {
+                        self.titles.remember_fork(&row.id, &row.forked_from);
+                    }
+                }
+                self.history.extend(rows);
                 self.merge_live_history();
                 self.cursor = result["nextCursor"].as_str().map(str::to_owned);
             }
@@ -2112,7 +2169,27 @@ impl Chat {
                     self.refine_title();
                 }
                 if let Some(spec) = &branch {
-                    self.active.forked_from.clone_from(&spec.source);
+                    let parent = if spec.rewind {
+                        self.titles
+                            .fork_parent(&spec.source)
+                            .map(str::to_owned)
+                            .unwrap_or_default()
+                    } else {
+                        spec.source.clone()
+                    };
+                    if !parent.is_empty() && parent != self.active.id {
+                        self.active.forked_from = parent;
+                        self.active.strip_fork_prefix();
+                    }
+                }
+                if !self.temporary && !self.active.forked_from.is_empty() {
+                    self.titles
+                        .remember_fork(&self.active.id, &self.active.forked_from);
+                    if let Some(existing) = self.history.iter_mut().find(|t| t.id == self.active.id)
+                    {
+                        existing.forked_from.clone_from(&self.active.forked_from);
+                        existing.strip_fork_prefix();
+                    }
                 }
                 // Snapshots contain historical turns, not new completion notifications.
                 let rejoining = std::mem::take(&mut self.restoring);

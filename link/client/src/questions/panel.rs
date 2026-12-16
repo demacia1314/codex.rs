@@ -160,24 +160,24 @@ impl Palette {
         let rgb = Color32::from_rgb;
         if dark {
             Self {
-                face: rgb(16, 18, 19),
-                ink: rgb(242, 245, 245),
-                sub: rgb(181, 189, 190),
-                edge: rgb(91, 102, 105),
-                rule: rgb(54, 60, 63),
-                mint: rgb(87, 248, 176),
-                button: rgb(79, 249, 175),
-                on: rgb(4, 30, 22),
+                face: rgb(13, 16, 21),
+                ink: rgb(240, 244, 248),
+                sub: rgb(142, 155, 170),
+                edge: rgb(56, 68, 86),
+                rule: rgb(38, 47, 61),
+                mint: rgb(53, 237, 150),
+                button: rgb(53, 237, 150),
+                on: rgb(4, 26, 18),
             }
         } else {
             Self {
-                face: rgb(250, 252, 253),
-                ink: rgb(24, 33, 40),
-                sub: rgb(75, 90, 103),
-                edge: rgb(146, 163, 173),
-                rule: rgb(204, 217, 223),
-                mint: rgb(0, 111, 81),
-                button: rgb(0, 111, 81),
+                face: rgb(255, 255, 255),
+                ink: rgb(20, 25, 38),
+                sub: rgb(85, 97, 120),
+                edge: rgb(164, 177, 198),
+                rule: rgb(205, 213, 227),
+                mint: rgb(0, 120, 90),
+                button: rgb(0, 120, 90),
                 on: Color32::WHITE,
             }
         }

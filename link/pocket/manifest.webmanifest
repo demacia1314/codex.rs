@@ -1,6 +1,6 @@
 {
   "name": "codex.rs · Link", "short_name": "codex.rs", "id": "./", "scope": "./", "start_url": "./",
-  "display": "standalone", "theme_color": "#090c10", "background_color": "#090c10",
+  "display": "standalone", "theme_color": "#050608", "background_color": "#050608",
   "icons": [{"src":"icon.png", "type":"image/png", "sizes":"512x512", "purpose":"any maskable"},
     {"src":"touch.png", "type":"image/png", "sizes":"180x180"}]
 }

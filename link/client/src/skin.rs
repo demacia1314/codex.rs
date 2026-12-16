@@ -26,7 +26,7 @@ pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     let p = ui.painter().clone();
     let under = p.add(Shape::Noop);
     let area = Frame::new()
-        .inner_margin(14)
+        .inner_margin(10)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             content(ui);
@@ -36,7 +36,7 @@ pub(super) fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     if ui.is_rect_visible(area) {
         p.set(
             under,
-            pixel::panel_shape(
+            desktop::frame_shape(
                 &p,
                 area,
                 ui.visuals().faint_bg_color,
@@ -169,7 +169,7 @@ fn thread_row(
         .visuals()
         .faint_bg_color
         .lerp_to_gamma(mint, if selected { 0.10 } else { over * 0.05 });
-    panel(
+    desktop::frame(
         p,
         rect.shrink(down),
         bg,
@@ -308,7 +308,7 @@ pub(super) fn editor(
     };
     p.set(
         bg,
-        pixel::panel_shape(
+        desktop::frame_shape(
             &p,
             r.rect,
             ui.visuals().extreme_bg_color,

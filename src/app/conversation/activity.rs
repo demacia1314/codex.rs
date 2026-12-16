@@ -24,13 +24,13 @@ fn line_summary(lines: usize) -> String {
     }
 }
 
-fn status(entry: &Entry) -> Option<(crate::chat::Outcome, String)> {
+fn status(entry: &Entry) -> Option<(Option<crate::chat::Outcome>, String)> {
     use crate::chat::Outcome::*;
     if entry.running {
-        return Some((Running, tr("运行中", "Running").into()));
+        return Some((Some(Running), tr("运行中", "Running").into()));
     }
     if entry.command.is_some_and(|c| c.declined) {
-        return Some((Stopped, tr("已拒绝", "Declined").into()));
+        return Some((None, tr("已拒绝", "Declined").into()));
     }
     if entry.failed && entry.activity.is_some() {
         let mut text = tr("失败", "Failed").to_owned();
@@ -40,11 +40,11 @@ fn status(entry: &Entry) -> Option<(crate::chat::Outcome, String)> {
         if let Some(c) = entry.command {
             text.push_str(&format!(" · {}", line_summary(c.lines)));
         }
-        return Some((Error, text));
+        return Some((Some(Error), text));
     }
     entry.command.map(|result| {
         (
-            Finished,
+            Some(Finished),
             format!("{} · {}", tr("完成", "Done"), line_summary(result.lines)),
         )
     })
@@ -58,7 +58,10 @@ pub(super) fn caption(ui: &Ui, entry: &Entry) -> std::sync::Arc<eframe::egui::Ga
     job.wrap.break_anywhere = true;
     let mut gap = 0.;
     if let Some((state, label)) = status(entry) {
-        let color = super::super::shell::status_badge(ui, state).1;
+        let color = state.map_or_else(
+            || muted(ui),
+            |state| super::super::shell::status_badge(ui, state).1,
+        );
         job.append(
             &label,
             0.,
@@ -305,7 +308,7 @@ mod tests {
         };
         assert!(matches!(
             status(&in_progress),
-            Some((crate::chat::Outcome::Running, _))
+            Some((Some(crate::chat::Outcome::Running), _))
         ));
         in_progress.running = false;
         assert!(status(&in_progress).is_none());

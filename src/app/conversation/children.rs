@@ -6,7 +6,7 @@ fn agent_status(ui: &Ui, agent: &Thread) -> (&'static str, Color32) {
         "active" | "running" => Outcome::Running,
         "failed" | "systemError" => Outcome::Error,
         "completed" => Outcome::Finished,
-        "interrupted" => Outcome::Stopped,
+        "interrupted" => return (tr("已结束", "Ended"), muted(ui)),
         "idle" => return (tr("空闲", "Idle"), muted(ui)),
         _ => return (tr("未加载", "Unloaded"), muted(ui)),
     };

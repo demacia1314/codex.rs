@@ -58,6 +58,8 @@ impl OnDevice {
     pub(super) fn workspace(&mut self, link: &mut Link, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
         let title = match self.page {
+            Page::Settings => l("设置", "Settings"),
+            Page::Phone => "Phone Use",
             Page::Menu => l("本机工具", "On-device tools"),
             Page::History => l("历史对话", "Chat history"),
             Page::Project => txt(&link.view["project"]),
@@ -126,6 +128,37 @@ impl OnDevice {
                     ui.add_space(8.);
                 }
                 match self.page {
+                    Page::Settings => {
+                        if item(
+                            ui,
+                            Art::Plugin,
+                            l("扩展与技能", "Extensions"),
+                            l("插件、技能、MCP", "Plugins, skills, MCP"),
+                            "",
+                            self.available(link),
+                        ) {
+                            self.open(link, Page::Extensions);
+                        }
+                        if item(
+                            ui,
+                            Art::Phone,
+                            "Phone Use",
+                            l("权限引导与悬浮控制", "Permissions & floating controls"),
+                            if self.profile["phone"] == true {
+                                "ON"
+                            } else {
+                                "OFF"
+                            },
+                            true,
+                        ) {
+                            self.open(link, Page::Phone);
+                            self.queue(link, json!({"op":"phoneCheck"}));
+                        }
+                        section(ui, l("通用设置", "General"));
+                        appearance(ui, en);
+                        proxy_row(ui, en, "");
+                    }
+                    Page::Phone => self.phone_setup(link, ui, en),
                     Page::Menu => self.menu(link, ui, en),
                     Page::History => {
                         if !fixed_search {
@@ -188,6 +221,124 @@ impl OnDevice {
         }
     }
 
+    fn phone_setup(&mut self, link: &mut Link, ui: &mut Ui, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        let on = self.profile["phone"] == true;
+        let status = txt(&self.profile["phoneService"]);
+        let overlay_failed = self.profile["phoneStatus"] == "overlay";
+        let connected = on || status == "bound";
+        section(ui, l("1   开启无障碍服务", "1   Enable accessibility"));
+        let hint = match status {
+            "missing" => l("系统未列出服务", "Service not listed"),
+            "enabled" => l("已开启，等待系统连接", "Enabled · Waiting for Android"),
+            "bound" => l("已连接", "Connected"),
+            "off" => l("未开启", "Disabled"),
+            _ => l("正在检查…", "Checking…"),
+        };
+        if item(
+            ui,
+            Art::Phone,
+            "Codex Phone Use",
+            hint,
+            l("打开", "Open"),
+            !on,
+        ) {
+            self.queue(link, json!({"op":"phoneSettings"}));
+        }
+        if !connected {
+            body(
+                ui,
+                l(
+                    "在系统无障碍的「已下载的应用」或「已安装的服务」中，找 Codex Phone Use 或 codex.rs。开启服务本身，快捷方式可不开。",
+                    "In Accessibility, open Downloaded apps or Installed services. Find Codex Phone Use or codex.rs and turn on the service. The shortcut is optional.",
+                ),
+                14.,
+                palette(ui).sub,
+            );
+            ui.add_space(10.);
+            body(
+                ui,
+                l(
+                    "找不到或开关变灰时，先查看应用信息。Android 13 及以上若提示受限设置，请确认安装来源可信，再从右上角菜单允许受限设置。工作资料需在同一资料内开启。",
+                    "Missing or greyed out? Check App info. If Android 13+ reports restricted settings, verify the installation source before allowing restricted settings in the top-right menu. Use the same Android profile.",
+                ),
+                14.,
+                palette(ui).sub,
+            );
+            if item(
+                ui,
+                Art::Shield,
+                l("应用信息", "App info"),
+                "codex.rs",
+                l("查看", "View"),
+                true,
+            ) {
+                self.queue(link, json!({"op":"phoneInfo"}));
+            }
+            if item(
+                ui,
+                Art::Terminal,
+                l("重新检测", "Check again"),
+                "",
+                "",
+                true,
+            ) {
+                self.queue(link, json!({"op":"phoneCheck"}));
+            }
+        }
+        section(
+            ui,
+            l("2   悬浮球与灵动岛", "2   Floating button & status pill"),
+        );
+        body(
+            ui,
+            l(
+                "两者使用无障碍服务的悬浮层，无需另开系统悬浮球或授予其他应用上层显示权限。拖动悬浮球调整位置，点按可返回或关闭。任务进行时点顶部状态条可立即停止。",
+                "Both use the accessibility overlay. No separate floating window permission or system assistive button is needed. Drag the button to move it, tap for controls or tap the top pill to stop a task.",
+            ),
+            14.,
+            palette(ui).sub,
+        );
+        section(ui, l("3   启用本次手机操作", "3   Enable for this session"));
+        body(
+            ui,
+            l(
+                "Full Access 会将当前应用的可用控件发给所选模型，自动执行点击、长按、滚动、搜索和返回，不逐步确认。发出任务后切到目标应用。锁屏和敏感页面不可用。",
+                "Full Access shares visible controls with the selected model and runs taps, long presses, scrolling, search and back without step prompts. Switch to the target app after sending. Locked and sensitive screens are excluded.",
+            ),
+            14.,
+            palette(ui).sub,
+        );
+        if overlay_failed {
+            notice(
+                ui,
+                en,
+                l(
+                    "悬浮控件加载失败，请重新连接服务。",
+                    "Overlay failed. Reconnect the service.",
+                ),
+            );
+        }
+        let r = space(ui, 54.);
+        if action(
+            ui,
+            r,
+            "phone-full",
+            if on {
+                l("关闭手机操作", "Turn off Phone Use")
+            } else {
+                l("启用 Full Access", "Enable Full Access")
+            },
+            if on { Tone::Danger } else { Tone::Solid },
+            on || connected
+                && !self.fatal
+                && !self.switching
+                && self.profile["authPending"] != true,
+        ) {
+            self.dispatch(link, json!({"op":"phone"}));
+        }
+    }
+
     fn menu(&mut self, link: &mut Link, ui: &mut Ui, en: bool) {
         let l = |a, b| tr(en, a, b);
         let valid = self.available(link);
@@ -219,38 +370,6 @@ impl OnDevice {
             valid,
         ) {
             self.queue(link, json!({"op":"console"}));
-        }
-        if item(
-            ui,
-            Art::Plugin,
-            l("扩展与技能", "Extensions"),
-            l("插件、技能、MCP", "Plugins, skills, MCP"),
-            "",
-            valid,
-        ) {
-            self.open(link, Page::Extensions);
-        }
-        if item(
-            ui,
-            Art::Phone,
-            "Phone Use",
-            if phone {
-                l("已连接 · 逐步确认", "Connected · Confirm each step")
-            } else {
-                match txt(&self.profile["phoneStatus"]) {
-                    "connecting" => l("正在连接无障碍服务…", "Connecting…"),
-                    "disconnected" => l("已开启，未连接 · 点按重试", "Service offline · Retry"),
-                    "overlay" => l("悬浮球未显示 · 点按重试", "Overlay unavailable · Retry"),
-                    _ => l(
-                        "开启无障碍 · 每步由你确认",
-                        "Accessibility · Confirm each step",
-                    ),
-                }
-            },
-            if phone { "ON" } else { "OFF" },
-            phone || (!self.fatal && !self.switching && self.profile["authPending"] != true),
-        ) {
-            self.dispatch(link, json!({"op":"phone"}));
         }
         if let Some(job) = &self.recurring {
             let badge = format!("{}m", job.delay.as_secs() / 60);

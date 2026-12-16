@@ -3,7 +3,7 @@ package icu.demacia1314.codex;
 import java.net.URI;
 import java.util.*;
 
-/** Session-only credentials. The Core actor owns all mutations. */
+/** In-memory routes and device-local provider settings. The Core actor owns all mutations. */
 final class ModelPool {
     static final String DEFAULT = "https://api.openai.com/v1";
     static boolean validModel(String model){
@@ -93,6 +93,18 @@ final class ModelPool {
             return "#"+(index<0?profiles.size()+1:index+1)+"  ·  "+voice.label;
         }
         return voice.label;
+    }
+    Profile selected(){return selected;}
+    void restoreSelection(Profile profile,boolean rotating){
+        selected=profile;
+        rotate(rotating);
+    }
+    ModelPool copy(){
+        ModelPool p=new ModelPool();
+        p.profiles.addAll(profiles);
+        p.bound.putAll(bound);
+        p.selected=selected;p.rotate=rotate;p.next=next;
+        return p;
     }
     boolean rotation() {return rotate;}
     void rotate(boolean value) {

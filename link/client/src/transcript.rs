@@ -246,6 +246,11 @@ fn failure_title(en: bool, reason: &str) -> &'static str {
             "找不到服务地址，请检查基础地址和协议",
             "Service unavailable. Check the base URL and API type.",
         ),
+        "AUDIO" => tr(
+            en,
+            "服务拒绝了语音请求，请选择支持原生音频输入的模型和接口。",
+            "Voice request rejected. Choose a model and endpoint supporting native audio input.",
+        ),
         "INPUT" => tr(
             en,
             "服务未接受本次输入，请检查模型和协议",
@@ -303,6 +308,7 @@ pub(super) fn notice(ui: &mut Ui, row: &V, en: bool) -> bool {
                 | "BUSY"
                 | "MODEL"
                 | "ENDPOINT"
+                | "AUDIO"
                 | "INPUT"
                 | "LENGTH"
                 | "PARTIAL"

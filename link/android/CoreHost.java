@@ -17,9 +17,20 @@ import org.json.*;
 abstract class CoreHost extends NativeActivity {
     private static final int CORE_EVENT=128;
     private volatile CoreProcess core;
-    // Providers imported before entering the Chat tab have the same lifetime
-    // as local Core. Never put them in restore bundles or Link snapshots.
-    private ModelPool initialProviders=new ModelPool();
+    private ProviderStore providerStore;
+    private ModelPool initialProviders;
+    private ModelPool localProviders(){
+        if(initialProviders==null){
+            if(providerStore==null)providerStore=new ProviderStore(this);
+            try{initialProviders=providerStore.load();}
+            catch(Exception unavailable){
+                initialProviders=new ModelPool();
+                toast(tr("[PROVIDER_READ] 无法解密配置，保留原文件","[PROVIDER_READ] Cannot unlock providers. Original file kept."));
+            }
+        }
+        return initialProviders;
+    }
+    boolean saveProviders(ModelPool pool){return providerStore.save(pool);}
     private String providerReply="";
     String takeProviderReply(){
         synchronized(inbox){String data=providerReply;providerReply="";return data;}
@@ -37,7 +48,12 @@ abstract class CoreHost extends NativeActivity {
         }
         CoreProcess current=core;
         if(current!=null){current.providers(job);return;}
-        ProviderTransfer.Result result=ProviderTransfer.perform(initialProviders,job,"");
+        ModelPool updated=localProviders().copy();
+        ProviderTransfer.Result result=ProviderTransfer.perform(updated,job,"");
+        if(job.has("document") && result.status.equals("ok")){
+            if(!saveProviders(updated)){providerResult(job,"save",null,0);return;}
+            initialProviders=updated;
+        }
         providerResult(job,result.status,result.data,result.count);
     }
     final CaptureBridge capture = new CaptureBridge(this);
@@ -131,7 +147,7 @@ abstract class CoreHost extends NativeActivity {
             String op=request.getString("op");
             if("start".equals(op)) {
                 if(core==null) {
-                    synchronized(inbox) {inbox.clear();streamKey="";core=new CoreProcess(this,initialProviders);initialProviders=new ModelPool();}
+                    synchronized(inbox) {inbox.clear();streamKey="";core=new CoreProcess(this,localProviders());initialProviders=null;}
                     capture.localCore(true);
                 }
                 return;
@@ -153,6 +169,12 @@ abstract class CoreHost extends NativeActivity {
                 case "notifications": CoreTransfer.settings(this);break;
                 case "key": core.profiles(); break;
                 case "addService": if(!busy)service(core,request.getString("thread"));break;
+                case "phoneCheck": refreshPhone(); break;
+                case "phoneInfo":
+                    startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:"+getPackageName())));
+                    break;
+                case "phoneSettings": PhoneSettings.open(this); break;
                 case "phone": if(devicePrompt==null)phoneDialog(); break;
                 case "pickFolder":
                     if(!busy && (folderPicker==null || !folderPicker.active())) {
@@ -259,7 +281,7 @@ abstract class CoreHost extends NativeActivity {
             box.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
             TextView key=new TextView(this);
             key.setText(tr("正在请求登录码…","Requesting code…"));
-            key.setTextColor(lightMode()?0xff00684f:0xff47eeb0);
+            key.setTextColor(lightMode()?0xff00785a:0xff35ed96);
             key.setGravity(Gravity.CENTER);
             key.setTypeface(android.graphics.Typeface.MONOSPACE,android.graphics.Typeface.BOLD);
             key.setTextSize(16);
@@ -271,7 +293,7 @@ abstract class CoreHost extends NativeActivity {
             TextView hint=new TextView(this);
             hint.setGravity(Gravity.CENTER);
             hint.setTextSize(14);
-            hint.setTextColor(lightMode()?0xff32474b:0xffbbcbce);
+            hint.setTextColor(lightMode()?0xff556178:0xff8e9baa);
             hint.setPadding(0,pad/2,0,0);
             hint.setText(tr("仅在 auth.openai.com 输入\n不要把登录码交给任何人",
                    "Enter only on auth.openai.com\nNever share this code."));
@@ -339,7 +361,7 @@ abstract class CoreHost extends NativeActivity {
                         .setNegativeButton(android.R.string.cancel,null));
                 }).setNegativeButton(android.R.string.cancel,null)
                 .setNeutralButton(tr("全部清除","Clear all"),(d,i)->showSecure(dialog()
-                    .setMessage(tr("清除本机模式的所有密钥？","Clear all session keys?"))
+                    .setMessage(tr("从手机删除所有模型服务和密钥？","Delete all providers and keys from this phone?"))
                     .setPositiveButton(android.R.string.ok,(w,k)->source.configure(thread,null,"clear"))
                     .setNegativeButton(android.R.string.cancel,null))));
         });
@@ -420,7 +442,7 @@ abstract class CoreHost extends NativeActivity {
         ScrollView scroll=new ScrollView(this);
         scroll.addView(box,-1,-2);
         showSecure(builder.setTitle(tr("添加模型服务","Add provider"))
-            .setMessage(tr("填写 HTTPS 基础地址。密钥仅本次使用。","HTTPS base URL. Keys last for this session."))
+            .setMessage(tr("填写 HTTPS 基础地址。密钥会在本机加密保存。","HTTPS base URL. Keys are encrypted on this phone."))
             .setView(scroll).setNegativeButton(android.R.string.cancel,null)
             .setPositiveButton(tr("下一步","Next"),null));
         AlertDialog editor=secureDialog;
@@ -594,72 +616,31 @@ abstract class CoreHost extends NativeActivity {
             }
         });
     }
-    private final android.os.Handler phoneHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable phoneRetry = this::finishPhoneSetup;
-    private long phoneDeadline;
-    private volatile String phoneStatus = "off";
-    String phoneStatus() {return phoneStatus;}
-
-    private void phoneDialog() {
-        if (enabled || PhoneUse.active(this)) { disablePhone(); return; }
-        if (core==null || paused || isFinishing() || isDestroyed()) return;
-        // This explicit tap is the only entry into setup. Binding the system
-        // service by itself must never enable tools for an unrelated session.
-        enabled=true;
-        phoneStatus="connecting";
-        phoneDeadline=0;
-        if (PhoneUse.bound() || PhoneSettings.enabled(this)) {
-            finishPhoneSetup();
-            return;
-        }
-        try {
-            PhoneSettings.open(this);
-        } catch (RuntimeException missing) {
-            disablePhone();
-            toast(tr("请打开无障碍 → Codex · Phone Use","Open Accessibility → Codex · Phone Use"));
-        }
+    private volatile String phoneStatus="off",phoneService="unknown";
+    void phoneOverlayFailed(){phoneStatus="overlay";if(core!=null)core.state();}
+    String phoneStatus(){return phoneStatus;}
+    String phoneService(){return phoneService;}
+    void refreshPhone(){
+        phoneService=PhoneSettings.status(this);
+        if(core!=null)core.state();
     }
-
-    // Android may bind the service before or well after onResume. Only wait
-    // in the foreground after the user explicitly asked to use this session.
-    void finishPhoneSetup() {
-        phoneHandler.removeCallbacks(phoneRetry);
-        if (!enabled || paused || isFinishing() || isDestroyed() || core==null) return;
-        if (PhoneUse.active(this)) return;
-        if (PhoneUse.bound()) {
-            PhoneUse.forget(this);
-            if (PhoneUse.attach(this)) {
-                phoneStatus="on";
-            } else {
-                enabled=false;
-                phoneStatus="overlay";
-                toast(tr("悬浮球未显示，点 Phone Use 重试","Overlay unavailable. Tap Phone Use to retry."));
-            }
-            core.state();
+    private void phoneDialog() {
+        if(enabled || PhoneUse.active(this)){disablePhone();return;}
+        if(core==null || !canAdvance() || busy)return;
+        if(!PhoneUse.bound()){
+            refreshPhone();
+            toast(tr("请先连接 Codex Phone Use 无障碍服务","Connect the Codex Phone Use accessibility service first"));
             return;
         }
-        long now=android.os.SystemClock.uptimeMillis();
-        if (phoneDeadline==0) {
-            phoneDeadline=now+(PhoneSettings.enabled(this)?8000:1500);
-            PhoneUse.awaitConnection(this);
-            core.state();
-        }
-        if (now<phoneDeadline) {
-            phoneHandler.postDelayed(phoneRetry,phoneDeadline-now);
-            return;
-        }
-        PhoneUse.forget(this);
-        enabled=false;
-        phoneStatus=PhoneSettings.enabled(this)?"disconnected":"off";
-        core.state();
+        enabled=PhoneUse.attach(this);
+        phoneStatus=enabled?"on":"overlay";
+        refreshPhone();
     }
     void disablePhone() {
         enabled=false;
-        phoneHandler.removeCallbacks(phoneRetry);
-        PhoneUse.forget(this);
         PhoneUse.detach(this);
         phoneStatus="off";
-        if(core!=null) core.state();
+        refreshPhone();
     }
     void stopTask() {
         try {if(core!=null) core.input(CoreProcess.obj("op","stop"));} catch(Exception ignored) {}
@@ -696,12 +677,12 @@ abstract class CoreHost extends NativeActivity {
         super.onResume();
         paused=false;
         CoreTransfer.release(core);
-        if(enabled)finishPhoneSetup();
-        if(core!=null)core.state();
+        PhoneUse.observe(this);
+        refreshPhone();
     }
     @Override protected void onPause() {
         paused=true;
-        phoneHandler.removeCallbacks(phoneRetry);
+        PhoneUse.forget(this);
         CoreTransfer.protect(core,transfer);
         if(projectPrompt!=null)projectPrompt.cancel();
         if(reviewPrompt!=null)reviewPrompt.cancel();
@@ -743,6 +724,7 @@ abstract class CoreHost extends NativeActivity {
         if(active!=null)active.close();
     }
     @Override protected void onDestroy() {
+        PhoneUse.forget(this);
         closeCore();
         super.onDestroy();
     }

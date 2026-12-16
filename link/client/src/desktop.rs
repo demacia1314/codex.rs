@@ -1,59 +1,113 @@
-//! Link's desktop directory has its own palette. Only this viewport's Ui is
-//! styled, so changing tabs never changes the main conversation or Android.
+//! Link's desktop directory follows the main window's dark/light theme and
+//! palette, rendered in a compact cyber-pixel style without altering the host UI.
 use super::*;
 use egui::collapsing_header::CollapsingState;
+use egui::emath::GuiRounding;
 use skin::hover;
 mod workspaces;
 pub(super) use workspaces::ProjectPicker;
 
 pub(super) fn theme(ui: &mut Ui) {
     let dark = ui.visuals().dark_mode;
-    let (base, raised, field, line, text, muted, gold, red) = if dark {
-        (
-            0x101622, 0x192234, 0x0c111d, 0x2b3950, 0xecf2ff, 0xa3b3cb, 0xffca71, 0xff8898,
-        )
+    let defaults = if dark {
+        Visuals::dark()
     } else {
-        (
-            0xf3f6fc, 0xffffff, 0xffffff, 0xcdd8e9, 0x162742, 0x4b607d, 0x8a5100, 0xb92544,
-        )
+        Visuals::light()
     };
-    let color = |n: u32| Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8);
     let v = ui.visuals_mut();
-    v.panel_fill = color(base);
-    v.faint_bg_color = color(raised);
-    v.extreme_bg_color = color(field);
-    v.override_text_color = Some(color(text));
-    v.weak_text_color = Some(color(muted));
-    v.warn_fg_color = color(gold);
-    v.error_fg_color = color(red);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, color(line));
-    ui.spacing_mut().item_spacing = vec2(6., 6.);
-    ui.spacing_mut().interact_size.y = 28.;
-    ui.spacing_mut().button_padding = vec2(8., 5.);
+    let host_themed = v.panel_fill != defaults.panel_fill;
+    let base = if host_themed {
+        v.panel_fill
+    } else if dark {
+        Color32::from_rgb(5, 6, 8)
+    } else {
+        Color32::from_rgb(244, 246, 250)
+    };
+    let ink = if host_themed {
+        v.text_color()
+    } else if dark {
+        Color32::from_rgb(240, 244, 248)
+    } else {
+        Color32::from_rgb(20, 25, 38)
+    };
+    let muted = if host_themed {
+        v.weak_text_color()
+    } else if dark {
+        Color32::from_rgb(142, 155, 170)
+    } else {
+        Color32::from_rgb(85, 97, 120)
+    };
+    let raised = if dark {
+        base.lerp_to_gamma(ink, 0.055)
+    } else if host_themed {
+        v.faint_bg_color
+    } else {
+        Color32::WHITE
+    };
+    let field = if dark {
+        base.lerp_to_gamma(ink, 0.028)
+    } else {
+        Color32::WHITE
+    };
+    let line = raised.lerp_to_gamma(ink, 0.14);
+    let gold = if dark {
+        Color32::from_rgb(255, 200, 87)
+    } else {
+        Color32::from_rgb(154, 88, 0)
+    };
+    let red = if host_themed {
+        v.error_fg_color
+    } else if dark {
+        Color32::from_rgb(255, 107, 132)
+    } else {
+        Color32::from_rgb(196, 37, 72)
+    };
+    v.panel_fill = base;
+    v.faint_bg_color = raised;
+    v.extreme_bg_color = field;
+    v.override_text_color = Some(ink);
+    v.weak_text_color = Some(muted);
+    v.warn_fg_color = gold;
+    v.error_fg_color = red;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, line);
+    ui.spacing_mut().item_spacing = vec2(5., 5.);
+    ui.spacing_mut().interact_size.y = 26.;
+    ui.spacing_mut().button_padding = vec2(8., 4.);
     ui.style_mut()
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(14.5));
+        .insert(TextStyle::Body, FontId::proportional(13.5));
 }
 
 pub(super) fn accent(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::from_rgb(145, 184, 255)
-    } else {
-        Color32::from_rgb(34, 81, 180)
-    }
+    tint(ui)
 }
-fn edge(ui: &Ui) -> Color32 {
+pub(super) fn edge(ui: &Ui) -> Color32 {
     ui.visuals().widgets.noninteractive.bg_stroke.color
+}
+
+pub(super) fn frame_shape(p: &Painter, rect: Rect, fill: Color32, stroke: Stroke) -> Shape {
+    let rect = rect.round_to_pixels(p.pixels_per_point());
+    if !p.is_visible() || !p.clip_rect().intersects(rect) || !rect.is_positive() {
+        return Shape::Noop;
+    }
+    epaint::RectShape::new(rect, CornerRadius::ZERO, fill, stroke, StrokeKind::Inside).into()
+}
+
+pub(super) fn frame(p: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
+    let shape = frame_shape(p, rect, fill, stroke);
+    if !matches!(shape, Shape::Noop) {
+        p.add(shape);
+    }
 }
 
 pub(super) fn button(ui: &mut Ui, text: &str, primary: bool, danger: bool) -> bool {
     let label = ui.painter().layout_no_wrap(
         text.to_owned(),
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         ui.visuals().text_color(),
     );
-    let width = (label.size().x + 24.).max(54.);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    let width = (label.size().x + 20.).max(48.);
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
     let (over, down) = hover(ui, &r);
     let color = if danger {
         ui.visuals().error_fg_color
@@ -65,18 +119,25 @@ pub(super) fn button(ui: &mut Ui, text: &str, primary: bool, danger: bool) -> bo
     let rect = rect.shrink2(vec2(down, 1. + down));
     let (fill, stroke, ink) = if primary {
         (
-            color.lerp_to_gamma(fg, over * 0.11),
+            color.lerp_to_gamma(fg, over * 0.12),
             color,
             if ui.visuals().dark_mode {
-                Color32::from_rgb(10, 23, 42)
+                Color32::from_rgb(4, 22, 16)
             } else {
                 Color32::WHITE
             },
         )
     } else {
         (
-            bg.lerp_to_gamma(color, if danger { 0.07 } else { 0.01 } + 0.08 * over),
-            edge(ui).lerp_to_gamma(color, over * 0.82),
+            bg.lerp_to_gamma(color, if danger { 0.06 } else { 0.01 } + 0.08 * over),
+            edge(ui).lerp_to_gamma(
+                color,
+                if danger {
+                    0.35 + over * 0.55
+                } else {
+                    over * 0.8
+                },
+            ),
             if danger {
                 color
             } else {
@@ -84,7 +145,7 @@ pub(super) fn button(ui: &mut Ui, text: &str, primary: bool, danger: bool) -> bo
             },
         )
     };
-    panel(ui.painter(), rect, fill, Stroke::new(1_f32, stroke));
+    frame(ui.painter(), rect, fill, Stroke::new(1_f32, stroke));
     ui.painter().galley_with_override_text_color(
         rect.center() - label.size() * 0.5 + vec2(0., down),
         label,
@@ -106,27 +167,32 @@ fn line(ui: &Ui, start: Pos2, width: f32, text: &str, size: f32, color: Color32)
 }
 
 fn section(ui: &mut Ui, title: &str, count: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
     let p = ui.painter();
-    let label = p.text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(14.),
-        ui.visuals().text_color(),
-    );
-    let n = p.text(
-        label.right_center() + vec2(8., 0.),
-        Align2::LEFT_CENTER,
-        count,
-        FontId::monospace(13.),
+    p.rect_filled(
+        Rect::from_center_size(rect.left_center() + vec2(1.5, 0.), vec2(2., 10.)),
+        0,
         accent(ui),
     );
-    if n.right() + 10. < rect.right() {
+    let label = p.text(
+        rect.left_center() + vec2(8., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.5),
+        ui.visuals().weak_text_color(),
+    );
+    let n = p.text(
+        label.right_center() + vec2(6., 0.),
+        Align2::LEFT_CENTER,
+        count,
+        FontId::monospace(11.5),
+        accent(ui),
+    );
+    if n.right() + 8. < rect.right() {
         p.hline(
-            n.right() + 10. ..=rect.right(),
+            n.right() + 8. ..=rect.right(),
             rect.center().y,
-            Stroke::new(1_f32, edge(ui)),
+            Stroke::new(1_f32, edge(ui).gamma_multiply(0.7)),
         );
     }
 }
@@ -135,7 +201,7 @@ fn helper(ui: &mut Ui, text: &str) {
     ui.add(
         Label::new(
             RichText::new(text)
-                .size(13.)
+                .size(12.)
                 .color(ui.visuals().weak_text_color()),
         )
         .wrap(),
@@ -146,17 +212,22 @@ fn helper(ui: &mut Ui, text: &str) {
 fn mark(ui: &Ui, center: Pos2) {
     let p = ui.painter();
     let mut mesh = Mesh::default();
-    for (offset, color) in [(vec2(0., 5.), accent(ui)), (vec2(5., 0.), tint(ui))] {
+    let secondary = if ui.visuals().dark_mode {
+        Color32::from_rgb(76, 201, 255)
+    } else {
+        Color32::from_rgb(21, 96, 184)
+    };
+    for (offset, color) in [(vec2(0., 4.), secondary), (vec2(4., 0.), accent(ui))] {
         for (x, y, w, h) in [
-            (0., 2., 2., 6.),
-            (2., 0., 6., 2.),
-            (2., 8., 6., 2.),
-            (8., 2., 2., 6.),
+            (0., 2., 2., 5.),
+            (2., 0., 5., 2.),
+            (2., 7., 5., 2.),
+            (7., 2., 2., 5.),
         ] {
             mesh.add_colored_rect(
                 Rect::from_min_size(
-                    center - Vec2::splat(15.) + (offset + vec2(x, y)) * 2.,
-                    vec2(w, h) * 2.,
+                    center - Vec2::splat(11.) + (offset + vec2(x, y)) * 1.7,
+                    vec2(w, h) * 1.7,
                 ),
                 color,
             );
@@ -167,9 +238,9 @@ fn mark(ui: &Ui, center: Pos2) {
 
 fn masthead(ui: &mut Ui, link: &mut Link, en: bool) {
     let l = |a, b| tr(en, a, b);
-    let (rect, id) = ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::hover());
+    let (rect, id) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
     let p = ui.painter();
-    let pin = Rect::from_center_size(rect.right_center() - vec2(16., 0.), Vec2::splat(32.));
+    let pin = Rect::from_center_size(rect.right_center() - vec2(14., 0.), Vec2::splat(26.));
     let r = ui.interact(pin, id.id.with("pin"), Sense::click());
     if r.clicked() {
         link.pinned = !link.pinned
@@ -181,20 +252,20 @@ fn masthead(ui: &mut Ui, link: &mut Link, en: bool) {
         .visuals()
         .weak_text_color()
         .lerp_to_gamma(accent(ui), lit);
-    panel(
+    frame(
         p,
         pin.shrink(down),
         ui.visuals()
             .faint_bg_color
-            .lerp_to_gamma(accent(ui), lit * 0.1),
-        Stroke::new(1_f32, edge(ui).lerp_to_gamma(ink, lit)),
+            .lerp_to_gamma(accent(ui), lit * 0.12),
+        Stroke::new(1_f32, edge(ui).lerp_to_gamma(ink, lit * 0.85)),
     );
-    let center = pin.center() + vec2(0., down + active - 1.);
+    let center = pin.center() + vec2(0., down + active - 0.5);
     for (x, y, w, h) in [
-        (-5., -7., 10., 2.),
-        (-3., -5., 6., 5.),
-        (-5., 0., 10., 2.),
-        (-1., 2., 2., 6.),
+        (-4., -6., 8., 2.),
+        (-2., -4., 4., 4.),
+        (-4., 0., 8., 2.),
+        (-1., 2., 2., 4.),
     ] {
         p.rect_filled(Rect::from_min_size(center + vec2(x, y), vec2(w, h)), 0, ink);
     }
@@ -206,37 +277,42 @@ fn masthead(ui: &mut Ui, link: &mut Link, en: bool) {
     r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, link.pinned, hint));
     r.on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(hint);
-    let pos = rect.left_center() + vec2(44., 0.);
-    mark(ui, rect.left_center() + vec2(17., 0.));
+    let pos = rect.left_center() + vec2(32., 0.);
+    mark(ui, rect.left_center() + vec2(12., 0.));
     p.text(
-        pos - vec2(0., 9.),
+        pos - vec2(0., 8.),
         Align2::LEFT_CENTER,
         "LINK",
-        FontId::monospace(21.),
+        FontId::monospace(16.5),
         ui.visuals().text_color(),
     );
-    let mut right = pin.left() - 12.;
+    let mut right = pin.left() - 8.;
     let caption = if link.logged_in() {
         let (state, color) = if link.online {
-            (l("在线", "Online"), tint(ui))
+            (l("在线", "Online"), accent(ui))
         } else if link.data.is_null() && link.error.is_empty() {
             (l("连接中", "Connecting"), ui.visuals().warn_fg_color)
         } else {
             (l("重连中", "Reconnecting"), ui.visuals().warn_fg_color)
         };
-        let bounds = p.text(
-            pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            state,
-            FontId::proportional(13.),
-            color,
+        let label = p.layout_no_wrap(state.into(), FontId::proportional(11.5), color);
+        let pill_w = label.size().x + 26.;
+        let pill = Rect::from_center_size(
+            pos2(right - pill_w * 0.5, rect.center().y),
+            vec2(pill_w, 22.),
+        );
+        frame(
+            p,
+            pill,
+            ui.visuals().faint_bg_color.lerp_to_gamma(color, 0.08),
+            Stroke::new(1_f32, edge(ui).lerp_to_gamma(color, 0.35)),
         );
         for i in 0..3 {
-            let h = (i + 1) as f32 * 4.;
+            let h = (i + 1) as f32 * 3.;
             p.rect_filled(
                 Rect::from_min_size(
-                    bounds.left_center() + vec2(-20. + i as f32 * 5., 6. - h),
-                    vec2(3., h),
+                    pill.left_center() + vec2(6. + i as f32 * 4., 4.5 - h),
+                    vec2(2.5, h),
                 ),
                 0,
                 if link.online || i == 0 {
@@ -246,27 +322,32 @@ fn masthead(ui: &mut Ui, link: &mut Link, en: bool) {
                 },
             );
         }
-        right = bounds.left() - 30.;
+        p.galley(
+            pos2(pill.left() + 21., pill.center().y - label.size().y * 0.5),
+            label,
+            color,
+        );
+        right = pill.left() - 8.;
         format!("@{}", txt(&link.session["user"]))
     } else {
         l("设备与好友", "Devices & friends").into()
     };
     line(
         ui,
-        pos + vec2(0., 12.),
+        pos + vec2(0., 9.),
         right - pos.x,
         &caption,
-        13.,
+        12.,
         ui.visuals().weak_text_color(),
     );
 }
 
 fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
-    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
-    let step = (bar.width() - 6.) / 3.;
+    let (bar, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+    let step = (bar.width() - 4.) / 3.;
     let selected = link.tab;
     let p = ui.painter();
-    panel(
+    frame(
         p,
         bar,
         ui.visuals().extreme_bg_color,
@@ -277,14 +358,22 @@ fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
         selected as f32,
         ui.style().animation_time,
     );
-    panel(
-        p,
-        Rect::from_min_size(
-            bar.min + vec2(3. + step * pos, 3.),
-            vec2(step, bar.height() - 6.),
+    let active_rect = Rect::from_min_size(
+        bar.min + vec2(2. + step * pos, 2.),
+        vec2(step, bar.height() - 4.),
+    );
+    p.rect_filled(
+        active_rect,
+        0,
+        ui.visuals().faint_bg_color.lerp_to_gamma(accent(ui), 0.11),
+    );
+    p.rect_filled(
+        Rect::from_min_max(
+            pos2(active_rect.left() + 4., active_rect.bottom() - 2.),
+            pos2(active_rect.right() - 4., active_rect.bottom()),
         ),
-        ui.visuals().faint_bg_color.lerp_to_gamma(accent(ui), 0.12),
-        Stroke::new(1_f32, edge(ui).lerp_to_gamma(accent(ui), 0.3)),
+        0,
+        accent(ui),
     );
     let devices = array(&link.data["devices"]);
     let peers = devices.iter().filter(|d| d["online"] == true).count();
@@ -306,8 +395,8 @@ fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
     .enumerate()
     {
         let rect = Rect::from_min_size(
-            bar.min + vec2(3. + step * i as f32, 3.),
-            vec2(step, bar.height() - 6.),
+            bar.min + vec2(2. + step * i as f32, 2.),
+            vec2(step, bar.height() - 4.),
         );
         let r = ui.interact(rect, response.id.with(i), Sense::click());
         if r.clicked() {
@@ -318,23 +407,23 @@ fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
         let color = ui
             .visuals()
             .weak_text_color()
-            .lerp_to_gamma(accent(ui), active.max(over * 0.75));
-        let label = p.layout_no_wrap(title.into(), FontId::proportional(14.), color);
-        let number = count.map(|n| p.layout_no_wrap(n.to_string(), FontId::monospace(12.5), color));
-        let room = step - label.size().x - if dot { 18. } else { 10. };
+            .lerp_to_gamma(accent(ui), active.max(over * 0.7));
+        let label = p.layout_no_wrap(title.into(), FontId::proportional(13.), color);
+        let number = count.map(|n| p.layout_no_wrap(n.to_string(), FontId::monospace(11.5), color));
+        let room = step - label.size().x - if dot { 14. } else { 8. };
         let extra = number
             .as_ref()
-            .map(|g| g.size().x + 6.)
+            .map(|g| g.size().x + 5.)
             .filter(|w| *w <= room)
             .unwrap_or_default();
-        let icon = if room - extra >= 24. { 24. } else { 0. };
+        let icon = if room - extra >= 20. { 20. } else { 0. };
         let center = rect.center() + vec2((icon - extra) * 0.5, down);
         if icon > 0. {
             paint(
                 ui,
                 art,
-                center - vec2(label.size().x * 0.5 + 14., 0.),
-                18.,
+                center - vec2(label.size().x * 0.5 + 12., 0.),
+                16.,
                 over,
             );
         }
@@ -342,7 +431,7 @@ fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
             && let Some(n) = number
         {
             p.galley_with_override_text_color(
-                center + vec2(label.size().x * 0.5 + 6., -n.size().y * 0.5),
+                center + vec2(label.size().x * 0.5 + 5., -n.size().y * 0.5),
                 n,
                 color,
             );
@@ -350,7 +439,7 @@ fn tabs(ui: &mut Ui, link: &mut Link, en: bool) {
         p.galley(center - label.size() * 0.5, label, color);
         if dot {
             p.rect_filled(
-                Rect::from_min_size(rect.right_top() + vec2(-9., 4.), Vec2::splat(5.)),
+                Rect::from_min_size(rect.right_top() + vec2(-7., 3.), Vec2::splat(4.)),
                 0,
                 ui.visuals().warn_fg_color,
             );
@@ -375,7 +464,7 @@ struct Row<'a> {
 impl Row<'_> {
     fn show(self, ui: &mut Ui) -> bool {
         let (rect, r) = ui.allocate_exact_size(
-            vec2(ui.available_width(), 56.),
+            vec2(ui.available_width(), 48.),
             if self.action.is_some() {
                 Sense::click()
             } else {
@@ -396,55 +485,88 @@ impl Row<'_> {
         let fill = ui
             .visuals()
             .faint_bg_color
-            .lerp_to_gamma(color, light * 0.09);
-        panel(
+            .lerp_to_gamma(color, light * 0.08);
+        let card_rect = rect.shrink2(vec2(0., down));
+        frame(
             p,
-            rect.shrink2(vec2(0., down)),
+            card_rect,
             fill,
             Stroke::new(1_f32, edge(ui).lerp_to_gamma(color, light * 0.55)),
         );
-        let origin = rect.left_center() + vec2(26., down);
-        paint(ui, self.art, origin, 32., over);
-        let right = rect.right_center() - vec2(if self.action.is_some() { 31. } else { 12. }, 0.);
-        let bounds = p.text(
-            right,
-            Align2::RIGHT_CENTER,
-            self.status,
-            FontId::proportional(13.),
-            self.color,
-        );
-        let end = if self.status.is_empty() {
-            bounds.left()
+        // Subtle cyber status strip along the left edge.
+        let strip_color = if self.color == ui.visuals().weak_text_color() {
+            edge(ui)
         } else {
+            self.color
+        };
+        p.rect_filled(
+            Rect::from_min_max(
+                card_rect.left_top() + vec2(1., 1.),
+                pos2(card_rect.left() + 3., card_rect.bottom() - 1.),
+            ),
+            0,
+            strip_color.gamma_multiply(0.75 + light * 0.25),
+        );
+        let origin = rect.left_center() + vec2(22., down);
+        let tile = Rect::from_center_size(origin, Vec2::splat(30.));
+        frame(
+            p,
+            tile,
+            ui.visuals().extreme_bg_color,
+            Stroke::new(1_f32, edge(ui).gamma_multiply(0.7)),
+        );
+        paint(ui, self.art, origin, 22., over);
+        let right = rect.right_center() - vec2(if self.action.is_some() { 26. } else { 10. }, 0.);
+        let end = if self.status.is_empty() {
+            right.x
+        } else {
+            let label =
+                p.layout_no_wrap(self.status.into(), FontId::proportional(11.5), self.color);
+            let pill_w = label.size().x + 18.;
+            let pill = Rect::from_center_size(
+                pos2(right.x - pill_w * 0.5, rect.center().y),
+                vec2(pill_w, 20.),
+            );
+            frame(
+                p,
+                pill,
+                self.color.gamma_multiply(0.10),
+                Stroke::new(1_f32, self.color.gamma_multiply(0.28)),
+            );
             p.rect_filled(
-                Rect::from_center_size(bounds.left_center() - vec2(9., 0.), Vec2::splat(6.)),
+                Rect::from_center_size(pill.left_center() + vec2(6., 0.), Vec2::splat(4.)),
                 0,
                 self.color,
             );
-            bounds.left() - 14.
+            p.galley(
+                pos2(pill.left() + 12., pill.center().y - label.size().y * 0.5),
+                label,
+                self.color,
+            );
+            pill.left() - 8.
         };
-        let w = end - origin.x - 30.;
-        let start = origin + vec2(23., 0.);
+        let start = origin + vec2(22., 0.);
+        let w = end - start.x - 4.;
         line(
             ui,
-            start - vec2(0., 10.),
+            start - vec2(0., 8.),
             w,
             self.title,
-            15.,
+            13.5,
             ui.visuals().text_color(),
         );
         line(
             ui,
-            start + vec2(0., 11.),
+            start + vec2(0., 9.),
             w,
             self.detail,
-            12.5,
+            11.5,
             ui.visuals().weak_text_color(),
         );
         if let Some(action) = self.action {
             for k in -2..=2i32 {
-                let offset = vec2((1 - k.abs()) as f32 * 2., k as f32 * 2.);
-                let c = rect.right_center() + vec2(-15. + over * 1.5, down);
+                let offset = vec2((1 - k.abs()) as f32 * 1.8, k as f32 * 1.8);
+                let c = rect.right_center() + vec2(-13. + over * 1.5, down);
                 p.rect_filled(
                     Rect::from_center_size(
                         c + if self.expanded {
@@ -452,7 +574,7 @@ impl Row<'_> {
                         } else {
                             offset
                         },
-                        Vec2::splat(2.),
+                        Vec2::splat(1.8),
                     ),
                     0,
                     color,
@@ -1080,12 +1202,14 @@ fn empty(ui: &mut Ui, art: Art, title: &str, description: &str) {
     });
 }
 
-// Compact, procedural pixel skyline. Idle pages do not run an animation loop.
+// Compact, procedural cyber-pixel skyline adapting to dark and light themes.
 fn skyline(ui: &mut Ui, elapsed: f32, busy: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let dark = ui.visuals().dark_mode;
+    let neon = accent(ui);
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let mut mesh = Mesh::default();
     let mut block = |x: f32, y: f32, w: f32, h: f32, c: Color32| {
@@ -1093,71 +1217,78 @@ fn skyline(ui: &mut Ui, elapsed: f32, busy: bool) {
     };
     let w = rect.width();
     let rgb = Color32::from_rgb;
-    for i in 0..10 {
+    let (sky_top, sky_bot, far_bldg, near_bldg, tower, star_col, win_a, win_b) = if dark {
+        (
+            rgb(5, 7, 10),
+            rgb(13, 21, 24),
+            rgb(20, 29, 36),
+            rgb(11, 15, 20),
+            rgb(8, 12, 16),
+            neon.gamma_multiply(0.55),
+            rgb(255, 200, 87),
+            rgb(76, 201, 255),
+        )
+    } else {
+        (
+            rgb(232, 238, 247),
+            rgb(212, 231, 227),
+            rgb(176, 194, 210),
+            rgb(142, 164, 184),
+            rgb(76, 98, 122),
+            neon.gamma_multiply(0.45),
+            rgb(255, 244, 198),
+            rgb(225, 246, 255),
+        )
+    };
+    for i in 0..9 {
         block(
             0.,
-            9. * i as f32,
+            8. * i as f32,
             w,
-            9.,
-            rgb(20, 32, 65).lerp_to_gamma(rgb(76, 110, 174), i as f32 / 9.),
+            8.,
+            sky_top.lerp_to_gamma(sky_bot, i as f32 / 8.),
         );
     }
     for i in 0..(w / 17.) as i32 {
         block(
             (i * 43 % w as i32) as f32,
-            (i * i * 27 % 36 + 5) as f32,
+            (i * i * 27 % 28 + 4) as f32,
             2.,
             2.,
-            rgb(166, 203, 255),
+            star_col,
         );
     }
-    for (i, width) in [10., 16., 20., 22., 22., 22., 20., 16., 10.]
-        .into_iter()
-        .enumerate()
-    {
-        block(
-            (w * 0.76).round() - width / 2.,
-            11. + i as f32 * 2.,
-            width,
-            2.,
-            rgb(255, 227, 169),
-        );
-    }
-    for i in 0..(w / 22.) as i32 + 1 {
-        let h = (i * 37 % 19 + 25) as f32;
-        let x = i as f32 * 22.;
-        block(x, 82. - h, 22., h, rgb(41, 62, 108));
-        let h = (i * 13 % 23 + 9) as f32;
-        block(x, 82. - h, 22., h, rgb(21, 33, 58));
+    for i in 0..(w / 20.) as i32 + 1 {
+        let h = (i * 37 % 17 + 20) as f32;
+        let x = i as f32 * 20.;
+        block(x, 68. - h, 20., h, far_bldg);
+        let h = (i * 13 % 19 + 8) as f32;
+        block(x, 68. - h, 20., h, near_bldg);
         for row in 0..(h / 6.) as i32 {
             for col in 0..3 {
                 if (row * 7 + col * 13 + i * 23) % 5 > 2 {
                     block(
-                        x + 4. + 5. * col as f32,
-                        85. - h + row as f32 * 6.,
+                        x + 3. + 5. * col as f32,
+                        71. - h + row as f32 * 6.,
                         3.,
                         2.,
-                        if i % 3 == 0 {
-                            rgb(254, 202, 133)
-                        } else {
-                            rgb(113, 151, 202)
-                        },
+                        if i % 3 == 0 { win_a } else { win_b },
                     );
                 }
             }
         }
     }
     let x = (w * 0.32).round();
-    block(x - 2., 18., 4., 50., rgb(13, 28, 58));
-    block(x - 5., 30., 10., 4., rgb(13, 28, 58));
-    for i in 0..9 {
+    block(x - 2., 14., 4., 44., tower);
+    block(x - 5., 24., 10., 3., tower);
+    for i in 0..8 {
         for sign in [-1., 1.] {
             block(
                 x - 2. + i as f32 * 2. * sign,
-                31. + i as f32 * 5.,
+                25. + i as f32 * 5.,
                 4.,
-                7.,
-                rgb(13, 28, 58),
+                6.,
+                tower,
             );
         }
     }
@@ -1174,16 +1305,17 @@ fn skyline(ui: &mut Ui, elapsed: f32, busy: bool) {
             for step in -2..=2i32 {
                 block(
                     x - 1. + sign * (10. + d - step.abs() as f32 * 2.),
-                    17. + step as f32 * 3.,
+                    14. + step as f32 * 2.5,
                     2.,
-                    3.,
-                    rgb(77, 106, 153).lerp_to_gamma(rgb(111, 245, 210), glow),
+                    2.5,
+                    edge(ui).lerp_to_gamma(neon, glow),
                 );
             }
         }
     }
-    block(x - 3., 15., 6., 6., rgb(118, 255, 212));
+    block(x - 3., 12., 6., 6., neon);
     p.add(mesh);
+    frame(&p, rect, Color32::TRANSPARENT, Stroke::new(1_f32, edge(ui)));
     if animate && (busy || elapsed < 1.) {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }

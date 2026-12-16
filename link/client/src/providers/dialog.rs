@@ -1,42 +1,72 @@
 use super::*;
 
-fn pick(ui: &mut Ui, label: &str, width: f32, selected: bool, art: Option<Art>) -> bool {
-    let (_, r) = ui.allocate_space(vec2(width.max(1.), 46.));
+fn pick(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    selected: bool,
+    art: Option<Art>,
+    compact: bool,
+) -> bool {
+    let height = if compact { 36. } else { 44. };
+    let (_, r) = ui.allocate_space(vec2(width.max(1.), height));
     let res = ui
         .interact(r, ui.id().with(("provider-option", label)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let (hover, down) = skin::hover(ui, &res);
     let accent = tint(ui);
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let ink = if selected {
         accent
     } else {
-        ui.visuals().text_color()
+        ui.visuals().text_color().lerp_to_gamma(accent, hover * 0.7)
     };
     let bg = ui
         .visuals()
-        .extreme_bg_color
-        .lerp_to_gamma(accent, (if selected { 0.14 } else { 0.03 }) + hover * 0.06);
-    let frame = r.shrink2(vec2(down, 2. + down));
-    panel(
+        .faint_bg_color
+        .lerp_to_gamma(accent, (if selected { 0.11 } else { 0.0 }) + hover * 0.07);
+    let frame = r.shrink2(vec2(down, 1. + down));
+    desktop::frame(
         ui.painter(),
         frame,
         bg,
         Stroke::new(
             1_f32,
             if selected {
-                accent
+                edge.lerp_to_gamma(accent, 0.72)
             } else {
-                ui.visuals().widgets.noninteractive.bg_stroke.color
+                edge.lerp_to_gamma(accent, hover * 0.55)
             },
         ),
     );
+    if selected && art.is_some() {
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                frame.left_top() + vec2(1., 1.),
+                pos2(frame.left() + 3., frame.bottom() - 1.),
+            ),
+            0,
+            accent,
+        );
+    }
     let mut body = frame.shrink2(vec2(9., 0.));
     if let Some(art) = art {
-        paint(ui, art, body.left_center() + vec2(12., 0.), 24., hover);
-        body.min.x += 33.;
+        let icon_size = if compact { 19. } else { 22. };
+        paint(
+            ui,
+            art,
+            body.left_center() + vec2(11., 0.),
+            icon_size,
+            hover,
+        );
+        body.min.x += if compact { 28. } else { 31. };
     }
-    let mut job =
-        egui::text::LayoutJob::simple_singleline(label.to_owned(), FontId::proportional(14.), ink);
+    let font_size = if compact { 13. } else { 14. };
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        FontId::proportional(font_size),
+        ink,
+    );
     job.wrap.max_width = body.width().max(1.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -72,23 +102,76 @@ impl Link {
         if !show {
             return false;
         }
-        let hit = pick(
-            ui,
-            tr(en, "导入模型服务", "Import providers"),
-            ui.available_width(),
-            true,
-            Some(Art::Chip),
+        let compact = !self.mobile;
+        let height = if compact { 36. } else { 48. };
+        let label = tr(en, "导入模型服务", "Import providers");
+        let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
+        let res = ui
+            .interact(r, ui.id().with("provider-entry"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let (hover, down) = skin::hover(ui, &res);
+        let accent = tint(ui);
+        let edge = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        let frame = r.shrink2(vec2(0., down));
+        desktop::frame(
+            ui.painter(),
+            frame,
+            ui.visuals()
+                .faint_bg_color
+                .lerp_to_gamma(accent, 0.04 + hover * 0.08),
+            Stroke::new(1_f32, edge.lerp_to_gamma(accent, 0.25 + hover * 0.65)),
         );
-        ui.add_space(5.);
-        hit
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                frame.left_top() + vec2(1., 1.),
+                pos2(frame.left() + 3., frame.bottom() - 1.),
+            ),
+            0,
+            accent.gamma_multiply(0.8 + hover * 0.2),
+        );
+        paint(
+            ui,
+            Art::Chip,
+            frame.left_center() + vec2(if compact { 19. } else { 22. }, 0.),
+            if compact { 19. } else { 22. },
+            hover,
+        );
+        let text_color = ui
+            .visuals()
+            .text_color()
+            .lerp_to_gamma(accent, hover * 0.85);
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(if compact { 13. } else { 14.5 }),
+            text_color,
+        );
+        let text_x = frame.left() + if compact { 36. } else { 42. };
+        ui.painter().galley(
+            pos2(text_x, frame.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+        let chevron_center = frame.right_center() + vec2(-14. + hover * 1.5, 0.);
+        for k in -2..=2i32 {
+            let offset = vec2((1 - k.abs()) as f32 * 1.8, k as f32 * 1.8);
+            ui.painter().rect_filled(
+                Rect::from_center_size(chevron_center + offset, Vec2::splat(1.8)),
+                0,
+                accent,
+            );
+        }
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        ui.add_space(if compact { 4. } else { 8. });
+        res.clicked()
     }
     pub fn provider_dialog(&mut self, ui: &mut Ui, en: bool) {
-        if !self.providers.active() || self.confirm.is_some() || self.edit.is_some() {
+        if !self.providers.visible() || self.confirm.is_some() || self.edit.is_some() {
             return;
         }
         let ctx = ui.ctx().clone();
-        let width = (ui.max_rect().width() - 22.).clamp(196., 425.);
-        let height = (ui.max_rect().height() - 148.).max(52.);
+        let compact = !self.mobile;
+        let width = (ui.max_rect().width() - 20.).clamp(196., if compact { 330. } else { 410. });
+        let height = (ui.max_rect().height() - 136.).max(52.);
         let phase = self
             .providers
             .session
@@ -97,94 +180,204 @@ impl Link {
         let l = |z, e| tr(en, z, e);
         let peers = array(&self.data["devices"]);
         let mut cancel = false;
-        let mut accept = false;
         let mut begin = None;
-        let overlay=Modal::new(Id::new("local-provider-import")).frame(Frame::NONE)
-            .backdrop_color(Color32::from_black_alpha(173)).show(&ctx,|ui|{
-            desktop::theme(ui);
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing=vec2(8.,6.);
-            ui.push_id(("provider-step",phase), |ui| card(ui,|ui|{
-                let mut primary=None;
-                let mut can_cancel=true;
-                let export=self.providers.session.as_ref().is_some_and(|s|matches!(s.stage,Stage::Consent(_)|Stage::Exporting(_)|Stage::Sent));
-                ui.horizontal(|ui|{
-                    let (r,_)=ui.allocate_exact_size(vec2(28.,28.),Sense::hover());
-                    paint(ui,Art::Shield,r.center(),26.,0.);
-                    ui.label(RichText::new(if export{l("发送模型服务","Send providers")}else{l("导入模型服务","Import providers")}).size(18.).strong());
-                });
-                ScrollArea::vertical().id_salt("provider-exchange").max_height(height).auto_shrink([false,true]).show(ui,|ui|{
-                    if let Some((chosen,replace))=&mut self.providers.picker{
-                        let mut count=0;
-                        for d in peers.iter().filter(|d|peer(&self.session,d)){
-                            count+=1;
-                            let id=txt(&d["id"]);
-                            if chosen.is_empty(){*chosen=id.into()}
-                            if ui.push_id(id,|ui|pick(ui,&label(d),ui.available_width(),id==chosen,Some(access::device_art(d)))).inner{*chosen=id.into()}
-                        }
-                        if count==0{
-                            ui.weak(l("请在另一台设备登录同一账号，并打开新版应用。","Open the latest app on another device signed in to this account."));
-                            return
-                        }
-                        ui.horizontal(|ui|{
-                            let w=(ui.available_width()-8.)*0.5;
-                            if pick(ui,l("覆盖","Replace"),w,*replace,None){*replace=true;}
-                            if pick(ui,l("追加","Append"),w,!*replace,None){*replace=false;}
+        let overlay = Modal::new(Id::new("local-provider-import"))
+            .frame(Frame::NONE)
+            .backdrop_color(Color32::from_black_alpha(178))
+            .show(&ctx, |ui| {
+                if !self.mobile {
+                    desktop::theme(ui);
+                }
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(6., 6.);
+                ui.push_id(("provider-step", phase), |ui| {
+                    card(ui, |ui| {
+                        let mut primary = None;
+                        let mut can_cancel = true;
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                            paint(ui, Art::Chip, r.center(), 22., 0.);
+                            ui.label(
+                                RichText::new(l("导入模型服务", "Import providers"))
+                                    .size(if compact { 15.5 } else { 17.5 })
+                                    .strong(),
+                            );
                         });
-                        ui.weak(if *replace{l("确认导入后替换本机的供应商。","Replaces local providers after review.")}else{l("保留本机供应商，跳过重复配置。","Keeps local providers and skips duplicates.")});
-                        if peers.iter().any(|d|peer(&self.session,d)&&d["id"]==*chosen){primary=Some(l("请求导入","Request import"));}
-                    }else if let Some(s)=&self.providers.session{
-                        if let Some(d)=peers.iter().find(|d|d["id"]==s.peer){ui.label(label(d));}
-                        ui.colored_label(tint(ui),format!("{}   ·   {} s",if s.replace{l("覆盖","Replace")}else{l("追加","Append")},s.until.saturating_duration_since(Instant::now()).as_secs()));
-                        match &s.stage{
-                            Stage::Connecting(_)=>{ui.weak(l("等待对方设备响应…","Waiting for device…"));}
-                            Stage::Consent(channel)|Stage::Waiting(channel)=>{
-                                ui.label(RichText::new(&channel.code).monospace().size(25.).color(tint(ui)));
-                                if export{
-                                    ui.label(l("核对两端数字后，允许发送已配置的服务和 API 密钥。","Match the numbers on both screens before sending providers and API keys."));
-                                    primary=Some(l("一致，发送","Match · Send"));
-                                }else{
-                                    ui.label(l("在来源设备核对数字并确认发送。","Check the code and approve on the source device."));
+                        ScrollArea::vertical()
+                            .id_salt("provider-exchange")
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if let Some((chosen, replace)) = &mut self.providers.picker {
+                                    let mut count = 0;
+                                    for d in peers.iter().filter(|d| peer(&self.session, d)) {
+                                        count += 1;
+                                        let id = txt(&d["id"]);
+                                        if chosen.is_empty() {
+                                            *chosen = id.into();
+                                        }
+                                        if ui
+                                            .push_id(id, |ui| {
+                                                pick(
+                                                    ui,
+                                                    &label(d),
+                                                    ui.available_width(),
+                                                    id == chosen,
+                                                    Some(access::device_art(d)),
+                                                    compact,
+                                                )
+                                            })
+                                            .inner
+                                        {
+                                            *chosen = id.into();
+                                        }
+                                    }
+                                    if count == 0 {
+                                        ui.weak(l(
+                                            "请在另一台设备登录同一账号，并打开新版应用。",
+                                            "Open the latest app on another device signed in to this account.",
+                                        ));
+                                        return;
+                                    }
+                                    ui.horizontal(|ui| {
+                                        let w = (ui.available_width() - 6.) * 0.5;
+                                        if pick(ui, l("覆盖", "Replace"), w, *replace, None, compact)
+                                        {
+                                            *replace = true;
+                                        }
+                                        if pick(ui, l("追加", "Append"), w, !*replace, None, compact)
+                                        {
+                                            *replace = false;
+                                        }
+                                    });
+                                    ui.weak(if *replace {
+                                        l(
+                                            "同账号直接加密同步并替换本机供应商，无需双端确认。",
+                                            "Encrypts and replaces local providers from your signed-in device.",
+                                        )
+                                    } else {
+                                        l(
+                                            "同账号直接加密同步并保留本机供应商，跳过重复配置。",
+                                            "Encrypts and appends providers, keeping local ones and skipping duplicates.",
+                                        )
+                                    });
+                                    if peers
+                                        .iter()
+                                        .any(|d| peer(&self.session, d) && d["id"] == *chosen)
+                                    {
+                                        primary = Some(l("立即导入", "Import now"));
+                                    }
+                                } else if let Some(s) = &self.providers.session {
+                                    if let Some(d) = peers.iter().find(|d| d["id"] == s.peer) {
+                                        ui.label(label(d));
+                                    }
+                                    let left =
+                                        s.until.saturating_duration_since(Instant::now()).as_secs();
+                                    ui.colored_label(
+                                        tint(ui),
+                                        format!(
+                                            "{}   ·   {left} s",
+                                            if s.replace {
+                                                l("覆盖", "Replace")
+                                            } else {
+                                                l("追加", "Append")
+                                            }
+                                        ),
+                                    );
+                                    match &s.stage {
+                                        Stage::Connecting(_) => {
+                                            ui.weak(l(
+                                                "正在连接同账号设备…",
+                                                "Connecting to your device…",
+                                            ));
+                                        }
+                                        Stage::Waiting(channel) => {
+                                            ui.weak(l(
+                                                "正在加密同步模型服务…",
+                                                "Syncing encrypted providers…",
+                                            ));
+                                            if left <= 87 {
+                                                ui.label(
+                                                    RichText::new(&channel.code)
+                                                        .monospace()
+                                                        .size(20.)
+                                                        .color(tint(ui)),
+                                                );
+                                                ui.weak(l(
+                                                    "若来源设备为旧版，请在来源设备核对验证码后发送。",
+                                                    "If the source runs an older version, match this code there.",
+                                                ));
+                                            }
+                                        }
+                                        Stage::Exporting(_) => {
+                                            ui.weak(l("正在加密…", "Encrypting…"));
+                                        }
+                                        Stage::Applying => {
+                                            ui.weak(l("正在应用…", "Applying…"));
+                                            can_cancel = false;
+                                        }
+                                        Stage::Sent => {
+                                            ui.weak(l(
+                                                "已发送，等待完成回执…",
+                                                "Sent. Waiting for completion…",
+                                            ));
+                                        }
+                                    }
+                                } else if let Some(info) = self.providers.notice {
+                                    match info {
+                                        Ok(0) => {
+                                            ui.label(l(
+                                                "配置已同步，无需继续操作",
+                                                "Providers are up to date",
+                                            ));
+                                        }
+                                        Ok(n) => {
+                                            ui.colored_label(
+                                                tint(ui),
+                                                format!("{} · {n}", l("导入成功", "Imported")),
+                                            );
+                                        }
+                                        Err(p) => {
+                                            ui.label(p.label(en));
+                                        }
+                                    }
                                 }
+                            });
+                        ui.horizontal(|ui| {
+                            let w = if primary.is_some() {
+                                (ui.available_width() - 6.) * 0.39
+                            } else {
+                                ui.available_width()
+                            };
+                            let dismiss = if self.providers.notice.is_some() {
+                                l("完成", "Done")
+                            } else {
+                                l("取消", "Cancel")
+                            };
+                            if can_cancel && pick(ui, dismiss, w, false, None, compact) {
+                                cancel = true;
                             }
-                            Stage::Exporting(_)=>{ui.weak(l("正在加密…","Encrypting…"));}
-                            Stage::Applying=>{ui.weak(l("正在应用…","Applying…"));can_cancel=false;}
-                            Stage::Sent=>{ui.weak(l("已发送，等待导入确认","Sent. Waiting for confirmation."));}
-                            Stage::Review(_,hosts)=>{
-                                ui.strong(format!("{} {}",hosts.len(),l("个供应商","providers")));
-                                for host in hosts{ui.label(host);}
-                                if self.mobile{ui.weak(l("用于本机会话，退出本机核心后清除。","Available until you close on-device Core."));}
-                                ui.weak(l("仅导入你信任的服务。","Only import providers you trust."));
-                                primary=Some(if s.replace{l("确认覆盖","Replace")}else{l("确认追加","Append")});
+                            if let Some(text) = primary
+                                && ui
+                                    .push_id(&self.providers.picker, |ui| {
+                                        pick(ui, text, ui.available_width(), true, None, compact)
+                                    })
+                                    .inner
+                                && let Some(picker) = &self.providers.picker
+                            {
+                                begin = Some(picker.clone());
                             }
-                        }
-                    }else if let Some(info)=self.providers.notice{
-                        match info{
-                            Ok(0)=>{ui.label(l("配置已同步，无需继续操作","Providers are up to date"));}
-                            Ok(n)=>{ui.label(format!("{} · {n}",l("导入成功","Imported")));}
-                            Err(p)=>{ui.label(p.label(en));}
-                        }
-                    }
+                        });
+                    });
                 });
-                ui.horizontal(|ui|{
-                    let w=if primary.is_some(){(ui.available_width()-8.)*0.39}else{ui.available_width()};
-                    let dismiss=if self.providers.notice.is_some(){l("完成","Done")}else{l("取消","Cancel")};
-                    if can_cancel && pick(ui,dismiss,w,false,None){cancel=true;}
-                    if let Some(text)=primary && ui.push_id(&self.providers.picker,|ui|pick(ui,text,ui.available_width(),true,None)).inner {
-                        if let Some(picker)=&self.providers.picker{begin=Some(picker.clone())}else{accept=true}
-                    }
-                });
-            }));
-        });
+            });
         if cancel || overlay.should_close() {
             self.dismiss_provider(&ctx);
+            ctx.request_repaint();
         } else if let Some((from, mode)) = begin {
-            self.begin_import(&ctx, from, mode)
-        } else if accept {
-            self.provider_consent();
-        }
-        if accept || cancel {
-            ctx.request_repaint()
+            self.begin_import(&ctx, from, mode);
+            ctx.request_repaint();
         }
     }
 }

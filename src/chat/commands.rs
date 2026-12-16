@@ -340,6 +340,7 @@ impl Chat {
             }
             return;
         }
+        self.hold_voice(&self.prepared.clone());
         let mut params = engine::turn_params(
             &self.active.id,
             &self.model,
@@ -509,6 +510,17 @@ impl Chat {
             })
     }
 
+    fn hold_voice(&mut self, files: &[String]) {
+        if self.pool {
+            for name in files.iter().filter(|s| crate::media::audio(s)) {
+                if let Some(clip) = codex_link::voice::Clip::register(name) {
+                    self.live_voice.push_back(clip);
+                    self.live_voice.truncate(4);
+                }
+            }
+        }
+    }
+
     fn follow_up_params(&self, text: &str, files: &[String]) -> Value {
         let mut params = engine::turn_params(&self.active.id, "", "", text, files);
         attach_skills(&mut params, text, &self.skills);
@@ -539,6 +551,7 @@ impl Chat {
         let Some(prepared) = self.media.prepare(&files) else {
             return false;
         };
+        self.hold_voice(&prepared);
         let mut params = self.follow_up_params(text, &prepared);
         if queue {
             params["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
@@ -571,6 +584,7 @@ impl Chat {
             return;
         }
         self.submitted_command = false;
+        self.hold_voice(&self.prepared.clone());
         let mut params = self.follow_up_params(&self.draft, &self.prepared);
         if queue {
             self.submitted.clone_from(&self.draft);

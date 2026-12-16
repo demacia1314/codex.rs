@@ -32,10 +32,8 @@ pub enum ProviderProblem {
 
 enum Stage {
     Connecting(Invite),
-    Consent(Channel),
     Exporting(Channel),
     Waiting(Channel),
-    Review(Zeroizing<String>, Vec<String>),
     Applying,
     Sent,
 }
@@ -45,11 +43,11 @@ struct Session {
     peer: String,
     replace: bool,
     until: Instant,
+    silent: bool,
     stage: Stage,
 }
 #[derive(Default)]
 pub(super) struct Exchange {
-    // Preset only for a suggestion initiated on another owned device.
     picker: Option<(String, bool)>,
     session: Option<Session>,
     job: Option<ProviderJob>,
@@ -59,12 +57,13 @@ impl Exchange {
     pub(super) fn active(&self) -> bool {
         self.picker.is_some() || self.session.is_some() || self.notice.is_some()
     }
+    pub(super) fn visible(&self) -> bool {
+        self.picker.is_some()
+            || self.notice.is_some()
+            || self.session.as_ref().is_some_and(|s| !s.silent)
+    }
     pub(super) fn needs_attention(&self) -> bool {
         self.picker.is_some()
-            || self
-                .session
-                .as_ref()
-                .is_some_and(|s| matches!(s.stage, Stage::Consent(_) | Stage::Review(..)))
     }
     pub(super) fn start(&mut self) {
         if !self.active() {
@@ -79,6 +78,9 @@ impl Exchange {
     }
     fn fail(&mut self, error: ProviderProblem) {
         self.finish(Err(error));
+    }
+    fn clear(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -166,25 +168,47 @@ impl Link {
                             stage: Stage::Sent,
                             ..s
                         });
+                    } else if s.silent {
+                        self.providers.clear();
                     } else {
-                        self.providers.fail(ProviderProblem::Offline)
+                        self.providers.fail(ProviderProblem::Offline);
                     }
                     return;
                 }
-                self.providers.fail(ProviderProblem::Capacity);
+                if s.silent {
+                    self.providers.clear();
+                } else {
+                    self.providers.fail(ProviderProblem::Capacity);
+                }
             }
             (Stage::Applying, Ok((_, count))) => {
                 self.providers.finish(Ok(count));
                 msg["kind"] = json!("done");
             }
-            (_, Err(error)) => self.providers.fail(error),
-            _ => self.providers.fail(ProviderProblem::Invalid),
+            (_, Err(error)) => {
+                if s.silent {
+                    self.providers.clear();
+                } else {
+                    self.providers.fail(error);
+                }
+            }
+            _ => {
+                if s.silent {
+                    self.providers.clear();
+                } else {
+                    self.providers.fail(ProviderProblem::Invalid);
+                }
+            }
         }
         self.send(ctx, msg);
     }
     fn begin_import(&mut self, ctx: &Context, from: String, replace: bool) {
+        let roster = self.data.clone();
+        self.begin_import_with(ctx, from, replace, array(&roster["devices"]));
+    }
+    fn begin_import_with(&mut self, ctx: &Context, from: String, replace: bool, devices: &[V]) {
         if !self.online
-            || !array(&self.data["devices"])
+            || !devices
                 .iter()
                 .any(|d| peer(&self.session, d) && d["id"] == from)
         {
@@ -206,6 +230,7 @@ impl Link {
             id,
             replace,
             until: Instant::now() + Duration::from_secs(90),
+            silent: false,
             stage: Stage::Connecting(invite),
         });
     }
@@ -229,7 +254,7 @@ impl Link {
                     .iter()
                     .any(|d| peer(&self.session, d) && d["id"] == msg["peer"] && d["id"] != from)
             {
-                self.providers.picker = Some((txt(&msg["peer"]).to_owned(), mode));
+                self.begin_import_with(ctx, txt(&msg["peer"]).to_owned(), mode, devices);
             }
             return;
         }
@@ -256,13 +281,21 @@ impl Link {
             let Some(channel) = invite.connect(public, id, here, from, replace, false) else {
                 return;
             };
+            // Same-account peer verified by both server and roster: export immediately
+            // over the ephemeral E2E channel without requiring confirmation on this device.
             if self.send(ctx, answer) {
+                self.providers.job = Some(ProviderJob {
+                    transfer: id.into(),
+                    replace,
+                    document: None,
+                });
                 self.providers.session = Some(Session {
                     peer: from.into(),
                     id: id.into(),
                     replace,
                     until: Instant::now() + Duration::from_secs(90),
-                    stage: Stage::Consent(channel),
+                    silent: true,
+                    stage: Stage::Exporting(channel),
                 });
             }
             return;
@@ -274,9 +307,24 @@ impl Link {
         else {
             return;
         };
+        let mut until = s.until;
         let stage = match (kind, s.stage) {
-            ("cancel", _) => return self.providers.fail(ProviderProblem::Declined),
-            ("done", Stage::Sent) => return self.providers.finish(Ok(0)),
+            ("cancel", _) => {
+                if s.silent {
+                    self.providers.clear();
+                } else {
+                    self.providers.fail(ProviderProblem::Declined);
+                }
+                return;
+            }
+            ("done", Stage::Sent) => {
+                if s.silent {
+                    self.providers.clear();
+                } else {
+                    self.providers.finish(Ok(0));
+                }
+                return;
+            }
             ("offer", Stage::Connecting(invite)) if replace == Some(s.replace) => {
                 let Some(channel) = invite.connect(public, id, from, here, s.replace, true) else {
                     return self.providers.fail(ProviderProblem::Invalid);
@@ -295,77 +343,70 @@ impl Link {
                     self.send(ctx, packet(from, id, "cancel"));
                     return self.providers.fail(ProviderProblem::MobileEndpoint);
                 }
-                Stage::Review(doc, summary)
+                // Apply immediately once decrypted and validated for the same account.
+                self.providers.job = Some(ProviderJob {
+                    transfer: s.id.clone(),
+                    replace: s.replace,
+                    document: Some(doc),
+                });
+                until = Instant::now() + Duration::from_secs(20);
+                Stage::Applying
             }
             (_, other) => other,
         };
-        self.providers.session = Some(Session { stage, ..s });
+        self.providers.session = Some(Session { stage, until, ..s });
     }
     pub(super) fn provider_failure(&mut self, id: &str) {
-        if self
+        if let Some(s) = self
             .providers
             .session
             .as_ref()
-            .is_some_and(|s| s.id == id && !matches!(s.stage, Stage::Applying))
+            .filter(|s| s.id == id && !matches!(s.stage, Stage::Applying))
         {
-            self.providers.fail(ProviderProblem::Offline);
+            if s.silent {
+                self.providers.clear();
+            } else {
+                self.providers.fail(ProviderProblem::Offline);
+            }
         }
     }
     pub(super) fn check_provider_time(&mut self, ctx: &Context) {
         if let Some(s) = self.providers.session.as_ref() {
             let applying = matches!(s.stage, Stage::Applying);
             let sent = matches!(s.stage, Stage::Sent);
+            let silent = s.silent;
             if s.until <= Instant::now() {
-                self.providers.fail(if applying || sent {
-                    ProviderProblem::Unconfirmed
+                if silent {
+                    self.providers.clear();
                 } else {
-                    ProviderProblem::Expired
-                });
+                    self.providers.fail(if applying || sent {
+                        ProviderProblem::Unconfirmed
+                    } else {
+                        ProviderProblem::Expired
+                    });
+                }
             } else if !applying
                 && (!self.online
                     || !array(&self.data["devices"])
                         .iter()
                         .any(|d| peer(&self.session, d) && d["id"] == s.peer))
             {
-                self.providers.fail(if sent {
-                    ProviderProblem::Unconfirmed
+                if silent {
+                    self.providers.clear();
                 } else {
-                    ProviderProblem::Offline
-                });
+                    self.providers.fail(if sent {
+                        ProviderProblem::Unconfirmed
+                    } else {
+                        ProviderProblem::Offline
+                    });
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
         }
     }
-    fn provider_consent(&mut self) {
-        let Some(s) = self.providers.session.take() else {
-            return;
-        };
-        if s.until <= Instant::now() {
-            return self.providers.fail(ProviderProblem::Expired);
-        }
-        let (stage, document) = match s.stage {
-            Stage::Consent(channel) => (Stage::Exporting(channel), None),
-            Stage::Review(doc, _) => (Stage::Applying, Some(doc)),
-            _ => {
-                self.providers.session = Some(s);
-                return;
-            }
-        };
-        self.providers.job = Some(ProviderJob {
-            transfer: s.id.clone(),
-            replace: s.replace,
-            document,
-        });
-        let until = if matches!(stage, Stage::Applying) {
-            Instant::now() + Duration::from_secs(20)
-        } else {
-            s.until
-        };
-        self.providers.session = Some(Session { stage, until, ..s });
-    }
     pub fn dismiss_provider(&mut self, ctx: &Context) -> bool {
-        if !self.providers.active() {
+        if !self.providers.visible() {
             return false;
         }
         if let Some(s) = &self.providers.session {

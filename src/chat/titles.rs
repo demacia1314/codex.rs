@@ -3,13 +3,18 @@ use super::*;
 use codex_link::topic::{description, source, topic};
 
 const FILE: &str = "conversation-titles-v1.dpapi";
+const FORKS_FILE: &str = "conversation-forks-v1.dpapi";
 const MAX_SAVED: usize = 512;
+const MAX_FORKS: usize = 2048;
 
 #[derive(Default)]
 pub(super) struct Cache {
     // Only refinements to generic previews need to survive a fresh thread/list.
     labels: HashMap<String, (String, i64)>,
     dirty: bool,
+    // Persist child -> parent fork lineage across thread/list refreshes and restarts.
+    forks: HashMap<String, String>,
+    forks_dirty: bool,
 }
 
 pub(super) fn unnamed(thread: &Value) -> bool {
@@ -24,14 +29,84 @@ impl Cache {
         {
             self.labels = labels;
         }
+        if let Ok(value) = crate::config::continuity::read(FORKS_FILE)
+            && let Ok(forks) = serde_json::from_value::<HashMap<String, String>>(value)
+            && forks.len() <= MAX_FORKS
+        {
+            self.forks = forks
+                .into_iter()
+                .filter(|(child, parent)| {
+                    !child.is_empty() && !parent.is_empty() && child != parent
+                })
+                .collect();
+        }
+    }
+
+    pub(super) fn fork_parent(&self, id: &str) -> Option<&str> {
+        self.forks.get(id).map(String::as_str)
+    }
+
+    pub(super) fn remember_fork(&mut self, child: &str, parent: &str) {
+        if child.is_empty() || parent.is_empty() || child == parent {
+            return;
+        }
+        if self.forks.get(child).map(String::as_str) == Some(parent) {
+            return;
+        }
+        // Reject cycles so nested forks always form a clean tree.
+        let mut cursor = parent;
+        for _ in 0..64 {
+            let Some(next) = self.forks.get(cursor).map(String::as_str) else {
+                break;
+            };
+            if next == child {
+                return;
+            }
+            cursor = next;
+        }
+        if self.forks.len() >= MAX_FORKS
+            && !self.forks.contains_key(child)
+            && let Some(drop_key) = self.forks.keys().next().cloned()
+        {
+            self.forks.remove(&drop_key);
+        }
+        self.forks.insert(child.to_owned(), parent.to_owned());
+        self.forks_dirty = true;
     }
 
     pub(super) fn remove(&mut self, id: &str) {
         self.dirty |= self.labels.remove(id).is_some();
+        let grandparent = self.forks.remove(id);
+        if grandparent.is_some() {
+            self.forks_dirty = true;
+        }
+        let children: Vec<_> = self
+            .forks
+            .iter()
+            .filter(|(_, parent)| parent.as_str() == id)
+            .map(|(child, _)| child.clone())
+            .collect();
+        for child in children {
+            if let Some(gp) = grandparent
+                .as_ref()
+                .filter(|gp| gp.as_str() != child.as_str())
+            {
+                self.forks.insert(child, gp.clone());
+            } else {
+                self.forks.remove(&child);
+            }
+            self.forks_dirty = true;
+        }
     }
 
     pub(super) fn thread(&self, value: &Value) -> Thread {
         let mut thread = Thread::from(value);
+        if thread.forked_from.is_empty()
+            && let Some(parent) = self.forks.get(&thread.id)
+        {
+            thread.forked_from.clone_from(parent);
+            thread.strip_fork_prefix();
+        }
         let prompt = value["preview"].as_str().unwrap_or_default();
         if unnamed(value) {
             thread.summarize(prompt, &[]);
@@ -65,13 +140,23 @@ impl Cache {
 impl Chat {
     // The existing shutdown task runs off the UI thread.
     pub(crate) fn save_titles(&self) {
-        if !cfg!(any(test, feature = "ui-smoke")) && self.titles.dirty {
-            let value = if self.titles.labels.is_empty() {
-                Value::Null
-            } else {
-                json!(self.titles.labels)
-            };
-            let _ = crate::config::continuity::write(FILE, &value);
+        if !cfg!(any(test, feature = "ui-smoke")) {
+            if self.titles.dirty {
+                let value = if self.titles.labels.is_empty() {
+                    Value::Null
+                } else {
+                    json!(self.titles.labels)
+                };
+                let _ = crate::config::continuity::write(FILE, &value);
+            }
+            if self.titles.forks_dirty {
+                let value = if self.titles.forks.is_empty() {
+                    Value::Null
+                } else {
+                    json!(self.titles.forks)
+                };
+                let _ = crate::config::continuity::write(FORKS_FILE, &value);
+            }
         }
     }
 

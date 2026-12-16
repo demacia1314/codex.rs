@@ -161,7 +161,7 @@ mod turn_recovery_tests {
         }
         c.notify(json!({"method":"turn/completed","params":{"threadId":"chat","turn":turn}}));
         assert!(!c.busy);
-        assert_eq!(c.outcome("chat"), Some(Outcome::Stopped));
+        assert_eq!(c.outcome("chat"), None);
         assert_eq!(
             c.entries[1].elapsed, None,
             "commentary is not a final reply"
@@ -370,7 +370,7 @@ mod turn_recovery_tests {
         c.active.id = "second".into();
         let completed = json!({"method":"turn/completed","params":{"threadId":"first","turn":{"id":"t","status":"completed"}}});
         c.dispatch_packet(&Context::default(), completed);
-        assert_eq!(c.outcome("first"), Some(Outcome::Stopped));
+        assert_eq!(c.outcome("first"), None);
         assert!(c.entries.is_empty() && !c.can_continue());
         c.activate(0);
         assert!(c.can_continue());

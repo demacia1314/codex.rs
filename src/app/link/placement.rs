@@ -10,8 +10,8 @@ use windows_sys::Win32::{
     },
 };
 
-const DEFAULT: Vec2 = Vec2::new(426., 684.);
-const MINIMUM: Vec2 = Vec2::new(350., 420.);
+const DEFAULT: Vec2 = Vec2::new(356., 500.);
+const MINIMUM: Vec2 = Vec2::new(304., 360.);
 const GAP: f32 = 8.;
 
 #[derive(Clone, Copy, Default)]

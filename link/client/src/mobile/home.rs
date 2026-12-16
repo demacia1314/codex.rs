@@ -23,76 +23,89 @@ struct Row<'a> {
 }
 impl Row<'_> {
     fn show(&self, ui: &mut Ui, key: impl std::hash::Hash) -> bool {
-        let r = space(ui, 75.);
+        let r = space(ui, 76.);
         if !ui.is_rect_visible(r) {
             return false;
         }
+        let card = r.shrink2(vec2(0., 4.));
         let (tap, down) = hit(
             ui,
-            r,
+            card,
             key,
             &format!("{} · {}", self.name, self.label),
             self.disclosure.is_some(),
         );
+        let c = palette(ui);
         let side = (if self.label.is_empty() {
             0.
         } else {
             (ui.painter()
-                .layout_no_wrap(
-                    self.label.to_owned(),
-                    FontId::proportional(12.5),
-                    self.color,
-                )
+                .layout_no_wrap(self.label.to_owned(), FontId::proportional(12.), self.color)
                 .size()
                 .x
-                + 16.)
-                .min(r.width() * 0.36)
-        }) + if self.disclosure.is_some() { 19. } else { 2. };
+                + 18.)
+                .min(card.width() * 0.36)
+        }) + if self.disclosure.is_some() { 26. } else { 10. };
         let p = ui.painter();
-        if down > 0. {
-            panel(
-                p,
-                r.shrink(1.),
-                palette(ui).mint.gamma_multiply(down * 0.1),
-                Stroke::NONE,
-            );
-        }
-        let at = r.left_center() + vec2(22., 0.);
-        panel(
+        let draw = card.shrink(down * 0.5);
+        surface(
             p,
-            Rect::from_center_size(at, vec2(44., 44.)),
-            palette(ui).raised,
-            Stroke::NONE,
+            draw,
+            c.face.lerp_to_gamma(self.color, down * 0.10),
+            Stroke::new(1_f32, c.edge.lerp_to_gamma(self.color, down * 0.72)),
         );
-        paint(ui, self.icon, at, 32., down);
-        let w = r.width() - side - 60.;
+        let strip = if self.color == c.sub {
+            c.edge
+        } else {
+            self.color
+        };
+        block(
+            p,
+            draw.left_top() + vec2(1., 1.),
+            2.,
+            (draw.height() - 2.).max(0.),
+            strip.gamma_multiply(0.85),
+        );
+        let at = draw.left_center() + vec2(28., 0.);
+        surface(
+            p,
+            Rect::from_center_size(at, vec2(40., 40.)),
+            c.raised,
+            Stroke::new(1_f32, c.edge),
+        );
+        paint(ui, self.icon, at, 28., down);
+        let w = (draw.width() - side - 64.).max(1.);
         line(
             ui,
-            r.left_center() + vec2(56., -10.),
+            draw.left_center() + vec2(58., -10.),
             w,
             self.name,
-            16.5,
-            palette(ui).text,
+            16.,
+            c.text,
         );
         line(
             ui,
-            r.left_center() + vec2(56., 12.),
+            draw.left_center() + vec2(58., 11.),
             w,
             self.info,
-            13.,
-            palette(ui).sub,
+            12.5,
+            c.sub,
         );
         if !self.label.is_empty() {
+            let right_pad = if self.disclosure.is_some() {
+                -24.
+            } else {
+                -10.
+            };
             let tag = Rect::from_min_max(
-                r.right_center() - vec2(side, 12.),
-                r.right_center() + vec2(if self.disclosure.is_some() { -19. } else { -2. }, 12.),
+                draw.right_center() - vec2(side, 11.),
+                draw.right_center() + vec2(right_pad, 11.),
             );
             chip(ui, tag, self.label, self.color);
         }
         if let Some(dir) = self.disclosure {
-            arrow(ui, r.right_center() - vec2(7., 0.), dir, self.color);
+            arrow(ui, draw.right_center() - vec2(12., 0.), dir, self.color);
         }
-        rule(ui, r.left_bottom() + vec2(56., -1.), r.width() - 56.);
         tap
     }
 }
@@ -119,13 +132,21 @@ impl Link {
         } else {
             (l("正在重连", "Reconnecting"), palette(ui).gold)
         };
-        let tag = top.with_min_x(top.right() - if en { 110. } else { 88. });
-        center(ui, tag.with_min_x(tag.left() + 19.), state, 13., c);
+        let pill = top
+            .with_min_x(top.right() - if en { 114. } else { 92. })
+            .shrink2(vec2(0., 11.));
+        surface(
+            ui.painter(),
+            pill,
+            palette(ui).face.lerp_to_gamma(c, 0.10),
+            Stroke::new(1_f32, c.gamma_multiply(0.45)),
+        );
+        center(ui, pill.with_min_x(pill.left() + 24.), state, 12.5, c);
         for i in 0..3 {
-            let h = (i + 1) as f32 * 4.;
+            let h = (i + 1) as f32 * 3.5;
             block(
                 ui.painter(),
-                tag.left_center() + vec2(i as f32 * 5., 6. - h),
+                pill.left_center() + vec2(8. + i as f32 * 4.5, 5.5 - h),
                 3.,
                 h,
                 if self.online || i == 0 {
@@ -393,7 +414,14 @@ impl Link {
             26.,
             palette(ui).text,
         );
-        let [all, live] = pair(r.with_min_x(r.right() - 135.));
+        let filter = r.with_min_x(r.right() - 138.).shrink2(vec2(0., 10.));
+        surface(
+            ui.painter(),
+            filter,
+            palette(ui).face,
+            Stroke::new(1_f32, palette(ui).edge),
+        );
+        let [all, live] = pair(filter.shrink(2.));
         for (rec, mode, name) in [
             (all, false, l("全部", "All")),
             (live, true, l("在线", "Online")),
@@ -402,9 +430,9 @@ impl Link {
                 self.online_only = mode;
             }
             if self.online_only == mode {
-                chip(ui, rec.shrink2(vec2(0., 11.)), name, palette(ui).mint);
+                chip(ui, rec, name, palette(ui).mint);
             } else {
-                center(ui, rec, name, 13., palette(ui).sub);
+                center(ui, rec, name, 12.5, palette(ui).sub);
             }
         }
         ui.add_space(7.);
@@ -600,46 +628,63 @@ impl Link {
         let name = format!("@{}", txt(&self.session["user"]));
         let r = space(ui, 102.);
         let (tap, press) = hit(ui, r, "copy", l("复制账号", "Copy username"), true);
-        panel(
+        let c = palette(ui);
+        let card = r.shrink(press * 0.5);
+        surface(
             ui.painter(),
-            r.shrink(press),
-            palette(ui).face.lerp_to_gamma(palette(ui).mint, 0.055),
-            Stroke::new(1_f32, palette(ui).edge),
+            card,
+            c.face.lerp_to_gamma(c.mint, 0.06 + press * 0.06),
+            Stroke::new(1_f32, c.edge.lerp_to_gamma(c.mint, 0.42 + press * 0.40)),
         );
-        paint(ui, Art::Avatar, r.left_center() + vec2(35., 0.), 46., press);
-        let w = r.width() - 84.;
+        block(
+            ui.painter(),
+            card.left_top() + vec2(1., 1.),
+            3.,
+            (card.height() - 2.).max(0.),
+            c.mint,
+        );
+        let avatar = card.left_center() + vec2(37., 0.);
+        surface(
+            ui.painter(),
+            Rect::from_center_size(avatar, vec2(52., 52.)),
+            c.raised,
+            Stroke::new(1_f32, c.edge),
+        );
+        paint(ui, Art::Avatar, avatar, 40., press);
+        let w = card.width() - 88.;
         line(
             ui,
-            r.left_center() + vec2(68., -21.),
+            card.left_center() + vec2(74., -21.),
             w,
             &name,
             19.,
-            palette(ui).text,
+            c.text,
         );
         line(
             ui,
-            r.left_center() + vec2(68., 2.),
+            card.left_center() + vec2(74., 2.),
             w,
             &format!(
                 "{}  ·  {}",
                 l("本机", "This phone"),
                 txt(&self.session["label"])
             ),
-            14.,
-            palette(ui).sub,
+            13.5,
+            c.sub,
         );
         line(
             ui,
-            r.left_center() + vec2(68., 25.),
+            card.left_center() + vec2(74., 25.),
             w,
             l("复制账号", "Copy username"),
-            13.5,
-            palette(ui).mint,
+            13.,
+            c.mint,
         );
         if tap {
             self.copy_requested = true;
         }
-        section(ui, l("通用设置", "General"));
+        settings_entry(ui, en);
+        section(ui, l("显示与连接", "Display & connection"));
         appearance(ui, en);
         proxy_row(ui, en, "");
         self.version(ui, en);

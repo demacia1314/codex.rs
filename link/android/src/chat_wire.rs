@@ -21,6 +21,37 @@ thread_local! {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_icu_demacia1314_codex_ChatWire_voice(
+    env: JNIEnv,
+    _: JClass,
+    input: JByteArray,
+) -> jbyteArray {
+    let convert = || {
+        let bytes = env.convert_byte_array(input).ok()?;
+        let mut body = serde_json::from_slice(&bytes).ok()?;
+        if !codex_link::voice::restore(&mut body) {
+            return None;
+        }
+        env.byte_array_from_slice(&serde_json::to_vec(&body).ok()?)
+            .ok()
+            .map(|v| v.into_raw())
+    };
+    convert().unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_icu_demacia1314_codex_ChatWire_requiresVoice(
+    env: JNIEnv,
+    _: JClass,
+    input: JByteArray,
+) -> jni::sys::jboolean {
+    env.convert_byte_array(input).ok().is_some_and(|body| {
+        String::from_utf8_lossy(&body)
+            .contains("audio content omitted because you do not support audio input")
+    }) as jni::sys::jboolean
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_icu_demacia1314_codex_ChatWire_begin(
     env: JNIEnv,
     _: JClass,

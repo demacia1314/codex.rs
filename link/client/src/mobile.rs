@@ -120,7 +120,7 @@ fn navigation(
         ui.style().animation_time,
     );
     let at = pos2(r.left() + seg * (x + 0.5), r.top());
-    let rail = Rect::from_center_size(at + vec2(0., 1.5), vec2(seg.min(35.), 3.));
+    let rail = Rect::from_center_size(at + vec2(0., 1.), vec2(seg.min(40.), 2.));
     p.rect_filled(rail, 0, colors.mint);
     let l = |a, b| tr(en, a, b);
     for (slot, (tab, art, label)) in [
@@ -145,11 +145,15 @@ fn navigation(
                 vec2(0., -8. - energy * 1.5)
             };
         if energy > 0. || press > 0. {
-            panel(
+            surface(
                 p,
-                rec.shrink2(vec2(5., 4.)),
-                colors.mint.gamma_multiply(0.065 * energy + 0.08 * press),
-                Stroke::NONE,
+                rec.shrink2(vec2(5., 5.)),
+                colors.mint.gamma_multiply(0.08 * energy + 0.08 * press),
+                if energy > 0.05 {
+                    Stroke::new(1_f32, colors.mint.gamma_multiply(0.32 * energy))
+                } else {
+                    Stroke::NONE
+                },
             );
         }
         paint(
@@ -176,6 +180,23 @@ fn navigation(
         }
     }
     selected
+}
+
+fn settings_entry(ui: &mut Ui, en: bool) {
+    ui.add_space(12.);
+    if controls::folder_item(
+        ui,
+        Art::Shield,
+        tr(en, "设置", "Settings"),
+        tr(en, "扩展与技能 · 手机操作", "Extensions · Phone Use"),
+        "›",
+        true,
+    ) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(Id::new("open-core"), true);
+            d.insert_temp(Id::new("open-settings"), true);
+        });
+    }
 }
 
 fn appearance(ui: &mut Ui, en: bool) {
@@ -205,12 +226,22 @@ fn appearance(ui: &mut Ui, en: bool) {
         );
         let p = palette(ui);
         let edge = p.edge.lerp_to_gamma(p.mint, t);
-        panel(
+        let box_rect = rect.shrink2(vec2(1., 7. + press * 0.5));
+        surface(
             ui.painter(),
-            rect.shrink2(vec2(1., 7. + press)),
-            p.raised.lerp_to_gamma(p.mint, t * 0.12),
+            box_rect,
+            p.raised.lerp_to_gamma(p.mint, t * 0.14),
             Stroke::new(1_f32, edge),
         );
+        if t > 0.05 {
+            block(
+                ui.painter(),
+                box_rect.left_bottom() + vec2(1., -2.),
+                (box_rect.width() - 2.).max(0.),
+                2.,
+                p.mint.gamma_multiply(t),
+            );
+        }
         center(ui, rect, label, 14., p.sub.lerp_to_gamma(p.mint, t));
         if tap && !selected {
             ui.ctx()
@@ -228,12 +259,21 @@ fn skyline(ui: &mut Ui, h: f32, busy: bool) {
     }
     let mid = r.center();
     let p = ui.painter();
+    let frame = r.shrink2(vec2(0., 3.));
+    surface(
+        p,
+        frame,
+        palette(ui).face,
+        Stroke::new(1_f32, palette(ui).edge),
+    );
     let dim = palette(ui).edge;
-    let w = (r.width() / 15.).floor() as i32;
+    let w = ((frame.width() - 16.) / 15.).floor() as i32;
     for i in -w / 2..=w / 2 {
         for j in -2..=2 {
             let pt = mid + vec2(15. * i as f32, j as f32 * 14.);
-            block(p, pt, 2., 2., dim);
+            if frame.shrink(4.).contains(pt) {
+                block(p, pt, 2., 2., dim.gamma_multiply(0.75));
+            }
         }
     }
     let gap = (r.width() * 0.24).min(85.);
@@ -381,7 +421,8 @@ impl Link {
                     } else if self.tab == 2 {
                         let top = space(ui, 51.);
                         brand(ui, top);
-                        section(ui, tr(en, "设置", "Settings"));
+                        settings_entry(ui, en);
+                        section(ui, tr(en, "显示与连接", "Display & connection"));
                         appearance(ui, en);
                         proxy_row(ui, en, "");
                         self.version(ui, en);
@@ -610,11 +651,11 @@ fn proxy_row(ui: &mut Ui, en: bool, status: &str) {
             selected,
             ui.style().animation_time,
         );
-        panel(
+        surface(
             ui.painter(),
-            slot.shrink(1. + press),
-            c.raised.lerp_to_gamma(c.mint, 0.16 * fill + press * 0.10),
-            Stroke::new(1_f32, c.edge.lerp_to_gamma(c.mint, fill * 0.76)),
+            slot.shrink(1. + press * 0.5),
+            c.raised.lerp_to_gamma(c.mint, 0.14 * fill + press * 0.10),
+            Stroke::new(1_f32, c.edge.lerp_to_gamma(c.mint, fill * 0.85)),
         );
         center(ui, slot, label, 14., if selected { c.mint } else { c.text });
         if tap && (!selected || choice == "custom") {
@@ -639,14 +680,38 @@ fn notice(ui: &mut Ui, en: bool, message: &str) {
         ),
         _ => message,
     };
-    Frame::NONE
-        .fill(palette(ui).face.lerp_to_gamma(palette(ui).rose, 0.08))
-        .inner_margin(10)
+    let p = palette(ui);
+    let slot = ui.painter().add(Shape::Noop);
+    let rect = Frame::NONE
+        .inner_margin(Margin {
+            left: 13,
+            right: 10,
+            top: 9,
+            bottom: 9,
+        })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.x = 8.;
             skin::notice(ui, en, message);
-        });
+        })
+        .response
+        .rect;
+    ui.painter().set(
+        slot,
+        desktop::frame_shape(
+            ui.painter(),
+            rect,
+            p.face.lerp_to_gamma(p.rose, 0.10),
+            Stroke::new(1_f32, p.rose.gamma_multiply(0.5)),
+        ),
+    );
+    block(
+        ui.painter(),
+        rect.left_top() + vec2(1., 1.),
+        3.,
+        (rect.height() - 2.).max(0.),
+        p.rose,
+    );
 }
 
 pub(super) fn confirm(

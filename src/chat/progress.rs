@@ -19,6 +19,7 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Progress {
     phase: Phase,
+    active: Vec<(String, Phase)>,
     // Only an event from this live turn can arm the reply panel. History
     // replays, including older pages, never arm an interactive action.
     pub(super) question: Option<usize>,
@@ -76,15 +77,38 @@ impl Progress {
 
     pub(super) fn observe(&mut self, method: &str, p: &Value) {
         use Phase::*;
+        let item_id = p["item"]["id"].as_str().unwrap_or_default();
+        let item_type = p["item"]["type"].as_str();
         let phase = match method {
-            "turn/started" => Waiting,
-            "item/started" | "item/completed" if p["item"]["type"] == "enteredReviewMode" => {
-                self.exclusive_task = true;
+            "turn/started" => {
+                self.active.clear();
                 Waiting
             }
-            "item/started" => match p["item"]["type"].as_str() {
-                Some("reasoning") => Thinking,
-                Some("agentMessage" | "userMessage" | "plan") => Waiting,
+            "item/started" if item_type == Some("enteredReviewMode") => {
+                self.exclusive_task = true;
+                if matches!(self.phase, Thinking | Tool | Writing) {
+                    self.phase
+                } else {
+                    Thinking
+                }
+            }
+            "item/completed" if item_type == Some("enteredReviewMode") => {
+                self.exclusive_task = true;
+                Thinking
+            }
+            "item/started" => match item_type {
+                Some("userMessage") => {
+                    self.last = Some(Instant::now());
+                    return;
+                }
+                Some("reasoning") => {
+                    self.track_active(item_id, Thinking);
+                    Thinking
+                }
+                Some("agentMessage" | "plan") => {
+                    self.track_active(item_id, Writing);
+                    Writing
+                }
                 Some(
                     "commandExecution"
                     | "mcpToolCall"
@@ -93,7 +117,10 @@ impl Progress {
                     | "webSearch"
                     | "fileChange"
                     | "imageGeneration",
-                ) => Tool,
+                ) => {
+                    self.track_active(item_id, Tool);
+                    Tool
+                }
                 _ => return,
             },
             "item/reasoning/summaryTextDelta"
@@ -107,11 +134,36 @@ impl Progress {
             "item/commandExecution/outputDelta"
             | "item/mcpToolCall/progress"
             | "item/fileChange/outputDelta" => Tool,
-            "item/completed" => Waiting,
+            "item/completed" => {
+                if !item_id.is_empty() {
+                    self.active.retain(|(id, _)| id != item_id);
+                }
+                if item_type == Some("userMessage") {
+                    self.last = Some(Instant::now());
+                    return;
+                }
+                self.active
+                    .last()
+                    .map_or(Thinking, |&(_, remaining)| remaining)
+            }
             _ => return,
         };
         self.phase = phase;
         self.last = Some(Instant::now());
+    }
+
+    fn track_active(&mut self, id: &str, phase: Phase) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.active.iter_mut().find(|(existing, _)| existing == id) {
+            entry.1 = phase;
+            return;
+        }
+        if self.active.len() >= 64 {
+            self.active.remove(0);
+        }
+        self.active.push((id.to_owned(), phase));
     }
 }
 
@@ -476,4 +528,69 @@ async fn live_answers_are_literal_turn_bound_and_never_take_the_draft() {
     assert!(c.quick_question().is_none());
     assert_eq!(c.thread_phase("a"), None);
     assert!(!c.choose_answer(at, &[0]));
+}
+
+#[test]
+fn active_turn_phase_does_not_flicker_back_to_waiting_between_items() {
+    let mut p = Progress::default();
+    p.observe("turn/started", &json!({"turn":{"id":"t1"}}));
+    assert_eq!(p.phase, Phase::Waiting);
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"u1","type":"userMessage"}}),
+    );
+    p.observe(
+        "item/completed",
+        &json!({"item":{"id":"u1","type":"userMessage"}}),
+    );
+    assert_eq!(p.phase, Phase::Waiting);
+
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"r1","type":"reasoning"}}),
+    );
+    assert_eq!(p.phase, Phase::Thinking);
+    p.observe(
+        "item/completed",
+        &json!({"item":{"id":"r1","type":"reasoning"}}),
+    );
+    assert_eq!(p.phase, Phase::Thinking);
+
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"cmd1","type":"commandExecution"}}),
+    );
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"cmd2","type":"commandExecution"}}),
+    );
+    assert_eq!(p.phase, Phase::Tool);
+    // Completing one concurrent tool keeps Tool while the second tool is still active.
+    p.observe(
+        "item/completed",
+        &json!({"item":{"id":"cmd1","type":"commandExecution"}}),
+    );
+    assert_eq!(p.phase, Phase::Tool);
+    // Mid-turn steer userMessage does not overwrite active Tool phase.
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"u2","type":"userMessage"}}),
+    );
+    p.observe(
+        "item/completed",
+        &json!({"item":{"id":"u2","type":"userMessage"}}),
+    );
+    assert_eq!(p.phase, Phase::Tool);
+    // Completing the last tool returns to Thinking, never Waiting.
+    p.observe(
+        "item/completed",
+        &json!({"item":{"id":"cmd2","type":"commandExecution"}}),
+    );
+    assert_eq!(p.phase, Phase::Thinking);
+
+    p.observe(
+        "item/started",
+        &json!({"item":{"id":"msg1","type":"agentMessage"}}),
+    );
+    assert_eq!(p.phase, Phase::Writing);
 }

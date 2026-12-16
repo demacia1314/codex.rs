@@ -469,3 +469,60 @@ async fn batch_delete_visits_forks_before_parents() {
     }
     assert_eq!(chat.library.removed.len(), 3);
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn nested_forks_survive_thread_list_without_forked_from_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().display().to_string();
+    let (engine, mut wire) = crate::engine::Engine::test_channel();
+    let mut chat = Chat::with_engine(engine, &Settings::default());
+    let ctx = Context::default();
+    chat.ready = true;
+    chat.active.id = "root".into();
+    chat.active.cwd = cwd.clone();
+    chat.entries.push(Entry {
+        user: true,
+        turn_id: "t1".into(),
+        body: "ls".into(),
+        ..Default::default()
+    });
+    // Fork root -> child (depth 1) even if engine omits forkedFromId in both reply and thread/list.
+    chat.fork("root", false);
+    let req1 = std::iter::from_fn(|| wire.try_recv().ok())
+        .find(|p| p["method"] == "thread/fork")
+        .unwrap();
+    chat.dispatch_packet(
+        &ctx,
+        json!({"id":req1["id"],"result":{"thread":{"id":"child","cwd":cwd,"turns":[{"id":"t1","items":[{"type":"userMessage","content":[{"type":"text","text":"ls"}]}]}]}}}),
+    );
+    assert_eq!(chat.active.forked_from, "root");
+    // Fork child -> grandchild (depth 2, nested / 套娃!).
+    chat.fork("child", false);
+    let req2 = std::iter::from_fn(|| wire.try_recv().ok())
+        .find(|p| p["method"] == "thread/fork")
+        .unwrap();
+    chat.dispatch_packet(
+        &ctx,
+        json!({"id":req2["id"],"result":{"thread":{"id":"grand","cwd":cwd,"turns":[{"id":"t1","items":[{"type":"userMessage","content":[{"type":"text","text":"ls"}]}]}]}}}),
+    );
+    assert_eq!(chat.active.forked_from, "child");
+    // Engine sends thread/list with NO forkedFromId field at all: lineage must be preserved!
+    chat.response(
+        "thread/list",
+        &json!({"data":[
+            {"id":"grand","name":"ls","cwd":cwd},
+            {"id":"child","name":"ls","cwd":cwd},
+            {"id":"root","name":"ls","cwd":cwd}
+        ]}),
+    );
+    let refs: Vec<_> = chat.history.iter().collect();
+    let ordered = thread_tree(&refs);
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|(t, d)| (t.id.as_str(), *d))
+            .collect::<Vec<_>>(),
+        [("root", 0), ("child", 1), ("grand", 2)]
+    );
+}

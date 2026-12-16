@@ -15,6 +15,8 @@ enum Page {
     #[default]
     Chat,
     Menu,
+    Settings,
+    Phone,
     History,
     Project,
     Folders,
@@ -206,6 +208,10 @@ impl OnDevice {
             && !link.pin.is_empty()
             && link.view["busy"] != true
             && (!link.capture.active() || link.capture.ready())
+    }
+
+    pub fn settings(&mut self, link: &mut Link) {
+        self.open(link, Page::Settings);
     }
 
     fn open(&mut self, link: &mut Link, page: Page) {
@@ -545,7 +551,9 @@ impl OnDevice {
             } else if self.switching && link.view["prefs"].is_object() {
                 view["prefs"] = link.view["prefs"].clone();
             }
-            self.open(link, Page::Chat);
+            if !matches!(self.page, Page::Settings | Page::Phone) {
+                self.open(link, Page::Chat);
+            }
             self.work = V::Null;
             self.file = V::Null;
             self.catalog = V::Null;
@@ -934,8 +942,8 @@ impl OnDevice {
                 || self.switching
             {
                 self.confirm(tr(en,"退出本机模式？","Leave on-device mode?"),
-                    tr(en,"本机任务将停止，临时密钥、草稿和排队消息会清除。已保存的对话和项目保留。",
-                       "Stops the local task and clears temporary keys, drafts and queued messages. Saved chats and projects stay on this device."),
+                    tr(en,"本机任务将停止，草稿和排队消息会清除。模型服务、对话和项目保留。",
+                       "Stops the local task and clears drafts and queued messages. Providers, saved chats and projects stay on this device."),
                     json!({"op":"close"}));
             } else {
                 self.dispatch(link, json!({"op":"close"}));
@@ -943,6 +951,11 @@ impl OnDevice {
             return;
         }
         let page = match self.page {
+            Page::Settings => {
+                ctx.data_mut(|d| d.insert_temp(Id::new("pocket-home"), 2usize));
+                Page::Chat
+            }
+            Page::Extensions | Page::Phone => Page::Settings,
             Page::History | Page::Menu | Page::NewProject => Page::Chat,
             Page::File | Page::Folders => Page::Project,
             Page::Diff => Page::File,

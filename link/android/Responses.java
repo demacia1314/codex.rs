@@ -19,6 +19,7 @@ final class Responses implements AutoCloseable {
     private final ConcurrentHashMap<Socket,HttpURLConnection> live = new ConcurrentHashMap<>();
     final String token;
     volatile ModelPool.Profile route;
+    volatile boolean hasVoice;
     Responses() throws IOException { this(NetworkRoute::open); }
     Responses(Opener opener) throws IOException {
         providerConnection=opener;
@@ -113,6 +114,19 @@ final class Responses implements AutoCloseable {
                     if (!line(in).isEmpty()) return;
                 }
             } else copy(in,bytes,length);
+            if(hasVoice){
+                byte[] original=bytes.toByteArray();
+                byte[] nativeBody=ChatWire.voice(original);
+                if(nativeBody!=null){
+                    bytes.reset();
+                    bytes.write(nativeBody);
+                } else if(ChatWire.requiresVoice(original)){
+                    s.getOutputStream().write(("HTTP/1.1 422 Voice Input Unsupported\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"+
+                        "{\"error\":{\"message\":\"This model or API rejected native voice input. Choose a voice-capable model and endpoint.\"}}")
+                        .getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
+            }
             chat=profile.chat;
             if(chat){
                 byte[] translated=ChatWire.begin(bytes.toByteArray(),"zh".equals(java.util.Locale.getDefault().getLanguage()));

@@ -239,39 +239,18 @@ impl OnDevice {
                 self.dispatch(link, json!({"op":if official{"newApi"}else{"key"}}));
             }
         } else {
-            let row = space(ui, 72.);
-            let w = row.width() / 3.;
-            for (index, (art, name)) in [
-                (Art::MintFolder, l("项目", "Project")),
-                (Art::Plugin, l("扩展", "Extensions")),
-                (Art::Phone, "Phone Use"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let r = Rect::from_min_size(
-                    row.min + vec2(w * index as f32 + 3., 0.),
-                    vec2(w - 6., 66.),
-                );
-                let (tap, pressed) = hit(ui, r, ("quick", index), name, true);
-                panel(
-                    ui.painter(),
-                    r.shrink(pressed),
-                    palette(ui)
-                        .face
-                        .lerp_to_gamma(palette(ui).mint, 0.03 + pressed * 0.1),
-                    Stroke::NONE,
-                );
-                paint(ui, art, r.center() - vec2(0., 10.), 24., pressed);
-                center(ui, r.translate(vec2(0., 15.)), name, 13., palette(ui).text);
-                if tap {
-                    link.commit_edit(None);
-                    match index {
-                        0 => self.load_project(link),
-                        1 => self.open(link, Page::Extensions),
-                        _ => self.dispatch(link, json!({"op":"phone"})),
-                    }
-                }
+            let row = space(ui, 52.);
+            let button = Rect::from_center_size(row.center(), vec2(row.width().min(240.), 46.));
+            if action(
+                ui,
+                button,
+                "open-project",
+                l("项目与文件", "Projects & files"),
+                Tone::Subtle,
+                self.available(link),
+            ) {
+                link.commit_edit(None);
+                self.load_project(link);
             }
         }
     }
@@ -279,14 +258,13 @@ impl OnDevice {
     // Use the same progress marker next to the action buttons or at the
     // transcript tail. A short keyboard viewport only has space for one.
     pub(super) fn task_status(&self, ui: &Ui, row: Rect, en: bool) {
-        let label = if self.pending() {
-            tr(en, "发送中", "Sending")
+        let (label, color) = if self.pending() {
+            (tr(en, "发送中", "Sending"), palette(ui).gold)
         } else if self.first.is_some() {
-            tr(en, "生成中", "Writing")
+            (tr(en, "生成中", "Writing"), palette(ui).mint)
         } else {
-            tr(en, "思考中", "Thinking")
+            (tr(en, "思考中", "Thinking"), palette(ui).mint)
         };
-        let color = palette(ui).gold;
         let base = row.left_center();
         if row.width() < 85. {
             dots(ui, row.center(), color);
@@ -539,11 +517,11 @@ impl OnDevice {
         let tone = link
             .composer_color(ui.visuals().dark_mode)
             .unwrap_or(palette(ui).mint);
-        panel(
+        surface(
             ui.painter(),
             frame,
             if ui.visuals().dark_mode {
-                Color32::from_gray(24)
+                Color32::from_rgb(15, 19, 25)
             } else {
                 Color32::WHITE
             },
@@ -553,8 +531,14 @@ impl OnDevice {
             ui.painter().rect_filled(
                 toolbar.shrink2(vec2(0., 2.)),
                 0,
-                palette(ui).raised.lerp_to_gamma(tone, 0.04),
+                (if ui.visuals().dark_mode {
+                    Color32::from_rgb(20, 25, 34)
+                } else {
+                    Color32::from_rgb(238, 242, 248)
+                })
+                .lerp_to_gamma(tone, 0.04),
             );
+            rule(ui, toolbar.min, toolbar.width());
             let mut prefs = area(ui, toolbar, "preferences");
             if self.switching || pending {
                 prefs.disable();

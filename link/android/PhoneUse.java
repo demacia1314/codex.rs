@@ -20,7 +20,7 @@ public final class PhoneUse extends AccessibilityService {
     private static volatile PhoneUse service;
     private static java.lang.ref.WeakReference<CoreHost> pending=new java.lang.ref.WeakReference<>(null);
     static boolean bound() {return service!=null;}
-    static void awaitConnection(CoreHost host) {pending=new java.lang.ref.WeakReference<>(host);}
+    static void observe(CoreHost host) {pending=new java.lang.ref.WeakReference<>(host);}
     static void forget(CoreHost host) {if(pending.get()==host)pending.clear();}
     private volatile CoreHost owner;
     private WindowManager wm;
@@ -28,7 +28,8 @@ public final class PhoneUse extends AccessibilityService {
     private LinearLayout hud;
     private CoreProcess target;
     private Object requestId;
-    private String requestTurn;
+    private TextView island;
+    private String activity="";
     // Walking another process's accessibility tree can take several Binder
     // calls per control. Keep them off the main looper, with at most one
     // pending read, no polling and no worker thread kept alive when idle.
@@ -54,21 +55,23 @@ public final class PhoneUse extends AccessibilityService {
         deliver(ticket,()->finish(ok,result));
     }
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable timeout = () -> finish(false,"Confirmation expired");
-    private String approvedApp;
+    private final Runnable timeout = () -> finish(false,"[PHONE_TIMEOUT] Switch to the target app and try again.");
+    private String viewedApp;
     private boolean expanded;
     static JSONArray tools() throws JSONException {return PhoneAction.tools();}
     @Override protected void onServiceConnected() {
         wm=getSystemService(WindowManager.class);
         service=this;
         CoreHost ready=pending.get();
-        if(ready!=null)ready.finishPhoneSetup();
+        if(ready!=null)ready.refreshPhone();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {}
     @Override public void onInterrupt() { if(owner!=null) owner.disablePhone(); }
     private void unbindOwner() {
-        if(owner!=null) owner.disablePhone();
-        if(service==this) service=null;
+        if(owner!=null)owner.disablePhone();
+        if(service==this)service=null;
+        CoreHost ready=pending.get();
+        if(ready!=null)ready.refreshPhone();
     }
     @Override public boolean onUnbind(Intent intent) {
         unbindOwner();
@@ -96,30 +99,30 @@ public final class PhoneUse extends AccessibilityService {
         PhoneUse s=service;
         s.finish(false,"Phone Use disabled");
         s.remove();
-        s.owner=null; s.approvedApp=null; s.last=null;
+        s.owner=null; s.viewedApp=null; s.last=null;
     }
     static void cancel(CoreHost a) {
         if(active(a)) {
             service.finish(false,"Cancelled");
-            service.approvedApp=null; service.last=null;
+            service.viewedApp=null; service.last=null;
         }
     }
     static void busy(CoreHost a,boolean busy) {
         if(active(a) && service.target==null) {
-            if(!busy) {service.approvedApp=null;service.last=null;}
+            if(!busy) {service.viewedApp=null;service.last=null;}
             service.draw();
         }
     }
     static void request(CoreHost a,CoreProcess core,Object id,JSONObject p) {
         if(!active(a) || service.target!=null) {
-            core.reply(id,false,"Phone Use unavailable. Ask the user to enable it."); return;
+            core.reply(id,false,"[PHONE_DISABLED] Open Me > Settings > Phone Use and enable Full Access."); return;
         }
         service.ask(core,id,p);
     }
     private int dp(int n) {return Math.round(getResources().getDisplayMetrics().density*n);}
     private String tr(String cn,String en) {return owner.tr(cn,en);}
     // Store the orb centre in the usable display, independently of the
-    // transient approval panel, expanded controls and keyboard.
+    // expanded controls and keyboard.
     private float dockX=.912f, dockY=.29f;
     private int keyboard;
     private int areaWidth,areaHeight,minX,maxX,minY,maxY,orbOffset;
@@ -183,9 +186,9 @@ public final class PhoneUse extends AccessibilityService {
     private void surface(boolean panel) {
         light=owner.lightMode();
         GradientDrawable surface=new GradientDrawable();
-        surface.setColor(light?0xfff6fbff:0xff111b20);
-        surface.setCornerRadius(dp(panel?11:24));
-        surface.setStroke(dp(1),light?0xff58a991:0xff418a79);
+        surface.setColor(light?0xffffffff:0xff0d1015);
+        surface.setCornerRadius(dp(panel?4:24));
+        surface.setStroke(dp(1),light?0xff00785a:0xff35ed96);
         hud.setBackground(surface);
     }
     private void show() {
@@ -199,8 +202,40 @@ public final class PhoneUse extends AccessibilityService {
             PixelFormat.TRANSLUCENT);
         params.gravity=Gravity.TOP|Gravity.LEFT;
         params.softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
-        try { wm.addView(hud,params); draw(); }
-        catch(RuntimeException unavailable) { remove();owner=null; }
+        try {
+            wm.addView(hud,params);
+            island=new TextView(this);
+            island.setTextColor(0xff35ed96);
+            island.setTextSize(13);
+            island.setGravity(Gravity.CENTER);
+            island.setPadding(dp(16),0,dp(16),0);
+            island.setFilterTouchesWhenObscured(true);
+            island.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            GradientDrawable bg=new GradientDrawable();
+            bg.setColor(0xf20d1015);
+            bg.setStroke(dp(1),0xff262f3d);
+            bg.setCornerRadius(dp(4));
+            island.setBackground(bg);
+            island.setVisibility(View.GONE);
+            island.setOnClickListener(v->stopNow());
+            WindowManager.LayoutParams top=new WindowManager.LayoutParams(-2,dp(44),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
+            top.gravity=Gravity.TOP|Gravity.CENTER_HORIZONTAL;
+            top.y=dp(4);
+            if(Build.VERSION.SDK_INT>=30){
+                try{top.y+=wm.getCurrentWindowMetrics().getWindowInsets().getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars()|WindowInsets.Type.displayCutout()).top;}
+                catch(RuntimeException unavailable){}
+            }
+            wm.addView(island,top);
+            draw();
+        }
+        catch(RuntimeException unavailable) {
+            remove();owner=null;
+            CoreHost previous=pending.get();
+            if(previous!=null)previous.phoneOverlayFailed();
+        }
     }
     private void remove() {
         handler.removeCallbacks(timeout);
@@ -210,6 +245,11 @@ public final class PhoneUse extends AccessibilityService {
             catch(RuntimeException ignored) { /* Display or service already disconnected. */ }
         }
         hud=null;
+        if(island!=null){
+            try{if(island.isAttachedToWindow())wm.removeViewImmediate(island);}
+            catch(RuntimeException disconnected){}
+            island=null;
+        }
     }
     private TextView label(String text,int color,Runnable choose) {
         TextView v=new TextView(this);
@@ -253,7 +293,7 @@ public final class PhoneUse extends AccessibilityService {
             c.save();
             c.translate((getWidth()-10*unit)/2f,(getHeight()-9*unit)/2f);
             c.scale(unit,unit);
-            paint.setColor(light?0xff00745a:0xff58f6ba);
+            paint.setColor(light?0xff00785a:0xff35ed96);
             for(int i=0;i<7;i++) {
                 int x=4-Math.abs(i-3);
                 c.drawRect(x,i+1,x+2,i+2,paint);
@@ -276,7 +316,7 @@ public final class PhoneUse extends AccessibilityService {
         int startX,startY;
         boolean moved;
         public boolean onTouch(View v,MotionEvent e) {
-            if(hud==null || target!=null)return false;
+            if(hud==null)return false;
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     x=e.getRawX(); y=e.getRawY(); startX=params.x; startY=params.y; moved=false;
@@ -302,8 +342,19 @@ public final class PhoneUse extends AccessibilityService {
             }
         }
     }
+    private void stopNow(){
+        if(owner==null)return;
+        owner.stopTask();
+        cancel(owner);
+    }
+    private void updateIsland(){
+        if(island==null || owner==null)return;
+        island.setVisibility(owner.running() || target!=null?View.VISIBLE:View.GONE);
+        island.setText("Codex  ·  "+(activity.isEmpty()?tr("运行中","Working"):activity)+tr("  ■ 停止","  ■ Stop"));
+    }
     private void draw() {
-        if(hud==null || owner==null || target!=null) return;
+        updateIsland();
+        if(hud==null || owner==null) return;
         hud.removeAllViews();
         params.flags &= ~WindowManager.LayoutParams.FLAG_SECURE;
         hud.setOrientation(LinearLayout.HORIZONTAL);
@@ -311,10 +362,10 @@ public final class PhoneUse extends AccessibilityService {
         right=dockX>=.5f;
         if(!right)hud.addView(new Orb(),dp(46),dp(46));
         if(expanded) {
-            label("Codex",light?0xff292e56:0xffddddff,()->startActivity(new Intent(this,LinkActivity.class)
+            label("Codex",light?0xff141926:0xfff0f4f8,()->startActivity(new Intent(this,LinkActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)));
-            if(owner.running())label(tr("停止","Stop"),light?0xffb52646:0xffff899b,owner::stopTask);
-            label(tr("关闭","Off"),light?0xffa44e0c:0xffffbd8a,owner::disablePhone);
+            if(owner.running())label(tr("停止","Stop"),light?0xffc42548:0xffff6b84,this::stopNow);
+            label(tr("关闭","Off"),light?0xff9a5800:0xffffc857,owner::disablePhone);
         }
         if(right)hud.addView(new Orb(),dp(46),dp(46));
         position(false);
@@ -341,8 +392,7 @@ public final class PhoneUse extends AccessibilityService {
                 !android.text.TextUtils.equals(hint,text)))return "";
         return name;
     }
-    // Node equality only identifies a view. The app may bind that view to
-    // another action while the user is reviewing the confirmation panel.
+    // Node identity alone is insufficient. Validate its actions and position again.
     private static final class Control {
         final AccessibilityNodeInfo node;
         final String name,kind;
@@ -416,8 +466,8 @@ public final class PhoneUse extends AccessibilityService {
     private volatile String inspectionError;
     private Screen unavailable(String code){inspectionError=code;return null;}
     private Screen screen(long ticket) {
-        // Let transient focus changes after tapping the approval overlay settle.
-        // Retry only reads. Never replay a gesture or approve a new screen.
+        // Let transient focus changes while switching apps settle.
+        // Retry only reads. Never replay a gesture on a changed screen.
         for(int attempt=0;attempt<3 && ticket==inspection;attempt++){
             inspectionError="[PHONE_STALE] Refresh the app preview.";
             if(attempt!=0)SystemClock.sleep(120);
@@ -482,7 +532,7 @@ public final class PhoneUse extends AccessibilityService {
         if(target==null) return;
         inspection++;
         reader.getQueue().clear();
-        if(!ok) {last=null; approvedApp=null;}
+        if(!ok) {last=null; viewedApp=null;}
         handler.removeCallbacks(timeout);
         CoreProcess c=target;target=null;
         if(!ok && owner!=null && result.startsWith("[PHONE_")) {
@@ -499,51 +549,17 @@ public final class PhoneUse extends AccessibilityService {
         }
         c.reply(requestId,ok,result);
         requestId=null;
-        expanded=false;draw();
+        activity="";updateIsland();
     }
     private void ask(CoreProcess core,Object id,JSONObject p) {
-        target=core; requestId=id; requestTurn=p.optString("turnId");
+        target=core;requestId=id;
         handler.postDelayed(timeout,60000);
         PhoneAction.Request request=PhoneAction.parse(p.optString("tool"),p.optJSONObject("arguments"));
-        if(request==null){finish(false,"Invalid phone action");return;}
-        if(request.op==PhoneAction.VIEW){
-            last=null;
-            PhonePanel panel=card();
-            panel.note(tr("切换到目标应用，先预览要分享的控件。","Switch apps to preview the controls before sharing."));
-            showCard(panel,tr("预览","Preview"),()->preview(request));
-        }else preview(request);
-    }
-    private PhonePanel card() {
-        hud.removeAllViews();
-        params.flags |= WindowManager.LayoutParams.FLAG_SECURE;
-        area();
-        surface(true);
-        hud.setOrientation(LinearLayout.VERTICAL);
-        Typeface font=owner instanceof LinkActivity ? ((LinkActivity)owner).appFont() : Typeface.DEFAULT;
-        return new PhonePanel(this,light,font,"Phone Use",tr("停止任务","Stop task"),
-            ()->{owner.stopTask();finish(false,"Cancelled");});
-    }
-    private void showCard(PhonePanel panel,String yes,Runnable action) {
-        CoreProcess core=target;
-        Object id=requestId;
-        panel.actions(tr("拒绝","Deny"),()->{
-            if(core==target && id==requestId)finish(false,"User declined");
-        },yes,()->{
-            if(core!=target || id!=requestId)return;
-            core.phoneReview(requestTurn,id,false);
-            handler.postDelayed(()->{
-                if(core==target && id==requestId)action.run();
-            },140);
-        });
-        int width=Math.max(1,Math.min(dp(338),areaWidth-dp(24)));
-        int height=Math.max(1,areaHeight-dp(24));
-        panel.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.AT_MOST));
-        if(!panel.fits()){finish(false,"Insufficient space to review this action");return;}
-        hud.addView(panel,width,panel.getMeasuredHeight());
-        core.phoneReview(requestTurn,id,true);
-        position(true);
-        animateIn();
+        if(request==null){finish(false,"[PHONE_ACTION] Unsupported phone action.");return;}
+        if(request.op==PhoneAction.VIEW)last=null;
+        activity=title(request.op);
+        updateIsland();
+        preview(request);
     }
     private String title(PhoneAction op) {
         switch(op) {
@@ -557,24 +573,6 @@ public final class PhoneUse extends AccessibilityService {
             default:throw new IllegalArgumentException("Unknown action");
         }
     }
-    private void details(PhonePanel panel,Screen s,PhoneAction.Request request) {
-        panel.app(s.pkg);
-        if(request.op==PhoneAction.VIEW) {
-            if(s.controls.isEmpty())panel.note(tr("没有可用控件","No supported controls"));
-            for(int i=0;i<s.controls.size();i++){
-                Control c=s.controls.get(i);
-                StringJoiner actions=new StringJoiner(" · ");
-                for(PhoneAction op:c.actions)actions.add(title(op));
-                panel.control(i,c.name,actions.toString());
-            }
-        } else if(request.op.indexed()){
-            Control c=s.controls.get(request.index);
-            panel.control(request.index,c.name,title(request.op));
-        } else panel.note(tr("在此应用中返回一步","Go back one step in this app"));
-        if(request.op==PhoneAction.SEARCH){
-            panel.control(-1,"“"+request.query+"”",tr("应用可能会即时搜索","The app may search immediately"));
-        }
-    }
     private void preview(PhoneAction.Request request) {
         inspectAsync(ticket->{
             Screen s=screen(ticket);
@@ -585,20 +583,27 @@ public final class PhoneUse extends AccessibilityService {
         PhoneAction op=request.op;
         int index=request.index;
         boolean view=op==PhoneAction.VIEW;
+        if(s==null && view && inspectionError.startsWith("[PHONE_FOREGROUND]")){
+            activity=tr("切到目标应用","Switch apps");
+            updateIsland();
+            long ticket=inspection;
+            handler.postDelayed(()->{if(ticket==inspection && target!=null)preview(request);},450);
+            return;
+        }
         if(s==null){finish(false,inspectionError);return;}
-        if(!view && (!s.same(last) || !s.pkg.equals(approvedApp))){
+        if(!view && (!s.same(last) || !s.pkg.equals(viewedApp))){
             finish(false,"[PHONE_STALE] Request phone_view again before this action.");return;
         }
         if((op.indexed() && (index<0 || index>=s.controls.size() ||
                 !s.controls.get(index).actions.contains(op)))) {
             finish(false,"[PHONE_ACTION] Use a supported action and index from phone_view."); return;
         }
-        PhonePanel panel=card();
-        details(panel,s,request);
-        showCard(panel,title(op),()->inspectAsync(ticket->perform(ticket,request,s)));
+        activity=title(op);
+        updateIsland();
+        inspectAsync(ticket->perform(ticket,request,s));
     }
     // Refresh and dispatch can also block on the foreground app. Do not
-    // hold the service looper while it responds. A denial, screen rotation,
+    // hold the service looper while it responds. A stop, screen rotation,
     // task change or timeout invalidates both the operation and its reply.
     private void perform(long ticket,PhoneAction.Request request,Screen reviewed) {
         PhoneAction op=request.op;
@@ -618,15 +623,15 @@ public final class PhoneUse extends AccessibilityService {
         if(inspection!=ticket)return;
         if(op==PhoneAction.VIEW){
             deliver(ticket,()->{
-                last=now;approvedApp=now.pkg;
+                last=now;viewedApp=now.pkg;
                 finish(true,now.pkg+"\n"+now.description);
             });
             return;
         }
         boolean ok=op==PhoneAction.BACK?performGlobalAction(GLOBAL_ACTION_BACK):control.perform(request);
         deliver(ticket,()->{
-            last=null;approvedApp=null;
-            finish(ok,ok?"Done. Request a new preview before another action.":"Action unavailable");
+            last=null;viewedApp=null;
+            finish(ok,"[PHONE_ACTION] "+(ok?"Done. Request phone_view before another action.":"Action unavailable. Request phone_view to refresh."));
         });
     }
 }

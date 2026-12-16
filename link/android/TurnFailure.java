@@ -5,7 +5,7 @@ import org.json.JSONObject;
 /** Translate Core's structured failure codes. Raw provider messages, response
  * bodies and details may contain private prompt text or authentication data. */
 enum TurnFailure {
-    AUTH, ACCESS, LIMIT, RATE, BUSY, MODEL, ENDPOINT, INPUT, LENGTH, PARTIAL, LINK, UNKNOWN;
+    AUTH, ACCESS, LIMIT, RATE, BUSY, MODEL, ENDPOINT, AUDIO, INPUT, LENGTH, PARTIAL, LINK, UNKNOWN;
 
     static TurnFailure classify(JSONObject error,boolean partial){
         Object info=error==null?null:error.opt("codexErrorInfo");

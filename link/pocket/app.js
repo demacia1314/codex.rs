@@ -61,7 +61,7 @@ $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.5-1';
+const pocketBuild='0.9.7-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -489,11 +489,16 @@ function tokenLabel(n) {
 }
 const phases=new Map([
   ['Preparing',t('准备中','Preparing')],['Sending',t('发送中','Sending')],
-  ['Thinking',t('思考中','Thinking')],['Waiting',t('等待响应','Waiting')],
+  ['Thinking',t('思考中','Thinking')],['Waiting',t('思考中','Thinking')],
   ['Answer',t('等你回复','Your reply')],['Approval',t('等待审批','Approval')],
   ['Writing',t('回复中','Writing')],['Tool',t('使用工具','Using tools')],
   ['Retry',t('重试中','Retrying')],['Stopping',t('停止中','Stopping')]
 ]);
+function phaseTone(phase) {
+  if (phase==='Stopping') return 'var(--rose)';
+  if (['Tool','Preparing','Sending','Approval','Retry','Queued'].includes(phase)) return 'var(--gold)';
+  return 'var(--mint)';
+}
 function showStats(stats) {
   const number=(n,dec,suffix='')=>typeof n==='number'&&Number.isFinite(n)&&n>=0?n.toFixed(dec)+suffix:'—';
   const used=Number.isSafeInteger(stats.usage)&&stats.usage>=0?stats.usage:null;
@@ -507,11 +512,11 @@ function showStats(stats) {
     [t('平均首字','Avg first token'),number(stats.first,2,'s')],
     [t('平均 Token/秒','Avg tokens/s'),number(stats.speed,1)],
     [t('上下文',innerWidth<366?'Ctx':'Context')+(pct?' '+pct:''),usage],
-    view.busy?[phases.get(stats.phase)||t('工作中','Working'),number(stats.elapsed,0,'s')]:
+    view.busy?[phases.get(stats.phase)||t('思考中','Thinking'),number(stats.elapsed,0,'s')]:
       stats.count>0?[t('统计轮次','Samples'),stats.count+t(' 轮',' turns')]:[t('状态','Status'),t('就绪','Ready')]
   ];
   const metrics=$('#metrics');
-  const key=JSON.stringify([values,exact]);
+  const key=JSON.stringify([values,exact,view.busy?stats.phase||'':'']);
   if(metrics.childElementCount && metrics.dataset.key===key)return;
   metrics.dataset.key=key;
   $('#shortContext').textContent=usage==='—'?'':usage+' · ';
@@ -537,8 +542,13 @@ function showStats(stats) {
       row.style.setProperty('--usage',Math.min(100,Math.max(0,Math.round((ratio||0)*100)))+'%');
       row.style.setProperty('--tone',ratio>=.95?'var(--rose)':ratio>=.8?'var(--gold)':'var(--mint)');
       row.classList.toggle('dense',value.length>9);
+    } else if(i===3){
+      row.lastChild.style.color=view.busy?phaseTone(stats.phase):'';
     }
   }
+}
+function modelLabel(id) {
+  return String(id||'').replace(/^cpx-(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(?=.)/i,'');
 }
 function modelChoice(p){
   return view.choices?.find(m=>m.id===p?.model && !!m.pool===!!p.pool);
@@ -547,7 +557,7 @@ function showPrefs(){
   const p=prefs||view.prefs||{}, model=modelChoice(p);
   const level=p.effort||'auto';
   const enabled=!!view.choices?.length && !pending && !view.busy && view.adjustable!==false && !!pin;
-  $('#model span').textContent=p.model||view.model||'Codex';
+  $('#model span').textContent=modelLabel(p.model||view.model)||'Codex';
   $('#effort span').textContent=levels[level]||t('推理','Effort');
   document.body.dataset.effort=Object.hasOwn(levels,level)?level:'auto';
   $('#plan').disabled=!enabled;
@@ -787,7 +797,7 @@ function format(row, node, historical=false) {
       }
       node.append(card);
     }
-    if(text){const bubble=el('span','','bubble');userLinks(bubble,text);node.append(bubble);}
+    if(text){const bubble=el('span','','bubble');userLinks(bubble,text);node.append(bubble,copyButton(text,true));}
     return;
   }
   node.replaceChildren();
@@ -801,6 +811,7 @@ function format(row, node, historical=false) {
   }
   const by=el('div','','by');
   by.append(el('i','','px prompt'),el('span','codex.rs'),el('i','','rule'));
+  if(text)by.append(copyButton(text,true));
   node.append(by);
   if (!historical && questionPanel(row,node,text)) return;
   if(row.kind==='output'||row.kind==='diff'){
@@ -891,7 +902,9 @@ function render() {
   syncThreadChoices();
   $('#progress').hidden=!view.busy || !!pinned;
   const count=Number.isSafeInteger(view.queuedCount) && view.queuedCount>0 ? view.queuedCount : 0;
-  $('#progress span').textContent=count?t('已排队 '+count,count+' queued'):phases.get(view.stats?.phase)||t('等待回复','Waiting for response');
+  const phase=count?'Queued':(view.stats?.phase||'Thinking');
+  $('#progress').style.color=phaseTone(phase);
+  $('#progress span').textContent=count?t('已排队 '+count,count+' queued'):phases.get(view.stats?.phase)||t('思考中','Thinking');
   $('#create').disabled = !!branch || !connected || !control || !!pending || !view.independent;
   $('#temporary').hidden=!view.temporarySupported;
   $('#temporary').disabled=$('#create').disabled;
@@ -899,7 +912,7 @@ function render() {
   else if (connected) {
     const host=devices.find(d => d.id===device)?.label||'PC';
     const folder = currentProject();
-    status((folder ? folder.name+'  ·  ' : '')+host+'  ·  '+(!control?t('只读','View only'):view.busy?t('工作中','Working'):view.model||'Codex'),view.busy);
+    status((folder ? folder.name+'  ·  ' : '')+host+'  ·  '+(!control?t('只读','View only'):view.busy?t('工作中','Working'):modelLabel(view.model)||'Codex'),view.busy);
   }
   changeDraft();
   follow(bottom);
@@ -913,7 +926,7 @@ function settings() {
   const selected = prefs || view.prefs || {};
   const picker = el('div','','modelPicker'), select = el('select');
   select.ariaLabel = t('模型','Model');
-  choices.forEach((m,i) => select.add(new Option(m.id + (m.pool ? ' · Pool' : ''),i,false,
+  choices.forEach((m,i) => select.add(new Option(modelLabel(m.id) + (m.pool ? ' · Pool' : ''),i,false,
     selected.model === m.id && !!selected.pool === !!m.pool)));
   picker.append(select,el('i','','px chip'),el('i','','chevron'));
   const slider = el('input'), title = el('div','','effortTitle'), value = el('strong');
@@ -1384,7 +1397,7 @@ function menu() {
 const taskNames=new Map([
   ['running',t('运行中','Running')],['review',t('待确认','Review')],
   ['queued',t('已排队','Queued')],['finished',t('已完成','Done')],
-  ['failed',t('失败','Failed')],['stopped',t('已停止','Stopped')]
+  ['failed',t('失败','Failed')]
 ]);
 async function deleteChat(owner,id){
   if(deletion || owner!==device || !selectable() || !view.deleteSupported || !pin ||

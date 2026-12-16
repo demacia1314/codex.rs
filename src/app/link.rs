@@ -132,7 +132,6 @@ fn controlled_threads(c: &Chat) -> V {
                 Queued => "queued",
                 Finished => "finished",
                 Error => "failed",
-                Stopped => "stopped",
             }
             .into();
         }
@@ -485,7 +484,7 @@ impl App {
                 .frame(
                     Frame::NONE
                         .fill(ctx.style().visuals.panel_fill)
-                        .inner_margin(16),
+                        .inner_margin(Margin::symmetric(12, 10)),
                 )
                 .show(ctx, |ui| self.devices.show(ui, en));
             if let Some(placement) = placement {

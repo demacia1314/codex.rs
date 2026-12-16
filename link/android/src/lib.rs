@@ -229,23 +229,31 @@ impl Pocket {
 fn apply_theme(ctx: &Context, light: bool) {
     if light {
         let mut v = Visuals::light();
-        v.panel_fill = Color32::from_rgb(242, 245, 248);
-        v.faint_bg_color = Color32::from_rgb(233, 239, 242);
-        v.override_text_color = Some(Color32::from_rgb(23, 34, 40));
-        v.weak_text_color = Some(Color32::from_rgb(73, 94, 105));
+        v.panel_fill = Color32::from_rgb(244, 246, 250);
+        v.faint_bg_color = Color32::WHITE;
+        v.extreme_bg_color = Color32::WHITE;
+        v.widgets.inactive.bg_fill = Color32::from_rgb(234, 238, 245);
+        v.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(205, 213, 227));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(205, 213, 227));
+        v.override_text_color = Some(Color32::from_rgb(20, 25, 38));
+        v.weak_text_color = Some(Color32::from_rgb(85, 97, 120));
+        v.hyperlink_color = Color32::from_rgb(0, 120, 90);
+        v.error_fg_color = Color32::from_rgb(196, 37, 72);
+        v.warn_fg_color = Color32::from_rgb(154, 88, 0);
         ctx.set_visuals(v);
     } else {
         let mut v = Visuals::dark();
-        v.panel_fill = Color32::from_rgb(9, 12, 16);
-        v.faint_bg_color = Color32::from_rgb(17, 23, 29);
-        v.extreme_bg_color = Color32::from_rgb(9, 12, 16);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(30, 32, 33);
-        v.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(64, 69, 70));
-        v.override_text_color = Some(Color32::from_rgb(237, 245, 244));
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(38, 49, 58));
-        v.weak_text_color = Some(Color32::from_rgb(158, 175, 175));
-        v.error_fg_color = Color32::from_rgb(255, 125, 147);
-        v.warn_fg_color = Color32::from_rgb(255, 202, 97);
+        v.panel_fill = Color32::from_rgb(5, 6, 8);
+        v.faint_bg_color = Color32::from_rgb(13, 16, 21);
+        v.extreme_bg_color = Color32::from_rgb(5, 6, 8);
+        v.widgets.inactive.bg_fill = Color32::from_rgb(21, 26, 34);
+        v.widgets.inactive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(38, 47, 61));
+        v.override_text_color = Some(Color32::from_rgb(240, 244, 248));
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, Color32::from_rgb(38, 47, 61));
+        v.weak_text_color = Some(Color32::from_rgb(142, 155, 170));
+        v.hyperlink_color = Color32::from_rgb(53, 237, 150);
+        v.error_fg_color = Color32::from_rgb(255, 107, 132);
+        v.warn_fg_color = Color32::from_rgb(255, 200, 87);
         ctx.set_visuals(v);
     }
     ctx.request_repaint();
@@ -312,6 +320,7 @@ impl eframe::App for Pocket {
                 Some("empty") => Err(P::Empty),
                 Some("capacity") => Err(P::Capacity),
                 Some("expired") => Err(P::Expired),
+                Some("save") => Err(P::Storage),
                 _ => Err(P::Invalid),
             };
             network.provider_result(ctx, id, result);
@@ -436,6 +445,13 @@ impl eframe::App for Pocket {
                 let (state, link) = OnDevice::start();
                 let remote = std::mem::replace(&mut self.link, link);
                 self.local = Some((remote, state));
+            }
+            if ctx
+                .data_mut(|d| d.remove_temp::<bool>(Id::new("open-settings")))
+                .unwrap_or_default()
+                && let Some((_, state)) = &mut self.local
+            {
+                state.settings(&mut self.link);
             }
             ctx.request_repaint();
         } else if let Some(tab) = tab

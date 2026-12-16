@@ -78,7 +78,7 @@ function createHome() {
         session.label=body.label;
         remember();
       }
-      if(body.op==='providers')toast(t('已发送请求，请在接收设备确认','Request sent. Confirm on the receiving device.'));
+      if(body.op==='providers')toast(t('已发起同账号设备同步','Provider sync started across your devices.'));
       if(body.op==='send')toast(t('留言已提交','Note submitted'));
       cursor=undefined;
       refresh();
@@ -217,7 +217,7 @@ function createHome() {
       if(a.value===b.value)b.value=peers.find(d=>d.id!==a.value).id;
     };
     let replace=true;
-    const modes=el('div'),submit=el('button',t('请求导入','Request import'),'primary');
+    const modes=el('div'),submit=el('button',t('立即导入','Import now'),'primary');
     for(const value of [true,false]){
       const button=el('button',value?t('覆盖','Replace'):t('追加','Append'));
       button.type='button';
@@ -229,7 +229,7 @@ function createHome() {
       modes.append(button);
     }
     const here=session.id;
-    form.append(modes,el('small',t('在两台设备上确认。密钥不会传给此网页。','Confirm on both devices. Keys stay off this page.')),submit);
+    form.append(modes,el('small',t('同账号设备直接加密同步，无需双端确认。密钥不会传给此网页。','Syncs directly between your signed-in devices. Keys stay off this page.')),submit);
     form.onsubmit=e=>{
       e.preventDefault();
       const ids=new Set(providerPeers().map(d=>d.id));

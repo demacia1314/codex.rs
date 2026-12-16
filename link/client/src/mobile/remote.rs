@@ -366,6 +366,15 @@ fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction
     choice
 }
 
+fn copy_message(ui: &Ui, rect: Rect, text: &str, en: bool) {
+    let label = tr(en, "复制消息", "Copy message");
+    let (tap, press) = hit(ui, rect, "copy-message", label, true);
+    paint(ui, Art::Clipboard, rect.center(), 18., press);
+    if tap {
+        ui.ctx().copy_text(text.to_owned());
+    }
+}
+
 pub(super) fn message(
     ui: &mut Ui,
     en: bool,
@@ -407,22 +416,38 @@ pub(super) fn message(
             text.to_owned(),
             FontId::proportional(16.),
             palette(ui).text,
-            w * 0.85 - 25.,
+            (w * 0.85 - 25.).min(w - 66.).max(1.),
         );
         let r = space(ui, galley.size().y + 22.);
         if ui.is_rect_visible(r) {
             let bubble = r.with_min_x(r.right() - galley.size().x - 24.);
-            panel(
+            copy_message(
+                ui,
+                Rect::from_center_size(bubble.left_bottom() + vec2(-20., -20.), vec2(38., 38.)),
+                text,
+                en,
+            );
+            if ui
+                .interact(bubble, ui.id().with("hold-user"), Sense::click())
+                .long_touched()
+            {
+                ui.ctx().copy_text(text.to_owned());
+            }
+            surface(
                 ui.painter(),
                 bubble,
                 if ui.visuals().dark_mode {
-                    Color32::from_rgb(39, 52, 46)
+                    Color32::from_rgb(14, 36, 28)
                 } else {
-                    Color32::from_rgb(213, 243, 228)
+                    Color32::from_rgb(222, 245, 236)
                 },
                 Stroke::new(
                     1_f32,
-                    palette(ui).face.lerp_to_gamma(palette(ui).mint, 0.44),
+                    if ui.visuals().dark_mode {
+                        Color32::from_rgb(35, 107, 78)
+                    } else {
+                        Color32::from_rgb(122, 199, 167)
+                    },
                 ),
             );
             let origin = bubble.left_top() + vec2(12., 11.);
@@ -436,7 +461,20 @@ pub(super) fn message(
             ui.painter().galley(origin, galley, palette(ui).text);
         }
     } else {
-        let header = space(ui, 28.);
+        let header = space(ui, 32.);
+        let copy = header.right_center() - vec2(if fork { 65. } else { 21. }, 0.);
+        copy_message(ui, Rect::from_center_size(copy, vec2(40., 38.)), text, en);
+        let top = ui.cursor().top();
+        // Register first so links, code actions and question buttons keep priority.
+        let prior = ui.id().with("reply-region");
+        let height = ui.ctx().data(|d| d.get_temp::<f32>(prior)).unwrap_or(0.);
+        let region = header.with_max_y(top + height).with_min_y(top);
+        if ui
+            .interact(region, ui.id().with("hold-reply"), Sense::click())
+            .long_touched()
+        {
+            ui.ctx().copy_text(text.to_owned());
+        }
         if fork {
             let action =
                 Rect::from_center_size(header.right_center() - vec2(22., 0.), vec2(44., 40.));
@@ -453,7 +491,7 @@ pub(super) fn message(
         rule(
             ui,
             header.left_center() + vec2(105., 0.),
-            (header.width() - if fork { 151. } else { 109. }).max(0.),
+            (header.width() - if fork { 193. } else { 151. }).max(0.),
         );
         paint(
             ui,
@@ -488,6 +526,8 @@ pub(super) fn message(
         {
             transcript::reply(ui, item, en, true);
         }
+        let height = ui.cursor().top() - top;
+        ui.ctx().data_mut(|d| d.insert_temp(prior, height));
     }
     ui.add_space(if en { 19. } else { 17. });
     tapped
@@ -707,7 +747,7 @@ impl Link {
                         "" => txt(&peer["label"]),
                         folder => folder,
                     },
-                    match txt(&self.view["model"]) {
+                    match options::model_label(txt(&self.view["model"])) {
                         "" => "Codex",
                         model => model,
                     }
@@ -945,13 +985,13 @@ impl Link {
                 .with_min_y(card.top())
                 .with_max_y(toolbar.bottom())
                 .shrink2(vec2(0.75, 0.75));
-            panel(
+            surface(
                 ui.painter(),
                 frame,
                 if ui.visuals().dark_mode {
-                    Color32::from_rgb(24, 24, 24)
+                    Color32::from_rgb(15, 19, 25)
                 } else {
-                    Color32::from_rgb(255, 255, 255)
+                    Color32::WHITE
                 },
                 Stroke::new(1_f32, tone.gamma_multiply(0.9)),
             );
@@ -960,9 +1000,9 @@ impl Link {
                     toolbar.expand2(vec2(1., 0.)).shrink2(vec2(0., 2.)),
                     0,
                     (if ui.visuals().dark_mode {
-                        Color32::from_rgb(34, 33, 34)
+                        Color32::from_rgb(20, 25, 34)
                     } else {
-                        Color32::from_rgb(235, 239, 245)
+                        Color32::from_rgb(238, 242, 248)
                     })
                     .lerp_to_gamma(tone, 0.04),
                 );
@@ -1008,22 +1048,38 @@ impl Link {
             } else {
                 let end = info.right();
                 let count = self.view["queuedCount"].as_u64().unwrap_or_default();
-                let status = if count > 0 {
-                    format!("{} {count}", l("排队中", "Queued"))
+                let phase = txt(&self.view["stats"]["phase"]);
+                let (status, color) = if count > 0 {
+                    (
+                        format!("{} {count}", l("排队中", "Queued")),
+                        palette(ui).gold,
+                    )
                 } else if control && !self.inputs[5].trim().is_empty() && primary == SendMode::Send
                 {
-                    l("任务结束后可发送", "Send when done").to_owned()
+                    (
+                        l("任务结束后可发送", "Send when done").to_owned(),
+                        palette(ui).gold,
+                    )
                 } else {
-                    l("正在工作", "Working").to_owned()
+                    let label = match phase_label(phase, en) {
+                        "" => l("思考中", "Thinking"),
+                        text => text,
+                    };
+                    let color = match phase {
+                        "" | "Thinking" | "Waiting" | "Writing" | "Answer" => palette(ui).mint,
+                        "Stopping" => palette(ui).rose,
+                        _ => palette(ui).gold,
+                    };
+                    (label.to_owned(), color)
                 };
-                dots(ui, info.left_center() + vec2(15., 1.), palette(ui).gold);
+                dots(ui, info.left_center() + vec2(15., 1.), color);
                 line(
                     ui,
                     info.left_center() + vec2(34., 0.),
                     (end - info.left() - 39.).max(1.),
                     &status,
                     14.,
-                    palette(ui).gold,
+                    color,
                 );
             }
         }

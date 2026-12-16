@@ -611,15 +611,10 @@ fn voice_finish_listen_remove_and_permission_failure_are_local() {
         &json!([id, "ready", file, "voice.wav", 4096, "audio/wav", 2, []]).to_string(),
         true,
     );
-    p.tap("Play");
-    assert_eq!(command(&mut p), json!(["play", id, file]));
-    p.app
-        .capture_event(&p.ctx, &json!([id, "playing"]).to_string(), true);
-    p.tap("Stop");
-    assert_eq!(command(&mut p), json!(["stop", id, file]));
-    p.tap("Remove");
-    assert!(!p.app.capture.active() && !file.exists());
-    assert!(p.rx.try_recv().is_err());
+    p.draw(vec![]);
+    assert!(p.app.send_pending.is_some());
+    assert!(file.exists());
+    assert!(p.find("Sending…").y.is_finite());
 }
 
 #[test]
@@ -1101,7 +1096,7 @@ fn import_provider_picker_defaults_to_replace_and_binds_selected_device() {
         if append {
             p.tap("Append")
         }
-        p.tap("Request import");
+        p.tap("Import now");
         let req = p.rx.try_recv().unwrap();
         assert_eq!(req["device"], "pc");
         assert_eq!(req["op"], "providers");

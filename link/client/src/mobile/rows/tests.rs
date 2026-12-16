@@ -165,8 +165,8 @@ fn failed_turn_reason_switches_language_in_place_without_rendering_private_detai
             None,
         );
         assert_eq!(real.labels.len(), 3);
-        assert_eq!(real.labels[0].0, first);
-        assert_eq!(real.labels[1].0, partial);
+        assert_eq!(real.labels[0].0, format!("[AUTH] {first}"));
+        assert_eq!(real.labels[1].0, format!("[PARTIAL] {partial}"));
         assert_eq!(
             real.labels[2].0,
             if en {

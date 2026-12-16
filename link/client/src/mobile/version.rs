@@ -78,26 +78,29 @@ impl Link {
                 palette(ui).sub,
             ),
         };
-        let r = space(ui, 68.);
+        let r = space(ui, 72.).shrink2(vec2(0., 3.));
+        let c = palette(ui);
+        surface(ui.painter(), r, c.face, Stroke::new(1_f32, c.edge));
         let (left, right) = (
-            r.with_max_x(r.right() - 109.),
-            r.with_min_x(r.right() - 102.).shrink2(vec2(0., 9.)),
+            r.with_min_x(r.left() + 12.).with_max_x(r.right() - 114.),
+            r.with_min_x(r.right() - 106.)
+                .with_max_x(r.right() - 10.)
+                .shrink2(vec2(0., 10.)),
         );
-        rule(ui, r.min, r.width());
         line(
             ui,
-            left.left_top() + vec2(0., 24.),
+            left.left_top() + vec2(0., 22.),
             left.width(),
             concat!("codex.rs  v", env!("CARGO_PKG_VERSION")),
             15.,
-            palette(ui).text,
+            c.text,
         );
         let w = if label.is_empty() {
-            r.width()
+            r.width() - 24.
         } else {
             left.width()
         };
-        line(ui, r.left_top() + vec2(0., 47.), w, &status, 13., color);
+        line(ui, left.left_top() + vec2(0., 45.), w, &status, 12.5, color);
         if !label.is_empty()
             && action(
                 ui,

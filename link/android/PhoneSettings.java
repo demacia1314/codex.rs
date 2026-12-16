@@ -15,6 +15,20 @@ import android.view.accessibility.AccessibilityManager;
 final class PhoneSettings {
     private PhoneSettings() {}
 
+    static String status(Context context) {
+        if(PhoneUse.bound())return "bound";
+        if(enabled(context))return "enabled";
+        ComponentName ours=new ComponentName(context,PhoneUse.class);
+        try {
+            AccessibilityManager manager=context.getSystemService(AccessibilityManager.class);
+            for(AccessibilityServiceInfo info:manager.getInstalledAccessibilityServiceList()){
+                android.content.pm.ServiceInfo s=info.getResolveInfo().serviceInfo;
+                if(ours.equals(new ComponentName(s.packageName,s.name)))return "off";
+            }
+        }catch(RuntimeException unavailable){return "unknown";}
+        return "missing";
+    }
+
     static boolean enabled(Context context) {
         ComponentName ours=new ComponentName(context, PhoneUse.class);
         AccessibilityManager manager=context.getSystemService(AccessibilityManager.class);
@@ -53,6 +67,6 @@ final class PhoneSettings {
         host.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             .putExtra(":settings:fragment_args_key",key)
             .putExtra(":settings:show_fragment_args",args));
-        host.toast(host.tr("打开「Codex · Phone Use」","Turn on Codex · Phone Use"));
+        host.toast(host.tr("打开「Codex Phone Use」","Turn on Codex Phone Use"));
     }
 }

@@ -960,7 +960,7 @@ async fn delayed_idle_checks_the_exact_parked_turn_and_ignores_late_reads() {
     assert_eq!(req["params"]["threadId"], "a");
     let reply = json!({"id":req["id"],"result":{"thread":{"id":"a","turns":[{"id":"first","status":"interrupted"}]}}});
     c.dispatch_packet(&ctx, reply.clone());
-    assert_eq!(c.outcome("a"), Some(Outcome::Stopped));
+    assert_eq!(c.outcome("a"), None);
     c.dispatch_packet(
         &ctx,
         json!({"method":"turn/started","params":{"threadId":"a","turn":{"id":"second"}}}),

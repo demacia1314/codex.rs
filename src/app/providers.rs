@@ -64,7 +64,9 @@ async fn discovery_refreshes_the_menu_and_gateway_only_after_save() {
     app.chat.active.id = "existing".into();
     app.chat.draft = "/model coding".into();
     app.submit_draft();
-    assert!(!app.chat.pool);
+    assert!(app.chat.pool);
+    assert_eq!(app.chat.model, "coding");
+    assert_eq!(app.chat.active.id, "existing");
 }
 
 #[derive(Default)]

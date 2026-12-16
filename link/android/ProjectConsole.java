@@ -30,12 +30,12 @@ final class ProjectConsole {
     private int dp(int size) {return Math.round(size*owner.getResources().getDisplayMetrics().density);}
     ProjectConsole(CoreHost a,File dir,boolean light) {
         owner=a;cwd=dir;day=light;
-        ink=day?0xff14252b:0xffe4edf4;
-        accent=day?0xff007354:0xff63eac0;
+        ink=day?0xff141926:0xfff0f4f8;
+        accent=day?0xff00785a:0xff35ed96;
         LinearLayout box=new LinearLayout(a);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(12),dp(14),dp(12),dp(12));
-        box.setBackgroundColor(day?0xfff5f8fa:0xff12191d);
+        box.setBackgroundColor(day?0xffffffff:0xff0d1015);
         TextView title=new TextView(a);
         title.setText("❯_   Android   /   "+cwd.getName());
         title.setTextColor(accent);title.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
@@ -48,7 +48,7 @@ final class ProjectConsole {
         scroll.addView(output);
         box.addView(scroll,-1,Math.min(dp(288),a.getResources().getDisplayMetrics().heightPixels/3));
         LinearLayout bar=new LinearLayout(a);
-        input=new EditText(a);input.setTextColor(ink);input.setHintTextColor(day?0xff577186:0xff9eb5bc);
+        input=new EditText(a);input.setTextColor(ink);input.setHintTextColor(day?0xff556178:0xff8e9baa);
         input.setHint("sh  ›");input.setSingleLine(true);input.setTypeface(Typeface.MONOSPACE);
         input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setImeOptions(EditorInfo.IME_ACTION_GO|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
@@ -59,7 +59,7 @@ final class ProjectConsole {
             return true;
         });
         bar.addView(input,new LinearLayout.LayoutParams(0,-2,1));
-        send=new Button(a);send.setTextColor(accent);send.setBackgroundColor(day?0xffdef4e9:0xff18352e);
+        send=new Button(a);send.setTextColor(accent);send.setBackgroundColor(day?0xffdef5ec:0xff0e241c);
         send.setText(a.tr("执行","Run"));
         send.setOnClickListener(v->{if(input.isEnabled()) submit();else cancel();});
         bar.addView(send,dp(74),dp(46));box.addView(bar);

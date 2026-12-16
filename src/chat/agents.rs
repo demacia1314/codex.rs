@@ -315,12 +315,14 @@ mod tests {
             ]
         );
         for (status, expected) in [
-            ("interrupted", Outcome::Stopped),
-            ("completed", Outcome::Finished),
-            ("failed", Outcome::Error),
+            ("interrupted", None),
+            ("completed", Some(Outcome::Finished)),
+            ("failed", Some(Outcome::Error)),
         ] {
+            chat.turn = "t1".into();
+            chat.busy = true;
             chat.notify(json!({"method":"turn/completed","params":{"threadId":"parent","turn":{"id":"t1","status":status}}}));
-            assert_eq!(chat.outcome("parent"), Some(expected));
+            assert_eq!(chat.outcome("parent"), expected);
         }
     }
 }

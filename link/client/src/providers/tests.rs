@@ -16,11 +16,12 @@ fn devices() -> V {
     json!({"devices":[
         {"user":"fixture","id":"phone","providerPeer":true,"online":true,"label":"Phone"},
         {"user":"fixture","id":"pc","providerPeer":true,"online":true,"label":"Desktop"},
+        {"user":"fixture","id":"ios","online":true,"label":"iPhone"},
         {"user":"someone","id":"not-pc","providerPeer":true,"online":true,"label":"Desktop"}
     ]})
 }
 #[test]
-fn provider_import_requires_both_local_confirmations_and_only_one_write() {
+fn same_account_provider_import_completes_without_dual_confirmation_and_rejects_other_users() {
     let ctx = Context::default();
     let roster = devices();
     let peers = array(&roster["devices"]);
@@ -31,41 +32,50 @@ fn provider_import_requires_both_local_confirmations_and_only_one_write() {
         assert_eq!(b.providers.picker, Some((String::new(), true)));
         b.begin_import(&ctx, "pc".into(), replace);
         let req = rb.try_recv().unwrap();
+        // A different account's device must be rejected.
         a.provider_packet(&ctx, "not-pc", &req, peers);
-        assert!(ra.try_recv().is_err());
+        assert!(ra.try_recv().is_err() && a.take_provider_job().is_none());
+        // Same-account request auto-offers and queues export silently with no modal.
         a.provider_packet(&ctx, "phone", &req, peers);
         let offer = ra.try_recv().unwrap();
+        assert!(!a.providers.visible() && !a.provider_pending());
+        // Duplicate request for the same transfer id is ignored.
         a.provider_packet(&ctx, "phone", &req, peers);
         b.provider_packet(&ctx, "pc", &offer, peers);
-        assert!(
-            a.take_provider_job().is_none()
-                && b.take_provider_job().is_none()
-                && ra.try_recv().is_err()
-        );
-        a.provider_consent();
         let export = a.take_provider_job().unwrap();
         assert!(export.document.is_none());
-        let doc=json!({"version":1,"providers":[{"base":"https://example.org/v1","keys":["dummy-secret"]}]}).to_string();
+        let doc = json!({"version":1,"providers":[{"base":"https://example.org/v1","keys":["dummy-secret"]}]})
+            .to_string();
         a.provider_result(&ctx, &export.transfer, Ok((doc.clone(), 1)));
         let sealed = ra.try_recv().unwrap();
         assert!(!sealed.to_string().contains("dummy-secret"));
+        // Sealed packet from another user must be ignored.
         b.provider_packet(&ctx, "not-pc", &sealed, peers);
-        b.provider_consent();
         assert!(b.take_provider_job().is_none());
+        // Same-account sealed packet immediately decrypts, validates, and queues a single write.
         b.provider_packet(&ctx, "pc", &sealed, peers);
-        assert!(b.take_provider_job().is_none());
-        b.provider_consent();
-        b.provider_packet(&ctx, "pc", &sealed, peers);
-        b.provider_consent();
         let import = b.take_provider_job().unwrap();
         assert_eq!(import.replace, replace);
         assert_eq!(&*import.document.unwrap(), &doc);
         assert!(b.take_provider_job().is_none());
+        // Duplicate sealed packet while applying must not queue a second write.
+        b.provider_packet(&ctx, "pc", &sealed, peers);
+        assert!(b.take_provider_job().is_none());
         b.provider_result(&ctx, &import.transfer, Ok((String::new(), 1)));
         a.provider_packet(&ctx, "phone", &rb.try_recv().unwrap(), peers);
-        assert!(matches!(a.providers.notice, Some(Ok(0))));
+        // Silent source device clears cleanly without an intrusive modal; requester sees success.
+        assert!(!a.providers.active() && !a.providers.visible());
         assert!(matches!(b.providers.notice, Some(Ok(1))));
     }
+    // Same-account suggest starts import directly without waiting in the picker.
+    let (mut dest, mut rx) = fixture("phone");
+    let suggest = json!({"kind":"suggest","transfer":"c".repeat(32),"peer":"pc","replace":false});
+    dest.provider_packet(&ctx, "ios", &suggest, peers);
+    assert!(dest.providers.picker.is_none());
+    let req = rx.try_recv().unwrap();
+    assert_eq!(req["kind"], "request");
+    assert_eq!(req["device"], "pc");
+    assert_eq!(req["replace"], false);
 }
 #[test]
 fn revocation_and_cancel_erase_the_exchange_without_a_provider_job() {
@@ -147,27 +157,17 @@ async fn two_native_peers_exchange_providers_over_loopback() {
                         !matches!(a.providers.notice, Some(Err(_)))
                             && !matches!(b.providers.notice, Some(Err(_)))
                     );
-                    if let (Some(Stage::Consent(export)), Some(Stage::Waiting(import))) = (
-                        a.providers.session.as_ref().map(|s| &s.stage),
-                        b.providers.session.as_ref().map(|s| &s.stage),
-                    ) {
-                        assert_eq!(export.code, import.code);
-                        a.provider_consent();
-                        let job = a.take_provider_job().unwrap();
+                    if let Some(job) = a.take_provider_job() {
                         assert!(job.document.is_none());
                         a.provider_result(&ctx, &job.transfer, Ok((doc.clone(), 1)));
                     }
-                    if b.provider_pending() {
-                        b.provider_consent();
-                        let job = b.take_provider_job().unwrap();
+                    if let Some(job) = b.take_provider_job() {
                         assert_eq!(job.replace, replace);
                         assert!(job.document.as_deref().is_some_and(|d| d == &doc));
                         writes += 1;
                         b.provider_result(&ctx, &job.transfer, Ok((String::new(), 1)));
                     }
-                    if matches!(a.providers.notice, Some(Ok(0)))
-                        && matches!(b.providers.notice, Some(Ok(1)))
-                    {
+                    if !a.providers.active() && matches!(b.providers.notice, Some(Ok(1))) {
                         break;
                     }
                 }
@@ -190,6 +190,7 @@ fn unconfirmed_apply_has_a_deadline_and_late_results_are_not_reused() {
     link.providers.session = Some(Session {
         id: "expired".into(),
         peer: "pc".into(),
+        silent: false,
         stage: Stage::Applying,
         replace: true,
         until: Instant::now() - Duration::from_millis(1),

@@ -520,6 +520,7 @@ async fn respond(State(gateway): State<Gateway>, headers: HeaderMap, bytes: Byte
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, crate::i18n::text("无效的 JSON"));
     };
+    codex_link::voice::restore(&mut body);
     let Some(alias) = body["model"].as_str() else {
         return error(StatusCode::BAD_REQUEST, crate::i18n::text("未指定模型"));
     };
