@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "codex-rs"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "anyhow",
  "arboard",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "codex-update"
-version = "0.9.9"
+version = "0.9.10"
 dependencies = [
  "anyhow",
  "flate2",

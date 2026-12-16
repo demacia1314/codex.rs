@@ -1956,3 +1956,34 @@ fn early_delivery_keeps_identical_rows_until_the_host_transcript_catches_up() {
         assert_eq!(p.app.confirmed_echoes.len(), count);
     }
 }
+
+#[test]
+fn remote_update_menu_requires_confirmation_and_dispatches_install() {
+    let mut p = Phone::new(vec2(360., 760.));
+    p.signed();
+    p.tap("Studio PC");
+    p.rx.try_recv().unwrap();
+    p.app.pin = "one".into();
+    p.app.change_view(json!({
+        "title": "Main",
+        "thread": "one",
+        "independent": true,
+        "threads": [{"title": "Main", "id": "one"}],
+        "rows": [],
+        "hostUpdate": {
+            "current": "0.9.9",
+            "state": "available",
+            "target": "0.9.10",
+            "size": 9_800_000
+        }
+    }));
+    p.tap("Main");
+    p.tap("Update PC to v0.9.10");
+    assert!(p.rx.try_recv().is_err(), "install must confirm first");
+    p.find("Update this computer remotely?");
+    p.tap("Update");
+    let msg = p.rx.try_recv().unwrap();
+    assert_eq!(msg["op"], "send");
+    assert_eq!(msg["action"]["kind"], "update");
+    assert_eq!(msg["action"]["command"], "install");
+}

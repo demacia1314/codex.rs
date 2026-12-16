@@ -737,6 +737,7 @@ pub(super) fn confirm(
         "permit" => (l("允许连接", "Allow"), Tone::Solid),
         "send" if b["action"]["kind"] == "stop" => (l("停止任务", "Stop"), Tone::Danger),
         "send" if b["action"]["kind"] == "deny" => (l("拒绝", "Deny"), Tone::Danger),
+        "send" if b["action"]["kind"] == "update" => (l("远程更新", "Update"), Tone::Solid),
         _ => (l("确认", "Confirm"), Tone::Solid),
     };
     let safe = ui.available_rect_before_wrap();

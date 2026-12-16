@@ -86,6 +86,7 @@ pub struct App {
     control: crate::control::Panel,
     devices: codex_link::Link,
     link_open: bool,
+    last_host_update: Option<(String, Instant)>,
     page: Page,
     sidebar: bool,
     details: bool,
@@ -168,6 +169,7 @@ impl App {
             chat,
             devices: link::init(),
             link_open: false,
+            last_host_update: None,
             control: Default::default(),
             page: Page::Chat,
             sidebar: true,
@@ -301,12 +303,20 @@ impl App {
             }
         }
         self.updater.poll(ctx, !self.settings.disable_update_checks);
+        if self.updater.auto_install
+            && matches!(self.updater.state, crate::update::State::Ready(..))
+            && self.restart_blocker().is_none()
+        {
+            self.updater.start(ctx);
+        }
         match self.updater.state {
             crate::update::State::Restarting => {
+                self.publish_host_update(ctx);
                 close_window(ctx);
                 return;
             }
             crate::update::State::Installing => {
+                self.publish_host_update(ctx);
                 self.voice = None;
                 CentralPanel::default().show(ctx, |ui| {
                     self.installing(ui);

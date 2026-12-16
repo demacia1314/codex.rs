@@ -7,7 +7,7 @@ use crate::{
 mod orbit;
 
 impl App {
-    fn restart_blocker(&self) -> Option<&'static str> {
+    pub(super) fn restart_blocker(&self) -> Option<&'static str> {
         if (self.chat.any_busy() && !self.chat.detachable())
             || self.media_export.is_some()
             || self.shelf.pending()

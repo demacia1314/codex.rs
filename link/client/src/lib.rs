@@ -1049,6 +1049,169 @@ impl Link {
         }
         json!({"op":"send","device":self.target,"pin":self.pin,"action":act})
     }
+    pub(crate) fn host_update_summary(
+        view: &V,
+        en: bool,
+    ) -> Option<(String, String, String, &'static str, bool)> {
+        let u = view["hostUpdate"].as_object()?;
+        let state = u.get("state").and_then(V::as_str).unwrap_or("idle");
+        let current = u.get("current").and_then(V::as_str).unwrap_or("");
+        let target = u.get("target").and_then(V::as_str).unwrap_or("");
+        let blocker = u.get("blocker").and_then(V::as_str).unwrap_or("");
+        let err = u.get("error").and_then(V::as_str).unwrap_or("");
+        let size = u.get("size").and_then(V::as_u64).unwrap_or(0);
+        let received = u.get("received").and_then(V::as_u64).unwrap_or(0);
+        let total = u.get("total").and_then(V::as_u64).unwrap_or(size);
+        let l = |a, b| tr(en, a, b);
+        let ver_tag = if current.is_empty() {
+            String::new()
+        } else {
+            format!("v{current}")
+        };
+        let (title, detail, badge, cmd, enabled) = match state {
+            "checking" => (
+                l("正在检查电脑更新…", "Checking desktop update…").into(),
+                ver_tag,
+                l("取消", "Cancel").into(),
+                "cancel",
+                true,
+            ),
+            "available" => {
+                let sz = if size > 0 {
+                    format!("{:.1} MiB", size as f64 / 1048576.)
+                } else {
+                    String::new()
+                };
+                (
+                    format!("{} v{target}", l("远程更新到", "Update PC to")),
+                    if sz.is_empty() {
+                        ver_tag
+                    } else {
+                        format!("{ver_tag} · {sz}")
+                    },
+                    l("更新", "Update").into(),
+                    "install",
+                    true,
+                )
+            }
+            "downloading" => {
+                let pct = received
+                    .min(total)
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0);
+                (
+                    format!("{} {pct}%", l("电脑正在下载更新", "Downloading update")),
+                    if target.is_empty() {
+                        ver_tag
+                    } else {
+                        format!("v{target}")
+                    },
+                    l("取消", "Cancel").into(),
+                    "cancel",
+                    true,
+                )
+            }
+            "verifying" => (
+                l("电脑正在校验更新包…", "Verifying update…").into(),
+                if target.is_empty() {
+                    ver_tag
+                } else {
+                    format!("v{target}")
+                },
+                "...".into(),
+                "check",
+                false,
+            ),
+            "ready" => {
+                if !blocker.is_empty() {
+                    (
+                        format!("{} v{target}", l("更新就绪 · 等待重启", "Ready to install")),
+                        blocker.into(),
+                        l("重试", "Retry").into(),
+                        "install",
+                        true,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} v{target}",
+                            l("安装并重启电脑端", "Install & restart PC")
+                        ),
+                        l("已通过签名与 SHA-256 校验", "Signed & verified").into(),
+                        l("重启", "Install").into(),
+                        "install",
+                        true,
+                    )
+                }
+            }
+            "installing" | "restarting" => (
+                l("电脑正在安装并重启…", "Desktop installing & restarting…").into(),
+                l("重启后将自动重连", "Reconnects automatically").into(),
+                "...".into(),
+                "check",
+                false,
+            ),
+            "current" => (
+                l("远程检查电脑更新", "Check desktop updates").into(),
+                if ver_tag.is_empty() {
+                    l("已是最新版本", "Up to date").into()
+                } else {
+                    format!("{ver_tag} · {}", l("已是最新", "Up to date"))
+                },
+                l("检查", "Check").into(),
+                "check",
+                true,
+            ),
+            "checkFailed" | "failed" => (
+                l("远程更新未完成", "Desktop update failed").into(),
+                if !err.is_empty() {
+                    err.into()
+                } else {
+                    l("点此重试检查或更新", "Tap to retry").into()
+                },
+                l("重试", "Retry").into(),
+                "check",
+                true,
+            ),
+            _ => (
+                l("远程检查电脑更新", "Check desktop updates").into(),
+                ver_tag,
+                l("检查", "Check").into(),
+                "check",
+                true,
+            ),
+        };
+        Some((title, detail, badge, cmd, enabled))
+    }
+
+    pub(crate) fn remote_update(&mut self, ctx: &Context, command: &str) {
+        if !self.online
+            || !self.view.is_object()
+            || self.waiting_for_view()
+            || self.binding_pin()
+            || !matches!(command, "check" | "install" | "cancel")
+        {
+            return;
+        }
+        let mut b = self.envelope("update", "");
+        b["action"]["command"] = json!(command);
+        if command == "install" {
+            let target = txt(&self.view["hostUpdate"]["target"]);
+            let current = txt(&self.view["hostUpdate"]["current"]);
+            let label = if !target.is_empty() {
+                format!("v{current} → v{target}")
+            } else if !current.is_empty() {
+                format!("v{current}")
+            } else {
+                String::new()
+            };
+            self.confirm = Some((label, b));
+            return;
+        }
+        self.send(ctx, b);
+    }
+
     fn action(&mut self, ctx: &Context, kind: &str, value: &str) {
         if !self.online || !self.view.is_object() {
             return;
@@ -1199,9 +1362,10 @@ impl Link {
                 || !self.view.is_object()
                 || self.target != b["device"]
                 || txt(&b["pin"]) != self.pin
-                || action["scope"] != self.view["scope"]
-                || action["turn"] != self.view["turn"]
-                || action["approval"] != self.view["approval"])
+                || (action["kind"] != "update"
+                    && (action["scope"] != self.view["scope"]
+                        || action["turn"] != self.view["turn"]
+                        || action["approval"] != self.view["approval"])))
         {
             self.confirm = None;
             self.error = l(
@@ -1266,6 +1430,10 @@ impl Link {
                     Art::Write,
                     l("在电脑上新建对话？", "Start a new desktop chat?"),
                 ),
+                "update" => (
+                    Art::Globe,
+                    l("远程更新这台电脑？", "Update this computer remotely?"),
+                ),
                 _ => (
                     Art::Terminal,
                     l("停止电脑上的当前任务？", "Stop the desktop task?"),
@@ -1277,6 +1445,7 @@ impl Link {
             "send" if matches!(txt(&action["kind"]), "allow" | "deny") => {
                 txt(&self.view["request"])
             }
+            "send" if action["kind"] == "update" => &title,
             "send" => txt(&self.view["title"]),
             "logout" => l(
                 "本机将断开连接并撤销共享。",
@@ -1291,6 +1460,10 @@ impl Link {
             "remove" if friend.is_some_and(|f| f["accepted"] == true) => Some(l(
                 "双方的连接和共享权限都会撤销。",
                 "This ends connections and revokes device sharing in both directions.",
+            )),
+            "send" if action["kind"] == "update" => Some(l(
+                "电脑端将自动校验签名与 SHA-256 并重启；如有运行中任务、终端或草稿，下载完成后会暂停等待空闲。",
+                "The PC verifies the signature and SHA-256 before restarting. Active tasks, terminals or drafts pause restart until idle.",
             )),
             "revoke" => Some(l(
                 "这台设备将无法继续同步，已有共享权限会被撤销。",
@@ -1478,6 +1651,24 @@ impl Link {
                         && button(ui, l("停止任务", "Stop"), false)
                     {
                         self.action(&ctx, "stop", "")
+                    }
+                    if !shared
+                        && !self.binding_pin()
+                        && let Some((title, detail, badge, cmd, enabled)) =
+                            Self::host_update_summary(&self.view, en)
+                    {
+                        let label = if matches!(cmd, "install" | "cancel") {
+                            title.clone()
+                        } else {
+                            format!("{badge} · {detail}")
+                        };
+                        if ui
+                            .add_enabled(enabled && self.online, egui::Button::new(label))
+                            .on_hover_text(format!("{title}\n{detail}"))
+                            .clicked()
+                        {
+                            self.remote_update(&ctx, cmd);
+                        }
                     }
                 });
                 if let Some(id) = skin::thread_menu(ui, en, &self.target, &self.view) {

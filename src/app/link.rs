@@ -362,6 +362,25 @@ async fn linked_thread_titles_match_the_host_without_sending_search_excerpts() {
     assert_eq!(state["threads"][0]["title"], state["title"]);
     assert!(!state.to_string().contains("more context for search"));
 }
+
+#[tokio::test]
+async fn host_update_status_is_owner_only() {
+    let (engine, _rx) = crate::engine::Engine::test_channel();
+    let mut c = Chat::with_engine(engine, &Settings::default());
+    c.active.id = "demo".into();
+    let settings = Settings::default();
+    let watchers = [
+        json!({"id":"own","pin":"demo","owner":true}),
+        json!({"id":"friend","pin":"demo","owner":false}),
+    ];
+    let update = json!({"current":crate::update::VERSION,"state":"available","target":"9.9.9","size":9800000});
+    let state = build_snapshot(&mut c, &settings, &watchers, &[], &update);
+    assert_eq!(
+        state["private"]["own"]["view"]["hostUpdate"]["target"],
+        "9.9.9"
+    );
+    assert!(state["private"]["friend"]["view"]["hostUpdate"].is_null());
+}
 #[tokio::test]
 async fn remote_subagent_labels_match_the_desktop_and_keep_task_details() {
     let (engine, _rx) = crate::engine::Engine::test_channel();
@@ -550,10 +569,36 @@ impl App {
             self.link_open = true;
         }
     }
-    fn remote(&mut self, watchers: &[V], envelope: &V, file: Option<&str>) -> bool {
+    fn remote(&mut self, ctx: &Context, watchers: &[V], envelope: &V, file: Option<&str>) -> bool {
         let a = &envelope["action"];
         let pin = envelope["pin"].as_str().unwrap_or_default();
         let source = envelope["source"].as_str().unwrap_or_default();
+        if a["kind"] == "update" {
+            let Some(command) = a["command"].as_str() else {
+                return false;
+            };
+            let is_owner = envelope["from"].is_string()
+                && envelope["from"] == self.devices.session["user"]
+                && watchers
+                    .iter()
+                    .any(|w| w["id"] == source && w["owner"] == true);
+            if file.is_some() || !is_owner {
+                return false;
+            }
+            let blocker = self.restart_blocker();
+            if self.updater.remote_command(ctx, command, blocker) {
+                self.last_host_update = None;
+                self.devices.prioritize_publish();
+                self.notice = match command {
+                    "install" => tr("Link · 已收到远端更新指令", "Link · Remote update started"),
+                    "cancel" => tr("Link · 已取消远端更新", "Link · Remote update cancelled"),
+                    _ => tr("Link · 正在远端检查更新…", "Link · Checking for updates…"),
+                }
+                .into();
+                return true;
+            }
+            return false;
+        }
         let settings = &self.settings;
         if a["kind"] == "delete" {
             let Some(id) = a["targetId"].as_str().filter(|id| !id.is_empty()) else {
@@ -705,7 +750,7 @@ impl App {
                 }
                 false
             } else {
-                self.remote(&watchers, &action, None)
+                self.remote(ctx, &watchers, &action, None)
             };
             self.chat.record_link_result(&action, ok);
             if ok && action["from"].is_string() && action["from"] == self.devices.session["user"] {
@@ -735,7 +780,7 @@ impl App {
                 continue;
             };
             self.devices.prioritize_publish();
-            let accepted = self.remote(&watchers, &action, Some(file.path()));
+            let accepted = self.remote(ctx, &watchers, &action, Some(file.path()));
             self.chat.record_link_result(&action, accepted);
             if accepted {
                 file.keep();
@@ -748,6 +793,20 @@ impl App {
                 .into();
             }
         }
+        let host_update = self.updater.summary(self.restart_blocker());
+        let update_key = host_update.to_string();
+        let update_state = host_update["state"].as_str().unwrap_or_default();
+        let changed = match &self.last_host_update {
+            None => !watchers.is_empty(),
+            Some((prev, at)) if prev != &update_key => {
+                update_state != "downloading" || at.elapsed() >= Duration::from_millis(500)
+            }
+            _ => false,
+        };
+        if changed && !watchers.is_empty() {
+            self.last_host_update = Some((update_key, Instant::now()));
+            self.devices.prioritize_publish();
+        }
         let chat = &mut self.chat;
         if !watchers.is_empty() {
             self.devices
@@ -758,14 +817,43 @@ impl App {
         }
         let settings = &self.settings;
         self.devices.publish(ctx, || {
-            build_snapshot(chat, settings, &watchers, &self.cache_models)
+            build_snapshot(chat, settings, &watchers, &self.cache_models, &host_update)
+        });
+    }
+
+    pub(super) fn publish_host_update(&mut self, ctx: &Context) {
+        let watchers = self.devices.watchers().to_vec();
+        if watchers.is_empty() {
+            return;
+        }
+        let host_update = self.updater.summary(self.restart_blocker());
+        let update_key = host_update.to_string();
+        if self
+            .last_host_update
+            .as_ref()
+            .is_some_and(|(prev, _)| prev == &update_key)
+        {
+            return;
+        }
+        self.last_host_update = Some((update_key, Instant::now()));
+        self.devices.prioritize_publish();
+        let chat = &mut self.chat;
+        let settings = &self.settings;
+        self.devices.publish(ctx, || {
+            build_snapshot(chat, settings, &watchers, &self.cache_models, &host_update)
         });
     }
 }
 
 #[cfg(test)]
 fn shared_snapshot(chat: &mut Chat, settings: &Settings, watchers: &[V]) -> V {
-    build_snapshot(chat, settings, watchers, &settings.models())
+    build_snapshot(
+        chat,
+        settings,
+        watchers,
+        &settings.models(),
+        &json!({"current":crate::update::VERSION,"state":"idle"}),
+    )
 }
 
 fn build_snapshot(
@@ -773,6 +861,7 @@ fn build_snapshot(
     settings: &Settings,
     watchers: &[V],
     pool_models: &[String],
+    host_update: &V,
 ) -> V {
     let mut main = if chat.temporary {
         // The first, public frame is shown before a private subscription is
@@ -846,6 +935,9 @@ fn build_snapshot(
             })
         };
         view["threads"] = controllers.clone();
+        if owner && host_update.is_object() {
+            view["hostUpdate"] = host_update.clone();
+        }
         if owner && let Some(epoch) = chat.link_lifetimes.get(source) {
             view["temporarySupported"] = true.into();
             view["deleteSupported"] = true.into();

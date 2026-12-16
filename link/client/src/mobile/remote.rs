@@ -112,6 +112,7 @@ enum PickerAction {
     Delete(String),
     Open(String),
     Rewind,
+    Update(&'static str),
 }
 fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction> {
     let view = &link.view;
@@ -166,6 +167,23 @@ fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction
                                 }
                             }
                             return;
+                        }
+                        if !projects
+                            && let Some((title, detail, badge, cmd, enabled)) =
+                                Link::host_update_summary(view, en)
+                            && folder_item(
+                                ui,
+                                Art::Globe,
+                                &title,
+                                &detail,
+                                &badge,
+                                enabled && link.online && !link.waiting_for_view(),
+                            )
+                        {
+                            choice = Some(PickerAction::Update(cmd));
+                            if cmd == "install" {
+                                dismiss(ui.ctx());
+                            }
                         }
                         if !array(&view["projects"]).is_empty()
                             && folder_item(
@@ -1516,6 +1534,7 @@ impl Link {
                         }
                     }
                     Some(PickerAction::Rewind) => self.request_rewind(&ctx),
+                    Some(PickerAction::Update(cmd)) => self.remote_update(&ctx, cmd),
                     None => {}
                 }
             } else {

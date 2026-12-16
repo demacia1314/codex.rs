@@ -607,11 +607,30 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
                 | "settings"
                 | "fork"
                 | "delete"
+                | "update"
         ) || action.to_string().len() > 20000
         {
             return Err(BAD);
         }
         let pin = subscriptions::action_pin(h, me, device, b, &consent)?;
+        if kind == "update" {
+            let cmd = field(action, "command", 16)?;
+            if !consent.is_empty()
+                || !matches!(cmd, "check" | "install" | "cancel")
+                || action.get("attachment").is_some()
+                || action.get("preferences").is_some()
+                || action.as_object().is_none_or(|m| {
+                    m.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "kind" | "command" | "scope" | "thread" | "turn" | "approval" | "text"
+                        )
+                    })
+                })
+            {
+                return Err(if !consent.is_empty() { DENY } else { BAD });
+            }
+        }
         if kind == "delete" {
             let id = field(action, "targetId", 96)?;
             if !consent.is_empty()
@@ -1703,5 +1722,119 @@ mod tests {
         assert!(!auth.admin);
         call(&app, &json!({"op":"logout"}), &token, "").unwrap();
         assert!(identity(&app.lock().unwrap().db, &token).is_err());
+    }
+
+    #[test]
+    fn remote_update_is_owner_only_and_rejects_unknown_commands() {
+        let app = boot();
+        let inv1 = admin_request(&app, "invite", json!({})).unwrap()["code"].clone();
+        let inv2 = admin_request(&app, "invite", json!({})).unwrap()["code"].clone();
+        let pc = call(
+            &app,
+            &json!({"op":"register","user":"alice","password":"validpassword","label":"PC","invite":inv1}),
+            "",
+            "ip1",
+        )
+        .unwrap();
+        let pc_tok = pc["token"].as_str().unwrap().to_string();
+        let pc_id = pc["id"].as_str().unwrap().to_string();
+        let phone = call(
+            &app,
+            &json!({"op":"login","user":"alice","password":"validpassword","label":"Phone"}),
+            "",
+            "ip1",
+        )
+        .unwrap();
+        let phone_tok = phone["token"].as_str().unwrap().to_string();
+        let bob = call(
+            &app,
+            &json!({"op":"register","user":"bob","password":"validpassword","label":"BobPhone","invite":inv2}),
+            "",
+            "ip2",
+        )
+        .unwrap();
+        let bob_tok = bob["token"].as_str().unwrap().to_string();
+
+        // Bring PC online and publish a desktop view.
+        call(
+            &app,
+            &json!({"op":"publish","view":{"title":"Desk","independent":true,"threads":[]}}),
+            &pc_tok,
+            "ip1",
+        )
+        .unwrap();
+        // Owner can send valid remote update commands.
+        call(&app, &json!({"op":"sync","watch":pc_id}), &phone_tok, "ip1").unwrap();
+        call(
+            &app,
+            &json!({"op":"send","device":pc_id,"pin":"","action":{"kind":"update","command":"check"}}),
+            &phone_tok,
+            "ip1",
+        )
+        .unwrap();
+        call(
+            &app,
+            &json!({"op":"send","device":pc_id,"pin":"","action":{"kind":"update","command":"install"}}),
+            &phone_tok,
+            "ip1",
+        )
+        .unwrap();
+        // Unknown command is rejected.
+        assert_eq!(
+            call(
+                &app,
+                &json!({"op":"send","device":pc_id,"pin":"","action":{"kind":"update","command":"exec"}}),
+                &phone_tok,
+                "ip1",
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Friend cannot trigger remote update even with level-2 chat consent.
+        call(
+            &app,
+            &json!({"op":"request","user":"alice"}),
+            &bob_tok,
+            "ip2",
+        )
+        .unwrap();
+        call(&app, &json!({"op":"accept","user":"bob"}), &pc_tok, "ip1").unwrap();
+        call(
+            &app,
+            &json!({"op":"grant","user":"bob","level":2}),
+            &pc_tok,
+            "ip1",
+        )
+        .unwrap();
+        call(
+            &app,
+            &json!({"op":"connect","device":pc_id}),
+            &bob_tok,
+            "ip2",
+        )
+        .unwrap();
+        let sync = call(&app, &json!({"op":"sync"}), &pc_tok, "ip1").unwrap();
+        let req = sync["links"][0]["request"].as_str().unwrap().to_string();
+        let bob_id = bob["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            &json!({"op":"permit","device":bob_id,"request":req}),
+            &pc_tok,
+            "ip1",
+        )
+        .unwrap();
+        call(&app, &json!({"op":"sync","watch":pc_id}), &bob_tok, "ip2").unwrap();
+        assert_eq!(
+            call(
+                &app,
+                &json!({"op":"send","device":pc_id,"pin":"","action":{"kind":"update","command":"install"}}),
+                &bob_tok,
+                "ip2",
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
     }
 }

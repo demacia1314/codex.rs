@@ -2,16 +2,37 @@
 use super::*;
 use std::borrow::Cow;
 
-// CommonMark treats \( and \[ as escaped punctuation. Translate paired math
-// delimiters before parsing, leaving code, links and literal backslashes alone.
-pub(super) fn delimiters(src: &str) -> Cow<'_, str> {
-    if !src.contains(r"\(")
-        && !src.contains(r"\[")
-        && !src
-            .as_bytes()
-            .windows(2)
-            .any(|b| b[0] == b'$' && b[1].is_ascii_digit())
+fn looks_like_inline_math(before: Option<u8>, body: &str, after: Option<u8>) -> bool {
+    if body.is_empty()
+        || body.len() > 300
+        || body.starts_with(char::is_whitespace)
+        || body.ends_with(char::is_whitespace)
+        || body.contains(['\n', '，', '。', '、', '；', '"', '\'', ';', '`', '$'])
+        || body.contains("&&")
+        || body.contains("||")
+        || body.contains("===")
     {
+        return false;
+    }
+    if before.is_some_and(|b| b == b'$' || b == b'\\' || b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if after.is_some_and(|b| b == b'$' || b == b'_' || b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if body.as_bytes()[0].is_ascii_digit()
+        && body.contains(char::is_whitespace)
+        && !body.contains(['\\', '^', '_', '=', '+', '-', '*', '/', '<', '>', '(', ')'])
+    {
+        return false;
+    }
+    true
+}
+
+// CommonMark treats \( and \[ as escaped punctuation. Translate paired math
+// delimiters before parsing, leaving code, links, shell variables and currency alone.
+pub(super) fn delimiters(src: &str) -> Cow<'_, str> {
+    if !src.contains(r"\(") && !src.contains(r"\[") && !src.contains('$') {
         return Cow::Borrowed(src);
     }
     let mut out = String::new();
@@ -21,19 +42,31 @@ pub(super) fn delimiters(src: &str) -> Cow<'_, str> {
         while let Some(i) = s[p..].find(['\\', '$']).map(|n| p + n) {
             out.push_str(&s[p..i]);
             if s.as_bytes()[i] == b'$' {
-                let rest = &s[i + 1..];
-                // Don't let a price consume the opening $ of a later formula.
-                // Leave $2$, $2x$ and $2 + 1$ untouched.
-                if rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    && !s[..i].ends_with('$')
-                    && !rest.split_once('$').is_some_and(|(formula, after)| {
-                        !formula.contains(['\n', '，', '。', '、', '；'])
-                            && !formula.ends_with(char::is_whitespace)
-                            && !after.starts_with(|c: char| c.is_ascii_digit())
-                    })
-                {
-                    out.push('\\');
+                // Leave display math `$$...$$` untouched.
+                if s.as_bytes().get(i + 1) == Some(&b'$') {
+                    if let Some(close) = s[i + 2..].find("$$").map(|n| i + 2 + n) {
+                        out.push_str(&s[i..close + 2]);
+                        p = close + 2;
+                        continue;
+                    }
+                    out.push_str("$$");
+                    p = i + 2;
+                    continue;
                 }
+                let before = i.checked_sub(1).map(|k| s.as_bytes()[k]);
+                let rest = &s[i + 1..];
+                if let Some((body, tail)) = rest.split_once('$') {
+                    let after = tail.as_bytes().first().copied();
+                    if looks_like_inline_math(before, body, after) {
+                        out.push('$');
+                        out.push_str(body);
+                        out.push('$');
+                        p = i + 1 + body.len() + 1;
+                        continue;
+                    }
+                }
+                // Escape standalone or shell/currency `$` so CommonMark math never eats it.
+                out.push('\\');
                 out.push('$');
                 p = i + 1;
                 continue;

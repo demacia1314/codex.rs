@@ -260,6 +260,7 @@ pub struct Updater {
     pub state: State,
     pub offer: Option<Package>,
     pub dismissed: bool,
+    pub auto_install: bool,
     pub since: Option<Instant>,
     cleanup_started: bool,
     next: Option<Instant>,
@@ -364,7 +365,112 @@ impl Updater {
         }
         Ok(())
     }
+    pub fn summary(&self, blocker: Option<&str>) -> serde_json::Value {
+        let state = match &self.state {
+            State::Idle => "idle",
+            State::Checking => "checking",
+            State::CheckFailed => "checkFailed",
+            State::Current => "current",
+            State::Available(_) => "available",
+            State::Downloading(..) => "downloading",
+            State::Verifying => "verifying",
+            State::Ready(..) => "ready",
+            State::Installing => "installing",
+            State::Restarting => "restarting",
+            State::Failed(_) => "failed",
+        };
+        let mut out = serde_json::json!({
+            "current": VERSION,
+            "state": state,
+        });
+        if let Some(offer) = &self.offer {
+            out["target"] = serde_json::json!(offer.version.to_string());
+            out["size"] = serde_json::json!(offer.download_size());
+            if offer.download_size() < offer.size {
+                out["delta"] = true.into();
+            }
+        }
+        if let State::Downloading(received, total) = self.state {
+            out["received"] = serde_json::json!(received);
+            out["total"] = serde_json::json!(total);
+        }
+        if matches!(self.state, State::Ready(..))
+            && let Some(reason) = blocker
+        {
+            out["blocker"] = serde_json::json!(reason);
+        }
+        if let State::Failed(message) = &self.state {
+            let short: String = message.chars().take(160).collect();
+            out["error"] = serde_json::json!(short);
+        }
+        if self.auto_install {
+            out["auto"] = true.into();
+        }
+        out
+    }
+
+    pub fn remote_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: &str,
+        blocker: Option<&str>,
+    ) -> bool {
+        match command {
+            "cancel" => {
+                self.auto_install = false;
+                self.cancel();
+                true
+            }
+            "check" => {
+                self.auto_install = false;
+                if matches!(
+                    self.state,
+                    State::Checking
+                        | State::Downloading(..)
+                        | State::Verifying
+                        | State::Installing
+                        | State::Restarting
+                ) {
+                    return true;
+                }
+                if matches!(self.state, State::Ready(..)) {
+                    return true;
+                }
+                self.offer = None;
+                self.state = State::Idle;
+                self.start(ctx);
+                true
+            }
+            "install" => {
+                self.auto_install = true;
+                match &self.state {
+                    State::Ready(..) => {
+                        if blocker.is_none() {
+                            self.start(ctx);
+                        }
+                        true
+                    }
+                    State::Idle
+                    | State::Current
+                    | State::CheckFailed
+                    | State::Failed(_)
+                    | State::Available(_) => {
+                        self.start(ctx);
+                        true
+                    }
+                    State::Checking
+                    | State::Downloading(..)
+                    | State::Verifying
+                    | State::Installing
+                    | State::Restarting => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
     pub fn cancel(&mut self) {
+        self.auto_install = false;
         if matches!(self.state, State::Installing | State::Restarting) {
             return;
         }
@@ -391,11 +497,20 @@ impl Updater {
                         self.since = Some(Instant::now());
                     }
                     State::Ready(..) => self.since = Some(Instant::now()),
-                    State::Current | State::CheckFailed => self.offer = None,
+                    State::Current | State::CheckFailed => {
+                        self.offer = None;
+                        self.auto_install = false;
+                    }
+                    State::Failed(_) => {
+                        self.auto_install = false;
+                    }
                     _ => {}
                 }
                 self.state = state;
             }
+        }
+        if self.auto_install && matches!(self.state, State::Available(_)) {
+            self.start(ctx);
         }
         if automatic
             && !cfg!(feature = "ui-smoke")

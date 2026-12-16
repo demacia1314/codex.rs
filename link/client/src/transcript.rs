@@ -935,6 +935,25 @@ mod math_checks {
         assert_eq!(math::inline(invalid), invalid);
         let deep = format!("{}x{}", "{".repeat(128), "}".repeat(128));
         assert_eq!(math::inline(&deep), deep);
+
+        // Shell/awk variables and unescaped `$` must never turn into inline math or lose `$`.
+        let shell = r#"awk -F: '$6 ~ /^\// {print $1 ":" $3 ":" $6}' && do [ -e "$d" ] && { echo ===$d; ls -lad "$d"; find "$d""#;
+        let shell_norm = math::delimiters(shell);
+        let shell_parts = split(&shell_norm);
+        assert!(
+            !shell_parts
+                .iter()
+                .any(|p| matches!(p, Part::Mark(Md::InlineMath(_) | Md::DisplayMath(_)))),
+            "shell variables misparsed as math: {shell_parts:?}"
+        );
+        let reconstructed: String = shell_parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert!(reconstructed.contains("$6") && reconstructed.contains("$d"));
     }
 
     #[test]

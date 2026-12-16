@@ -61,7 +61,7 @@ $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.9-1';
+const pocketBuild='0.9.10-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -398,6 +398,7 @@ function leave() {
     ? {...replySelection,panel:null} : undefined;
   clearReplySelection();
   resetBranch();
+  lastHostUpdateState = '';
   forkButton.hidden=true;
   $("#temporary").hidden=true;
   document.body.classList.remove('canFork');
@@ -675,9 +676,49 @@ function userLinks(node,text){
   }
   literalLinks(node,text.slice(start));
 }
+function isInlineMath(body, before, after) {
+  if (!body || body.length > 300 || /^\s|\s$/.test(body)) return false;
+  if (/[\n"'`;$，。、；]|&&|\|\||===/.test(body)) return false;
+  if (before && /[\\$A-Za-z0-9]/.test(before)) return false;
+  if (after && /[$_A-Za-z0-9]/.test(after)) return false;
+  if (/^\d/.test(body) && /\s/.test(body) && !/[\\^_=+\-*/<>()]/.test(body)) return false;
+  return true;
+}
+function renderMath(node, text, display) {
+  const math = el(display ? 'div':'span','','math');
+  const formula = text.replace(/^\$+|\$+$/g,'').replace(/\\int\b|\\int(?=_)/g,'∫')
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'$1⁄$2').replace(/\\,/g,' ')
+    .replace(/\\times\b/g,'×').replace(/\\sqrt\{([^{}]+)\}/g,'√($1)');
+  for (const part of formula.split(/([_^](?:\{[^{}]{1,40}\}|[A-Za-z0-9]))/g)) {
+    if (/^[_^]./.test(part)) math.append(el(part[0] === '^'?'sup':'sub',part.slice(1).replace(/[{}]/g,'')));
+    else math.append(document.createTextNode(part));
+  }
+  node.append(math);
+}
 // Render a small, safe subset of Markdown. Model output never becomes HTML.
 function inline(node,s) {
-  const re = /(\[[^\]\n]{1,1024}\]\((?:<[^>\n]{1,4096}>|(?:[^\s()\n]|\([^\s()\n]*\)){1,4096})\)|\$\$[^\n$]{1,400}\$\$|\$[^\n$]{1,300}\$|\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  const re = /(\[[^\]\n]{1,1024}\]\((?:<[^>\n]{1,4096}>|(?:[^\s()\n]|\([^\s()\n]*\)){1,4096})\)|\$\$[^\n$]{1,400}\$\$|\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  const emitText = segment => {
+    if (!segment.includes('$')) { literalLinks(node, segment); return; }
+    let pos = 0;
+    while (pos < segment.length) {
+      const open = segment.indexOf('$', pos);
+      if (open < 0) { literalLinks(node, segment.slice(pos)); return; }
+      const close = segment.indexOf('$', open + 1);
+      if (close < 0) { literalLinks(node, segment.slice(pos)); return; }
+      const before = open > 0 ? segment[open - 1] : '';
+      const after = close + 1 < segment.length ? segment[close + 1] : '';
+      const body = segment.slice(open + 1, close);
+      if (isInlineMath(body, before, after)) {
+        if (open > pos) literalLinks(node, segment.slice(pos, open));
+        renderMath(node, segment.slice(open, close + 1), false);
+        pos = close + 1;
+      } else {
+        literalLinks(node, segment.slice(pos, open + 1));
+        pos = open + 1;
+      }
+    }
+  };
   for (const text of s.split(re)) {
     if(text.startsWith('[')&&text.includes('](')&&text.endsWith(')')){
       const at=text.indexOf('](');
@@ -692,17 +733,9 @@ function inline(node,s) {
       else code.textContent=value;
       node.append(code);
     }
-    else if (text.length>2 && text.startsWith('$') && text.endsWith('$')) {
-      const math = el(text.startsWith('$$') ? 'div':'span','','math');
-      const formula = text.replace(/^\$+|\$+$/g,'').replace(/\\int\b|\\int(?=_)/g,'∫')
-        .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'$1⁄$2').replace(/\\,/g,' ')
-        .replace(/\\times\b/g,'×').replace(/\\sqrt\{([^{}]+)\}/g,'√($1)');
-      for (const part of formula.split(/([_^](?:\{[^{}]{1,40}\}|[A-Za-z0-9]))/g)) {
-        if (/^[_^]./.test(part)) math.append(el(part[0] === '^'?'sup':'sub',part.slice(1).replace(/[{}]/g,'')));
-        else math.append(document.createTextNode(part));
-      }
-      node.append(math);
-    } else literalLinks(node,text);
+    else if (text.length>4 && text.startsWith('$$') && text.endsWith('$$')) {
+      renderMath(node, text, true);
+    } else emitText(text);
   }
 }
 function prose(node,text) {
@@ -779,6 +812,25 @@ function codeBlock(info, text) {
   return block;
 }
 
+function failureTitle(reason) {
+  const map = {
+    AUTH: t('服务未授权，请检查登录状态或密钥','Check your sign-in or API key.'),
+    ACCESS: t('没有使用此服务或模型的权限','This service or model is not available to this account.'),
+    LIMIT: t('已达到用量限制，请检查服务额度','Usage limit reached. Check your service allowance.'),
+    RATE: t('请求过于频繁，请稍后重试','Rate limited. Try again later.'),
+    BUSY: t('服务繁忙，请稍后重试','Service busy. Try again later.'),
+    MODEL: t('找不到所选模型，请检查模型 ID','Model unavailable. Check the model ID.'),
+    ENDPOINT: t('找不到服务地址，请检查基础地址和协议','Service unavailable. Check the base URL and API type.'),
+    AUDIO: t('服务拒绝了语音请求，请选择支持原生音频输入的模型和接口。','Voice request rejected. Choose a model and endpoint supporting native audio input.'),
+    INPUT: t('服务未接受本次输入，请检查模型和协议','Request rejected. Check the model and API type.'),
+    LENGTH: t('已超出上下文窗口，请精简输入或新建对话','Context full. Shorten the input or start a new chat.'),
+    PARTIAL: t('回复未完成，已保留收到的内容','Reply incomplete. Received content was kept.'),
+    LINK: t('未能连接模型服务，请检查网络和代理','Could not connect. Check the network and proxy.'),
+    UNKNOWN: t('本轮未完成，请核对服务设置后重试','This turn did not finish. Check your provider and retry.'),
+  };
+  return reason && map[reason] ? `[${reason}] ${map[reason]}` : t('本轮执行失败','Turn failed');
+}
+
 function format(row, node, historical=false) {
   const text = String(row.text || '');
   if(row.user){
@@ -803,7 +855,7 @@ function format(row, node, historical=false) {
   node.replaceChildren();
   node.classList.toggle('me', !!row.user);
   if (row.kind==='interrupted' || row.kind==='failed' || row.kind==='missing') {
-    const title = row.kind==='failed' ? t('本轮执行失败','Turn failed')
+    const title = row.kind==='failed' ? failureTitle(row.reason)
       : row.kind==='interrupted' ? t('本轮已中断','Turn interrupted')
       : t('本轮已结束，未收到最终回复','Turn ended without a final reply');
     node.append(el('div',title,'turnNotice '+row.kind));
@@ -900,6 +952,7 @@ function render() {
   }
   showPrefs();
   syncThreadChoices();
+  syncHostUpdate();
   $('#progress').hidden=!view.busy || !!pinned;
   const count=Number.isSafeInteger(view.queuedCount) && view.queuedCount>0 ? view.queuedCount : 0;
   const phase=count?'Queued':(view.stats?.phase||'Thinking');
@@ -1368,8 +1421,91 @@ function startChat(temporary=false) {
     empty.hidden=buttons.some(b=>!b.hidden);
   };
 }
+let lastHostUpdateState = '';
+function hostUpdateInfo() {
+  const u = view?.hostUpdate;
+  if (!u || typeof u !== 'object' || !control) return null;
+  const st = String(u.state || 'idle');
+  const cur = u.current ? 'v' + u.current : '';
+  const tgt = u.target ? 'v' + u.target : '';
+  const size = Number(u.size) || 0;
+  const rec = Number(u.received) || 0;
+  const tot = Number(u.total) || size;
+  const sz = size > 0 ? (size / 1048576).toFixed(1) + ' MiB' : '';
+  if (st === 'checking') return {title: t('正在检查电脑更新…','Checking desktop update…'), detail: cur, cmd: 'cancel', enabled: true};
+  if (st === 'available') return {title: t('远程更新到 ','Update PC to ') + tgt, detail: [cur, sz].filter(Boolean).join(' · '), cmd: 'install', enabled: true};
+  if (st === 'downloading') {
+    const pct = tot > 0 ? Math.min(100, Math.floor(rec * 100 / tot)) : 0;
+    return {title: t('电脑正在下载更新 ','Downloading update ') + pct + '%', detail: tgt || cur, cmd: 'cancel', enabled: true};
+  }
+  if (st === 'verifying') return {title: t('电脑正在校验更新包…','Verifying update…'), detail: tgt || cur, cmd: '', enabled: false};
+  if (st === 'ready') {
+    if (u.blocker) return {title: t('更新就绪 · 等待重启 ','Ready · ') + tgt, detail: String(u.blocker), cmd: 'install', enabled: true};
+    return {title: t('安装并重启电脑端 ','Install & restart PC ') + tgt, detail: t('已通过签名与 SHA-256 校验','Signed & verified'), cmd: 'install', enabled: true};
+  }
+  if (st === 'installing' || st === 'restarting') return {title: t('电脑正在安装并重启…','Desktop installing & restarting…'), detail: t('重启后将自动重连','Reconnects automatically'), cmd: '', enabled: false};
+  if (st === 'current') return {title: t('远程检查电脑更新','Check desktop updates'), detail: [cur, t('已是最新','Up to date')].filter(Boolean).join(' · '), cmd: 'check', enabled: true};
+  if (st === 'checkFailed' || st === 'failed') return {title: t('远程更新未完成','Desktop update failed'), detail: String(u.error || t('点此重试','Tap to retry')), cmd: 'check', enabled: true};
+  return {title: t('远程检查电脑更新','Check desktop updates'), detail: cur, cmd: 'check', enabled: true};
+}
+async function remoteUpdate(command) {
+  if (!connected || !control || !['check','install','cancel'].includes(command)) return;
+  if (command === 'install') {
+    const u = view?.hostUpdate || {};
+    const msg = t(
+      `确认远程更新这台电脑${u.target ? '到 v' + u.target : ''}？\n电脑端将校验签名与 SHA-256 并自动重启；如有运行中任务、终端或草稿，下载完成后会暂停等待空闲。`,
+      `Update this computer remotely${u.target ? ' to v' + u.target : ''}?\nThe PC verifies the signature and SHA-256 before restarting. Active tasks, terminals or drafts pause restart until idle.`
+    );
+    if (!confirm(msg)) return;
+  }
+  const req = envelope('update');
+  req.action.command = command;
+  try {
+    await rpc(req);
+    toast(command === 'install' ? t('已发送远程更新指令','Remote update requested')
+      : command === 'cancel' ? t('已取消远程更新','Remote update cancelled')
+      : t('已发送检查更新指令','Checking for desktop updates…'));
+    refresh();
+  } catch (e) {
+    toast(t('远程更新请求失败','Remote update request failed') + ' · ' + (e.status || 'NETWORK'));
+  }
+}
+function syncHostUpdate() {
+  const row = $('#hostUpdateRow');
+  const info = hostUpdateInfo();
+  if (info && view?.hostUpdate?.state) {
+    const st = view.hostUpdate.state;
+    if (st !== lastHostUpdateState) {
+      if (lastHostUpdateState && st === 'available' && view.hostUpdate.target)
+        toast(t('电脑发现新版本 v','Desktop update available: v') + view.hostUpdate.target);
+      else if (lastHostUpdateState && (st === 'installing' || st === 'restarting'))
+        toast(t('电脑正在安装更新并重启…','Desktop installing update & restarting…'));
+      else if (lastHostUpdateState && st === 'ready' && view.hostUpdate.blocker)
+        toast(String(view.hostUpdate.blocker));
+      lastHostUpdateState = st;
+    }
+  }
+  if (!row) return;
+  if (!info) { row.hidden = true; return; }
+  row.hidden = false;
+  row.disabled = !info.enabled || !connected;
+  row.querySelector('.optTitle').textContent = info.title;
+  row.querySelector('small').textContent = info.detail;
+  row.onclick = () => { if (info.cmd) remoteUpdate(info.cmd); };
+}
 function menu() {
   sheet(t('对话','Conversations'));
+  const upd = hostUpdateInfo();
+  if (upd) {
+    const row = el('button', '', 'choice');
+    row.id = 'hostUpdateRow';
+    const title = el('span', upd.title, 'optTitle');
+    const detail = el('small', upd.detail);
+    row.append(el('i', '', 'px network'), title, detail);
+    row.disabled = !upd.enabled || !connected;
+    row.onclick = () => { if (upd.cmd) remoteUpdate(upd.cmd); };
+    $('#contents').append(row);
+  }
   if(projectChoices().length && connected && !branch && !pending) {
     const row=option(t('在项目中新建','New chat in project'),currentProject()?.name,()=>startChat());
     row.id='chooseProject';
@@ -1393,6 +1529,7 @@ function menu() {
   list.id='threadChoices';
   $('#contents').append(list);
   syncThreadChoices();
+  syncHostUpdate();
 }
 const taskNames=new Map([
   ['running',t('运行中','Running')],['review',t('待确认','Review')],
@@ -1518,6 +1655,7 @@ async function completeLogout(id){
 }
 function logout(remote) {
   resetBranch();
+  lastHostUpdateState = '';
   if(deletion){clearTimeout(deletion.timer);deletion=null;}
   const old=session;
   ++loginAttempt;
@@ -1755,6 +1893,7 @@ async function pollOnce(g,reread=false) {
         if (branch && view.forkAck?.id===branch.id && branch.device===device && branch.source===pin && view.thread===pin) {
           const target = view.forkAck.thread, restore=branch.restore;
           resetBranch();
+  lastHostUpdateState = '';
           if (control && view.forkAck.accepted===true && typeof target==='string' && target!==pin && /^[\w-]{1,96}$/.test(target) && !target.startsWith('draft-')) {
             if(restore && !drafts.has(device+'/'+target))keepDraft(device+'/'+target,{text:restore});
             return select(device,target);
