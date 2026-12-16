@@ -514,7 +514,7 @@ impl Chat {
         if self.pool {
             for name in files.iter().filter(|s| crate::media::audio(s)) {
                 if let Some(clip) = codex_link::voice::Clip::register(name) {
-                    self.live_voice.push_back(clip);
+                    self.live_voice.push_front(clip);
                     self.live_voice.truncate(4);
                 }
             }

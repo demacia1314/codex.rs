@@ -605,7 +605,7 @@ impl Link {
                         if capture.id >= 1 << 48
                             && let Some(clip) = crate::voice::Clip::register(txt(&v[2]))
                         {
-                            capture.live_notes.push_back(clip);
+                            capture.live_notes.push_front(clip);
                             capture.live_notes.truncate(4);
                         }
                         capture.released_note = Some(capture.id);

@@ -27,6 +27,7 @@ mod instructions;
 mod interactions;
 mod link;
 mod native_picker;
+mod notice;
 #[cfg(feature = "ui-smoke")]
 mod scroll_probe;
 use native_picker::{FileAction, Pick};
@@ -104,6 +105,7 @@ pub struct App {
     rewind: Option<(String, String, usize)>,
     cache: CommonMarkCache,
     notice: String,
+    notice_tray: notice::Tray,
     media_export: Option<attachments::Export>,
     voice: Option<voice::Session>,
     discovery: Option<providers::Discovery>,
@@ -186,6 +188,7 @@ impl App {
             remember_full: true,
             cache: CommonMarkCache::default(),
             notice: String::new(),
+            notice_tray: Default::default(),
             media_export: None,
             voice: None,
             discovery: None,
@@ -246,42 +249,6 @@ impl App {
                 .workspace_access
                 .clone_from(&self.settings.workspace_access);
             self.persist();
-        }
-    }
-
-    fn navigation_feedback(&mut self, ctx: &Context) {
-        let Some((target, reason)) = &self.chat.navigation_error else {
-            return;
-        };
-        let mut retry = false;
-        let mut close = false;
-        TopBottomPanel::top("navigation-error")
-            .frame(Frame::NONE.inner_margin(Margin::symmetric(12, 5)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = tool(ui, Icon::X, tr("关闭", "Dismiss")).clicked();
-                        retry = ui.pixel_button(tr("重试", "Retry")).clicked();
-                        let caption = format!(
-                            "{} · {}",
-                            tr("未能打开对话", "Could not open chat"),
-                            target.title
-                        );
-                        ui.add(
-                            Label::new(RichText::new(caption).color(ui.visuals().warn_fg_color))
-                                .truncate(),
-                        )
-                        .on_hover_text(format!("{}\n{reason}", target.title));
-                    });
-                });
-            });
-        if close {
-            self.chat.navigation_error = None;
-        } else if retry && let Some((thread, _)) = self.chat.navigation_error.take() {
-            self.chat.navigate(thread);
-            if self.chat.loading.is_none() {
-                self.reset_view();
-            }
         }
     }
 
@@ -551,42 +518,12 @@ impl App {
         self.header(ctx);
         if self.page == Page::Chat {
             self.update_banner(ctx);
-            self.navigation_feedback(ctx);
         }
         if self.page != self.previous {
             self.entered = Instant::now();
             self.previous = self.page;
         }
-        if !self.notice.is_empty()
-            || !self.chat.error.is_empty() && (self.page == Page::Chat || self.page.is_plugins())
-        {
-            TopBottomPanel::top("notice")
-                .frame(Frame::NONE.inner_margin(10))
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if tool(ui, Icon::X, crate::i18n::text("关闭")).clicked() {
-                            if self.notice.is_empty() {
-                                self.chat.error.clear();
-                            } else {
-                                self.notice.clear();
-                            }
-                        }
-                        if !self.chat.ready
-                            && !self.chat.waiting("initialize")
-                            && ui.pixel_button(crate::i18n::text("重连")).clicked()
-                        {
-                            self.reconnect(ctx);
-                        }
-                        let message = if self.notice.is_empty() {
-                            &self.chat.error
-                        } else {
-                            &self.notice
-                        };
-                        ui.label(RichText::new(short(message, 200)).size(14.0))
-                            .on_hover_text(message);
-                    });
-                });
-        }
+        self.notice_overlay(ctx);
         self.console.show(
             ctx,
             &self.chat.active.cwd,

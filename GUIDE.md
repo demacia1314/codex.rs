@@ -2,13 +2,13 @@
 
 > A standalone Rust desktop client for Windows. No Codex CLI or desktop app installation required.
 
-Windows x64 · 0.9.7 · 非官方客户端
+Windows x64 · 0.9.8 · 非官方客户端
 
-首次使用请下载 Windows 完整程序。已有 0.8.0–0.8.12 或 0.9.0–0.9.6 原始发布文件时，等任务完成并退出应用，再使用离线升级工具。Android 下载 APK 覆盖安装即可，保留原应用和数据。0.9.2 及更早版本只向 GitHub 查询更新，无法连接时请先手动更新一次。
+首次使用请下载 Windows 完整程序。已有 0.8.0–0.8.12 或 0.9.0–0.9.7 原始发布文件时，等任务完成并退出应用，再使用离线升级工具。Android 下载 APK 覆盖安装即可，保留原应用和数据。0.9.2 及更早版本只向 GitHub 查询更新，无法连接时请先手动更新一次。
 
-[三端下载页](https://ios.codex.rs.demacia1314.icu/downloads/) · [Android ARM64](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/codex-rs-android-arm64.apk) · [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/)
+[三端下载页](https://ios.codex.rs.demacia1314.icu/downloads/) · [Android ARM64](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/codex-rs-android-arm64.apk) · [iPhone 和 iPad 网页应用](https://ios.codex.rs.demacia1314.icu/)
 
-[下载 v0.9.7 Windows 完整程序](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/codex-rs-windows-x64.exe) · [Windows 升级工具](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/codex-rs-windows-x64-upgrade.exe) · [0.9.7 发布说明](RELEASE-0.9.7.md) · [SHA-256 校验和](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/SHA256SUMS.txt)
+[下载 v0.9.8 Windows 完整程序](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/codex-rs-windows-x64.exe) · [Windows 升级工具](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/codex-rs-windows-x64-upgrade.exe) · [0.9.8 发布说明](RELEASE-0.9.8.md) · [SHA-256 校验和](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/SHA256SUMS.txt)
 
 界面使用 egui 和 wgpu（Direct3D 12），聚合路由使用 Tokio、Axum 和 reqwest。发布文件内含从 OpenAI Codex 0.177.4 开源 Rust 库构建的专用引擎。界面通过仅限本机的 Windows 命名管道连接后台进程。后台进程持有引擎的标准输入输出管道，处理上下文、工具、审批、沙箱和插件。无需安装或启动官方 CLI、桌面应用、Electron、Node.js 或 WebView。模型服务和第三方插件仍有各自的使用条件。
 
@@ -54,7 +54,7 @@ Windows x64 · 0.9.7 · 非官方客户端
 
 ### Link 连接
 
-[下载 Android 0.9.7（ARM64）](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
+[下载 Android 0.9.8（ARM64）](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/codex-rs-android-arm64.apk) · [Link 部署与隐私说明](link/README.md)
 
 - Android 8 及以上，需 ARM64 和 OpenGL ES 3.0。手机端是原生 Rust 客户端，使用系统输入框和 Keystore。通过 Link 连接电脑时，电脑端保持窗口运行。点击 Windows 主界面右下角「设备与好友」或按 `Ctrl+Shift+L` 打开独立窗口，和手机登录同一个 codex.rs 账号，设备会自动出现。登录后点设备进入会话，无需扫码。双方均使用 0.8.5 或更高版本后，有控制权限的设备能独立选对话和新建对话，不会切换电脑当前页面。同一会话共享内容和任务状态。手机和电脑均更新至 0.8.9 后，任务执行中可点「立即发送」补充当前任务，或点「排队」等本轮结束。若会话或任务已变化，原消息保留在输入框。断线后会自动重试读取，收不到回执时请先核对对话和队列。0.8.11 中手机在线等待约 25 秒仍没有收到目标对话时，可以重试同步或切换对话。电脑打开较慢的历史时，标题栏显示目标并提供取消。读取超过 10 秒会允许重试，当前对话与草稿保留。首次打开时好友窗口贴在入口上方，移动或缩放后会记住位置和大小。原显示器断开时回到当前屏幕。
 - 从 0.8.4 开始，Android ARM64 版可在登录页或「我的」中检查、下载和安装更新。旧版需先手动安装一次。系统可能要求允许此应用安装更新，安装需在 Android 确认。缓存中的更新包在安装、取消、失败或下次启动时清理，不会扫描用户的下载目录。

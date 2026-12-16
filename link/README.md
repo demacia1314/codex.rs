@@ -1,6 +1,6 @@
 # codex.rs Link
 
-[Open the iOS PWA](https://ios.codex.rs.demacia1314.icu/) · [Administrator console](https://cms.codex.rs.demacia1314.icu/) · [Android and iOS guide](POCKET.md) · [Hosted Android 0.9.7](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.7/codex-rs-android-arm64.apk) · [Windows and offline updates](https://ios.codex.rs.demacia1314.icu/downloads/)
+[Open the iOS PWA](https://ios.codex.rs.demacia1314.icu/) · [Administrator console](https://cms.codex.rs.demacia1314.icu/) · [Android and iOS guide](POCKET.md) · [Hosted Android 0.9.8](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.8/codex-rs-android-arm64.apk) · [Windows and offline updates](https://ios.codex.rs.demacia1314.icu/downloads/)
 
 Use the native Android package for Link and on-device Core. The web app is for iOS and iPadOS. Both browser entry points use their own same-origin API. Sign in again at a new origin. Old web bookmarks redirect without forwarding credentials.
 

@@ -1113,13 +1113,33 @@ impl App {
                 (max, max),
                 groups.len(),
                 |ui| {
-                    if tool(
+                    let selecting = self.nav.selection.is_some();
+                    let trash = tool(
                         ui,
                         Icon::Trash2,
-                        tr("批量删除会话", "Delete multiple conversations"),
-                    )
-                    .clicked()
-                    {
+                        if selecting {
+                            tr("退出批量删除", "Exit bulk delete")
+                        } else {
+                            tr("批量删除会话", "Delete multiple conversations")
+                        },
+                    );
+                    if selecting {
+                        let tone = accent(ui);
+                        crate::widgets::panel(
+                            ui.painter(),
+                            trash.rect,
+                            tone.gamma_multiply(0.14),
+                            Stroke::new(1.0_f32, tone.gamma_multiply(0.48)),
+                        );
+                        ui.painter().text(
+                            trash.rect.center(),
+                            Align2::CENTER_CENTER,
+                            char::from(Icon::Trash2),
+                            FontId::new(16.0, FontFamily::Name("icons".into())),
+                            tone,
+                        );
+                    }
+                    if trash.clicked() {
                         select = true;
                     }
                     if tool(ui, Icon::FolderPlus, crate::i18n::text("添加项目")).clicked() {

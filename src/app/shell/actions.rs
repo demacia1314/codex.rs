@@ -65,21 +65,6 @@ impl VanishingRow {
     }
 }
 
-fn cyber_box(p: &Painter, rect: Rect, fill: Color32, stroke: Stroke) {
-    use eframe::egui::emath::GuiRounding;
-    let rect = rect.round_to_pixels(p.pixels_per_point());
-    if !rect.is_positive() {
-        return;
-    }
-    p.add(epaint::RectShape::new(
-        rect,
-        CornerRadius::ZERO,
-        fill,
-        stroke,
-        StrokeKind::Inside,
-    ));
-}
-
 pub(super) fn paint_vanishing_row(ui: &Ui, r: Rect, g: &VanishingRow) {
     if !r.is_positive() || !ui.is_rect_visible(r) {
         return;
@@ -100,7 +85,7 @@ pub(super) fn paint_vanishing_row(ui: &Ui, r: Rect, g: &VanishingRow) {
     if r.right() - laser_x > 1.5 && v < 0.99 {
         let rem = Rect::from_min_max(pos2(laser_x, r.top()), r.max);
         let alpha = (1.0 - v).powf(0.85);
-        cyber_box(
+        crate::widgets::panel(
             p,
             rem,
             bg.lerp_to_gamma(coral, 0.14).gamma_multiply(0.55 * alpha),
@@ -456,55 +441,47 @@ pub(super) fn history_row(
                 let danger = ui.visuals().error_fg_color;
                 let p = ui.painter();
                 let bg = if sel > 0.01 {
-                    danger.gamma_multiply(0.11 * sel + 0.04 * hover)
+                    danger.gamma_multiply(0.11 * sel + 0.03 * hover)
                 } else if hover > 0.01 {
-                    ink(ui).gamma_multiply(0.055 * hover)
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.34 * hover)
                 } else {
                     Color32::TRANSPARENT
                 };
-                let stroke = if sel > 0.01 {
-                    Stroke::new(1.0_f32, danger.gamma_multiply(0.45 * sel))
-                } else if hover > 0.01 {
-                    Stroke::new(1.0_f32, muted(ui).gamma_multiply(0.28 * hover))
-                } else {
-                    Stroke::NONE
-                };
-                if bg != Color32::TRANSPARENT || stroke != Stroke::NONE {
-                    cyber_box(p, r.shrink2(vec2(0., 1.)), bg, stroke);
-                }
-                if sel > 0.01 {
-                    p.rect_filled(
-                        Rect::from_min_size(
-                            r.left_top() + vec2(1., 2.),
-                            vec2(2., (r.height() - 4.).max(0.) * sel),
-                        ),
-                        0,
-                        danger.gamma_multiply(sel),
+                if bg != Color32::TRANSPARENT {
+                    crate::widgets::panel(
+                        p,
+                        r,
+                        bg,
+                        if sel > 0.01 {
+                            Stroke::new(1.0_f32, danger.gamma_multiply(0.34 * sel))
+                        } else {
+                            Stroke::NONE
+                        },
                     );
                 }
                 let box_center = r.left_center() + vec2(15., 0.);
-                let check_rect = Rect::from_center_size(box_center, Vec2::splat(15.));
+                let check_rect = Rect::from_center_size(box_center, Vec2::splat(16.));
                 if locked {
                     p.circle_stroke(
                         box_center,
                         4.5,
-                        Stroke::new(1.25_f32, muted(ui).gamma_multiply(0.55)),
+                        Stroke::new(1.25_f32, muted(ui).gamma_multiply(0.5)),
                     );
                 } else {
-                    let box_fill = ui.visuals().extreme_bg_color.lerp_to_gamma(danger, sel);
-                    let box_edge = muted(ui)
-                        .gamma_multiply(0.55)
+                    let box_fill = surface(ui).lerp_to_gamma(danger, sel);
+                    let box_edge = line(ui)
+                        .color
+                        .lerp_to_gamma(muted(ui), 0.35)
                         .lerp_to_gamma(accent(ui), hover * (1. - sel))
                         .lerp_to_gamma(danger, sel);
-                    cyber_box(p, check_rect, box_fill, Stroke::new(1.0_f32, box_edge));
+                    crate::widgets::panel(p, check_rect, box_fill, Stroke::new(1.0_f32, box_edge));
                     if sel > 0.05 {
                         let mark = Color32::WHITE.gamma_multiply(sel);
-                        let stroke = Stroke::new(1.7_f32, mark);
-                        let p1 = box_center + vec2(-3.5, 0.2);
-                        let p2 = box_center + vec2(-0.8, 2.8);
-                        let p3 = box_center + vec2(3.8, -2.6);
-                        p.line_segment([p1, p2], stroke);
-                        p.line_segment([p2, p3], stroke);
+                        for (hx, hy) in [(0, 3), (1, 4), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)] {
+                            let pt =
+                                box_center + vec2(hx as f32 * 1.4 - 4.2, hy as f32 * 1.4 - 4.2);
+                            p.rect_filled(Rect::from_min_size(pt, Vec2::splat(1.8)), 0, mark);
+                        }
                     }
                 }
                 let clock = chrono::DateTime::from_timestamp(thread.updated, 0)
@@ -628,17 +605,16 @@ pub(super) fn history_row(
                 let toggle = ui.interact(pill_rect, res.id.with("fork-fold"), Sense::click());
                 let lit = collapsed || toggle.hovered();
                 let tone = if lit { accent(ui) } else { muted(ui) };
-                cyber_box(
-                    ui.painter(),
+                ui.painter().rect_filled(
                     pill_rect,
+                    3,
                     tone.gamma_multiply(if collapsed {
-                        0.15
+                        0.16
                     } else if toggle.hovered() {
                         0.14
                     } else {
-                        0.07
+                        0.08
                     }),
-                    Stroke::new(1.0_f32, tone.gamma_multiply(if lit { 0.52 } else { 0.28 })),
                 );
                 ui.painter().text(
                     pill_rect.center(),
@@ -1056,23 +1032,56 @@ impl App {
 
     pub(super) fn selection_bar(&mut self, ui: &mut Ui) {
         if !self.chat.library.failures.is_empty() {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    tr("删除失败", "Deletion failed"),
-                );
-                if ui.pixel_small_button(tr("关闭", "Dismiss")).clicked() {
-                    self.chat.library.failures.clear();
-                }
-            });
-            ScrollArea::vertical()
-                .id_salt("delete-errors")
-                .max_height(78.)
+            let danger = ui.visuals().error_fg_color;
+            let fill = ui
+                .visuals()
+                .panel_fill
+                .lerp_to_gamma(danger, if ui.visuals().dark_mode { 0.08 } else { 0.05 });
+            let stroke = Stroke::new(1.0_f32, line(ui).color.lerp_to_gamma(danger, 0.42));
+            let slot = ui.painter().add(Shape::Noop);
+            let mut clear = false;
+            let rect = Frame::NONE
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    for message in &self.chat.library.failures {
-                        ui.small(message);
-                    }
-                });
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (badge, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        crate::app::notice::paint_badge(
+                            ui.painter(),
+                            badge.center(),
+                            crate::app::notice::Tone::Error,
+                            danger,
+                            1.0,
+                        );
+                        ui.colored_label(danger, tr("删除失败", "Deletion failed"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            clear = tool(ui, Icon::X, tr("关闭", "Dismiss")).clicked();
+                        });
+                    });
+                    ui.add_space(3.0);
+                    ScrollArea::vertical()
+                        .id_salt("delete-errors")
+                        .max_height(72.)
+                        .show(ui, |ui| {
+                            for message in &self.chat.library.failures {
+                                ui.add(
+                                    Label::new(RichText::new(message).small().color(muted(ui)))
+                                        .wrap(),
+                                );
+                            }
+                        });
+                })
+                .response
+                .rect;
+            ui.painter().set(
+                slot,
+                crate::pixel::panel_shape(ui.painter(), rect, fill, stroke),
+            );
+            ui.add_space(4.0);
+            if clear {
+                self.chat.library.failures.clear();
+            }
         }
         let Some(items) = &mut self.nav.selection else {
             return;
@@ -1090,241 +1099,138 @@ impl App {
         let count = items.len();
         let all_selected = total > 0 && count >= total;
         let danger = ui.visuals().error_fg_color;
-        let neon = accent(ui);
-        let strip_color = if count > 0 { danger } else { neon };
+        let badge_tone = if count > 0 { danger } else { accent(ui) };
         let card_fill = ui
             .visuals()
             .panel_fill
-            .lerp_to_gamma(ink(ui), if ui.visuals().dark_mode { 0.055 } else { 0.02 });
-        let card_edge = line(ui).color.lerp_to_gamma(strip_color, 0.35);
+            .lerp_to_gamma(ink(ui), if ui.visuals().dark_mode { 0.066 } else { 0.025 });
+        let card_edge = Stroke::new(
+            1.0_f32,
+            card_fill
+                .lerp_to_gamma(ink(ui), 0.15)
+                .lerp_to_gamma(badge_tone, if count > 0 { 0.28 } else { 0.10 }),
+        );
 
         ui.add_space(4.0);
         let slot = ui.painter().add(Shape::Noop);
         let bar_rect = Frame::NONE
-            .inner_margin(Margin {
-                left: 10,
-                right: 8,
-                top: 7,
-                bottom: 7,
-            })
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 18.0).max(1.0));
-                // Row 1: selected count + select all / clear toggle + compact close icon.
-                let (head, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(
-                    Rect::from_center_size(head.left_center() + vec2(4.0, 0.0), Vec2::splat(5.0)),
-                    0,
-                    strip_color,
-                );
-                let summary = if crate::i18n::english() {
-                    format!("{count} / {total} selected")
-                } else {
-                    format!("已选 {count} / {total}")
-                };
-                p.text(
-                    head.left_center() + vec2(13.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    summary,
-                    FontId::proportional(12.5),
-                    if count > 0 { ink(ui) } else { muted(ui) },
-                );
-                let close_rect =
-                    Rect::from_min_max(pos2(head.right() - 22.0, head.top()), head.max);
-                let close_res = ui.interact(close_rect, Id::new("bulk-close"), Sense::click());
-                if close_res.hovered() {
-                    cyber_box(
-                        ui.painter(),
-                        close_rect,
-                        ink(ui).gamma_multiply(0.08),
-                        Stroke::NONE,
+                ui.set_width(ui.available_width());
+                // Row 1: native count pill matching Projects [N] + subtle All / Clear toggle.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(tr("已选", "Selected"))
+                            .size(13.0)
+                            .color(if count > 0 { ink(ui) } else { muted(ui) }),
                     );
-                }
-                symbol(
-                    ui,
-                    close_rect.center(),
-                    Icon::X,
-                    if close_res.hovered() {
-                        ink(ui)
-                    } else {
-                        muted(ui)
-                    },
-                );
-                if close_res
-                    .on_hover_text(tr("退出批量删除 · Esc", "Exit bulk delete · Esc"))
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    done = true;
-                }
-                let toggle_label = if all_selected {
-                    tr("清空", "Clear")
-                } else {
-                    tr("全选", "All")
-                };
-                let toggle_w = ui
-                    .painter()
-                    .layout_no_wrap(toggle_label.to_owned(), FontId::proportional(11.5), neon)
-                    .size()
-                    .x
-                    + 14.0;
-                let toggle_rect = Rect::from_min_max(
-                    pos2(close_rect.left() - toggle_w - 4.0, head.top() + 1.0),
-                    pos2(close_rect.left() - 4.0, head.bottom() - 1.0),
-                );
-                let toggle_res = ui.interact(
-                    toggle_rect,
-                    Id::new("bulk-select-all"),
-                    if total > 0 {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                );
-                let toggle_tone = if all_selected { muted(ui) } else { neon };
-                cyber_box(
-                    ui.painter(),
-                    toggle_rect,
-                    toggle_tone.gamma_multiply(if toggle_res.hovered() && total > 0 {
-                        0.16
-                    } else {
-                        0.08
-                    }),
-                    Stroke::new(1.0_f32, toggle_tone.gamma_multiply(0.45)),
-                );
-                ui.painter().text(
-                    toggle_rect.center(),
-                    Align2::CENTER_CENTER,
-                    toggle_label,
-                    FontId::proportional(11.5),
-                    if total > 0 { toggle_tone } else { muted(ui) },
-                );
-                if total > 0
-                    && toggle_res
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .clicked()
-                {
-                    if all_selected {
-                        items.clear();
-                    } else {
-                        for t in &selectable {
-                            items.insert(t.id.clone(), (*t).clone());
+                    let badge_galley = ui.painter().layout_no_wrap(
+                        format!("{count}/{total}"),
+                        FontId::monospace(11.5),
+                        badge_tone,
+                    );
+                    let (pill_rect, _) = ui
+                        .allocate_exact_size(badge_galley.size() + vec2(10.0, 4.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(pill_rect, 3, badge_tone.gamma_multiply(0.11));
+                    ui.painter().galley(
+                        pill_rect.center() - badge_galley.size() * 0.5,
+                        badge_galley,
+                        badge_tone,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_label = if all_selected {
+                            tr("清空", "Clear")
+                        } else {
+                            tr("全选", "All")
+                        };
+                        if ui
+                            .add_enabled(
+                                total > 0,
+                                crate::widgets::Button::new(
+                                    RichText::new(toggle_label)
+                                        .size(12.5)
+                                        .color(if all_selected { muted(ui) } else { accent(ui) }),
+                                )
+                                .frame_when_inactive(false)
+                                .min_size(vec2(38.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            if all_selected {
+                                items.clear();
+                            } else {
+                                for t in &selectable {
+                                    items.insert(t.id.clone(), (*t).clone());
+                                }
+                            }
                         }
-                    }
-                }
+                    });
+                });
 
                 ui.add_space(6.0);
-                // Row 2: crisp single-line Cancel + Delete action bar (zero ugly wrap).
-                let (actions_rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::hover());
+                // Row 2: native chamfered pixel Buttons matching dialogs and cards.
+                let row_w = ui.available_width();
                 let gap = 6.0;
-                let cancel_w = ((actions_rect.width() - gap) * 0.36).clamp(52.0, 86.0);
-                let cancel_rect = actions_rect.with_max_x(actions_rect.left() + cancel_w);
-                let del_rect = actions_rect.with_min_x(cancel_rect.right() + gap);
-
-                let cancel_res = ui.interact(cancel_rect, Id::new("bulk-cancel"), Sense::click());
-                cyber_box(
-                    ui.painter(),
-                    cancel_rect,
-                    ui.visuals()
-                        .extreme_bg_color
-                        .lerp_to_gamma(ink(ui), if cancel_res.hovered() { 0.08 } else { 0.0 }),
-                    Stroke::new(
-                        1.0_f32,
-                        line(ui)
-                            .color
-                            .lerp_to_gamma(ink(ui), if cancel_res.hovered() { 0.35 } else { 0.0 }),
-                    ),
-                );
-                ui.painter().text(
-                    cancel_rect.center(),
-                    Align2::CENTER_CENTER,
-                    tr("取消", "Cancel"),
-                    FontId::proportional(12.5),
-                    ink(ui),
-                );
-                if cancel_res
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    done = true;
-                }
-
-                let enabled = count > 0;
-                let del_res = ui.interact(
-                    del_rect,
-                    Id::new("bulk-delete"),
-                    if enabled {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                );
-                let del_fill = if enabled {
-                    let base = if ui.visuals().dark_mode {
-                        Color32::from_rgb(198, 46, 68)
-                    } else {
-                        Color32::from_rgb(186, 36, 58)
-                    };
-                    if del_res.hovered() {
-                        base.lerp_to_gamma(Color32::WHITE, 0.10)
-                    } else {
-                        base
+                let cancel_w = ((row_w - gap) * 0.38).clamp(58.0, 84.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if ui
+                        .add(
+                            crate::widgets::Button::new(tr("取消", "Cancel"))
+                                .min_size(vec2(cancel_w, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        done = true;
                     }
-                } else {
-                    ui.visuals().extreme_bg_color
-                };
-                let del_stroke = if enabled {
-                    Stroke::new(1.0_f32, danger)
-                } else {
-                    Stroke::new(1.0_f32, line(ui).color.gamma_multiply(0.75))
-                };
-                cyber_box(ui.painter(), del_rect, del_fill, del_stroke);
-                let del_label = format!("{} ({count})", tr("删除", "Delete"));
-                ui.painter().text(
-                    del_rect.center(),
-                    Align2::CENTER_CENTER,
-                    del_label,
-                    FontId::proportional(12.5),
-                    if enabled {
+                    let del_w = ui.available_width().max(52.0);
+                    let enabled = count > 0;
+                    let del_label = if enabled {
+                        format!("{} ({count})", tr("删除", "Delete"))
+                    } else {
+                        tr("删除", "Delete").into()
+                    };
+                    let del_fill = if enabled {
+                        if ui.visuals().dark_mode {
+                            Color32::from_rgb(189, 45, 61)
+                        } else {
+                            Color32::from_rgb(182, 34, 54)
+                        }
+                    } else {
+                        surface(ui)
+                    };
+                    let del_ink = if enabled {
                         Color32::WHITE
                     } else {
-                        muted(ui).gamma_multiply(0.65)
-                    },
-                );
-                if enabled
-                    && del_res.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                    && let Some(first) = items.values().next()
-                {
-                    self.nav.manage = Some(Manage {
-                        thread: first.clone(),
-                        name: String::new(),
-                        action: Action::Delete,
-                        focus: false,
-                        batch: items.values().cloned().collect(),
-                    });
-                }
+                        muted(ui).gamma_multiply(0.75)
+                    };
+                    let del_btn = ui.add_enabled(
+                        enabled,
+                        crate::widgets::Button::new(RichText::new(del_label).color(del_ink))
+                            .fill(del_fill)
+                            .min_size(vec2(del_w, 28.0)),
+                    );
+                    if enabled
+                        && del_btn.clicked()
+                        && let Some(first) = items.values().next()
+                    {
+                        self.nav.manage = Some(Manage {
+                            thread: first.clone(),
+                            name: String::new(),
+                            action: Action::Delete,
+                            focus: false,
+                            batch: items.values().cloned().collect(),
+                        });
+                    }
+                });
             })
             .response
             .rect;
         ui.painter().set(
             slot,
-            epaint::RectShape::new(
-                bar_rect,
-                CornerRadius::ZERO,
-                card_fill,
-                Stroke::new(1.0_f32, card_edge),
-                StrokeKind::Inside,
-            ),
-        );
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                bar_rect.left_top() + vec2(1.0, 1.0),
-                vec2(2.0, (bar_rect.height() - 2.0).max(0.0)),
-            ),
-            0,
-            strip_color,
+            crate::pixel::panel_shape(ui.painter(), bar_rect, card_fill, card_edge),
         );
         ui.add_space(4.0);
         if done {

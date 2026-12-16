@@ -1,4 +1,4 @@
 <resources>
     <string name="phone_name">Codex Phone Use</string>
-    <string name="phone_description">When you enable Full Access in Codex, visible controls are shared with your model for automatic tap, long press, scroll, search and back actions. Stop with the floating button or top pill.</string>
+    <string name="phone_description">When you enable Full Access in Codex, visible controls are shared with your model to open apps, tap, long press, scroll, search, go back or return home. Manage the floating ball and Dynamic Island inside Codex settings.</string>
 </resources>

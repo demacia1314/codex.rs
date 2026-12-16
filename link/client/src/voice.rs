@@ -4,13 +4,14 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 
 static ACTIVE: Mutex<Vec<Weak<Clip>>> = Mutex::new(Vec::new());
 pub struct Clip {
     path: String,
+    canonical: Option<PathBuf>,
     bytes: Vec<u8>,
 }
 
@@ -28,12 +29,26 @@ impl Clip {
         }
         let clip = Arc::new(Self {
             path: path.to_owned(),
+            canonical: std::fs::canonicalize(file).ok(),
             bytes,
         });
         let mut entries = ACTIVE.lock().ok()?;
         entries.retain(|v| v.strong_count() > 0);
         entries.push(Arc::downgrade(&clip));
         Some(clip)
+    }
+
+    fn matches(&self, target: &str) -> bool {
+        if self.path == target {
+            return true;
+        }
+        if let Some(canon) = &self.canonical
+            && (Path::new(target) == canon
+                || std::fs::canonicalize(target).is_ok_and(|c| c == *canon))
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -76,7 +91,7 @@ pub fn restore(body: &mut Value) -> bool {
                     a.iter()
                         .rev()
                         .filter_map(Weak::upgrade)
-                        .find(|v| v.path == path)
+                        .find(|v| v.matches(path))
                 });
                 let Some(clip) = clip else {
                     i += 3;

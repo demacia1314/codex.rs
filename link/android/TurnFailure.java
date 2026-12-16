@@ -12,20 +12,20 @@ enum TurnFailure {
         String kind=info instanceof String?(String)info:"";
         if(info instanceof JSONObject){
             JSONObject variants=(JSONObject)info;
-            for(String key:new String[]{"httpConnectionFailed","responseStreamConnectionFailed",
-                "responseStreamDisconnected","responseTooManyFailedAttempts"}){
+            java.util.Iterator<String> keys=variants.keys();
+            while(keys.hasNext()){
+                String key=keys.next();
                 JSONObject details=variants.optJSONObject(key);
                 if(details==null)continue;
-                kind=key;
+                if(kind.isEmpty())kind=key;
                 int status=details.optInt("httpStatusCode");
                 if(status==401)return AUTH;
                 if(status==402)return LIMIT;
                 if(status==403)return ACCESS;
                 if(status==404 || status==405)return ENDPOINT;
                 if(status==429)return RATE;
-                if(status==400 || status==422)return INPUT;
+                if(status==400 || status==415 || status==422)return INPUT;
                 if(status>=500 && status<=599)return BUSY;
-                break;
             }
         }
         switch(kind){

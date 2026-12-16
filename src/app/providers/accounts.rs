@@ -234,7 +234,9 @@ impl App {
                     }
                 }
                 if !editor.notice.is_empty() {
-                    ui.label(&editor.notice);
+                    ui.add_space(4.0);
+                    let tone = crate::app::notice::Tone::classify(&editor.notice, false);
+                    crate::app::notice::inline_callout(ui, &editor.notice, tone);
                 }
             },
         );

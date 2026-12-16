@@ -20,6 +20,26 @@ final class Responses implements AutoCloseable {
     final String token;
     volatile ModelPool.Profile route;
     volatile boolean hasVoice;
+    volatile int lastStatus;
+    volatile boolean voiceRejected;
+    void clearTurn() {
+        hasVoice=false;
+        lastStatus=0;
+        voiceRejected=false;
+    }
+    TurnFailure lastFailure(boolean voice) {
+        if (voiceRejected) return TurnFailure.AUDIO;
+        int status=lastStatus;
+        if (status==401) return TurnFailure.AUTH;
+        if (status==402) return TurnFailure.LIMIT;
+        if (status==403) return TurnFailure.ACCESS;
+        if (status==404 || status==405) return TurnFailure.ENDPOINT;
+        if (status==429) return TurnFailure.RATE;
+        if (status==400 || status==415 || status==422) return voice ? TurnFailure.AUDIO : TurnFailure.INPUT;
+        if (status>=500 && status<=599) return TurnFailure.BUSY;
+        if (status<0) return TurnFailure.LINK;
+        return null;
+    }
     Responses() throws IOException { this(NetworkRoute::open); }
     Responses(Opener opener) throws IOException {
         providerConnection=opener;
@@ -114,6 +134,8 @@ final class Responses implements AutoCloseable {
                     if (!line(in).isEmpty()) return;
                 }
             } else copy(in,bytes,length);
+            lastStatus=0;
+            voiceRejected=false;
             if(hasVoice){
                 byte[] original=bytes.toByteArray();
                 byte[] nativeBody=ChatWire.voice(original);
@@ -121,6 +143,8 @@ final class Responses implements AutoCloseable {
                     bytes.reset();
                     bytes.write(nativeBody);
                 } else if(ChatWire.requiresVoice(original)){
+                    voiceRejected=true;
+                    lastStatus=422;
                     s.getOutputStream().write(("HTTP/1.1 422 Voice Input Unsupported\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"+
                         "{\"error\":{\"message\":\"This model or API rejected native voice input. Choose a voice-capable model and endpoint.\"}}")
                         .getBytes(StandardCharsets.UTF_8));
@@ -131,6 +155,8 @@ final class Responses implements AutoCloseable {
             if(chat){
                 byte[] translated=ChatWire.begin(bytes.toByteArray(),"zh".equals(java.util.Locale.getDefault().getLanguage()));
                 if(translated==null){
+                    lastStatus=400;
+                    if(hasVoice)voiceRejected=true;
                     s.getOutputStream().write(("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"+
                         "{\"error\":{\"message\":\"The selected Chat Completions service cannot represent this input.\"}}")
                         .getBytes(StandardCharsets.UTF_8));
@@ -153,6 +179,7 @@ final class Responses implements AutoCloseable {
             watchClient(s,in,conn);
             try (OutputStream out = conn.getOutputStream()) { bytes.writeTo(out); }
             int status = conn.getResponseCode();
+            if (status != 200) lastStatus = status;
             OutputStream stream = s.getOutputStream();
             stream.write(("HTTP/1.1 " + status + " Response\r\nConnection: close\r\nContent-Type: "
                 + (status == 200 ? "text/event-stream" : "application/json") + "\r\n\r\n")
@@ -167,6 +194,7 @@ final class Responses implements AutoCloseable {
                 }
             }
         } catch (Exception ignored) {
+            if (lastStatus == 0) lastStatus = -1;
             // Core reports the failed stream. Never log request bodies or headers.
         } finally {
             if(chat)ChatWire.clear();

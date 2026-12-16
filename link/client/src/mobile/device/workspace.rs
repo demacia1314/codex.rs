@@ -288,23 +288,51 @@ impl OnDevice {
         }
         section(
             ui,
-            l("2   悬浮球与灵动岛", "2   Floating button & status pill"),
+            l("2   悬浮球与灵动岛", "2   Floating ball & Dynamic Island"),
         );
+        let orb_on = self.profile["phoneOrb"] != false;
+        let island_on = self.profile["phoneIsland"] != false;
+        if item(
+            ui,
+            Art::Prompt,
+            l("悬浮球", "Floating ball"),
+            l(
+                "边缘磁吸停靠、闲置自动淡化，可随时开关",
+                "Edge-snapping quick orb with idle auto-dim",
+            ),
+            if orb_on { "ON" } else { "OFF" },
+            true,
+        ) {
+            self.queue(link, json!({"op":"phoneOrb"}));
+        }
+        if item(
+            ui,
+            Art::Star,
+            l("灵动岛", "Dynamic Island"),
+            l(
+                "贴合挖孔双翼胶囊，点击展开实时卡片（不误触停止）",
+                "Punch-hole split-wing pill, tap to expand live card",
+            ),
+            if island_on { "ON" } else { "OFF" },
+            true,
+        ) {
+            self.queue(link, json!({"op":"phoneIsland"}));
+        }
         body(
             ui,
             l(
-                "两者使用无障碍服务的悬浮层，无需另开系统悬浮球或授予其他应用上层显示权限。拖动悬浮球调整位置，点按可返回或关闭。任务进行时点顶部状态条可立即停止。",
-                "Both use the accessibility overlay. No separate floating window permission or system assistive button is needed. Drag the button to move it, tap for controls or tap the top pill to stop a task.",
+                "两者均通过无障碍浮层显示，无需另授「显示在其他应用上层」权限。灵动岛会自动避让前置摄像头挖孔：轻触展开控制卡，上滑收起，长按返回 Codex；关闭悬浮球不影响手机操作工具。",
+                "Both use the accessibility overlay without extra overlay permissions. Dynamic Island wraps your camera cutout cleanly: tap to expand controls, swipe up to fold, long-press to return. Hiding the floating ball keeps all Phone Use tools active.",
             ),
             14.,
             palette(ui).sub,
         );
-        section(ui, l("3   启用本次手机操作", "3   Enable for this session"));
+        section(ui, l("3   启用手机操作", "3   Enable Phone Use"));
         body(
             ui,
             l(
-                "Full Access 会将当前应用的可用控件发给所选模型，自动执行点击、长按、滚动、搜索和返回，不逐步确认。发出任务后切到目标应用。锁屏和敏感页面不可用。",
-                "Full Access shares visible controls with the selected model and runs taps, long presses, scrolling, search and back without step prompts. Switch to the target app after sending. Locked and sensitive screens are excluded.",
+                "开启 Full Access 后状态会自动记住。模型可列出并打开非敏感应用、读取界面控件并自动执行点击、长按、滚动、搜索、返回与回桌面。锁屏、支付、密码和系统设置等敏感页面始终禁止访问。",
+                "Full Access stays remembered across sessions. The model can list and launch non-sensitive apps, inspect visible controls, and run tap, long press, scroll, search, back and home actions. Lockscreen, payment, password and system settings screens remain blocked.",
             ),
             14.,
             palette(ui).sub,
@@ -314,8 +342,8 @@ impl OnDevice {
                 ui,
                 en,
                 l(
-                    "悬浮控件加载失败，请重新连接服务。",
-                    "Overlay failed. Reconnect the service.",
+                    "部分悬浮控件未能加载，手机操作工具仍可正常使用。",
+                    "An overlay could not attach. Phone Use tools remain active.",
                 ),
             );
         }

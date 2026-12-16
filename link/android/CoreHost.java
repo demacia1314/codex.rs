@@ -149,14 +149,27 @@ abstract class CoreHost extends NativeActivity {
                 if(core==null) {
                     synchronized(inbox) {inbox.clear();streamKey="";core=new CoreProcess(this,localProviders());initialProviders=null;}
                     capture.localCore(true);
+                    refreshPhone();
                 }
                 return;
             }
             if("close".equals(op)) {closeCore();return;}
+            switch(op) {
+                case "notifications": CoreTransfer.settings(this); return;
+                case "phoneCheck": refreshPhone(); return;
+                case "phoneInfo":
+                    startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:"+getPackageName())));
+                    return;
+                case "phoneSettings": PhoneSettings.open(this); return;
+                case "phoneOrb": setPhoneOrbEnabled(!phoneOrbEnabled()); return;
+                case "phoneIsland": setPhoneIslandEnabled(!phoneIslandEnabled()); return;
+                case "phone": if(devicePrompt==null)phoneDialog(); return;
+            }
             if(core==null)return;
             switch(op) {
                 case "signOut":
-                    disablePhone();
+                    disablePhone(true);
                     core.input(request);
                     break;
                 case "steer":
@@ -166,16 +179,8 @@ abstract class CoreHost extends NativeActivity {
                     LocalMedia attachment=ready==null?null:new LocalMedia(ready,request.getString("thread"),UUID.randomUUID().toString());
                     core.submit(request,attachment);
                     break;
-                case "notifications": CoreTransfer.settings(this);break;
                 case "key": core.profiles(); break;
                 case "addService": if(!busy)service(core,request.getString("thread"));break;
-                case "phoneCheck": refreshPhone(); break;
-                case "phoneInfo":
-                    startActivity(new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        android.net.Uri.parse("package:"+getPackageName())));
-                    break;
-                case "phoneSettings": PhoneSettings.open(this); break;
-                case "phone": if(devicePrompt==null)phoneDialog(); break;
                 case "pickFolder":
                     if(!busy && (folderPicker==null || !folderPicker.active())) {
                         if(PhoneUse.active(this)){
@@ -617,26 +622,63 @@ abstract class CoreHost extends NativeActivity {
         });
     }
     private volatile String phoneStatus="off",phoneService="unknown";
-    void phoneOverlayFailed(){phoneStatus="overlay";if(core!=null)core.state();}
+    boolean phoneFullAccessEnabled(){
+        return getSharedPreferences("pocket",MODE_PRIVATE).getBoolean("phone_full_access",false);
+    }
+    boolean phoneOrbEnabled(){
+        return getSharedPreferences("pocket",MODE_PRIVATE).getBoolean("phone_orb",true);
+    }
+    boolean phoneIslandEnabled(){
+        return getSharedPreferences("pocket",MODE_PRIVATE).getBoolean("phone_island",true);
+    }
+    void setPhoneOrbEnabled(boolean on){
+        getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_orb",on).apply();
+        PhoneUse.setOverlays(this,on,phoneIslandEnabled(),false);
+        refreshPhone();
+    }
+    void setPhoneIslandEnabled(boolean on){
+        getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_island",on).apply();
+        PhoneUse.setOverlays(this,phoneOrbEnabled(),on,on);
+        refreshPhone();
+    }
+    void phoneOverlayWarning(){phoneStatus="overlay";if(core!=null)core.state();}
     String phoneStatus(){return phoneStatus;}
     String phoneService(){return phoneService;}
     void refreshPhone(){
         phoneService=PhoneSettings.status(this);
+        if(phoneFullAccessEnabled() && PhoneUse.bound() && !PhoneUse.active(this) && canAdvance() && !busy){
+            phoneStatus="on";
+            enabled=PhoneUse.attach(this);
+            if(!enabled)phoneStatus="off";
+        } else if(!PhoneUse.bound() && enabled){
+            enabled=false;
+            phoneStatus="off";
+        } else if(PhoneUse.active(this)){
+            enabled=true;
+            if(!"overlay".equals(phoneStatus))phoneStatus="on";
+        }
         if(core!=null)core.state();
     }
     private void phoneDialog() {
-        if(enabled || PhoneUse.active(this)){disablePhone();return;}
-        if(core==null || !canAdvance() || busy)return;
+        if(enabled || PhoneUse.active(this)){disablePhone(true);return;}
+        if(!canAdvance() || busy)return;
         if(!PhoneUse.bound()){
             refreshPhone();
             toast(tr("请先连接 Codex Phone Use 无障碍服务","Connect the Codex Phone Use accessibility service first"));
             return;
         }
+        getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_full_access",true).apply();
+        phoneStatus="on";
         enabled=PhoneUse.attach(this);
-        phoneStatus=enabled?"on":"overlay";
+        if(!enabled)phoneStatus="off";
+        else if(phoneIslandEnabled())PhoneUse.setOverlays(this,phoneOrbEnabled(),true,true);
         refreshPhone();
     }
-    void disablePhone() {
+    void disablePhone() {disablePhone(true);}
+    void disablePhone(boolean clearPreference) {
+        if(clearPreference){
+            getSharedPreferences("pocket",MODE_PRIVATE).edit().putBoolean("phone_full_access",false).apply();
+        }
         enabled=false;
         PhoneUse.detach(this);
         phoneStatus="off";
@@ -651,7 +693,7 @@ abstract class CoreHost extends NativeActivity {
         });
     }
     void cancelTool(CoreProcess source) {runOnUiThread(()->{if(source==core) PhoneUse.cancel(this);});}
-    void running(CoreProcess source,Object request) {
+    void running(CoreProcess source,Object request,boolean ok,String note) {
         runOnUiThread(()-> {
             if(source!=core || request==transfer)return;
             if(transfer!=null)CoreTransfer.release(source);
@@ -659,7 +701,7 @@ abstract class CoreHost extends NativeActivity {
             if(paused && request!=null)CoreTransfer.protect(source,request);
             if(busy!=(request!=null)) {
                 busy=request!=null;
-                PhoneUse.busy(this,busy);
+                PhoneUse.busy(this,busy,ok,note);
             }
         });
     }
@@ -707,7 +749,7 @@ abstract class CoreHost extends NativeActivity {
         transfer=null;
         if(active!=null)capture.localCore(false);
         busy=false;
-        disablePhone();
+        disablePhone(false);
         if(editingProject!=null)dismissProject(editingProject);
         if(reviewing!=null)dismissReview(reviewing);
         dismissDeviceCode();

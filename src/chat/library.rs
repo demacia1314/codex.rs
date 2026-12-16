@@ -170,10 +170,33 @@ impl Chat {
         }
         let count = self.library.deleted_count;
         let failed = self.library.failures.len();
-        self.library.notice = if crate::i18n::english() {
-            format!("Deleted {count} · Failed {failed}")
-        } else {
-            format!("已删除 {count} 个会话 · 失败 {failed} 个")
+        self.library.notice = match (count, failed) {
+            (0, 0) => String::new(),
+            (n, 0) => {
+                if crate::i18n::english() {
+                    if n == 1 {
+                        "Deleted 1 chat".into()
+                    } else {
+                        format!("Deleted {n} chats")
+                    }
+                } else {
+                    format!("已删除 {n} 个会话")
+                }
+            }
+            (0, f) => {
+                if crate::i18n::english() {
+                    format!("Deletion failed ({f})")
+                } else {
+                    format!("删除失败（{f} 个）")
+                }
+            }
+            (n, f) => {
+                if crate::i18n::english() {
+                    format!("Deleted {n} · {f} failed")
+                } else {
+                    format!("已删除 {n} 个会话，{f} 个失败")
+                }
+            }
         };
         self.refresh_after_edit();
     }
