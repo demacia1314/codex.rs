@@ -95,6 +95,7 @@ fn label(d: &V) -> String {
 }
 
 impl Link {
+    #[allow(dead_code)]
     pub(crate) fn provider_entry(&self, ui: &mut Ui, en: bool) -> bool {
         let show = array(&self.data["devices"])
             .iter()

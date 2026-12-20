@@ -215,6 +215,40 @@ pub fn restore(body: &mut Value) -> bool {
     changed
 }
 
+/// Restore an audio attachment when an older Core serializes it as a local
+/// attachment without the three-part omission marker. The caller supplies the
+/// file that was selected for this turn, so no path from the model request is
+/// ever opened. Existing inline audio is left untouched.
+pub fn restore_from_path(body: &mut Value, path: &str, mime_hint: Option<&str>) -> bool {
+    if has_input_audio(body) {
+        return false;
+    }
+    let Some(clip) = Clip::register_with_mime(path, mime_hint) else {
+        return false;
+    };
+    let Some(input) = body["input"].as_array_mut() else {
+        return false;
+    };
+    let Some(row) = input.iter_mut().rev().find(|row| row["role"] == "user") else {
+        return false;
+    };
+    let Some(parts) = row["content"].as_array_mut() else {
+        return false;
+    };
+    let url = format!("data:{};base64,{}", clip.mime, STANDARD.encode(&clip.bytes));
+    for part in parts.iter_mut() {
+        if part["type"] == "input_text" && part["text"].as_str().is_some_and(is_omitted_marker) {
+            *part = json!({"type":"input_audio","audio_url":url});
+            return true;
+        }
+    }
+    // Some older cores omit the marker entirely. Appending to the current user
+    // content preserves the user's text while making the audio available to a
+    // Responses-capable model.
+    parts.push(json!({"type":"input_audio","audio_url":url}));
+    true
+}
+
 pub fn has_input_audio(body: &Value) -> bool {
     body["input"].as_array().is_some_and(|items| {
         items.iter().any(|item| {
@@ -545,6 +579,23 @@ mod tests {
         let mut by_id = body.clone();
         assert!(replace_latest_audio_file_id(&mut by_id, "file-audio-1"));
         assert_eq!(by_id["input"][0]["content"][0]["file_id"], "file-audio-1");
+    }
+
+    #[test]
+    fn local_audio_path_is_inlined_when_core_omits_the_marker() {
+        let path = std::env::temp_dir().join(format!("local-audio-{}.wav", uuid::Uuid::new_v4()));
+        let bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x34\x12";
+        std::fs::write(&path, bytes).unwrap();
+        let mut body = json!({"input":[{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"请听这段录音"}]}]});
+        assert!(restore_from_path(
+            &mut body,
+            path.to_str().unwrap(),
+            Some("audio/wav")
+        ));
+        assert_eq!(body["input"][0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_audio");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

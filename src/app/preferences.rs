@@ -337,9 +337,21 @@ impl App {
             }
             if pending {
                 ui.spinner();
+                if self.chat.requesting_fallback() {
+                    ui.small(tr(
+                        "无法启动本地回调，正在获取设备码…",
+                        "Local callback unavailable. Requesting a device code…",
+                    ));
+                }
             } else if let Some(login) = &self.chat.login {
                 if let Some(code) = &login.code {
-                    ui.monospace(code);
+                    if login.fallback {
+                        ui.small(tr(
+                            "本地回调端口不可用，已切换到设备码登录。",
+                            "The local callback port is unavailable. Continue with a device code.",
+                        ));
+                    }
+                    ui.label(RichText::new(code).monospace().strong().size(20.));
                     ui.small(tr("仅在自己打开的 OpenAI 登录页输入此码，请勿分享。", "Enter this code only on the OpenAI sign-in page you opened. Do not share it."));
                 }
                 let cancel = ui
@@ -368,9 +380,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.chat.error.clear();
-                        self.chat
-                            .rpc("account/login/start", serde_json::json!({"type":"chatgpt"}));
+                        self.chat.start_login(crate::chat::SignIn::Browser);
                     }
                     if ui
                         .add_enabled(
@@ -379,11 +389,7 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.chat.error.clear();
-                        self.chat.rpc(
-                            "account/login/start",
-                            serde_json::json!({"type":"chatgptDeviceCode"}),
-                        );
+                        self.chat.start_login(crate::chat::SignIn::DeviceCode);
                     }
                 });
                 ui.small(tr(

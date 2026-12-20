@@ -14,6 +14,8 @@ impl App {
             || self.changes.pending()
             || self.provider_ui.transfer_busy()
             || self.chat.login.is_some()
+            || self.chat.waiting("account/login/start")
+            || self.chat.waiting("account/login/cancel")
             || self.chat.external_auth.pending()
             || self.chat.external_auth.refreshing()
             || self.chat.waiting("account/logout")

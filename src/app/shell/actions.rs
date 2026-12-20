@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::Outcome;
+#[cfg(test)]
 use serde_json::json;
 
 pub(super) struct Task {
@@ -907,8 +908,14 @@ impl App {
             return;
         }
         if let Some(login) = &self.chat.login {
-            ctx.open_url(OpenUrl::new_tab(login.url.clone()));
+            if login.code.is_some() {
+                self.page = Page::Account;
+            } else {
+                ctx.open_url(OpenUrl::new_tab(login.url.clone()));
+            }
             self.nav.avatar_login = false;
+        } else if self.chat.requesting_fallback() {
+            self.page = Page::Account;
         } else if self.chat.waiting("initialize")
             || self.chat.waiting("account/read")
             || self.chat.waiting("account/login/start")
@@ -924,8 +931,7 @@ impl App {
             self.nav.avatar_login = false;
             self.page = Page::Account;
         } else {
-            self.chat
-                .rpc("account/login/start", json!({"type":"chatgpt"}));
+            self.chat.start_login(crate::chat::SignIn::Browser);
         }
     }
     pub(in crate::app) fn request_rename(&mut self, title: &str) {

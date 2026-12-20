@@ -357,6 +357,13 @@ final class Responses implements AutoCloseable {
             byte[] raw = bytes.toByteArray();
             if (voiceTurn) {
                 byte[] nativeBody = ChatWire.voice(raw);
+                // Older Core builds sometimes emit only a localAudio path and
+                // skip the omission marker. Rehydrate the selected clip on the
+                // forwarding worker before the request reaches the provider.
+                if (nativeBody == null && voiceMedia != null && voiceMedia.file != null
+                        && voiceMedia.file.isFile()) {
+                    nativeBody = ChatWire.voiceWithPath(raw, voiceMedia.file.getAbsolutePath(), voiceMedia.mime);
+                }
                 if (nativeBody != null) {
                     raw = nativeBody;
                 } else if (ChatWire.requiresVoice(raw)) {

@@ -1084,29 +1084,39 @@ fn downgraded_pin_falls_back_to_public_snapshot_without_leaving() {
 }
 
 #[test]
-fn import_provider_picker_defaults_to_replace_and_binds_selected_device() {
-    for (w, append) in [(320., false), (398., true)] {
-        let mut p = Phone::new(vec2(w, 700.));
-        p.signed();
-        p.app.online = true;
-        Arc::make_mut(&mut p.app.data)["devices"][0]["providerPeer"] = true.into();
-        p.tap("Import providers");
-        p.find("Replace");
-        p.find("Append");
-        if append {
-            p.tap("Append")
-        }
-        p.tap("Import now");
-        let req = p.rx.try_recv().unwrap();
-        assert_eq!(req["device"], "pc");
-        assert_eq!(req["op"], "providers");
-        assert_eq!(req["replace"], !append);
-        assert_eq!(req["kind"], "request");
-        assert_eq!(txt(&req["public"]).len(), 64);
-        assert!(p.rx.try_recv().is_err());
-        p.tap("Cancel");
-        assert_eq!(p.rx.try_recv().unwrap()["kind"], "cancel");
-    }
+fn provider_import_is_retired_from_the_mobile_device_screen() {
+    let mut p = Phone::new(vec2(320., 700.));
+    p.signed();
+    p.app.online = true;
+    Arc::make_mut(&mut p.app.data)["devices"][0]["providerPeer"] = true.into();
+    p.draw(vec![]);
+    assert!(!p.app.providers.visible());
+    assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn cloud_config_requests_include_the_authenticated_client_id() {
+    let mut p = Phone::new(vec2(320., 700.));
+    p.signed();
+    let ctx = p.ctx.clone();
+    assert!(p.app.config_read(&ctx, "providers"));
+    let read = p.rx.try_recv().unwrap();
+    assert_eq!(read["op"], "configRead");
+    assert_eq!(read["section"], "providers");
+    assert_eq!(read["client"], p.app.session["id"]);
+
+    assert!(
+        p.app
+            .config_write(&ctx, "accounts", 3, json!({"version":1,"accounts":[]}))
+    );
+    let write = p.rx.try_recv().unwrap();
+    assert_eq!(write["op"], "configWrite");
+    assert_eq!(write["section"], "accounts");
+    assert_eq!(write["base"], 3);
+    assert_eq!(write["client"], p.app.session["id"]);
+
+    assert!(!p.app.config_read(&ctx, "other"));
+    assert!(p.rx.try_recv().is_err());
 }
 
 #[test]

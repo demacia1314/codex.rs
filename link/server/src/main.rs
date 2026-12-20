@@ -1,13 +1,15 @@
 mod admin;
 mod attachments;
+mod cloud;
 mod console;
 mod invite;
+#[path = "../../model_settings.rs"]
+mod model_settings;
 mod monitor;
 #[path = "../../password.rs"]
 mod password;
 mod pocket;
 mod pocket_auth;
-mod providers;
 mod subscriptions;
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -94,6 +96,7 @@ fn init(db: &Connection) -> Result<()> {
  CREATE TEMP TABLE connections(src TEXT,dst TEXT,allowed INTEGER,until INTEGER,request TEXT NOT NULL, PRIMARY KEY(src,dst));
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, event TEXT, target TEXT);").map_err(sql)?;
     pocket_auth::migrate(db)?;
+    cloud::init(db)?;
     invite::init(db)
 }
 #[derive(Default)]
@@ -102,8 +105,6 @@ struct Live {
     rev: u64,
     view: V,
     pending: VecDeque<Pending>,
-    provider_peer: bool,
-    provider_inbox: VecDeque<providers::Envelope>,
     // Only the owner's controllers may see this desktop's saved folders.
     projects: V,
     // Independent snapshots are never part of the public device view.
@@ -798,7 +799,6 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
     let mut actions = Vec::new();
     let live = h.live.entry(me.id.clone()).or_default();
     live.seen = t;
-    providers::collect(&h.db, me, live, b, &mut actions);
     if subscriptions::record_deliveries(live, b)
         && let Some(app) = app
     {
@@ -846,7 +846,7 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
                 || (&u == user && r.get::<_, bool>(6)?);
             let waiting = consent == Some(false);
             Ok(
-                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"linkedAt":r.get::<_,Option<i64>>(5)?,"mobile":ok&&mobile,"providerPeer":&u==user && active.is_some_and(|l|l.provider_peer),"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
+                json!({"id":id,"label":r.get::<_,String>(1)?,"user":u,"level":if &u==user{2}else{r.get::<_,i64>(3)?},"online":active.is_some(),"connected":ok,"waiting":waiting,"linkedAt":r.get::<_,Option<i64>>(5)?,"mobile":ok&&mobile,"busy":ok&&active.is_some_and(|p|p.view["busy"]==true||p.view["working"]==true)}),
             )
         },
     )?;
@@ -918,6 +918,9 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
         },
     )?;
     let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev)});
+    if b["configProtocol"] == 1 && b["web"] != true {
+        result["configRevisions"] = cloud::revisions(&h.db, &me.user)?;
+    }
     if let Some(delivery) = view.and_then(|p| subscriptions::delivery(p, &me.id, pin)) {
         result["delivery"] = delivery;
     }
@@ -1022,9 +1025,10 @@ fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Re
         return synchronize(&mut h, &me, body, Some(app));
     }
     if op == "providers" {
-        let response = providers::relay(&mut h, &me, body)?;
-        app.wake(&h.db, &me.user, None)?;
-        return Ok(response);
+        return Err((StatusCode::GONE, "Device import retired. Update your app."));
+    }
+    if matches!(op, "configRead" | "configWrite") {
+        return cloud::request(app, &mut h, &me, body, op);
     }
     if op == "publish" {
         h.limit(format!("publish:{}", me.id), 240)?

@@ -293,9 +293,6 @@ impl Link {
             }
             return;
         }
-        if self.online && self.provider_entry(ui, en) {
-            self.providers.start();
-        }
         let alone = peers.len() == 1 && peers[0]["id"] == self.session["id"];
         let mut known = None;
         for d in peers {

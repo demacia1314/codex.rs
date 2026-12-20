@@ -30,6 +30,7 @@ final class CoreProcess {
     private File work, previous;
     private Projects projects;
     private AttachmentLabels captions;
+    private android.content.SharedPreferences mediaFiles;
     private Catalog catalog;
     private final File marketHome;
     private final java.util.concurrent.atomic.AtomicReference<MarketZip> incoming=new java.util.concurrent.atomic.AtomicReference<>();
@@ -69,6 +70,7 @@ final class CoreProcess {
             pins.edit().remove(key).apply();
         }
         captions.forget(key);
+        forgetMediaFiles(key);
         averages.remove(key);pool.forget(key);
         emit(obj("type","deleted","id",key));
         if(current){
@@ -247,9 +249,40 @@ final class CoreProcess {
     CoreProcess(CoreHost owner,ModelPool pool) {
         this.owner = owner;
         this.pool=pool;
+        mediaFiles=owner.getSharedPreferences("pocket-thread-media",0);
         marketHome=owner.getNoBackupFilesDir();
         catalog=new Catalog(marketHome);
         run(this::launch);
+    }
+
+    private boolean ownedMediaFile(String path) {
+        if(path==null || path.isEmpty())return false;
+        try {
+            File root=new File(owner.getCacheDir(),"link-attachments").getCanonicalFile();
+            File file=new File(path).getCanonicalFile();
+            String base=root.getPath()+File.separator;
+            return file.getPath().startsWith(base) && file.isFile();
+        } catch(IOException | SecurityException ignored) { return false; }
+    }
+    private void rememberMediaFile(String key,String path) {
+        if(key==null || key.isEmpty() || !ownedMediaFile(path))return;
+        try {
+            JSONArray files=new JSONArray(mediaFiles.getString(key,"[]"));
+            for(int i=0;i<files.length();i++)if(path.equals(files.optString(i)))return;
+            files.put(path);
+            mediaFiles.edit().putString(key,files.toString()).apply();
+        }catch(JSONException ignored){}
+    }
+    private void forgetMediaFiles(String key) {
+        String saved=mediaFiles.getString(key,"[]");
+        mediaFiles.edit().remove(key).apply();
+        try {
+            JSONArray files=new JSONArray(saved);
+            for(int i=0;i<files.length();i++){
+                String path=files.optString(i);
+                if(ownedMediaFile(path))new File(path).delete();
+            }
+        }catch(JSONException ignored){}
     }
     static JSONObject obj(Object... pairs) throws JSONException {
         JSONObject o=new JSONObject();
@@ -851,6 +884,7 @@ final class CoreProcess {
     private void prepareMedia(JSONObject event,LocalMedia media,
             JSONArray inputs,JSONObject params,String draft)throws Exception {
         if(!media.thread.equals(thread)){error("附件所属对话已改变","Attachment belongs to another chat");return;}
+        rememberMediaFile(thread,media.file.getPath());
         preparing=media;
         attachmentId=media.token;
         emit(obj("type","preparing","id",media.token,"thread",thread));
@@ -1247,6 +1281,7 @@ final class CoreProcess {
                     for(int k=0;k<content.length();k++) {
                         JSONObject part=content.getJSONObject(k);
                         if("audio".equals(part.optString("type")) || "localAudio".equals(part.optString("type"))){
+                            rememberMediaFile(thread,part.optString("path"));
                             String name=new File(part.optString("path")).getName();
                             rows.put(obj("text","","files",new JSONArray().put(name.isEmpty()?"Voice.wav":name),"user",true,"turnId",turnId));
                         }

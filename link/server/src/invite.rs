@@ -110,6 +110,17 @@ impl Codes {
             .map_err(|_| DB)
     }
 
+    // Reuse the deployment's random master secret, never an invitation
+    // digest or a password hash. Each owner has a separate encryption key.
+    pub(super) fn model_key(&self, owner: &str) -> Result<LessSafeKey> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| DB)?;
+        mac.update(b"codex-link/model-settings/chacha20-poly1305/v1\0");
+        mac.update(owner.as_bytes());
+        UnboundKey::new(&CHACHA20_POLY1305, &mac.finalize().into_bytes())
+            .map(LessSafeKey::new)
+            .map_err(|_| DB)
+    }
+
     fn store(&self, db: &Connection, id: &str, code: &str) -> Result<()> {
         let mut nonce = [0u8; 12];
         OsRng.try_fill_bytes(&mut nonce).map_err(|_| DB)?;

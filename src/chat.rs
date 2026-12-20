@@ -21,6 +21,8 @@ mod form;
 mod library;
 pub(crate) use library::thread_tree;
 mod live;
+mod login;
+pub(crate) use login::SignIn;
 mod pages;
 mod progress;
 pub use progress::Phase;
@@ -58,6 +60,7 @@ pub struct Login {
     pub id: String,
     pub url: String,
     pub code: Option<String>,
+    pub fallback: bool,
 }
 
 impl Login {
@@ -74,10 +77,11 @@ impl Login {
             }
             _ => return None,
         };
-        (!id.is_empty() && valid_login_url(url)).then(|| Self {
+        (!id.trim().is_empty() && valid_login_url(url)).then(|| Self {
             id,
             url: url.to_owned(),
             code,
+            fallback: false,
         })
     }
 }
@@ -592,6 +596,7 @@ pub struct Chat {
     pub account: String,
     pub quota: quota::Quota,
     pub login: Option<Login>,
+    login_start: Option<(u64, SignIn)>,
     pub external_auth: crate::config::accounts::Session,
     pub import_result: Value,
     pub import_id: Option<String>,
@@ -733,6 +738,7 @@ impl Chat {
             account: String::new(),
             quota: Default::default(),
             login: None,
+            login_start: None,
             external_auth: Default::default(),
             import_result: Value::Null,
             import_id: None,
@@ -1398,6 +1404,7 @@ impl Chat {
         self.pending.clear();
         self.library = Default::default();
         self.login = None;
+        self.login_start = None;
         self.import_id = None;
         self.account.clear();
         self.quota = Default::default();
@@ -1681,6 +1688,12 @@ impl Chat {
                 if self.library_response(id, &message) {
                     return;
                 }
+                if method == "account/login/start"
+                    && let Some((_, kind)) = self.login_start.take_if(|(request, _)| *request == id)
+                {
+                    self.finish_login_start(kind, &message);
+                    return;
+                }
                 if method == "account/login/start" && self.external_auth.pending() {
                     // External-token login returns a result directly, without a browser URL.
                     // Never render an engine error here, as it can echo a workspace ID.
@@ -1757,12 +1770,6 @@ impl Chat {
                         self.reject_echo();
                     }
                     self.error = error_message(&message["error"]);
-                    if method == "account/login/start"
-                        && self.error.contains("failed to start login server")
-                    {
-                        self.error =
-                            crate::i18n::text("登录回调端口不可用，请改用设备码登录。").into();
-                    }
                     if method.starts_with("windowsSandbox/") {
                         self.sandbox_status.clear();
                     }
@@ -1883,12 +1890,6 @@ impl Chat {
                     .or(account["type"].as_str())
                     .unwrap_or_default()
                     .into();
-            }
-            "account/login/start" => {
-                self.login = Login::parse(result);
-                if self.login.is_none() {
-                    self.error = crate::i18n::text("无法验证登录链接").into();
-                }
             }
             "account/login/cancel" => self.login = None,
             "account/logout" => {

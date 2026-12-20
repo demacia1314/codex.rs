@@ -21,6 +21,137 @@ fn scope(c: &Chat) -> String {
         Sha256::digest(format!("{}\0{}\0{}\0{}", a.id, a.cwd, c.turn, a.updated))
     )
 }
+
+fn provider_cloud_document(settings: &Settings) -> V {
+    json!({
+        "version": 1,
+        "providers": settings.providers,
+        "strategy": serde_json::to_value(&settings.strategy).unwrap_or_else(|_| json!("Priority")),
+        "pool": settings.pool,
+        "model": settings.model,
+    })
+}
+
+fn provider_from_cloud(current: &Settings, document: &V) -> Option<Settings> {
+    if document["version"] != 1 {
+        return None;
+    }
+    let providers = serde_json::from_value(document["providers"].clone()).ok()?;
+    let strategy = serde_json::from_value(document["strategy"].clone()).ok()?;
+    let pool = document["pool"].as_bool()?;
+    let model = document["model"].as_str()?.to_owned();
+    let mut next = current.clone();
+    next.providers = providers;
+    next.strategy = strategy;
+    next.pool = pool;
+    next.model = model;
+    Some(next)
+}
+
+fn account_cloud_document(session: &crate::config::accounts::Session) -> V {
+    let accounts = session
+        .profiles
+        .iter()
+        .filter_map(|(id, label)| {
+            uuid::Uuid::try_parse(id).ok()?;
+            Some(json!({"id":id,"label":label,"kind":"chatgpt"}))
+        })
+        .collect::<Vec<_>>();
+    json!({"version":1,"accounts":accounts})
+}
+
+#[derive(Default)]
+pub(super) struct CloudSync {
+    revision: u64,
+    hash: String,
+    failed_hash: Option<String>,
+    pending_hash: String,
+    loaded: bool,
+    reading: bool,
+    writing: bool,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl CloudSync {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn failed(&mut self, retry_after: Option<u64>, conflict: bool) {
+        self.failures = self.failures.saturating_add(1);
+        let secs = retry_after
+            .unwrap_or_else(|| (5u64 << self.failures.saturating_sub(1).min(5)).min(300));
+        self.retry_at = Some(Instant::now() + Duration::from_secs(secs));
+        if self.writing {
+            self.writing = false;
+            if conflict {
+                self.pending_hash.clear();
+                self.failed_hash = None;
+                self.loaded = false;
+            } else if !self.pending_hash.is_empty() {
+                self.failed_hash = Some(std::mem::take(&mut self.pending_hash));
+            }
+        } else {
+            self.reading = false;
+            self.loaded = false;
+        }
+    }
+
+    fn succeeded(&mut self, revision: u64) -> bool {
+        self.failures = 0;
+        self.retry_at = None;
+        self.failed_hash = None;
+        if self.writing {
+            self.revision = revision;
+            self.hash = std::mem::take(&mut self.pending_hash);
+            self.writing = false;
+            return true;
+        }
+        self.reading = false;
+        self.loaded = true;
+        self.revision = revision;
+        false
+    }
+
+    fn can_run(&self, now: Instant) -> bool {
+        !self.reading && !self.writing && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn step(
+        &mut self,
+        devices: &mut codex_link::Link,
+        ctx: &Context,
+        section: &str,
+        now: Instant,
+        document: impl FnOnce() -> V,
+    ) {
+        if !devices.is_online() || !self.can_run(now) {
+            return;
+        }
+        let remote_newer = self.loaded
+            && devices
+                .config_revision(section)
+                .is_some_and(|rev| rev > self.revision);
+        if !self.loaded || remote_newer {
+            self.reading = devices.config_read(ctx, section);
+            return;
+        }
+        let doc = document();
+        let hash = doc.to_string();
+        if hash == self.hash {
+            self.failed_hash = None;
+            return;
+        }
+        if self.failed_hash.as_deref() == Some(hash.as_str()) {
+            return;
+        }
+        if devices.config_write(ctx, section, self.revision, doc) {
+            self.pending_hash = hash;
+            self.writing = true;
+        }
+    }
+}
 fn approval(c: &Chat) -> Option<(String, String)> {
     let r = c.approvals.front()?;
     if !matches!(
@@ -705,6 +836,88 @@ impl App {
         let before = self.devices.pending();
         let importing = self.devices.provider_pending();
         let actions = self.devices.tick(ctx);
+        let active_client = if self.devices.logged_in() {
+            self.devices.session["id"].as_str().unwrap_or_default()
+        } else {
+            ""
+        };
+        if active_client != self.cloud_client {
+            self.cloud_client = active_client.to_owned();
+            self.cloud_providers.reset();
+            self.cloud_accounts.reset();
+        }
+        while let Some(reply) = self.devices.take_config_result() {
+            let section = reply["section"].as_str().unwrap_or_default();
+            if reply["error"] == true {
+                let retry_after = reply["retryAfter"].as_u64();
+                let conflict = reply["conflict"] == true;
+                match section {
+                    "providers" => self.cloud_providers.failed(retry_after, conflict),
+                    "accounts" => self.cloud_accounts.failed(retry_after, conflict),
+                    _ => {}
+                }
+                continue;
+            }
+            let revision = reply["revision"].as_u64().unwrap_or(0);
+            match section {
+                "providers" => {
+                    if self.cloud_providers.succeeded(revision) {
+                        continue;
+                    }
+                    if let Some(document) = reply.get("document").filter(|v| v.is_object()) {
+                        if let Some(next) = provider_from_cloud(&self.settings, document)
+                            && provider_cloud_document(&self.settings) != *document
+                        {
+                            self.apply_providers(next);
+                            self.persist();
+                        }
+                        self.cloud_providers.hash = document.to_string();
+                    } else {
+                        // No remote document yet. The next pass uploads the
+                        // current local provider set using revision zero.
+                        self.cloud_providers.hash.clear();
+                    }
+                }
+                "accounts" => {
+                    if self.cloud_accounts.succeeded(revision) {
+                        continue;
+                    }
+                    if let Some(document) = reply.get("document").filter(|v| v.is_object()) {
+                        if let Some(rows) = document["accounts"].as_array() {
+                            for row in rows {
+                                let id = row["id"].as_str().unwrap_or_default();
+                                let label = row["label"].as_str().unwrap_or_default();
+                                if self
+                                    .chat
+                                    .external_auth
+                                    .profiles
+                                    .iter()
+                                    .any(|(key, _)| key == id)
+                                {
+                                    let _ = self.chat.external_auth.rename(id, label);
+                                }
+                            }
+                        }
+                        self.cloud_accounts.hash =
+                            account_cloud_document(&self.chat.external_auth).to_string();
+                    } else {
+                        self.cloud_accounts.hash.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !self.cloud_client.is_empty() {
+            let now = Instant::now();
+            self.cloud_providers
+                .step(&mut self.devices, ctx, "providers", now, || {
+                    provider_cloud_document(&self.settings)
+                });
+            self.cloud_accounts
+                .step(&mut self.devices, ctx, "accounts", now, || {
+                    account_cloud_document(&self.chat.external_auth)
+                });
+        }
         if let Some(job) = self.devices.take_provider_job() {
             let result = self.exchange_providers(&job);
             self.devices.provider_result(ctx, &job.transfer, result);
@@ -1876,5 +2089,45 @@ mod tests {
         assert_eq!(msg["params"]["serviceTier"], "priority");
         assert!(c.plan_mode);
         assert_eq!(c.effort, "high");
+    }
+
+    #[test]
+    fn cloud_sync_backs_off_and_tracks_failed_hashes_and_conflicts() {
+        let mut state = CloudSync::default();
+        let now = Instant::now();
+        assert!(state.can_run(now));
+
+        // Read failure triggers exponential backoff instead of immediate retry.
+        state.reading = true;
+        state.failed(None, false);
+        assert!(!state.reading && !state.loaded);
+        assert!(!state.can_run(now + Duration::from_secs(4)));
+        assert!(state.can_run(now + Duration::from_secs(6)));
+
+        // Successful read loads revision 1.
+        state.reading = true;
+        assert!(!state.succeeded(1));
+        assert!(state.loaded && state.revision == 1 && state.failures == 0);
+
+        // Permanent write failure records failed_hash and respects retryAfter.
+        state.writing = true;
+        state.pending_hash = "doc-bad".into();
+        state.failed(Some(12), false);
+        assert!(!state.writing && state.loaded);
+        assert_eq!(state.failed_hash.as_deref(), Some("doc-bad"));
+        assert!(!state.can_run(now + Duration::from_secs(10)));
+
+        // Conflict forces re-read and clears failed_hash.
+        state.writing = true;
+        state.pending_hash = "doc-stale".into();
+        state.failed(None, true);
+        assert!(!state.writing && !state.loaded && state.failed_hash.is_none());
+
+        // Successful write commits hash and revision.
+        state.writing = true;
+        state.pending_hash = "doc-ok".into();
+        assert!(state.succeeded(2));
+        assert_eq!(state.revision, 2);
+        assert_eq!(state.hash, "doc-ok");
     }
 }

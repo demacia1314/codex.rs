@@ -1,18 +1,18 @@
-# Codex Pocket 0.9.10
+# Codex Pocket 0.9.11
 
-The PWA build is **0.9.10-1**. Windows and native Android use the **0.9.10** release.
+The PWA build is **0.9.11-1**. Windows and native Android use the **0.9.11** release.
 
 ## Conversations
 
 Tap the temporary chat icon beside **New** to use tools with the current permissions and return to the chat during this session. Temporary chats stay out of saved history. Closing the session clears them. The model service may keep records, and files written by tools remain in the project.
 
-Tap **Delete** or swipe a row to the right to delete a conversation permanently. Stop active turns first. If a fork depends on the chat, delete the fork first, including any archived forks. Remote deletion, temporary chats and remote host updates require your own computer, a 0.9.10 host and a 0.9.10 Link relay.
+Tap **Delete** or swipe a row to the right to delete a conversation permanently. Stop active turns first. If a fork depends on the chat, delete the fork first, including any archived forks. Remote deletion, temporary chats and remote host updates require your own computer, a 0.9.11 host and a 0.9.11 Link relay.
 
 ## iPhone and iPad
 
 Open [codex.rs Link for iOS](https://ios.codex.rs.demacia1314.icu/) in Safari. For the hosted service the PWA runs at the root of this domain. The administrator uses a [separate console](https://cms.codex.rs.demacia1314.icu/). Sign in at the new origin even if a previous bookmark was signed in. If you used an old Home Screen icon, add the new address again.
 
-**Self-hosting**. Use the Link server from the 0.9.10 release. It includes the full static application at **/app/**. Keep the trailing slash. If a reverse proxy maps **/codex-link/** to the server root, forward **/codex-link/app/** unchanged below that prefix, alongside **/codex-link/api**. Use a trusted HTTPS origin. The optional web ZIP contains the same shell for independent static hosting at the same path and origin as that API. Opening index.html from Files cannot connect to a Link server.
+**Self-hosting**. Use the Link server from the 0.9.11 release. It includes the full static application at **/app/**. Keep the trailing slash. If a reverse proxy maps **/codex-link/** to the server root, forward **/codex-link/app/** unchanged below that prefix, alongside **/codex-link/api**. Use a trusted HTTPS origin. The optional web ZIP contains the same shell for independent static hosting at the same path and origin as that API. Opening index.html from Files cannot connect to a Link server.
 
 Open the URL in Safari and choose Share → Add to Home Screen. Sign in with your codex.rs account. Open an online desktop session and choose a conversation. Tap the current effort level for its slider and the Fast option where supported. Drag the pixel handle or tap a mark. Auto leaves the level up to the model. Off is a separate choice on models that offer it. Hold the voice pad to record. Release to send the recording immediately or slide up to cancel.
 
@@ -42,9 +42,9 @@ Text drafts are held separately for each chat, including new chats in the same p
 
 Switch between light and dark themes under **Me**. Pocket prefers Microsoft YaHei where available and otherwise uses the system font. Existing local font choices are retained. These packages do not distribute Microsoft fonts.
 
-### Import providers
+### Provider synchronization
 
-In **Devices**, pick another online device on the same account. **Replace** is the default. **Append** keeps existing records. Same-account transfers between your own native devices complete automatically over X25519 + AES-256-GCM end-to-end encryption without dual-device confirmation. This transfers provider configuration, including API keys. ChatGPT sign-ins, conversation permissions and proxy settings stay on their original device. Only Windows and native Android hold the transfer keys. An iPhone can start an exchange between two eligible devices. Android encrypts imported providers and API keys in app-private, non-backed-up storage so they survive app updates. Conversation-specific provider routes remain unbound after a restart until selected again.
+Provider import between devices is retired. A signed-in native desktop synchronizes the validated provider document through the account cloud with optimistic revisions. API keys are encrypted at rest on the server and remain scoped to the same account. ChatGPT access and refresh tokens stay in each device's local secure storage and are never copied through Link. Android keeps its local provider vault private. Conversation-specific provider routes remain unbound after a restart until selected again.
 
 ## Android
 

@@ -248,9 +248,18 @@ impl Session {
         let mut bytes = Vec::new();
         file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= MAX_FILE);
-        let root: Value =
-            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-                .map_err(|_| anyhow::anyhow!("Invalid account JSON"))?;
+        self.import_json(std::str::from_utf8(
+            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+        )?)
+    }
+
+    /// Import the same account document accepted by the file picker from a
+    /// pasted JSON string. Keep parsing and validation identical to file
+    /// imports so a pasted document never gets a more permissive path.
+    pub fn import_json(&mut self, text: &str) -> Result<usize> {
+        ensure!(text.len() as u64 <= MAX_FILE);
+        let root: Value = serde_json::from_str(text.trim())
+            .map_err(|_| anyhow::anyhow!("Invalid account JSON"))?;
         let rows = root.get("accounts").unwrap_or(&root);
         let rows = rows
             .as_array()
@@ -503,6 +512,30 @@ mod tests {
         restored.remove(&first)?;
         restored.remove(&second)?;
         assert!(restored.profiles.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pasted_account_json_uses_the_same_validation_as_file_import() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("accounts.dpapi");
+        let mut session = Session {
+            path: Some(path),
+            ..Default::default()
+        };
+        let access = fixture("one");
+        let document = json!({"accounts":[{"credentials":{
+            "access_token":access,
+            "refresh_token":"refresh-pasted",
+            "chatgpt_account_id":"one"
+        }}]});
+        assert_eq!(session.import_json(&format!("  {}\n", document))?, 1);
+        assert_eq!(session.profiles.len(), 1);
+        assert!(
+            session
+                .import_json("{\"accounts\":[{\"credentials\":{\"access_token\":\"bad\"}}]}")
+                .is_err()
+        );
         Ok(())
     }
 

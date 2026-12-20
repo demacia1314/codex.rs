@@ -393,6 +393,13 @@ fn copy_message(ui: &Ui, rect: Rect, text: &str, en: bool) {
     }
 }
 
+fn request_text_selection(ui: &Ui, text: &str) {
+    if !text.is_empty() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(Id::new("mobile-text-selection"), text.to_owned()));
+    }
+}
+
 pub(super) fn message(
     ui: &mut Ui,
     en: bool,
@@ -449,7 +456,7 @@ pub(super) fn message(
                 .interact(bubble, ui.id().with("hold-user"), Sense::click())
                 .long_touched()
             {
-                ui.ctx().copy_text(text.to_owned());
+                request_text_selection(ui, text);
             }
             surface(
                 ui.painter(),
@@ -491,7 +498,7 @@ pub(super) fn message(
             .interact(region, ui.id().with("hold-reply"), Sense::click())
             .long_touched()
         {
-            ui.ctx().copy_text(text.to_owned());
+            request_text_selection(ui, text);
         }
         if fork {
             let action =
@@ -549,6 +556,67 @@ pub(super) fn message(
     }
     ui.add_space(if en { 19. } else { 17. });
     tapped
+}
+
+fn text_selection_dialog(link: &mut Link, ctx: &Context, en: bool) {
+    if link.selection.is_none()
+        && let Some(text) =
+            ctx.data_mut(|data| data.remove_temp::<String>(Id::new("mobile-text-selection")))
+    {
+        link.selection = Some(text);
+    }
+    let Some(text) = link.selection.as_ref() else {
+        return;
+    };
+    let safe = ctx.available_rect().shrink(16.0);
+    let mut copy: Option<String> = None;
+    let mut close = false;
+    Modal::new(Id::new("mobile-text-selection-dialog"))
+        .backdrop_color(Color32::from_black_alpha(185))
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            ui.set_width((safe.width() - 16.0).clamp(240.0, 560.0));
+            panel_group(ui, |ui| {
+                section(ui, tr(en, "选择文本", "Select text"));
+                ui.add_space(6.0);
+                let mut view = text.as_str();
+                let output = TextEdit::multiline(&mut view)
+                    .desired_rows(9)
+                    .desired_width(ui.available_width())
+                    .show(ui);
+                let selected = output
+                    .cursor_range
+                    .map(|range| range.as_sorted_char_range())
+                    .filter(|range| range.start < range.end)
+                    .map(|range| {
+                        text.chars()
+                            .skip(range.start)
+                            .take(range.end - range.start)
+                            .collect::<String>()
+                    });
+                let has_selection = selected.is_some();
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label = if has_selection {
+                        tr(en, "复制选中内容", "Copy selection")
+                    } else {
+                        tr(en, "复制全部", "Copy all")
+                    };
+                    if ui.button(label).clicked() {
+                        copy = Some(selected.unwrap_or_else(|| text.clone()));
+                    }
+                    if ui.button(tr(en, "关闭", "Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if let Some(value) = copy {
+        ctx.copy_text(value);
+        link.selection = None;
+    } else if close {
+        link.selection = None;
+    }
 }
 
 impl Link {
@@ -1289,6 +1357,7 @@ impl Link {
             true,
             0.,
         );
+        text_selection_dialog(self, &ctx, en);
         if let Some(choice) = answer {
             self.submit_bound(
                 &ctx,

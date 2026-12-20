@@ -65,6 +65,7 @@ impl Exchange {
     pub(super) fn needs_attention(&self) -> bool {
         self.picker.is_some()
     }
+    #[allow(dead_code)]
     pub(super) fn start(&mut self) {
         if !self.active() {
             self.picker = Some((String::new(), true));

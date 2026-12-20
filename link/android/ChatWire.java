@@ -13,6 +13,7 @@ final class ChatWire {
     private static final int FINISHING=1,DONE=2,EOF=-1,BROKEN=-2;
     static final int ADAPT_RESPONSES_LITE=1,ADAPT_NESTED_AUDIO=2,ADAPT_FLAT_AUDIO=3;
     static native byte[] voice(byte[] request);
+    static native byte[] voiceWithPath(byte[] request,String path,String mime);
     static native boolean requiresVoice(byte[] request);
     static native byte[] adaptResponses(byte[] request,int mode);
     static native byte[] replaceAudioFileId(byte[] request,String fileId);

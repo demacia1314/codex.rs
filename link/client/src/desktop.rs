@@ -833,9 +833,6 @@ impl Link {
             return;
         }
         let owner = txt(&self.session["user"]).to_owned();
-        if self.online && self.provider_entry(ui, en) {
-            self.providers.start();
-        }
         for own in [true, false] {
             let group = peers.iter().filter(|d| (d["user"] == owner) == own);
             let count = group.clone().count();

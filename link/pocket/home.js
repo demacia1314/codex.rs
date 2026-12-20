@@ -199,7 +199,9 @@ function createHome() {
     }
   }
   // The PWA can initiate a transfer, but is never a key recipient.
-  const providerPeers=()=>devices.filter(d=>own(d)&&!self(d)&&d.online&&d.providerPeer===true);
+  // Cross-device provider import is retired. Provider configuration is synced
+  // through the authenticated cloud settings channel instead of peer transfer.
+  const providerPeers=()=>[];
   function providers(){
     const peers=providerPeers();
     if(peers.length<2)return toast(t('需要两台在线的电脑或安卓设备','Two online desktops or Android devices are required.'));

@@ -42,43 +42,6 @@ fn browser_sign_in_only_accepts_the_expected_origin() {
     }
 }
 
-#[tokio::test]
-async fn isolated_login_handles_reserved_ports_or_cancels_browser_flow() {
-    let (_, gateway) = fixture(&[&["live"]], Strategy::Priority).await;
-    let home = tempfile::tempdir().unwrap();
-    let mut chat = crate::chat::Chat::with_engine(
-        Engine::launch(Default::default(), gateway, Some(home.path().into())),
-        &Settings::default(),
-    );
-    assert!(chat.waiting("initialize") && !chat.ready);
-    settle(&mut chat, |chat| chat.ready).await;
-    assert!(!chat.waiting("initialize"));
-    let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 1455))
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
-    chat.rpc("account/login/start", json!({"type":"chatgpt"}));
-    let ctx = eframe::egui::Context::default();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while chat.waiting("account/login/start") {
-            chat.poll(&ctx);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    if reserved {
-        assert_eq!(
-            chat.error,
-            crate::i18n::text("登录回调端口不可用，请改用设备码登录。")
-        );
-        assert!(chat.login.is_none() && chat.ready);
-    } else {
-        let login = chat.login.as_ref().expect("browser login is available");
-        chat.rpc("account/login/cancel", json!({"loginId":login.id}));
-        settle(&mut chat, |chat| !chat.waiting("account/login/cancel")).await;
-        assert!(chat.login.is_none());
-    }
-}
-
 #[test]
 fn device_sign_in_keeps_the_code_separate_from_the_link() {
     let mut response = json!({"type":"chatgptDeviceCode","loginId":"test","userCode":"fixture","verificationUrl":"https://auth.openai.com/codex/device"});

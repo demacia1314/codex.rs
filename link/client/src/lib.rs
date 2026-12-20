@@ -193,6 +193,8 @@ pub struct Link {
     pin: String,
     #[cfg(any(target_os = "android", test))]
     pub(crate) deleting: Option<(String, String, Instant)>,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) selection: Option<String>,
     view: V,
     sync_wait: Option<remote_sync::Wait>,
     text_receipt: Option<remote_send::Receipt>,
@@ -224,6 +226,7 @@ pub struct Link {
     drafts: std::collections::VecDeque<(DraftKey, String)>,
     send_pending: Option<(DraftKey, String)>,
     friend_pending: Option<String>,
+    config_results: std::collections::VecDeque<V>,
     pub mobile: bool,
     #[cfg(any(target_os = "android", test))]
     pub updater: updates::Updater,
@@ -256,6 +259,8 @@ impl Link {
             pin: String::new(),
             #[cfg(any(target_os = "android", test))]
             deleting: None,
+            #[cfg(any(target_os = "android", test))]
+            selection: None,
             view: V::Null,
             sync_wait: None,
             text_receipt: None,
@@ -287,6 +292,7 @@ impl Link {
             drafts: Default::default(),
             send_pending: None,
             friend_pending: None,
+            config_results: Default::default(),
             mobile,
             #[cfg(any(target_os = "android", test))]
             updater: Default::default(),
@@ -294,6 +300,9 @@ impl Link {
     }
     pub fn logged_in(&self) -> bool {
         self.session["token"].is_string()
+    }
+    pub fn is_online(&self) -> bool {
+        self.online
     }
     /// One row per accepted friendship, regardless of how many devices are online.
     pub fn presence(&self) -> Option<(usize, usize)> {
@@ -378,6 +387,42 @@ impl Link {
             return false;
         }
         true
+    }
+
+    /// Read a versioned cloud configuration owned by the signed-in Link
+    /// account. The relay returns metadata only for accounts and keeps bearer
+    /// credentials on each device.
+    pub fn config_read(&mut self, ctx: &Context, section: &str) -> bool {
+        let client = txt(&self.session["id"]).to_owned();
+        if !self.logged_in() || client.is_empty() || !matches!(section, "accounts" | "providers") {
+            return false;
+        }
+        self.send(
+            ctx,
+            json!({"op":"configRead","section":section,"client":client}),
+        )
+    }
+
+    /// Write a validated cloud configuration using optimistic revisioning.
+    /// Callers must keep provider keys local unless they have explicitly
+    /// chosen an encrypted provider document policy.
+    pub fn config_write(&mut self, ctx: &Context, section: &str, base: u64, document: V) -> bool {
+        let client = txt(&self.session["id"]).to_owned();
+        if !self.logged_in() || client.is_empty() || !matches!(section, "accounts" | "providers") {
+            return false;
+        }
+        self.send(
+            ctx,
+            json!({"op":"configWrite","section":section,"client":client,"base":base,"document":document}),
+        )
+    }
+
+    pub fn config_revision(&self, section: &str) -> Option<u64> {
+        self.data["configRevisions"][section].as_u64()
+    }
+
+    pub fn take_config_result(&mut self) -> Option<V> {
+        self.config_results.pop_front()
     }
     fn cache_draft(&mut self, key: DraftKey, text: String) {
         self.drafts.retain(|(k, _)| k != &key);
@@ -636,6 +681,7 @@ impl Link {
         self.queued = false;
         self.send_pending = None;
         self.friend_pending = None;
+        self.config_results.clear();
         self.copy_requested = false;
         for i in [1, 2, 4, 5] {
             self.inputs[i].clear();
@@ -739,6 +785,30 @@ impl Link {
                         if self.inputs[4].trim() == user {
                             self.inputs[4].clear();
                         }
+                    }
+                }
+                Event::ConfigResult(data) => {
+                    self.config_results.push_back(data);
+                    if self.config_results.len() > 8 {
+                        self.config_results.pop_front();
+                    }
+                }
+                Event::ConfigFailed {
+                    section,
+                    message,
+                    retry_after,
+                    conflict,
+                } => {
+                    self.config_results.push_back(json!({
+                        "section": section,
+                        "revision": 0,
+                        "error": true,
+                        "message": message,
+                        "retryAfter": retry_after,
+                        "conflict": conflict,
+                    }));
+                    if self.config_results.len() > 8 {
+                        self.config_results.pop_front();
                     }
                 }
                 #[cfg(any(target_os = "android", test))]

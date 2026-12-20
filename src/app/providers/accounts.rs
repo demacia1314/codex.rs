@@ -4,6 +4,8 @@ use crate::config::accounts::Session;
 #[derive(Default)]
 pub(super) struct AccountEditor {
     manual: Option<Manual>,
+    paste: bool,
+    paste_text: String,
     remove: Option<String>,
     rename: Option<(String, String)>,
     notice: String,
@@ -208,6 +210,14 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     import = ui.pixel_button(tr("导入 JSON", "Import JSON")).clicked();
+                    if ui
+                        .pixel_button(tr("粘贴 JSON 字符串", "Paste JSON string"))
+                        .clicked()
+                    {
+                        editor.paste = true;
+                        editor.paste_text.clear();
+                        editor.notice.clear();
+                    }
                     if editor.manual.is_none()
                         && ui.pixel_button(tr("手动添加", "Add manually")).clicked()
                     {
@@ -247,6 +257,57 @@ impl App {
                     Err(_) => tr("导入失败。请检查 JSON 格式、重复账号、AT 和 Account ID。原有账号未更改。", "Import failed. Check the JSON, duplicate accounts, AT and account ID. Existing accounts are unchanged.").into(),
                 };
             });
+        }
+        if self.provider_ui.accounts.paste {
+            let ctx = ui.ctx().clone();
+            let mut close = false;
+            let mut import_pasted = false;
+            let editor = &mut self.provider_ui.accounts;
+            crate::app::overlay(&ctx, Id::new("paste-chatgpt-account-json")).show(&ctx, |ui| {
+                ui.set_max_width((ui.max_rect().width() - 32.0).clamp(280.0, 620.0));
+                ui.heading(tr("粘贴账号 JSON", "Paste account JSON"));
+                ui.label(tr(
+                    "粘贴 AT / RT 和 Account ID 的 JSON。内容只用于本次导入并按本机加密保存。",
+                    "Paste the JSON containing AT, RT and Account ID. It is imported once and encrypted on this device.",
+                ));
+                ui.add_space(6.0);
+                ui.add(
+                    TextEdit::multiline(&mut editor.paste_text)
+                        .desired_rows(10)
+                        .desired_width(ui.available_width())
+                        .hint_text("{\"accounts\":[{\"credentials\":{...}}]}"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.pixel_button(tr("加密导入", "Import securely")).clicked() {
+                        import_pasted = true;
+                    }
+                    if ui.pixel_button(tr("取消", "Cancel")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if import_pasted {
+                let text = editor.paste_text.trim().to_owned();
+                editor.notice = match self.chat.external_auth.import_json(&text) {
+                    Ok(count) => {
+                        editor.paste = false;
+                        editor.paste_text.clear();
+                        format!(
+                            "{} · {count}",
+                            tr("已加密导入，选择登录以启用", "Imported securely. Choose Sign in to activate")
+                        )
+                    }
+                    Err(_) => tr(
+                        "导入失败。请检查 JSON 格式、重复账号、AT 和 Account ID。原有账号未更改。",
+                        "Import failed. Check the JSON, duplicate accounts, AT and account ID. Existing accounts are unchanged.",
+                    )
+                    .into(),
+                };
+            }
+            if close {
+                editor.paste = false;
+                editor.paste_text.clear();
+            }
         }
     }
 }

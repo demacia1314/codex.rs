@@ -22,6 +22,13 @@ pub enum Event {
         definite: bool,
     },
     FriendResult(bool),
+    ConfigResult(V),
+    ConfigFailed {
+        section: String,
+        message: String,
+        retry_after: Option<u64>,
+        conflict: bool,
+    },
     ProviderFailed(String),
     Error(String),
     Expired,
@@ -132,7 +139,7 @@ async fn run(
     };
     loop {
         if reading.is_none() && !token.is_empty() {
-            let mut req = json!({"op":"sync","lifetime":lifetime,"providerProtocol":1,"ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
+            let mut req = json!({"op":"sync","lifetime":lifetime,"providerProtocol":1,"configProtocol":1,"ack":ack,"device":target,"pin":pin,"cursor":cursor,"revision":revision});
             if refresh {
                 req["refresh"] = V::Bool(true);
             }
@@ -265,8 +272,17 @@ async fn run(
                 let result = if op == "logout" {
                     tokio::time::timeout(Duration::from_secs(4), request(&token, &body))
                         .await.unwrap_or(Err(Failure::Temporary))
-                } else if (sync.0 > 0 && matches!(op, "send" | "permit" | "providers"))
-                    || (recheck && matches!(op, "send" | "permit" | "providers")) {
+                } else if (sync.0 > 0
+                    && matches!(
+                        op,
+                        "send" | "permit" | "providers" | "configRead" | "configWrite"
+                    ))
+                    || (recheck
+                        && matches!(
+                            op,
+                            "send" | "permit" | "providers" | "configRead" | "configWrite"
+                        ))
+                {
                     Err(Failure::Temporary)
                 } else {
                     request(&token, &body).await
@@ -283,6 +299,9 @@ async fn run(
                     Ok(data) if matches!(op, "login" | "register") => {
                         token = data["token"].as_str().unwrap_or("").to_owned();
                         emit(Event::Account(data));
+                    }
+                    Ok(data) if matches!(op, "configRead" | "configWrite") => {
+                        emit(Event::ConfigResult(data));
                     }
                     Ok(_) => {
                         #[cfg(any(target_os = "android", test))]
@@ -312,6 +331,25 @@ async fn run(
                     Err(e) => {
                         revision = V::Null;
                         cursor = V::Null;
+                        if matches!(op, "configRead" | "configWrite") {
+                            let (message, retry_after, conflict) = match e {
+                                Failure::Rejected(reason) => {
+                                    let conflict = reason.contains("Configuration changed");
+                                    (reason, None, conflict)
+                                }
+                                Failure::Limited(secs) => {
+                                    ("Slow down and try again".into(), Some(secs.max(3)), false)
+                                }
+                                _ => (OFFLINE.into(), None, false),
+                            };
+                            emit(Event::ConfigFailed {
+                                section: body["section"].as_str().unwrap_or_default().to_owned(),
+                                message,
+                                retry_after,
+                                conflict,
+                            });
+                            continue;
+                        }
                         if op=="providers" {
                             if let Some(id)=body["transfer"].as_str(){emit(Event::ProviderFailed(id.to_owned()));}
                             continue;

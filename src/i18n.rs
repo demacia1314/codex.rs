@@ -383,8 +383,8 @@ fn translate(original: &str) -> &str {
         "默认模型" => "Default model",
         "无法验证登录链接" => "Could not verify the sign-in URL",
         "登录未完成" => "Sign-in did not complete",
-        "登录回调端口不可用，请改用设备码登录。" => {
-            "The sign-in callback port is unavailable. Use device code sign-in."
+        "登录回调端口不可用，获取设备码失败。请检查网络和 ChatGPT 的设备码登录设置后重试。" => {
+            "The local callback port is unavailable and the device code request failed. Check your network and ChatGPT device code settings, then retry."
         }
         _ => original,
     }
