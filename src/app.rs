@@ -21,7 +21,7 @@ mod conversation;
 mod drafts;
 mod extensions;
 mod files;
-pub(crate) use files::pdf_worker;
+pub(crate) use files::{pdf_worker, shutdown_pdf_worker};
 mod ime;
 mod instructions;
 mod interactions;

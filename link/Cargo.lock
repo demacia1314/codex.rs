@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.9.12"
+version = "0.9.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link-server"
-version = "0.9.12"
+version = "0.9.13"
 dependencies = [
  "argon2",
  "axum",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "codex-pocket"
-version = "0.9.12"
+version = "0.9.13"
 dependencies = [
  "ab_glyph",
  "android-activity",

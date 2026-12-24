@@ -1,14 +1,18 @@
 use super::*;
 use anyhow::{Context as _, Result, ensure};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
 };
 use tokio::io::AsyncReadExt;
 
 mod formats;
-pub(crate) use formats::pdf_worker;
+mod highlight;
+mod office;
+mod svg;
+mod views;
+pub(crate) use formats::{pdf_worker, shutdown_pdf_worker};
+pub(in crate::app) use views::paint_checkerboard;
 mod reader;
 pub(super) use reader::Reader;
 pub(super) mod links;
@@ -186,13 +190,15 @@ async fn scan(root: &Path, pattern: Option<&str>) -> Result<Listing> {
 struct Rows {
     wrap: bool,
     columns: usize,
+    max_cols: usize,
     // Source line and UTF-8 offsets. Copy and snippet actions use the original lines.
     spans: Vec<(usize, usize, usize)>,
 }
+
 impl Rows {
-    fn prepare(&mut self, lines: &[String], width: f32, advance: f32) {
+    fn prepare(&mut self, lines: &[String], width: f32, advance: f32, gutter: f32) {
         let columns = if self.wrap {
-            (((width - 60.) / advance.max(1.)).floor() as usize).clamp(12, 240)
+            (((width - gutter - 14.) / advance.max(1.)).floor() as usize).clamp(12, 240)
         } else {
             1024
         };
@@ -200,11 +206,12 @@ impl Rows {
             return;
         }
         self.columns = columns;
+        self.max_cols = 0;
         self.spans.clear();
         for (line, s) in lines.iter().enumerate() {
             let mut start = 0;
-            if s.len() > columns / 4 {
-                let mut count = 0;
+            let mut count = 0;
+            if s.len() > columns / 4 || !self.wrap {
                 for (i, c) in s.char_indices() {
                     let n = if c == '\t' {
                         4
@@ -214,6 +221,7 @@ impl Rows {
                         2
                     };
                     if count + n > columns {
+                        self.max_cols = self.max_cols.max(count);
                         self.spans.push((line, start, i));
                         start = i;
                         count = 0;
@@ -221,16 +229,82 @@ impl Rows {
                     count += n;
                 }
             }
+            self.max_cols = self.max_cols.max(count);
             self.spans.push((line, start, s.len()));
         }
     }
 }
+
+#[derive(Default)]
+struct SourceFind {
+    open: bool,
+    focus: bool,
+    query: String,
+    searched: String,
+    matches: Vec<(usize, usize)>,
+    current: usize,
+}
+
+impl SourceFind {
+    fn sync(&mut self, lines: &[String]) -> bool {
+        let trimmed = self.query.trim();
+        if self.searched == trimmed {
+            return false;
+        }
+        self.searched = trimmed.to_owned();
+        self.matches.clear();
+        self.current = 0;
+        if trimmed.is_empty() {
+            return false;
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        for (li, line) in lines.iter().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            let mut pos = 0;
+            if lower.len() == line.len() {
+                while let Some(rel) = lower[pos..].find(&needle) {
+                    let at = pos + rel;
+                    self.matches.push((li, at));
+                    pos = at + needle.len().max(1);
+                    if self.matches.len() >= 2_000 {
+                        return true;
+                    }
+                }
+            } else {
+                let q_chars: Vec<char> = needle.chars().collect();
+                let s_chars: Vec<(usize, char)> = line.char_indices().collect();
+                let mut ci = 0;
+                while ci + q_chars.len() <= s_chars.len() {
+                    if s_chars[ci..ci + q_chars.len()]
+                        .iter()
+                        .zip(&q_chars)
+                        .all(|((_, sc), qc)| sc.to_lowercase().next() == Some(*qc))
+                    {
+                        self.matches.push((li, s_chars[ci].0));
+                        ci += q_chars.len();
+                        if self.matches.len() >= 2_000 {
+                            return true;
+                        }
+                    } else {
+                        ci += 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 struct Preview {
     markdown: Option<reader::Markdown>,
     rows: Rows,
     info: formats::Info,
+    show_rich: bool,
     name: String,
     lines: Vec<String>,
+    line_states: Vec<highlight::LineState>,
+    galleys: highlight::GalleyCache,
+    find: SourceFind,
     limited: bool,
     anchor: usize,
     cursor: usize,
@@ -262,20 +336,27 @@ impl Preview {
         }
         let at = hit.line.unwrap_or(1).saturating_sub(1);
         ensure!(at < lines.len());
+        let line_states = highlight::line_states(info.lang, &lines);
+        let markdown = (!info.transformed
+            && matches!(
+                crate::media::ext(&hit.name).as_str(),
+                "md" | "markdown" | "mdown" | "mkdn" | "mkd" | "mdx"
+            ))
+        .then(|| reader::Markdown::new(&lines, &root, &src, hit.line.is_none()));
+        let show_rich = info.rich.is_some() && hit.line.is_none();
         Ok(Self {
-            markdown: (!info.transformed
-                && matches!(
-                    crate::media::ext(&hit.name).as_str(),
-                    "md" | "markdown" | "mdown" | "mkdn" | "mkd" | "mdx"
-                ))
-            .then(|| reader::Markdown::new(&lines, hit.line.is_none())),
+            markdown,
             rows: Rows {
                 wrap: true,
                 ..Default::default()
             },
             name: hit.name.clone(),
             info,
+            show_rich,
             lines,
+            line_states,
+            galleys: highlight::GalleyCache::default(),
+            find: SourceFind::default(),
             limited,
             anchor: at,
             cursor: at,
@@ -283,18 +364,93 @@ impl Preview {
         })
     }
 
+    fn has_source_toggle(&self) -> bool {
+        matches!(
+            self.info.rich.as_ref(),
+            Some(
+                formats::RichView::Table(_)
+                    | formats::RichView::Document(_)
+                    | formats::RichView::Json(_)
+                    | formats::RichView::Svg(_)
+                    | formats::RichView::Archive(_)
+                    | formats::RichView::Hex(_)
+            )
+        )
+    }
+
     fn is_source(&self) -> bool {
-        self.info.visual.is_none() && self.markdown.as_ref().is_none_or(|doc| !doc.rendered)
+        if self.info.rich.is_some() {
+            return self.has_source_toggle() && !self.show_rich;
+        }
+        self.markdown.as_ref().is_none_or(|doc| !doc.rendered)
+    }
+
+    fn art(&self) -> Art {
+        match self.info.rich.as_ref() {
+            Some(formats::RichView::Visual(_) | formats::RichView::Svg(_)) => Art::Monitor,
+            Some(formats::RichView::Archive(_)) => Art::Folder,
+            Some(formats::RichView::Document(_)) => Art::Write,
+            Some(formats::RichView::Table(_) | formats::RichView::Json(_)) => Art::Files,
+            _ if self.markdown.is_some() => Art::Write,
+            _ if !matches!(self.info.lang, highlight::Lang::Plain) => Art::Terminal,
+            _ => Art::Files,
+        }
     }
 
     // Use the same viewer for search results and links in the conversation.
     fn body(&mut self, ui: &mut Ui, append: Option<&mut String>) -> Option<u32> {
-        if let Some(visual) = &mut self.info.visual {
-            return visual.show(ui, &self.name);
+        if let Some(formats::RichView::Visual(visual)) = &mut self.info.rich {
+            return views::show_visual(ui, visual, &self.name);
         }
+        if let Some(formats::RichView::Audio(audio)) = &mut self.info.rich {
+            views::show_audio(ui, audio, &self.name);
+            return None;
+        }
+
+        // Ctrl+F opens in-file search in Source mode
+        if self.is_source()
+            && ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::F))
+        {
+            self.find.open = true;
+            self.find.focus = true;
+        }
+
         let (a, b) = self.range();
+        let has_toggle = self.has_source_toggle();
+        let rich_label = match self.info.rich.as_ref() {
+            Some(formats::RichView::Table(_)) => tr("表格", "Table"),
+            Some(formats::RichView::Json(_)) => tr("树形", "Tree"),
+            Some(formats::RichView::Archive(_)) => tr("归档", "Archive"),
+            Some(formats::RichView::Hex(_)) => tr("十六进制", "Hex"),
+            Some(formats::RichView::Document(d)) if d.slides => tr("幻灯片", "Slides"),
+            _ => tr("预览", "Preview"),
+        };
+        let source_label = match self.info.rich.as_ref() {
+            Some(formats::RichView::Document(_) | formats::RichView::Archive(_)) => {
+                tr("纯文本", "Text")
+            }
+            Some(formats::RichView::Hex(_)) => tr("文本转储", "Dump"),
+            _ => tr("源码", "Source"),
+        };
+
         ui.horizontal_wrapped(|ui| {
-            if let Some(doc) = &mut self.markdown {
+            if has_toggle {
+                if ui
+                    .pixel_selectable_label(self.show_rich, rich_label)
+                    .clicked()
+                {
+                    self.show_rich = true;
+                }
+                if ui
+                    .pixel_selectable_label(!self.show_rich, source_label)
+                    .clicked()
+                {
+                    self.show_rich = false;
+                }
+                if !self.show_rich {
+                    ui.separator();
+                }
+            } else if let Some(doc) = &mut self.markdown {
                 doc.toggle(ui);
             }
             if self.is_source() {
@@ -305,6 +461,20 @@ impl Preview {
                     self.rows.wrap = !self.rows.wrap;
                     self.scroll = true;
                 }
+                if ui
+                    .pixel_selectable_label(self.find.open, tr("查找", "Find"))
+                    .on_hover_text("Ctrl+F")
+                    .clicked()
+                {
+                    self.find.open = !self.find.open;
+                    if self.find.open {
+                        self.find.focus = true;
+                    } else {
+                        self.find.query.clear();
+                        self.find.searched.clear();
+                        self.find.matches.clear();
+                    }
+                }
                 ui.weak(if a == b {
                     format!("L{}", a + 1)
                 } else {
@@ -314,6 +484,9 @@ impl Preview {
                 if let Some(append) = append {
                     if tool(ui, Icon::Copy, tr("复制选中行", "Copy selection")).clicked() {
                         ui.ctx().copy_text(self.selected());
+                    }
+                    if tool(ui, Icon::Files, tr("复制全部文本", "Copy all")).clicked() {
+                        ui.ctx().copy_text(self.lines.join("\n"));
                     }
                     if tool(ui, Icon::Plus, tr("追加选中行到输入框", "Append selection")).clicked()
                     {
@@ -328,6 +501,79 @@ impl Preview {
                 );
             }
         });
+
+        // Inline Find bar in Source mode
+        if self.is_source() && self.find.open {
+            let mut jump = false;
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    crate::widgets::TextEdit::singleline(&mut self.find.query)
+                        .hint_text(tr("文件内查找…", "Find in file…"))
+                        .desired_width((ui.available_width() - 180.).clamp(96., 240.))
+                        .char_limit(128),
+                );
+                if self.find.focus {
+                    resp.request_focus();
+                    self.find.focus = false;
+                }
+                if self.find.sync(&self.lines) && !self.find.matches.is_empty() {
+                    jump = true;
+                }
+                let enter = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let esc = resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                let shift = ui.input(|i| i.modifiers.shift);
+                if esc {
+                    self.find.open = false;
+                    self.find.query.clear();
+                    self.find.searched.clear();
+                    self.find.matches.clear();
+                }
+                let count = self.find.matches.len();
+                if count > 0 {
+                    ui.weak(format!("{} / {count}", self.find.current + 1));
+                    if tool(ui, Icon::ChevronUp, tr("上一个", "Previous")).clicked()
+                        || (enter && shift)
+                    {
+                        self.find.current = (self.find.current + count - 1) % count;
+                        jump = true;
+                    }
+                    if tool(ui, Icon::ChevronDown, tr("下一个", "Next")).clicked()
+                        || (enter && !shift)
+                    {
+                        self.find.current = (self.find.current + 1) % count;
+                        jump = true;
+                    }
+                } else if !self.find.searched.is_empty() {
+                    ui.colored_label(ui.visuals().warn_fg_color, tr("无匹配", "No matches"));
+                }
+                if tool(ui, Icon::X, tr("关闭查找", "Close find")).clicked() {
+                    self.find.open = false;
+                    self.find.query.clear();
+                    self.find.searched.clear();
+                    self.find.matches.clear();
+                }
+            });
+            if jump && let Some(&(line, _)) = self.find.matches.get(self.find.current) {
+                self.anchor = line;
+                self.cursor = line;
+                self.scroll = true;
+            }
+        }
+
+        if self.show_rich
+            && let Some(rich) = &mut self.info.rich
+        {
+            match rich {
+                formats::RichView::Table(t) => views::show_table(ui, t, &self.name),
+                formats::RichView::Document(d) => views::show_document(ui, d, &self.name),
+                formats::RichView::Json(j) => views::show_json(ui, j, &self.name),
+                formats::RichView::Svg(s) => s.show(ui, &self.name),
+                formats::RichView::Archive(a) => views::show_archive(ui, a, &self.name),
+                formats::RichView::Hex(h) => views::show_hex(ui, h, &self.name),
+                formats::RichView::Visual(_) | formats::RichView::Audio(_) => {}
+            }
+            return None;
+        }
         if let Some(doc) = &mut self.markdown
             && doc.rendered
         {
@@ -347,8 +593,30 @@ impl Preview {
             .painter()
             .layout_no_wrap("M".into(), font.clone(), ink(ui))
             .size()
-            .x;
-        self.rows.prepare(&self.lines, width, advance);
+            .x
+            .max(6.);
+        let digits = self.lines.len().max(99).to_string().len();
+        let gutter = (digits as f32 * advance + 18.).clamp(44., 78.);
+        self.rows.prepare(&self.lines, width, advance, gutter);
+
+        let palette = highlight::Palette::for_ui(ui);
+        let query_lower = self.find.searched.to_ascii_lowercase();
+        let active_match = self.find.matches.get(self.find.current).copied();
+        self.galleys.sync((
+            ui.visuals().dark_mode,
+            font.size.to_bits(),
+            accent(ui),
+            self.rows.columns,
+            highlight::hash_str(&query_lower),
+            active_match,
+        ));
+
+        let min_content_w = if self.rows.wrap {
+            width
+        } else {
+            width.max(self.rows.max_cols as f32 * advance + gutter + 28.)
+        };
+
         let mut area = ScrollArea::both()
             .auto_shrink([false, false])
             .id_salt(("source-view", &self.name))
@@ -360,51 +628,51 @@ impl Preview {
                 .vertical_scroll_offset((row as f32 * line_height - room / 2.0).max(0.0));
         }
         ui.spacing_mut().item_spacing.y = 0.0;
+        let lang = self.info.lang;
         area.show_rows(ui, line_height, self.rows.spans.len(), |ui, range| {
             for row in range {
                 let (i, start, end) = self.rows.spans[row];
-                let text = self.lines[i][start..end].replace('\t', "    ");
-                let comment = ["//", "# ", "-- "]
-                    .iter()
-                    .any(|prefix| text.trim_start().starts_with(prefix));
                 let selected = (a..=b).contains(&i);
-                let galley = ui.painter().layout_no_wrap(
-                    text,
-                    font.clone(),
-                    if selected {
-                        accent(ui)
-                    } else if comment {
-                        muted(ui)
-                    } else {
-                        ink(ui)
-                    },
-                );
-                let (rect, response) = ui.allocate_exact_size(
-                    vec2(width.max(galley.size().x + 58.0), line_height),
-                    Sense::click(),
-                );
+                let active_col = active_match.and_then(|(ml, mc)| (ml == i).then_some(mc));
+                let state = self.line_states.get(i).copied().unwrap_or_default();
+                let full_line = &self.lines[i];
+                let galley = self.galleys.get_or_insert(row, || {
+                    let job = highlight::build_job(
+                        lang,
+                        state,
+                        full_line,
+                        start..end,
+                        &font,
+                        &palette,
+                        (&query_lower, active_col),
+                    );
+                    ui.painter().layout_job(job)
+                });
+                let row_w = min_content_w.max(galley.size().x + gutter + 18.0);
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(row_w, line_height), Sense::click());
                 if selected || response.hovered() {
                     ui.painter().rect_filled(
                         rect,
                         0,
-                        accent(ui).gamma_multiply(if selected { 0.12 } else { 0.06 }),
+                        accent(ui).gamma_multiply(if selected { 0.13 } else { 0.055 }),
                     );
                 }
                 let left = rect.left_center();
-                let dim = muted(ui);
+                let dim = if selected { accent(ui) } else { muted(ui) };
                 ui.painter().text(
-                    left + vec2(40., 0.),
+                    left + vec2(gutter - 10., 0.),
                     Align2::RIGHT_CENTER,
                     if start == 0 {
                         (i + 1).to_string()
                     } else {
                         "·".into()
                     },
-                    FontId::monospace(12.),
+                    FontId::monospace((font.size - 1.5).clamp(10.5, 13.)),
                     dim,
                 );
                 ui.painter().vline(
-                    left.x + 46.,
+                    left.x + gutter - 3.,
                     rect.y_range(),
                     if selected {
                         Stroke::new(2.0_f32, accent(ui))
@@ -412,8 +680,11 @@ impl Preview {
                         line(ui)
                     },
                 );
-                ui.painter()
-                    .galley(rect.left_top() + vec2(53.0, 1.0), galley, ink(ui));
+                ui.painter().galley(
+                    rect.left_top() + vec2(gutter + 6.0, (line_height - galley.size().y) * 0.5),
+                    galley,
+                    ink(ui),
+                );
                 if response.clicked() {
                     if !ui.input(|v| v.modifiers.shift) {
                         self.anchor = i;
@@ -603,10 +874,11 @@ impl Browser {
         if let Some(res) = Task::poll(&mut self.read) {
             match res {
                 Ok(mut preview) => {
-                    if let Some(old) = self.preview.as_ref().and_then(|v| v.info.visual.as_ref())
-                        && let Some(new) = &mut preview.info.visual
+                    if let Some(old) = self.preview.as_ref().and_then(|v| v.info.visual())
+                        && let Some(new) = preview.info.visual_mut()
                     {
                         new.zoom = old.zoom;
+                        new.fit_mode = old.fit_mode;
                     }
                     self.preview = Some(preview);
                 }
@@ -622,8 +894,8 @@ impl Browser {
     }
 
     fn show(&mut self, ui: &mut Ui) -> Option<Insert> {
-        let w = (ui.ctx().content_rect().width() - 72.0).min(990.0);
-        let h = (ui.ctx().content_rect().height() - 252.0).clamp(190.0, 515.0);
+        let w = (ui.ctx().content_rect().width() - 72.0).min(1060.0);
+        let h = (ui.ctx().content_rect().height() - 236.0).clamp(210.0, 560.0);
         ui.set_width(w);
         self.update();
         let mut insert = None;
@@ -732,7 +1004,7 @@ impl Browser {
         ui.allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Min), |ui| {
             ui.set_height(h);
             {
-                let lw = split::preview_width(ui, "files-split", w, (w * 0.34).min(318.0));
+                let lw = split::preview_width(ui, "files-split", w, (w * 0.32).min(310.0));
                 let mut select = None;
                 ui.allocate_ui_with_layout(vec2(lw, h), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(lw);
@@ -767,13 +1039,16 @@ impl Browser {
                                 };
                                 let label = short(&name, 90);
                                 let art = match crate::media::ext(&row.name).as_str() {
-                                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "mp4"
-                                    | "mkv" => Art::Monitor,
-                                    "rs" | "py" | "js" | "ts" | "go" | "java" | "cpp" | "ps1" => {
-                                        Art::Terminal
+                                    "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "svg"
+                                    | "ico" | "mp4" | "mkv" | "mov" | "webm" => Art::Monitor,
+                                    "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java"
+                                    | "c" | "cpp" | "h" | "hpp" | "cs" | "ps1" | "sh" | "sql"
+                                    | "html" | "css" => Art::Terminal,
+                                    "zip" | "jar" | "apk" | "vsix" | "tar" | "gz" | "tgz" => {
+                                        Art::Folder
                                     }
-                                    "zip" | "jar" | "apk" | "epub" => Art::Folder,
-                                    "md" | "docx" | "odt" => Art::Write,
+                                    "md" | "markdown" | "docx" | "odt" | "pptx" | "odp"
+                                    | "epub" | "pdf" => Art::Write,
                                     _ => Art::Files,
                                 };
                                 pixel::paint(ui, art, rect.left_top() + vec2(13., 13.), 18., 0.);
@@ -809,25 +1084,23 @@ impl Browser {
                 Layout::top_down(Align::Min),
                 |ui| {
                     if self.read.is_some() && self.preview.is_none() {
-                        ui.spinner();
+                        ui.centered_and_justified(|ui| {
+                            ui.spinner();
+                        });
                         return;
                     }
                     if let Some(view) = &mut self.preview {
                         ui.horizontal(|ui| {
+                            if self.read.is_some() {
+                                ui.spinner();
+                            }
                             ui.label(
                                 RichText::new(&view.info.kind)
                                     .size(12.)
                                     .color(accent(ui))
                                     .strong(),
                             );
-                            let n = view.info.size;
-                            ui.weak(if n < 1024 {
-                                format!("{n} B")
-                            } else if n < 1024 * 1024 {
-                                format!("{:.1} KiB", n as f64 / 1024.)
-                            } else {
-                                format!("{:.1} MiB", n as f64 / 1048576.)
-                            });
+                            ui.weak(formats::format_size(view.info.size));
                             ui.add(Label::new(file_name(&view.name)).truncate())
                                 .on_hover_text(&view.name);
                         });
@@ -835,8 +1108,8 @@ impl Browser {
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.weak(tr(
-                                "选择文件预览 · 文本、图片、视频、PDF、文档和压缩包",
-                                "Select a file · Text, images, video, PDF, documents & archives",
+                                "选择文件预览 · 代码高亮、表格、PDF、Office、SVG、JSON、音频和归档",
+                                "Select a file · Code, tables, PDF, Office, SVG, JSON, audio & archives",
                             ));
                         });
                     }
@@ -852,12 +1125,18 @@ impl Browser {
                 ));
                 return;
             };
+            let full = Path::new(&self.cwd).join(&hit.name);
             if ui.pixel_button(tr("复制路径", "Copy path")).clicked() {
-                ui.ctx()
-                    .copy_text(Path::new(&self.cwd).join(&hit.name).display().to_string());
+                ui.ctx().copy_text(full.display().to_string());
+            }
+            if ui.pixel_button(tr("在文件夹中定位", "Reveal")).clicked() {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg("/select,")
+                    .arg(&full)
+                    .spawn();
             }
             if ui.pixel_button(tr("添加附件", "Attach file")).clicked() {
-                insert = Some(Insert::Attachment(Path::new(&self.cwd).join(&hit.name)));
+                insert = Some(Insert::Attachment(full));
             }
             if let Some(preview) = &self.preview
                 && preview.is_source()
@@ -972,7 +1251,7 @@ mod tests {
         let mut rows = Rows::default();
         for wrap in [false, true, false] {
             rows.wrap = wrap;
-            rows.prepare(&lines, 345., 9.);
+            rows.prepare(&lines, 345., 9., 48.);
             assert!(rows.spans.len() > 4);
             for (n, line) in lines.iter().enumerate() {
                 let decoded = rows
@@ -999,12 +1278,21 @@ mod tests {
         for size in [vec2(790., 550.), vec2(1280., 840.)] {
             for preview in [false, true] {
                 if preview {
+                    let lines = vec!["// 中文 and Latin".into(); 500];
+                    let line_states = highlight::line_states(highlight::Lang::Rust, &lines);
                     browser.preview = Some(Preview {
                         markdown: None,
-                        info: Default::default(),
+                        info: formats::Info {
+                            lang: highlight::Lang::Rust,
+                            ..Default::default()
+                        },
+                        show_rich: false,
                         rows: Rows::default(),
                         name: "project.rs".into(),
-                        lines: vec!["// 中文 and Latin".into(); 500],
+                        lines,
+                        line_states,
+                        galleys: highlight::GalleyCache::default(),
+                        find: SourceFind::default(),
                         limited: false,
                         anchor: 1,
                         cursor: 2,

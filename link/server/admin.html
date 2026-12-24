@@ -1099,7 +1099,7 @@ const eventName={logout_all:'退出所有管理端',save_invite:'补录原码',c
   connect:'申请连接',leave:'结束连接',request:'申请好友',accept:'接受好友',remove:'移除好友',registration:'调整注册策略',
   adminDisconnect:'管理员断开连接',adminRevoke:'管理员移除设备',resetPassword:'重置密码',
   resetRequest:'申请邮箱重置',emailReset:'邮箱重置密码',emailCode:'发送绑定验证码',setEmail:'绑定/更换邮箱',
-  setUserEmail:'管理员修改邮箱',mailConfig:'更新发信配置',testMail:'发送测试邮件',
+  setUserEmail:'管理员修改邮箱',mailConfig:'更新发信配置',testMail:'发送测试邮件',mailError:'邮件发送失败',
   message:'发送消息',new:'新建会话',open:'打开会话',allow:'允许操作',deny:'拒绝操作',stop:'停止任务',note:'发送便笺',settings:'调整会话设置'};
 function deviceName(id){
   const d=deviceNames.get(id);
@@ -1813,8 +1813,11 @@ function renderOverview(){
   setText('regToggle',s.registration?'暂停注册':'恢复注册');
   $('regToggle').dataset.on=String(s.registration);
   const mail=snapshot.mail||{enabled:false,configured:false,from:'',replyTo:'',keyHint:''};
-  $('mailPolicy').dataset.off=String(!(mail.enabled&&mail.configured));
-  setText('mailInfo',mail.enabled&&mail.configured
+  const mailSandbox=mail.enabled&&mail.configured&&/@resend\.dev\b/i.test(mail.from||'');
+  $('mailPolicy').dataset.off=String(!(mail.enabled&&mail.configured)||mailSandbox);
+  setText('mailInfo',mailSandbox
+    ?'仅测试发件人 · '+mail.from+'（Resend 仅允许发给你的注册邮箱，发给其他用户会失败；请验证自有域名后更换发件人）'
+    :mail.enabled&&mail.configured
     ?'已启用 · '+mail.from+' · '+mail.keyHint
     :mail.configured?'已配置但未启用 · '+mail.from+' · '+mail.keyHint
     :'尚未配置 · 配置 Resend API Key 后用户可通过邮箱重置密码');
@@ -1901,7 +1904,7 @@ function logItem(row){
 function logGroup(op){
   switch(op){
     case 'invite':case 'save_invite':case 'copy_invite':case 'retime':case 'cancel':case 'registration':case 'register':return 'invite';
-    case 'kick':case 'enable':case 'disable':case 'login':case 'logout':case 'logout_all':case 'resetPassword':case 'resetRequest':case 'emailReset':case 'emailCode':case 'setEmail':case 'setUserEmail':case 'mailConfig':case 'testMail':return 'access';
+    case 'kick':case 'enable':case 'disable':case 'login':case 'logout':case 'logout_all':case 'resetPassword':case 'resetRequest':case 'emailReset':case 'emailCode':case 'setEmail':case 'setUserEmail':case 'mailConfig':case 'testMail':case 'mailError':return 'access';
     case 'message':case 'new':case 'open':case 'allow':case 'deny':case 'stop':case 'note':case 'settings':return 'remote';
     default:return 'link';
   }

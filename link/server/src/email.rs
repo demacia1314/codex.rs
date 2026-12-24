@@ -681,14 +681,17 @@ pub(super) async fn request_reset(app: &App, b: &V, ip: &str) -> Result<V> {
                     let _ = audit(&h.db, &user, "resetRequest", &mask_email(&addr));
                 }
             }
-            Err(_) => {
+            Err(reason) => {
                 if let Ok(mut h) = app.lock() {
                     let _ = h.db.execute(
                         "DELETE FROM email_codes WHERE purpose='reset' AND owner=? AND salt=?",
                         params![user, salt],
                     );
                     h.cooldown.remove(&target_key);
+                    let detail = format!("{}: {reason}", mask_email(&addr));
+                    let _ = audit(&h.db, &user, "mailError", &detail);
                 }
+                eprintln!("[mail] reset delivery failed for {user}: {reason}");
                 return Err(MAIL_SEND_FAILED);
             }
         }
@@ -895,14 +898,17 @@ pub(super) async fn request_bind_code(app: &App, token: &str, b: &V) -> Result<V
             }
             Ok(json!({"sent": true, "expiresIn": CODE_TTL}))
         }
-        Err(_) => {
+        Err(reason) => {
             if let Ok(mut h) = app.lock() {
                 let _ = h.db.execute(
                     "DELETE FROM email_codes WHERE purpose='bind' AND owner=? AND salt=?",
                     params![user, salt],
                 );
                 h.cooldown.remove(&cool_key);
+                let detail = format!("{}: {reason}", mask_email(&new_email));
+                let _ = audit(&h.db, &user, "mailError", &detail);
             }
+            eprintln!("[mail] bind delivery failed for {user}: {reason}");
             Err(MAIL_SEND_FAILED)
         }
     }

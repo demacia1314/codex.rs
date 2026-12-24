@@ -73,7 +73,7 @@ $('#haveResetCode').textContent=t('已有验证码？直接填写','Already have
 $('#resetSubmit').textContent=t('重置密码','Reset password');
 $('#forgot').textContent=t('忘记密码','Forgot password');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.12-1';
+const pocketBuild='0.9.13-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){

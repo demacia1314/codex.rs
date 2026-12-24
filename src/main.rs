@@ -92,6 +92,7 @@ fn run() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--session-worker")) {
         let result = runtime.block_on(engine::worker::serve(gateway));
         crate::runtime::stop();
+        app::shutdown_pdf_worker();
         return result;
     }
     let options = eframe::NativeOptions {
@@ -134,6 +135,7 @@ fn run() -> anyhow::Result<()> {
     #[cfg(feature = "ui-smoke")]
     trace_close("handoff complete");
     crate::runtime::stop();
+    app::shutdown_pdf_worker();
     drop(_guard);
     // A slow thumbnail decoder, remote filesystem or DNS lookup must not
     // indefinitely retain the frontend process. Already-started saves can finish.

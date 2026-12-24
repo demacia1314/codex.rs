@@ -213,20 +213,52 @@ impl App {
         };
         let mut close = false;
         let mut action = None;
-        let mut bounds = ctx.content_rect().size() * 0.80;
+        let zoom_id = Id::new(("image-lightbox-zoom", &path));
+        let grid_id = Id::new(("image-lightbox-grid", &path));
+        let mut zoom = ctx.data(|d| d.get_temp::<f32>(zoom_id)).unwrap_or(1.0_f32);
+        let mut grid = ctx.data(|d| d.get_temp::<bool>(grid_id)).unwrap_or(false);
+        let mut reset_scroll = false;
+        let max_bounds = ctx.content_rect().size() * 0.84;
+        let mut bounds = max_bounds;
         let name = display_name(self.chat.media.original(&path)).to_owned();
         let preview = self.chat.media.zoom(ctx, &path);
         if let Preview::Ready { texture, .. } = preview {
-            let size = texture.size_vec2();
-            let scale = ((bounds.y - 65.).max(1.) / size.y).min(2.);
-            bounds.x = bounds.x.min((size.x * scale).ceil().max(300.));
+            if (zoom - 1.0).abs() < 0.01 {
+                let size = texture.size_vec2();
+                let scale = ((bounds.y - 78.).max(1.) / size.y).min(2.);
+                bounds.x = bounds.x.min((size.x * scale).ceil().max(380.));
+            }
         } else {
-            bounds.x = bounds.x.min(320.);
+            bounds.x = bounds.x.min(340.);
         }
         let modal = crate::app::overlay(ctx, preview_id()).show(ctx, |ui| {
             ui.set_width(bounds.x);
             ui.horizontal(|ui| {
                 ui.strong(tr("预览", "Preview"));
+                if let Preview::Ready { dimensions, .. } = preview {
+                    ui.weak(format!("{} × {}", dimensions.0, dimensions.1));
+                    ui.separator();
+                    if ui.pixel_small_button("−").clicked() {
+                        zoom = (zoom / 1.25).max(0.25);
+                    }
+                    if ui
+                        .pixel_selectable_label((zoom - 1.0).abs() < 0.01, tr("适应", "Fit"))
+                        .clicked()
+                    {
+                        zoom = 1.0;
+                        reset_scroll = true;
+                    }
+                    if ui.pixel_small_button("+").clicked() {
+                        zoom = (zoom * 1.25).min(8.0);
+                    }
+                    ui.weak(format!("{:.0}%", zoom * 100.));
+                    if ui
+                        .pixel_selectable_label(grid, tr("透明底", "Grid"))
+                        .clicked()
+                    {
+                        grid = !grid;
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = tool(ui, Icon::X, tr("关闭", "Close")).clicked();
                     if self.media_export.is_some() {
@@ -257,28 +289,131 @@ impl App {
                     dimensions,
                     ..
                 } => {
-                    ui.vertical_centered(|ui| {
-                        let response = image(ui, texture, bounds - vec2(0., 65.))
-                            .on_hover_cursor(CursorIcon::ZoomOut)
-                            .on_hover_text(name);
-                        #[cfg(feature = "ui-smoke")]
-                        ctx.data_mut(|d| {
-                            d.insert_temp(Id::new("image-probe"), response.rect.center())
+                    let view_bounds = vec2(bounds.x, (bounds.y - 78.).max(120.));
+                    let native = texture.size_vec2();
+                    let base_scale = (view_bounds.x / native.x)
+                        .min(view_bounds.y / native.y)
+                        .min(2.);
+                    let draw_size = native * base_scale * zoom;
+                    let zoomed = zoom > 1.02
+                        || draw_size.x > view_bounds.x + 1.
+                        || draw_size.y > view_bounds.y + 1.;
+                    if !zoomed {
+                        ui.vertical_centered(|ui| {
+                            let (rect, response) =
+                                ui.allocate_exact_size(draw_size, Sense::click());
+                            if grid {
+                                crate::app::files::paint_checkerboard(
+                                    ui.painter(),
+                                    rect,
+                                    ui.visuals().dark_mode,
+                                );
+                            }
+                            ui.painter().image(
+                                texture.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                            let response = response
+                                .on_hover_cursor(CursorIcon::ZoomOut)
+                                .on_hover_text(&name);
+                            if response.hovered() {
+                                let dy = ui.input(|i| {
+                                    if i.modifiers.ctrl || i.modifiers.command {
+                                        i.smooth_scroll_delta.y
+                                    } else {
+                                        0.
+                                    }
+                                });
+                                if dy.abs() > 0.1 {
+                                    zoom = (zoom * (1. + dy * 0.0025).clamp(0.75, 1.35))
+                                        .clamp(0.25, 8.);
+                                }
+                            }
+                            #[cfg(feature = "ui-smoke")]
+                            ctx.data_mut(|d| {
+                                d.insert_temp(Id::new("image-probe"), response.rect.center())
+                            });
+                            if let Some(cmd) = image_menu(&response, true) {
+                                action = Some(cmd);
+                            } else if response.double_clicked() {
+                                zoom = 2.0;
+                            } else if response.clicked() {
+                                close = true;
+                            }
+                            ui.weak(format!("{}  ·  {} × {}", name, dimensions.0, dimensions.1));
                         });
-                        if let Some(cmd) = image_menu(&response, true) {
-                            action = Some(cmd);
-                        } else if response.clicked() {
-                            close = true;
+                    } else {
+                        let mut area = ScrollArea::both()
+                            .id_salt(("lightbox-scroll", &path))
+                            .auto_shrink([false, false])
+                            .max_height(view_bounds.y);
+                        if reset_scroll {
+                            area = area.scroll_offset(Vec2::ZERO);
                         }
-                        ui.weak(format!("{} × {}", dimensions.0, dimensions.1));
-                    });
+                        area.show(ui, |ui| {
+                            let canvas = draw_size.max(view_bounds);
+                            let (slot, response) =
+                                ui.allocate_exact_size(canvas, Sense::click_and_drag());
+                            if response.hovered() {
+                                let dy = ui.input(|i| {
+                                    if i.modifiers.ctrl || i.modifiers.command {
+                                        i.smooth_scroll_delta.y
+                                    } else {
+                                        0.
+                                    }
+                                });
+                                if dy.abs() > 0.1 {
+                                    zoom = (zoom * (1. + dy * 0.0025).clamp(0.75, 1.35))
+                                        .clamp(0.25, 8.);
+                                }
+                                ui.ctx().set_cursor_icon(if response.dragged() {
+                                    CursorIcon::Grabbing
+                                } else {
+                                    CursorIcon::Grab
+                                });
+                            }
+                            if response.dragged() {
+                                ui.scroll_with_delta(response.drag_delta());
+                            }
+                            if response.double_clicked() {
+                                zoom = 1.0;
+                            }
+                            let rect = Rect::from_center_size(slot.center(), draw_size);
+                            if grid {
+                                crate::app::files::paint_checkerboard(
+                                    ui.painter(),
+                                    rect,
+                                    ui.visuals().dark_mode,
+                                );
+                            }
+                            ui.painter().image(
+                                texture.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                            if let Some(cmd) = image_menu(&response, true) {
+                                action = Some(cmd);
+                            }
+                        });
+                    }
                 }
             }
+        });
+        ctx.data_mut(|d| {
+            d.insert_temp(zoom_id, zoom);
+            d.insert_temp(grid_id, grid);
         });
         if let Some(action) = action {
             self.image_command(action, path);
         }
         if close || modal.should_close() {
+            ctx.data_mut(|d| {
+                d.remove::<f32>(zoom_id);
+                d.remove::<bool>(grid_id);
+            });
             self.chat.media.close();
         }
     }
