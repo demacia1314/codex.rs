@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link"
-version = "0.9.11"
+version = "0.9.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "codex-link-server"
-version = "0.9.11"
+version = "0.9.12"
 dependencies = [
  "argon2",
  "axum",
@@ -388,6 +388,7 @@ dependencies = [
  "hmac",
  "libc",
  "rand 0.8.8",
+ "reqwest",
  "ring",
  "rusqlite",
  "serde_json",
@@ -398,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "codex-pocket"
-version = "0.9.11"
+version = "0.9.12"
 dependencies = [
  "ab_glyph",
  "android-activity",

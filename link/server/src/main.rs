@@ -2,6 +2,9 @@ mod admin;
 mod attachments;
 mod cloud;
 mod console;
+mod email;
+#[path = "../../email.rs"]
+mod email_check;
 mod invite;
 #[path = "../../model_settings.rs"]
 mod model_settings;
@@ -97,6 +100,7 @@ fn init(db: &Connection) -> Result<()> {
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER, actor TEXT, event TEXT, target TEXT);").map_err(sql)?;
     pocket_auth::migrate(db)?;
     cloud::init(db)?;
+    email::init(db)?;
     invite::init(db)
 }
 #[derive(Default)]
@@ -124,6 +128,7 @@ struct Hub {
     db: Connection,
     live: HashMap<String, Live>,
     rate: HashMap<String, (Instant, u32)>,
+    cooldown: HashMap<String, Instant>,
     seq: u64,
     invitations: invite::Codes,
     files: attachments::Budget,
@@ -165,6 +170,7 @@ struct App {
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     slots: Arc<Semaphore>,
     dummy: Arc<String>,
+    mailer: email::Mailer,
 }
 impl App {
     fn new(db: Connection, invitations: invite::Codes) -> Self {
@@ -174,6 +180,7 @@ impl App {
                 db,
                 live: HashMap::new(),
                 rate: HashMap::new(),
+                cooldown: HashMap::new(),
                 seq: rand::random(),
                 invitations,
                 files: Default::default(),
@@ -181,6 +188,7 @@ impl App {
             signals: Default::default(),
             slots: Arc::new(Semaphore::new(3)),
             dummy: Arc::new(encode(&key()).unwrap()),
+            mailer: email::Mailer::live(),
         }
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Hub>> {
@@ -307,6 +315,7 @@ fn issue_session(app: &App, b: &V, ip: &str, kind: SessionKind<'_>) -> Result<V>
     let label = field(b, "label", 72)?;
     let register = b["op"] == "register";
     let mut invite = None;
+    let mut email_addr = None;
     let known = {
         let mut hub = app.lock()?;
         hub.limit(format!("ip:{ip}"), 20)?;
@@ -316,6 +325,7 @@ fn issue_session(app: &App, b: &V, ip: &str, kind: SessionKind<'_>) -> Result<V>
             if !password::valid(pass) {
                 return Err((StatusCode::BAD_REQUEST, "Use at least 6 characters"));
             }
+            email_addr = Some(email::parse_required(b)?);
             let code = field(b, "invite", 80)?.trim();
             if code.len() == 4 {
                 hub.limit(format!("invite:{ip}"), 5)?;
@@ -364,6 +374,9 @@ fn issue_session(app: &App, b: &V, ip: &str, kind: SessionKind<'_>) -> Result<V>
             params![user, secret],
         )
         .map_err(|_| (StatusCode::CONFLICT, "Username unavailable"))?;
+        if let Some(addr) = email_addr.as_deref() {
+            email::bind_initial(&db, &user, addr)?;
+        }
     }
     let admin: bool = db
         .query_row(
@@ -490,6 +503,8 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
         return manage(h, me, b, op);
     } else if op == "revoke_offline" {
         pocket_auth::revoke_offline(h, me, b)?;
+    } else if op == "setEmail" {
+        return email::confirm_bind(h, me, b);
     } else if op == "rename_device" {
         let label = field(b, "label", 72)?.trim();
         if label.is_empty()
@@ -584,6 +599,9 @@ fn mutate(h: &mut Hub, me: &Identity, b: &V, op: &str) -> Result<V> {
             | "adminDisconnect"
             | "registration"
             | "resetPassword"
+            | "saveMail"
+            | "testMail"
+            | "setUserEmail"
     ) {
         return Err(DENY);
     } else if op == "publish" {
@@ -917,7 +935,7 @@ fn synchronize(h: &mut Hub, me: &Identity, b: &V, app: Option<&App>) -> Result<V
             )
         },
     )?;
-    let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev)});
+    let mut result = json!({"needsPublish":needs_publish,"watchers":watchers,"links":links,"devices":devices,"friends":friends,"actions":actions,"device":target,"pin":pin,"revision":view.map(|p|p.rev),"email":email::get(&h.db,user)?});
     if b["configProtocol"] == 1 && b["web"] != true {
         result["configRevisions"] = cloud::revisions(&h.db, &me.user)?;
     }
@@ -952,6 +970,9 @@ fn dispatch(app: &App, body: &V, token: &str, ip: &str, poll: Option<u64>) -> Re
     let op = field(body, "op", 24)?;
     if matches!(op, "register" | "login") {
         return login(app, body, ip);
+    }
+    if op == "resetConfirm" {
+        return email::confirm_reset(app, body, ip);
     }
     if op == "metrics" {
         let (pending, viewers, (reserved, capacity)) = {
@@ -1120,6 +1141,21 @@ async fn request(app: App, headers: HeaderMap, body: V, start: &mut Instant) -> 
         .to_owned();
     let ip = header("x-real-ip").to_owned();
     let web = body["web"] == true;
+    match body["op"].as_str() {
+        Some("resetRequest") => {
+            *start = Instant::now();
+            return Ok(Json(email::request_reset(&app, &body, &ip).await?));
+        }
+        Some("emailCode") => {
+            *start = Instant::now();
+            return Ok(Json(email::request_bind_code(&app, &token, &body).await?));
+        }
+        Some("testMail") => {
+            *start = Instant::now();
+            return Ok(Json(email::send_test_mail(&app, &token, &body).await?));
+        }
+        _ => {}
+    }
     let mut cursor = 0;
     let mut poll = None;
     if body["op"] == "sync" {
@@ -1202,10 +1238,12 @@ async fn main() {
                 attachments::collect(&mut h);
                 let _ =
                     h.db.execute("DELETE FROM connections WHERE until<=unixepoch()", []);
+                email::cleanup(&h.db);
                 if let Ok(mut signals) = gc.signals.lock() {
                     signals.retain(|_, s| s.receiver_count() > 0);
                 }
                 h.rate.retain(|_, (t, _)| t.elapsed().as_secs() < 60);
+                h.cooldown.retain(|_, t| t.elapsed().as_secs() < 60);
             }
         }
     });
@@ -1412,7 +1450,7 @@ mod tests {
         };
         let invite =
             manage(&mut app.lock().unwrap(), &admin, &json!({}), "invite").unwrap()["code"].clone();
-        let mut body = json!({"op":"register","user":"sixchar","password":"一二三四五","label":"phone","invite":invite});
+        let mut body = json!({"op":"register","user":"sixchar","email":"sixchar@example.com","password":"一二三四五","label":"phone","invite":invite});
         assert_eq!(
             call(&app, &body, "", "test").unwrap_err().0,
             StatusCode::BAD_REQUEST
@@ -1511,7 +1549,7 @@ mod tests {
         }
         let admin = |b| call(&app, &b, &root, "admin");
         let invite = admin(json!({"op":"invite"})).unwrap();
-        let mut form = json!({"op":"register","user":"tester","label":"Tablet","password":"sixsix","invite":invite["code"]});
+        let mut form = json!({"op":"register","user":"tester","email":"tester@example.com","label":"Tablet","password":"sixsix","invite":invite["code"]});
         admin(json!({"op":"registration","enabled":false})).unwrap();
         assert_eq!(
             call(&app, &form, "", "test").unwrap_err().1,
@@ -1639,8 +1677,7 @@ mod tests {
         assert!((start + 300..=now() + 300).contains(&changed["expires"].as_i64().unwrap()));
         admin_request(&app, "cancel", args.clone()).unwrap();
         assert!(admin_request(&app, "retime", args).is_err());
-        let mut register =
-            json!({"op":"register","user":"winner","password":"123456","label":"A","invite":code});
+        let mut register = json!({"op":"register","user":"winner","email":"winner@example.com","password":"123456","label":"A","invite":code});
         assert_eq!(
             call(&app, &register, "", "a").unwrap_err().0,
             StatusCode::FORBIDDEN
@@ -1677,7 +1714,7 @@ mod tests {
         let code = a["code"].as_str().unwrap().to_ascii_lowercase();
         let results=["one","two"].map(|user|{
             let app=app.clone();
-            let b=json!({"op":"register","user":user,"password":"123456","label":"B","invite":code});
+            let b=json!({"op":"register","user":user,"email":format!("{user}@example.com"),"password":"123456","label":"B","invite":code});
             std::thread::spawn(move||call(&app,&b,"","sim"))
         }).map(|t|t.join().unwrap());
         assert_eq!(results.iter().filter(|v| v.is_ok()).count(), 1);
@@ -1693,7 +1730,7 @@ mod tests {
     fn short_codes_are_throttled_across_usernames() {
         let app = boot();
         for n in 0..6 {
-            let b = json!({"op":"register","user":format!("acct{n}"),"password":"123456","label":"C","invite":"ABCD"});
+            let b = json!({"op":"register","user":format!("acct{n}"),"email":format!("acct{n}@example.com"),"password":"123456","label":"C","invite":"ABCD"});
             assert_eq!(
                 call(&app, &b, "", "same").unwrap_err().0,
                 if n < 5 {
@@ -1715,7 +1752,7 @@ mod tests {
         };
         let invite =
             manage(&mut app.lock().unwrap(), &admin, &json!({}), "invite").unwrap()["code"].clone();
-        let mut b = json!({"op":"register","user":"demo","password":"validpassword","label":"android","invite":invite});
+        let mut b = json!({"op":"register","user":"demo","email":"demo@example.com","password":"validpassword","label":"android","invite":invite});
         let token = call(&app, &b, "", "test").unwrap()["token"]
             .as_str()
             .unwrap()
@@ -1735,7 +1772,7 @@ mod tests {
         let inv2 = admin_request(&app, "invite", json!({})).unwrap()["code"].clone();
         let pc = call(
             &app,
-            &json!({"op":"register","user":"alice","password":"validpassword","label":"PC","invite":inv1}),
+            &json!({"op":"register","user":"alice","email":"alice@example.com","password":"validpassword","label":"PC","invite":inv1}),
             "",
             "ip1",
         )
@@ -1752,7 +1789,7 @@ mod tests {
         let phone_tok = phone["token"].as_str().unwrap().to_string();
         let bob = call(
             &app,
-            &json!({"op":"register","user":"bob","password":"validpassword","label":"BobPhone","invite":inv2}),
+            &json!({"op":"register","user":"bob","email":"bob@example.com","password":"validpassword","label":"BobPhone","invite":inv2}),
             "",
             "ip2",
         )

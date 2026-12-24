@@ -85,6 +85,8 @@ def test_case(engine, root, url, exe, mode, delay_ms=0):
             invite = rpc(admin, "invite")["code"]
             ctx, page = launch()
             page.tap("#register")
+            if page.locator("#email").is_visible():
+                page.fill("#email", "member@example.com")
             page.fill("#invite", invite)
             page.fill("#user", username)
             page.fill("#pass", password)

@@ -5,7 +5,7 @@
 function createHome() {
   const list=$('#starts'), tabs=$('#homeTabs'), title=$('#welcomeTitle'), statusLine=$('#subtitle');
   const labels={chats:t('聊天','Chat'),devices:t('设备','Devices'),friends:t('好友','Friends'),me:t('我的','Me')};
-  let tab='devices', signature='', friends=[], links=[], notes=[], receipts=[], publishing, changing;
+  let tab='devices', signature='', friends=[], links=[], notes=[], receipts=[], accountEmail='', publishing, changing;
   const seen=new Set();
   const online=()=>devices.filter(d=>d.online).length;
   const states=d=>!d.online?t('离线','Offline'):d.busy||d.working?t('运行中','Working'):t('在线','Online');
@@ -353,11 +353,83 @@ function createHome() {
       confirm(t('有新版本','Update ready'),t('重新打开会清除未发送的草稿。','Reloading clears unsent drafts.'),t('重新打开','Reload'),()=>location.reload());
     }catch{toast(t('暂时无法确认版本','Could not check for updates'));}
   }
+  function openEmailSheet() {
+    sheet(accountEmail ? t('更换绑定邮箱','Change recovery email') : t('绑定恢复邮箱','Bind recovery email'));
+    const form=el('form','','emailSheet');
+    const mailWrap=el('label',t('新邮箱地址','New email'));
+    const mailInput=el('input'); mailInput.type='email'; mailInput.required=true;
+    mailInput.maxLength=254; mailInput.autocapitalize='none'; mailInput.spellcheck=false;
+    mailInput.placeholder='name@example.com'; mailInput.value=accountEmail;
+    mailWrap.append(mailInput);
+    const passWrap=el('label',t('当前账号密码','Current password'));
+    const passInput=el('input'); passInput.type='password'; passInput.required=true;
+    passInput.maxLength=256; passInput.autocomplete='current-password';
+    passInput.placeholder=t('输入当前密码验证身份','Verify your current password');
+    passWrap.append(passInput);
+    const sendBtn=el('button',t('发送验证码','Send code'),'secondary');
+    sendBtn.type='button';
+    const info=el('p','','authInfo'); info.hidden=true;
+    const codeWrap=el('label',t('邮箱验证码（6 位数字）','6-digit verification code'));
+    codeWrap.hidden=true;
+    const codeInput=el('input'); codeInput.inputMode='numeric'; codeInput.maxLength=6;
+    codeInput.autocomplete='one-time-code'; codeInput.placeholder='123456';
+    codeWrap.append(codeInput);
+    const saveBtn=el('button',t('确认绑定','Save email'),'primary');
+    saveBtn.type='submit'; saveBtn.hidden=true;
+    let cooldown=0, timerId=0, sent=false;
+    const tickCooldown=()=>{
+      clearTimeout(timerId);
+      const left=Math.max(0,Math.ceil((cooldown-Date.now())/1000));
+      sendBtn.disabled=left>0||sendBtn.dataset.busy==='1';
+      sendBtn.textContent=sendBtn.dataset.busy==='1'?t('发送中…','Sending…'):
+        left>0?t(left+' 秒后重发','Resend ('+left+'s)'):
+        sent?t('重新发送验证码','Resend code'):t('发送验证码','Send code');
+      if(left>0 && form.isConnected)timerId=setTimeout(tickCooldown,500);
+    };
+    sendBtn.onclick=async()=>{
+      const email=mailInput.value.trim().toLowerCase(), password=passInput.value;
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)){toast(t('请输入有效的邮箱地址','Enter a valid email address'));mailInput.focus();return;}
+      if(!password){toast(t('请输入当前密码','Enter your current password'));passInput.focus();return;}
+      sendBtn.dataset.busy='1'; tickCooldown();
+      try {
+        await rpc({op:'emailCode',email,password});
+        sent=true; cooldown=Date.now()+60000;
+        info.textContent=t('6 位验证码已发送至新邮箱（10 分钟内有效）','A 6-digit code was sent to the new email (valid 10 min).');
+        info.hidden=false; codeWrap.hidden=false; saveBtn.hidden=false;
+        codeInput.focus();
+      } catch(e) {
+        toast(emailErrorText(e,t('验证码发送失败，请检查密码或网络','Failed to send code. Check password or network.')));
+      } finally {delete sendBtn.dataset.busy; tickCooldown();}
+    };
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      if(!sent||saveBtn.disabled)return;
+      const email=mailInput.value.trim().toLowerCase(), code=codeInput.value.trim();
+      if(!/^[0-9]{6}$/.test(code)){toast(t('请输入 6 位数字验证码','Enter the 6-digit code'));codeInput.focus();return;}
+      saveBtn.disabled=true;
+      try {
+        const res=await rpc({op:'setEmail',email,code});
+        accountEmail=res?.email||email;
+        closeSheet();
+        signature=''; paint();
+        toast(t('绑定邮箱已更新','Recovery email updated'));
+      } catch(e) {
+        toast(emailErrorText(e,t('绑定失败，请核对验证码','Verification failed. Check the code.')));
+      } finally {saveBtn.disabled=false;}
+    };
+    form.append(mailWrap,passWrap,sendBtn,info,codeWrap,saveBtn);
+    shade().append(form);
+    mailInput.focus({preventScroll:true});
+  }
   function renderMe(){
     entry('avatar','@'+session.user,t('codex.rs 账号','codex.rs account'),t('复制','Copy'),async()=>{
       try{await navigator.clipboard.writeText(session.user);toast(t('账号已复制','Username copied'));}
       catch{toast('@'+session.user);}
     },true);
+    entry('network',t('绑定邮箱','Recovery email'),
+      accountEmail || t('未绑定 · 绑定后可找回密码','Not set · Bind for password recovery'),
+      accountEmail ? t('更换','Change') : t('绑定','Bind'),
+      connected ? openEmailSheet : null, !!accountEmail);
     sub(t('我的设备','My devices'));
     ownRows(devices.filter(own),d=>entry(self(d)||phoneIcon(d)?'phone':'monitor',d.label,self(d)?t('本机','This iPhone'):states(d),
         '#'+d.id.slice(-6),()=>manageDevice(d)));
@@ -394,7 +466,7 @@ function createHome() {
     const summary=tab==='chats'?t('选择电脑继续对话','Choose a desktop to continue'):tab==='devices'?online()+t(' 台在线',' online')+'  ·  '+devices.filter(d=>d.busy).length+t(' 台工作中',' working'):
       tab==='friends'?friends.filter(f=>f.accepted).length+t(' 位好友',' friends'):'@'+session.user;
     statusLine.textContent=connected?summary:t('网络中断，重连中','Offline, reconnecting');
-    const next=JSON.stringify([tab,devices,friends,links,notes.length,notes[0]?.id,document.documentElement.dataset.theme]);
+    const next=JSON.stringify([tab,devices,friends,links,notes.length,notes[0]?.id,accountEmail,document.documentElement.dataset.theme]);
     if(signature===next && list.childElementCount)return;
     signature=next;
     list.replaceChildren();
@@ -406,6 +478,8 @@ function createHome() {
   function receive(data){
     friends=data.friends||[];
     links=data.links||[];
+    if(typeof data.email==='string')accountEmail=data.email;
+    else if(data.email===null)accountEmail='';
     receipts=[];
     for(const msg of data.actions||[]){
       if(!msg?.receipt)continue;
@@ -428,7 +502,7 @@ function createHome() {
     publishing?.abort();changing?.abort();
     publishing=changing=null;
     list.removeAttribute('aria-busy');
-    tab='devices';friends=[];links=[];notes=[];receipts=[];seen.clear();signature='';
+    tab='devices';friends=[];links=[];notes=[];receipts=[];accountEmail='';seen.clear();signature='';
     $('#welcome').classList.remove('signed');
     tabs.hidden=true;list.replaceChildren();
   }

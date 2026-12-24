@@ -50,7 +50,7 @@ def experiment(server, command, rtt):
                        cwd=folder, creationflags=FLAGS, check=True)
         with boot(server, folder):
             admin = rpc(None, "login", admin=True, user="admin", password=admin_key, label="QA")
-            pc = rpc(None, "register", user="alex", label="PC", password=password,
+            pc = rpc(None, "register", user="alex", email="alex@example.com", label="PC", password=password,
                      invite=rpc(admin, "invite")["code"])
             phone = rpc(None, "login", user="alex", label="Phone", password=password)
             rpc(pc, "publish", view=dict(independent=True, thread="home", threads=[], rows=[]))

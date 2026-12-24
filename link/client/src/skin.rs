@@ -119,6 +119,31 @@ pub(super) fn notice_text(en: bool, message: &str) -> &str {
             "提交的内容无效，请核对后重试。",
             "Invalid input. Check the entries and retry.",
         ),
+        "Valid email required" => l("请输入有效的邮箱地址。", "Enter a valid email address."),
+        "Email already in use" => l(
+            "此邮箱已被其他账号绑定，请更换其他邮箱。",
+            "This email is already bound to another account.",
+        ),
+        "Email unchanged" => l(
+            "新邮箱与当前绑定邮箱相同。",
+            "That email is already linked to your account.",
+        ),
+        "Email reset is not configured" => l(
+            "服务端尚未配置邮箱发信，请联系管理员重置密码。",
+            "Email reset is not configured on the server. Contact your administrator.",
+        ),
+        "Failed to send verification email" => l(
+            "验证码邮件发送失败，请稍后重试或联系管理员。",
+            "Failed to send verification email. Retry later or contact your admin.",
+        ),
+        "Invalid or expired reset code" => l(
+            "验证码无效、已过期或错误次数过多，请重新获取。",
+            "Reset code is invalid, expired, or locked. Request a new code.",
+        ),
+        "Invalid or expired verification code" => l(
+            "验证码无效、已过期或错误次数过多，请重新获取。",
+            "Verification code is invalid, expired, or locked. Request a new code.",
+        ),
         "Busy · retry" => l(
             "发送队列已满，请稍后重试。",
             "The send queue is full. Try again shortly.",
@@ -134,6 +159,15 @@ pub(super) fn notice(ui: &mut Ui, en: bool, message: &str) {
         let (r, _) = ui.allocate_exact_size(vec2(3., 16.), Sense::hover());
         ui.painter().rect_filled(r, 0, c);
         ui.add(Label::new(RichText::new(text).size(14.).color(c)).wrap());
+    });
+}
+
+pub(super) fn info(ui: &mut Ui, message: &str) {
+    let c = tint(ui);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(3., 16.), Sense::hover());
+        ui.painter().rect_filled(r, 0, c);
+        ui.add(Label::new(RichText::new(message).size(13.5).color(c)).wrap());
     });
 }
 

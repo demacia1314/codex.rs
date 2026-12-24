@@ -400,7 +400,7 @@ impl Link {
                 ui.ctx().request_repaint();
             }
         }
-        let page = Id::new(("pocket", signed, self.register, self.tab, &self.target));
+        let page = Id::new(("pocket", signed, self.auth_mode, self.tab, &self.target));
         if !remote {
             dismiss_threads(ui.ctx());
         }
@@ -455,27 +455,28 @@ impl Link {
     }
     fn auth_screen(&mut self, ui: &mut Ui, en: bool, height: f32) {
         let l = |a, b| tr(en, a, b);
-        let register = self.register;
+        let mode = self.auth_mode;
+        let register = mode == AuthMode::Register;
         let r = space(ui, 52.);
         brand(ui, r);
         let tag = r.with_min_x(r.right() - 78.).shrink2(vec2(0., 13.));
         chip(ui, tag, "ANDROID", palette(ui).mint);
-        if height > if register { 642. } else { 570. } {
+        if height > if mode == AuthMode::SignIn { 570. } else { 680. } {
             skyline(
                 ui,
-                ((height - if register { 525. } else { 475. }) * 0.55).clamp(74., 142.),
+                ((height - if mode == AuthMode::SignIn { 475. } else { 565. }) * 0.55)
+                    .clamp(74., 142.),
                 self.busy,
             );
         }
         ui.add_space(6.);
         body(
             ui,
-            if register {
-                l("创建 codex.rs 账号", "Create a codex.rs account")
-            } else if self.tab == 1 {
-                l("登录后查看好友", "Sign in to see friends")
-            } else {
-                l("连接你的设备", "Connect your devices")
+            match mode {
+                AuthMode::Register => l("创建 codex.rs 账号", "Create a codex.rs account"),
+                AuthMode::Reset => l("重置账号密码", "Reset your password"),
+                AuthMode::SignIn if self.tab == 1 => l("登录后查看好友", "Sign in to see friends"),
+                AuthMode::SignIn => l("连接你的设备", "Connect your devices"),
             },
             if ui.available_width() < 285. {
                 23.
@@ -487,21 +488,156 @@ impl Link {
         ui.add_space(6.);
         body(
             ui,
-            if register {
-                l(
-                    "用管理员提供的邀请码注册。",
-                    "Use the invitation from your administrator.",
-                )
-            } else {
-                l(
+            match mode {
+                AuthMode::Register => l(
+                    "用管理员提供的邀请码注册，并绑定恢复邮箱。",
+                    "Register with an admin invite and a recovery email.",
+                ),
+                AuthMode::Reset => l(
+                    "输入账号或绑定邮箱接收 6 位验证码。重置后所有设备会退出登录。",
+                    "Enter your username or bound email for a 6-digit code. Resets sign out all devices.",
+                ),
+                AuthMode::SignIn => l(
                     "同账号设备自动同步，好友连接需你同意。",
                     "Your devices sync. You approve friend access.",
-                )
+                ),
             },
             14.,
             palette(ui).sub,
         );
         ui.add_space(18.);
+        if mode == AuthMode::Reset {
+            let cooldown = Self::cooldown_left(ui.ctx(), self.reset_cooldown);
+            ui.add_enabled_ui(!self.busy, |ui| {
+                self.field(
+                    ui,
+                    8,
+                    l(
+                        "账号或绑定邮箱 · 输入 codex.rs 账号或邮箱",
+                        "Account or email · Enter username or email",
+                    ),
+                );
+            });
+            ui.add_space(10.);
+            let send_label = if self.busy && !self.reset_sent {
+                l("正在发送", "Sending").to_owned()
+            } else if cooldown > 0 {
+                if en {
+                    format!("Resend in {cooldown}s")
+                } else {
+                    format!("{cooldown} 秒后重发")
+                }
+            } else if self.reset_sent {
+                l("重新发送验证码", "Resend code").to_owned()
+            } else {
+                l("发送验证码", "Send reset code").to_owned()
+            };
+            let r = space(ui, 50.);
+            if action(
+                ui,
+                r,
+                "send-reset-code",
+                &send_label,
+                if self.reset_sent {
+                    Tone::Subtle
+                } else {
+                    Tone::Solid
+                },
+                !self.busy && cooldown == 0,
+            ) {
+                self.request_reset_code(ui.ctx(), en);
+            }
+            if !self.reset_sent {
+                let r = space(ui, 44.);
+                if action(
+                    ui,
+                    r,
+                    "have-reset-code",
+                    l("已有验证码？直接填写", "Already have a code?"),
+                    Tone::Text,
+                    !self.busy,
+                ) {
+                    self.reset_sent = true;
+                    self.error.clear();
+                    ui.ctx().request_repaint();
+                }
+            }
+            if !self.auth_info.is_empty() {
+                ui.add_space(8.);
+                info_notice(ui, Self::status_banner(en, &self.auth_info));
+            }
+            if self.reset_sent {
+                ui.add_space(10.);
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    self.field(
+                        ui,
+                        9,
+                        l("邮箱验证码 · 6 位数字", "Verification code · 6 digits"),
+                    );
+                    ui.add_space(8.);
+                    self.field(
+                        ui,
+                        10,
+                        l("新密码 · 至少 6 位", "New password · 6+ characters"),
+                    );
+                    ui.add_space(8.);
+                    self.field(
+                        ui,
+                        11,
+                        l("确认新密码 · 再次输入", "Confirm password · Repeat"),
+                    );
+                });
+            }
+            if !self.error.is_empty() {
+                ui.add_space(10.);
+                notice(ui, en, &self.error);
+            }
+            ui.add_space(14.);
+            if self.reset_sent {
+                let r = space(ui, 52.);
+                if action(
+                    ui,
+                    r,
+                    "confirm-reset",
+                    if self.busy {
+                        l("正在重置", "Resetting")
+                    } else {
+                        l("重置密码", "Reset password")
+                    },
+                    Tone::Solid,
+                    !self.busy,
+                ) {
+                    self.confirm_reset_password(ui.ctx(), en);
+                }
+            }
+            let r = space(ui, 48.);
+            if action(
+                ui,
+                r,
+                "reset-back",
+                l("返回登录", "Back to sign in"),
+                Tone::Text,
+                !self.busy,
+            ) {
+                self.set_auth_mode(AuthMode::SignIn);
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(10.);
+            body(
+                ui,
+                l(
+                    "若账号尚未绑定邮箱，请联系管理员在管理后台重置密码。",
+                    "If no email is bound to your account, ask your administrator to reset it.",
+                ),
+                12.5,
+                palette(ui).sub,
+            );
+            ui.add_space(8.);
+            section(ui, l("通用", "General"));
+            proxy_row(ui, en, "");
+            self.version(ui, en);
+            return;
+        }
         ui.add_enabled_ui(!self.busy, |ui| {
             self.field(
                 ui,
@@ -518,6 +654,17 @@ impl Link {
                     )
                 },
             );
+            if register {
+                ui.add_space(8.);
+                self.field(
+                    ui,
+                    7,
+                    l(
+                        "绑定邮箱 · 用于找回密码",
+                        "Email · Used for password recovery",
+                    ),
+                );
+            }
             ui.add_space(8.);
             self.field(ui, 1, l("密码 · 至少 6 位", "Password · 6+ characters"));
             if register {
@@ -538,6 +685,10 @@ impl Link {
                 ),
             );
         });
+        if !self.auth_info.is_empty() {
+            ui.add_space(10.);
+            info_notice(ui, Self::status_banner(en, &self.auth_info));
+        }
         if !self.error.is_empty() {
             ui.add_space(10.);
             notice(ui, en, &self.error);
@@ -557,21 +708,43 @@ impl Link {
         if self.busy {
             dots(ui, r.right_center() - vec2(24., 0.), palette(ui).mint);
         }
-        let r = space(ui, 48.);
-        if action(
-            ui,
-            r,
-            ("switch", register),
-            if register {
-                l("已有账号？返回登录", "Already registered? Sign in")
-            } else {
-                l("使用邀请码注册", "Register with an invite")
-            },
-            Tone::Text,
-            !self.busy,
-        ) {
-            self.switch_auth();
-            ui.ctx().request_repaint();
+        if register {
+            let r = space(ui, 48.);
+            if action(
+                ui,
+                r,
+                ("switch", register),
+                l("已有账号？返回登录", "Already registered? Sign in"),
+                Tone::Text,
+                !self.busy,
+            ) {
+                self.set_auth_mode(AuthMode::SignIn);
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let [left, right] = pair(space(ui, 48.));
+            if action(
+                ui,
+                left,
+                ("switch", false),
+                l("邀请码注册", "Register"),
+                Tone::Text,
+                !self.busy,
+            ) {
+                self.set_auth_mode(AuthMode::Register);
+                ui.ctx().request_repaint();
+            }
+            if action(
+                ui,
+                right,
+                "forgot-password",
+                l("忘记密码", "Forgot password"),
+                Tone::Text,
+                !self.busy,
+            ) {
+                self.set_auth_mode(AuthMode::Reset);
+                ui.ctx().request_repaint();
+            }
         }
         ui.add_space(10.);
         body(
@@ -716,6 +889,40 @@ fn notice(ui: &mut Ui, en: bool, message: &str) {
         3.,
         (rect.height() - 2.).max(0.),
         p.rose,
+    );
+}
+
+fn info_notice(ui: &mut Ui, message: &str) {
+    let p = palette(ui);
+    let slot = ui.painter().add(Shape::Noop);
+    let rect = Frame::NONE
+        .inner_margin(Margin {
+            left: 13,
+            right: 10,
+            top: 9,
+            bottom: 9,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            body(ui, message, 13.5, p.mint);
+        })
+        .response
+        .rect;
+    ui.painter().set(
+        slot,
+        desktop::frame_shape(
+            ui.painter(),
+            rect,
+            p.face.lerp_to_gamma(p.mint, 0.10),
+            Stroke::new(1_f32, p.mint.gamma_multiply(0.5)),
+        ),
+    );
+    block(
+        ui.painter(),
+        rect.left_top() + vec2(1., 1.),
+        3.,
+        (rect.height() - 2.).max(0.),
+        p.mint,
     );
 }
 

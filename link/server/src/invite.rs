@@ -121,6 +121,36 @@ impl Codes {
             .map_err(|_| DB)
     }
 
+    pub(super) fn mail_key(&self) -> Result<LessSafeKey> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| DB)?;
+        mac.update(b"codex-link/mail-config/chacha20-poly1305/v1");
+        UnboundKey::new(&CHACHA20_POLY1305, &mac.finalize().into_bytes())
+            .map(LessSafeKey::new)
+            .map_err(|_| DB)
+    }
+
+    pub(super) fn email_code_mac(
+        &self,
+        purpose: &str,
+        owner: &str,
+        email: &str,
+        salt: &str,
+        code: &str,
+    ) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("fixed-length HMAC key");
+        mac.update(b"codex-link/email-code/v1\0");
+        mac.update(purpose.as_bytes());
+        mac.update(b"\0");
+        mac.update(owner.as_bytes());
+        mac.update(b"\0");
+        mac.update(email.as_bytes());
+        mac.update(b"\0");
+        mac.update(salt.as_bytes());
+        mac.update(b"\0");
+        mac.update(code.as_bytes());
+        mac
+    }
+
     fn store(&self, db: &Connection, id: &str, code: &str) -> Result<()> {
         let mut nonce = [0u8; 12];
         OsRng.try_fill_bytes(&mut nonce).map_err(|_| DB)?;
@@ -269,6 +299,7 @@ mod tests {
             db,
             live: Default::default(),
             rate: Default::default(),
+            cooldown: Default::default(),
             seq: 0,
             invitations: Codes::test(),
             files: Default::default(),

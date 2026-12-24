@@ -100,7 +100,7 @@ def exercise(previous, current, edge=False):
             console("admin")
             assert "attachments" in console("metrics")[0]["relay"]
             send(cms, "/admin/api", {"op":"admin"}, {**session, "Sec-Fetch-Site":"cross-site"}, 403)
-            rpc(None, "register", user="sam", label="Phone", password=user, invite=keep)
+            rpc(None, "register", user="sam", email="sam@example.com", label="Phone", password=user, invite=keep)
             assert isinstance(rpc(pc, "sync")["cursor"], int)
             assert isinstance(rpc(phone, "sync", web=True)["cursor"], str)
             # Upgrade a live browser bearer without creating another device.

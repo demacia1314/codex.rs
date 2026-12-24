@@ -429,6 +429,21 @@ pub(super) async fn route(
         return bridge(app, headers, body).await;
     }
     let op = field(&body, "op", 24)?;
+    if matches!(op, "resetRequest" | "resetConfirm") {
+        let ip = headers
+            .get("x-real-ip")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let data = if op == "resetRequest" {
+            email::request_reset(&app, &body, &ip).await?
+        } else {
+            tokio::task::spawn_blocking(move || email::confirm_reset(&app, &body, &ip))
+                .await
+                .map_err(|_| DB)??
+        };
+        return reply(None, data);
+    }
     if matches!(op, "pocket_resume" | "pocket_forget" | "login" | "register") {
         let install = field(&body, "install", 64)?.to_owned();
         if !hex64(&install) {

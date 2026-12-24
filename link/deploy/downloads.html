@@ -38,19 +38,19 @@ footer{flex-wrap:wrap;font-size:13px}
 @media(prefers-reduced-motion:no-preference){.action{transition:transform .17s ease,filter .17s ease}.action:hover{transform:translateY(-2px);filter:brightness(1.06)}.action:active{transform:translateY(1px)}}
 </style>
 <main>
-<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.11</small></header>
-<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.11/SHA256SUMS.txt" download>SHA-256</a></nav></div>
+<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.12</small></header>
+<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.12/SHA256SUMS.txt" download>SHA-256</a></nav></div>
 <div class="tiles">
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 4h8v6H1zm10-1 8-1v8h-8zM1 11h8v6H1zm10 0h8v8l-8-1z"/></svg>Windows x64</h2>
-  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0、0.8.2–0.8.12、0.9.0–0.9.10。</p>
-  <a class="action" href="v0.9.11/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>9.99 MiB ↓</span></a>
-  <a class="more" href="v0.9.11/codex-rs-windows-x64.exe" download>首次安装 · 完整版 188.00 MiB</a>
+  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0、0.8.2–0.8.12、0.9.0–0.9.11。</p>
+  <a class="action" href="v0.9.12/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>10.00 MiB ↓</span></a>
+  <a class="more" href="v0.9.12/codex-rs-windows-x64.exe" download>首次安装 · 完整版 188.02 MiB</a>
 </article>
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M4 1h2v2H4zm10 0h2v2h-2zM6 3h8v2h2v2h2v3H2V7h2V5h2zm0 4v2h2V7zm6 0v2h2V7zM4 11h12v5h-2v3h-2v-3H8v3H6v-3H4zm-3 0h2v4H1zm16 0h2v4h-2z"/></svg>Android ARM64</h2>
   <p>原生应用内置本地 Core。更新时直接覆盖安装，保留对话和设置。请勿先卸载。</p>
-  <a class="action" href="v0.9.11/codex-rs-android-arm64.apk" download>下载 APK <span>77.88 MiB ↓</span></a>
+  <a class="action" href="v0.9.12/codex-rs-android-arm64.apk" download>下载 APK <span>77.89 MiB ↓</span></a>
   <small class="more">已签名 · 支持断点续传</small>
 </article>
 <article>
@@ -61,23 +61,23 @@ footer{flex-wrap:wrap;font-size:13px}
 </article>
 </div>
 <details id="notes">
-  <summary>0.9.11 更新记录</summary>
-  <p>新增同账号加密云端配置同步（取代原设备间点对点供应商导入）：Windows 客户端与 Link 服务端支持通过乐观版本号（`configRead` / `configWrite` / `configRevisions`）同步经校验的供应商配置与账号显示名称；API Key 在服务端按账号以 ChaCha20-Poly1305 加密存储，ChatGPT 登录令牌始终仅保留在本机。修复客户端缺失 `client` 字段、失败无退避重试的问题，并补充冲突重读与远端修订自动拉取。旧版 `op: "providers"` 导入接口已下线（410），请同步升级服务端与客户端。</p>
-  <p>Windows 端新增本地回调端口不可用时自动回退至设备码登录（单次尝试、不循环、不打开未校验链接），并在「设置 → 账号与引擎 → 本机 ChatGPT 账号」新增「粘贴 JSON 字符串」导入入口（复用与文件导入相同的校验与 DPAPI 加密路径）。</p>
-  <p>Android 端增强旧版 Core 语音消息兼容性（按选中音频路径补回内联音频），并在删除对话时同步清理应用缓存中的音频附件；移动端长按远程消息改为弹出只读可选文本弹窗，支持「复制选中内容」/「复制全部」。</p>
+  <summary>0.9.12 更新记录</summary>
+  <p>新增账号邮箱重置密码（忘记密码）功能：Windows、Android 与 iOS Pocket 登录页均新增「忘记密码」入口，支持输入 codex.rs 账号或绑定邮箱获取 6 位单次验证码（10 分钟有效、60 秒冷却、最多 5 次尝试锁定）并重设密码，重置后立即登出该账号全部设备。</p>
+  <p>新账号注册现需填写唯一恢复邮箱；已登录账号（含老账号）可在三端「我的 / 账号」中通过当前密码与邮箱验证码绑定或更换邮箱。</p>
+  <p>Link 中继服务端接入 Resend HTTPS 发信接口，并在 CMS 管理后台新增「邮箱发信（Resend）」配置（API Key 经主密钥 ChaCha20-Poly1305 加密存储、支持在线发送测试邮件）与账号邮箱管理入口。</p>
   <p>0.9.2 及更早版本如果查不到更新，请先使用离线升级工具或覆盖安装 APK。0.9.3 起可通过签名清单获取增量更新；电脑升级到 0.9.10 或以上后，后续新版本即可在手机端一键远程更新。</p>
-  <a href="v0.9.11/codex-rs-stable.txt" download>签名清单</a>
+  <a href="v0.9.12/codex-rs-stable.txt" download>签名清单</a>
   <a href="v0.8.0/codex-rs-4k.mp4" download>4K 演示 · 0.8 版</a>
 </details>
 <details>
   <summary>源码与自托管</summary>
-  <a href="v0.9.11/codex.rs-v0.9.11-source.zip" download>项目源码</a>
+  <a href="v0.9.12/codex.rs-v0.9.12-source.zip" download>项目源码</a>
   <a href="v0.9.3/android-third-party-source.zip" download>Android 组件源码</a>
-  <a href="v0.9.11/codex-link-server-linux-x64" download>Linux x64 服务端</a>
-  <a href="v0.9.11/codex-link-web.tar.gz" download>Web 客户端</a>
-  <a href="v0.9.11/codex-link-web.sha256" download>Web 校验值</a>
-  <a href="v0.9.11/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
+  <a href="v0.9.12/codex-link-server-linux-x64" download>Linux x64 服务端</a>
+  <a href="v0.9.12/codex-link-web.tar.gz" download>Web 客户端</a>
+  <a href="v0.9.12/codex-link-web.sha256" download>Web 校验值</a>
+  <a href="v0.9.12/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
 </details>
-<footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.21</span></footer>
+<footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.24</span></footer>
 </main>
 </html>

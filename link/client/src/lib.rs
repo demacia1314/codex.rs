@@ -9,6 +9,8 @@ mod options;
 pub mod video;
 pub mod voice;
 pub use options::effort_color;
+#[path = "../../email.rs"]
+mod email;
 #[path = "../../password.rs"]
 mod password;
 pub mod pixel;
@@ -152,6 +154,14 @@ mod skin;
 #[cfg(any(target_os = "android", test))]
 pub mod updates;
 use skin::{button, card};
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+enum AuthMode {
+    #[default]
+    SignIn,
+    Register,
+    Reset,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DraftKey {
     device: String,
@@ -202,8 +212,16 @@ pub struct Link {
     branch: Option<remote_branch::Pending>,
     tab: usize,
     workspace: Option<desktop::ProjectPicker>,
-    register: bool,
-    inputs: [String; 6],
+    auth_mode: AuthMode,
+    reset_sent: bool,
+    reset_cooldown: Option<Instant>,
+    auth_info: String,
+    email_editing: bool,
+    email_sent: bool,
+    email_cooldown: Option<Instant>,
+    email_busy: bool,
+    email_info: String,
+    inputs: [String; 12],
     busy: bool,
     online: bool,
     online_only: bool,
@@ -233,7 +251,7 @@ pub struct Link {
 }
 impl Link {
     pub fn new(session: V, mobile: bool) -> Self {
-        let mut inputs: [String; 6] = Default::default();
+        let mut inputs: [String; 12] = Default::default();
         inputs[3] = if mobile {
             "Android".into()
         } else {
@@ -268,7 +286,15 @@ impl Link {
             branch: None,
             tab: 0,
             workspace: None,
-            register: false,
+            auth_mode: AuthMode::SignIn,
+            reset_sent: false,
+            reset_cooldown: None,
+            auth_info: String::new(),
+            email_editing: false,
+            email_sent: false,
+            email_cooldown: None,
+            email_busy: false,
+            email_info: String::new(),
             inputs,
             busy: false,
             online: false,
@@ -346,7 +372,9 @@ impl Link {
             if edit.multiline() {
                 self.queued = false;
             }
-            self.inputs[edit.id] = text;
+            if edit.id < self.inputs.len() {
+                self.inputs[edit.id] = text;
+            }
             self.error.clear();
         }
     }
@@ -601,11 +629,46 @@ impl Link {
         self.watch(ctx, "");
     }
 
-    fn switch_auth(&mut self) {
-        self.register = !self.register;
-        self.inputs[1].clear();
-        self.inputs[2].clear();
+    fn set_auth_mode(&mut self, mode: AuthMode) {
+        self.auth_mode = mode;
+        self.reset_sent = false;
+        self.auth_info.clear();
+        for i in [1, 2, 9, 10, 11] {
+            self.inputs[i].clear();
+        }
+        if mode == AuthMode::Reset
+            && self.inputs[8].trim().is_empty()
+            && !self.inputs[0].trim().is_empty()
+        {
+            self.inputs[8] = self.inputs[0].trim().to_owned();
+        }
         self.error.clear();
+    }
+    fn open_email_editor(&mut self, open: bool) {
+        self.email_editing = open;
+        self.email_sent = false;
+        self.email_busy = false;
+        self.email_info.clear();
+        self.inputs[1].clear();
+        self.inputs[9].clear();
+        if open {
+            self.inputs[7] = txt(&self.data["email"]).to_owned();
+        } else {
+            self.inputs[7].clear();
+        }
+        self.error.clear();
+    }
+    fn cooldown_left(ctx: &Context, until: Option<Instant>) -> u64 {
+        let Some(at) = until else {
+            return 0;
+        };
+        let now = Instant::now();
+        if at <= now {
+            return 0;
+        }
+        let rem = at.duration_since(now);
+        ctx.request_repaint_after(Duration::from_millis(500).min(rem));
+        rem.as_secs() + u64::from(rem.subsec_millis() > 0)
     }
     pub fn back(&mut self, ctx: &Context) -> bool {
         if self.dismiss_provider(ctx) {
@@ -625,11 +688,15 @@ impl Link {
             return true;
         }
         if !self.logged_in() {
-            if !self.register {
+            if self.auth_mode == AuthMode::SignIn {
                 return false;
             }
             if !self.busy {
-                self.switch_auth();
+                self.set_auth_mode(AuthMode::SignIn);
+            }
+        } else if self.tab == 2 && self.email_editing {
+            if !self.email_busy {
+                self.open_email_editor(false);
             }
         } else if self.tab != 0 {
             self.tab = 0;
@@ -655,7 +722,15 @@ impl Link {
         self.edit = None;
         self.drafts.clear();
         self.destination = None;
-        self.register = false;
+        self.auth_mode = AuthMode::SignIn;
+        self.reset_sent = false;
+        self.reset_cooldown = None;
+        self.auth_info.clear();
+        self.email_editing = false;
+        self.email_sent = false;
+        self.email_cooldown = None;
+        self.email_busy = false;
+        self.email_info.clear();
         self.session = v;
         self.online = self.logged_in();
         self.online_only = false;
@@ -683,7 +758,7 @@ impl Link {
         self.friend_pending = None;
         self.config_results.clear();
         self.copy_requested = false;
-        for i in [1, 2, 4, 5] {
+        for i in [1, 2, 4, 5, 7, 8, 9, 10, 11] {
             self.inputs[i].clear();
         }
     }
@@ -767,6 +842,7 @@ impl Link {
                 }
                 Event::Error(msg) => {
                     self.busy = false;
+                    self.email_busy = false;
                     self.error = if !self.logged_in() && msg == transport::OFFLINE {
                         "Could not reach Link. Check your connection and try again.".into()
                     } else {
@@ -774,6 +850,48 @@ impl Link {
                     };
                 }
                 Event::Done => self.error.clear(),
+                Event::ResetSent => {
+                    self.busy = false;
+                    self.error.clear();
+                    self.reset_sent = true;
+                    self.reset_cooldown = Some(Instant::now() + Duration::from_secs(60));
+                    self.auth_info = "RESET_CODE_SENT".into();
+                }
+                Event::ResetDone(user) => {
+                    self.busy = false;
+                    self.error.clear();
+                    self.reset_sent = false;
+                    self.reset_cooldown = None;
+                    self.auth_mode = AuthMode::SignIn;
+                    if !user.is_empty() {
+                        self.inputs[0] = user;
+                    }
+                    for i in [1, 2, 8, 9, 10, 11] {
+                        self.inputs[i].clear();
+                    }
+                    self.auth_info = "RESET_PASSWORD_DONE".into();
+                }
+                Event::EmailCodeSent => {
+                    self.email_busy = false;
+                    self.error.clear();
+                    self.email_sent = true;
+                    self.email_cooldown = Some(Instant::now() + Duration::from_secs(60));
+                    self.email_info = "EMAIL_CODE_SENT".into();
+                }
+                Event::EmailUpdated(addr) => {
+                    self.email_busy = false;
+                    self.error.clear();
+                    self.email_editing = false;
+                    self.email_sent = false;
+                    self.email_cooldown = None;
+                    self.inputs[1].clear();
+                    self.inputs[7].clear();
+                    self.inputs[9].clear();
+                    if !addr.is_empty() {
+                        Arc::make_mut(&mut self.data)["email"] = json!(addr);
+                    }
+                    self.email_info = "EMAIL_UPDATED".into();
+                }
                 Event::ProviderFailed(id) => self.provider_failure(&id),
                 Event::ForkRejected(id) => self.reject_fork(&id),
                 Event::TextRejected(id) => self.finish_text(&id, None),
@@ -1031,19 +1149,20 @@ impl Link {
         }
     }
     fn field(&mut self, ui: &mut Ui, i: usize, hint: &str) -> bool {
-        let secret = i == 1 || i == 2;
+        let secret = matches!(i, 1 | 2 | 10 | 11);
         let accent = if i == 5 {
             self.composer_color(ui.visuals().dark_mode)
         } else {
             None
         };
         let art = match i {
-            0 => Art::Avatar,
-            1 => Art::Shield,
-            2 => Art::Star,
+            0 | 8 => Art::Avatar,
+            1 | 10 | 11 => Art::Shield,
+            2 | 9 => Art::Star,
             3 if !self.mobile => Art::Monitor,
             3 => Art::Phone,
             4 => Art::Agent(1),
+            7 => Art::Globe,
             _ => Art::Write,
         };
         #[cfg(any(target_os = "android", test))]
@@ -1351,25 +1470,22 @@ impl Link {
         if self.busy {
             return;
         }
-        let body = json!({
-            "op": if self.register { "register" } else { "login" },
-            "user": self.inputs[0].trim(),
-            "password": self.inputs[1],
-            "invite": self.inputs[2].trim(),
-            "label": self.inputs[3].trim()
-        });
+        let register = self.auth_mode == AuthMode::Register;
         let user = self.inputs[0].trim();
+        let mail = email::normalize(&self.inputs[7]);
         let invalid = if !valid_username(user) {
             Some(l(
                 "用户名需为 3–32 位字母、数字、短横线或下划线",
                 "Use 3–32 letters, digits, dashes or underscores",
             ))
+        } else if register && !email::valid(&mail) {
+            Some(l("请输入有效的绑定邮箱地址", "Enter a valid email address"))
         } else if !password::valid(&self.inputs[1]) {
             Some(l(
                 "密码至少 6 个字符，最多 256 字节",
                 "Use at least 6 characters and at most 256 bytes",
             ))
-        } else if self.register && !matches!(self.inputs[2].trim().len(), 4 | 24) {
+        } else if register && !matches!(self.inputs[2].trim().len(), 4 | 24) {
             Some(l(
                 "请输入 4 位邀请码，旧版邀请码仍可使用",
                 "Enter 4 characters or a legacy invitation",
@@ -1384,9 +1500,150 @@ impl Link {
         };
         if let Some(msg) = invalid {
             self.error = msg.into();
+            return;
+        }
+        let mut body = json!({
+            "op": if register { "register" } else { "login" },
+            "user": user,
+            "password": self.inputs[1],
+            "invite": self.inputs[2].trim(),
+            "label": self.inputs[3].trim()
+        });
+        if register {
+            body["email"] = json!(mail);
+        }
+        self.error.clear();
+        self.auth_info.clear();
+        self.busy = self.send(ctx, body);
+    }
+
+    fn request_reset_code(&mut self, ctx: &Context, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if self.busy || Self::cooldown_left(ctx, self.reset_cooldown) > 0 {
+            return;
+        }
+        let account = self.inputs[8].trim().to_ascii_lowercase();
+        if !valid_username(&account) && !email::valid(&account) {
+            self.error = l(
+                "请输入有效的 codex.rs 账号或绑定邮箱",
+                "Enter a valid codex.rs username or bound email",
+            )
+            .into();
+            return;
+        }
+        self.error.clear();
+        self.auth_info.clear();
+        self.busy = self.send(ctx, json!({"op":"resetRequest","account":account}));
+    }
+
+    fn confirm_reset_password(&mut self, ctx: &Context, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if self.busy {
+            return;
+        }
+        let account = self.inputs[8].trim().to_ascii_lowercase();
+        let code = self.inputs[9].trim();
+        let invalid = if !valid_username(&account) && !email::valid(&account) {
+            Some(l(
+                "请输入有效的 codex.rs 账号或绑定邮箱",
+                "Enter a valid codex.rs username or bound email",
+            ))
+        } else if !email::valid_code(code) {
+            Some(l(
+                "请输入 6 位数字邮箱验证码",
+                "Enter the 6-digit email verification code",
+            ))
+        } else if !password::valid(&self.inputs[10]) {
+            Some(l(
+                "新密码至少 6 个字符，最多 256 字节",
+                "Use at least 6 characters and at most 256 bytes",
+            ))
+        } else if self.inputs[10] != self.inputs[11] {
+            Some(l("两次输入的新密码不一致", "Passwords do not match"))
         } else {
-            self.error.clear();
-            self.busy = self.send(ctx, body);
+            None
+        };
+        if let Some(msg) = invalid {
+            self.error = msg.into();
+            return;
+        }
+        self.error.clear();
+        self.busy = self.send(
+            ctx,
+            json!({
+                "op":"resetConfirm",
+                "account":account,
+                "code":code,
+                "password":self.inputs[10]
+            }),
+        );
+    }
+
+    fn request_email_code(&mut self, ctx: &Context, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if self.email_busy || !self.online || Self::cooldown_left(ctx, self.email_cooldown) > 0 {
+            return;
+        }
+        let mail = email::normalize(&self.inputs[7]);
+        if !email::valid(&mail) {
+            self.error = l("请输入有效的邮箱地址", "Enter a valid email address").into();
+            return;
+        }
+        if !password::valid(&self.inputs[1]) {
+            self.error = l("请输入当前账号密码", "Enter your current password").into();
+            return;
+        }
+        self.error.clear();
+        self.email_info.clear();
+        self.email_busy = self.send(
+            ctx,
+            json!({"op":"emailCode","email":mail,"password":self.inputs[1]}),
+        );
+    }
+
+    fn confirm_email_bind(&mut self, ctx: &Context, en: bool) {
+        let l = |a, b| tr(en, a, b);
+        if self.email_busy || !self.online {
+            return;
+        }
+        let mail = email::normalize(&self.inputs[7]);
+        let code = self.inputs[9].trim();
+        if !email::valid(&mail) {
+            self.error = l("请输入有效的邮箱地址", "Enter a valid email address").into();
+            return;
+        }
+        if !email::valid_code(code) {
+            self.error = l(
+                "请输入 6 位数字邮箱验证码",
+                "Enter the 6-digit verification code",
+            )
+            .into();
+            return;
+        }
+        self.error.clear();
+        self.email_busy = self.send(ctx, json!({"op":"setEmail","email":mail,"code":code}));
+    }
+
+    fn status_banner(en: bool, code: &str) -> &str {
+        let l = |a, b| tr(en, a, b);
+        match code {
+            "RESET_CODE_SENT" => l(
+                "若该账号已绑定邮箱，6 位验证码已发送（10 分钟内有效）。未绑定邮箱请联系管理员重置。",
+                "If this account has a bound email, a 6-digit code was sent (valid 10 min). Contact your admin if unbound.",
+            ),
+            "RESET_PASSWORD_DONE" => l(
+                "密码已重置，所有旧设备已登出。请使用新密码登录。",
+                "Password reset. All sessions were signed out. Sign in with your new password.",
+            ),
+            "EMAIL_CODE_SENT" => l(
+                "6 位验证码已发送至新邮箱（10 分钟内有效），请查收并填写。",
+                "A 6-digit verification code was sent to the new email (valid 10 min).",
+            ),
+            "EMAIL_UPDATED" => l(
+                "绑定邮箱已更新，可用于日后找回密码。",
+                "Recovery email updated.",
+            ),
+            other => other,
         }
     }
     fn send_message(&mut self, ctx: &Context, en: bool, mode: SendMode) {
@@ -2071,20 +2328,32 @@ mod tests {
                 let long = "W".repeat(72);
                 l.inputs[0] = "W".repeat(32);
                 l.inputs[3] = long.clone();
-                for page in 0..6 {
+                for page in 0..8 {
                     match page {
                         0 => {}
                         1 => {
-                            l.register = true;
+                            l.auth_mode = AuthMode::Register;
                             l.error = "Invalid or expired invitation".into();
                         }
                         2 => {
-                            l.account(json!({"user":l.inputs[0],"token":"test","id":"phone","label":long}));
-                            l.update_roster(json!({"devices":[{"user":l.inputs[0],"label":long,"id":"desktop","online":true,"connected":true,"busy":true,"level":2}],"friends":[{"user":l.inputs[0],"accepted":true,"online":true,"working":true}]}));
+                            l.auth_mode = AuthMode::Reset;
+                            l.reset_sent = true;
+                            l.auth_info = "RESET_CODE_SENT".into();
+                            l.error.clear();
                         }
-                        3 => l.tab = 1,
-                        4 => l.tab = 2,
+                        3 => {
+                            l.account(json!({"user":l.inputs[0],"token":"test","id":"phone","label":long}));
+                            l.update_roster(json!({"email":"demo@example.com","devices":[{"user":l.inputs[0],"label":long,"id":"desktop","online":true,"connected":true,"busy":true,"level":2}],"friends":[{"user":l.inputs[0],"accepted":true,"online":true,"working":true}]}));
+                        }
+                        4 => l.tab = 1,
+                        5 => l.tab = 2,
+                        6 => {
+                            l.tab = 2;
+                            l.email_editing = true;
+                            l.email_sent = true;
+                        }
                         _ => {
+                            l.email_editing = false;
                             l.tab = 0;
                             l.target = "desktop".into();
                             l.change_view(json!({"thread":"one","model":long,"title":long,"rows":[{"text":long}],"threads":[{"title":long,"id":"one"}]}));
@@ -2387,10 +2656,18 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap()["device"], "");
         assert!(!l.back(&ctx));
         l.account(V::Null);
-        l.register = true;
+        l.auth_mode = AuthMode::Register;
         l.inputs[1] = "demo123".into();
         l.inputs[2] = "code".into();
-        assert!(l.back(&ctx) && !l.register && l.inputs[2].is_empty() && l.inputs[1].is_empty());
+        assert!(
+            l.back(&ctx)
+                && l.auth_mode == AuthMode::SignIn
+                && l.inputs[2].is_empty()
+                && l.inputs[1].is_empty()
+        );
+        l.auth_mode = AuthMode::Reset;
+        l.inputs[10] = "newpass".into();
+        assert!(l.back(&ctx) && l.auth_mode == AuthMode::SignIn && l.inputs[10].is_empty());
         assert!(!l.back(&ctx));
     }
     #[test]

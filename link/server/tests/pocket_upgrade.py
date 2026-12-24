@@ -199,6 +199,8 @@ def check_signed_in(engine, url, folder):
                     original = page.evaluate("pocketBuild")
                     page.tap("#register")
                     page.fill("#user", "testmember")
+                    if page.locator("#email").is_visible():
+                        page.fill("#email", "testmember@example.com")
                     page.fill("#pass", password)
                     page.fill("#invite", rpc(operator, "invite")["code"])
                     page.tap("#login")

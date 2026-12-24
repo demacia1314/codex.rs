@@ -631,7 +631,7 @@ impl Link {
         let page = Id::new((
             "link",
             signed,
-            self.register,
+            self.auth_mode,
             self.tab,
             &self.target,
             &self.workspace,
@@ -668,30 +668,146 @@ impl Link {
         let l = |a, b| tr(en, a, b);
         let ctx = ui.ctx().clone();
         let height = ctx.content_rect().height();
-        if height > if self.register { 600. } else { 540. } {
+        let mode = self.auth_mode;
+        if height > if mode == AuthMode::SignIn { 540. } else { 640. } {
             skyline(ui, elapsed, self.busy);
         }
         ui.add_space(3.);
         ui.label(
-            RichText::new(if self.register {
-                l("创建 codex.rs 账号", "Create a codex.rs account")
-            } else {
-                l("连接你的设备", "Connect your devices")
+            RichText::new(match mode {
+                AuthMode::Register => l("创建 codex.rs 账号", "Create a codex.rs account"),
+                AuthMode::Reset => l("重置账号密码", "Reset your password"),
+                AuthMode::SignIn => l("连接你的设备", "Connect your devices"),
             })
             .strong()
             .size(22.),
         );
         helper(
             ui,
-            l(
-                "同账号设备可操作当前会话。好友每次连接都需你同意。",
-                "Your own devices can view and control this chat. Friends need approval for each connection.",
-            ),
+            match mode {
+                AuthMode::Reset => l(
+                    "输入 codex.rs 账号或已绑定邮箱，通过 6 位邮箱验证码设置新密码。重置后所有设备会退出登录。",
+                    "Enter your codex.rs username or bound email to receive a 6-digit code. Resetting signs out all devices.",
+                ),
+                AuthMode::Register => l(
+                    "使用管理员提供的邀请码注册，并绑定用于找回密码的邮箱。",
+                    "Register with an admin invitation and bind a recovery email.",
+                ),
+                AuthMode::SignIn => l(
+                    "同账号设备可操作当前会话。好友每次连接都需你同意。",
+                    "Your own devices can view and control this chat. Friends need approval for each connection.",
+                ),
+            },
         );
         ui.add_space(4.);
+        if mode == AuthMode::Reset {
+            let cooldown = Self::cooldown_left(&ctx, self.reset_cooldown);
+            let mut enter_account = false;
+            let mut enter_confirm = false;
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.label(RichText::new(l("账号或绑定邮箱", "Username or bound email")).size(13.5));
+                enter_account = self.field(
+                    ui,
+                    8,
+                    l("输入 codex.rs 账号或邮箱", "codex.rs username or email"),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                let send_label = if self.busy && !self.reset_sent {
+                    l("发送中…", "Sending…").to_owned()
+                } else if cooldown > 0 {
+                    if en {
+                        format!("Resend ({cooldown}s)")
+                    } else {
+                        format!("{cooldown} 秒后重发")
+                    }
+                } else if self.reset_sent {
+                    l("重新发送验证码", "Resend code").to_owned()
+                } else {
+                    l("发送验证码", "Send code").to_owned()
+                };
+                if ui
+                    .add_enabled_ui(!self.busy && cooldown == 0, |ui| {
+                        button(ui, &send_label, !self.reset_sent, false)
+                    })
+                    .inner
+                    || (!self.reset_sent && enter_account)
+                {
+                    self.request_reset_code(&ctx, en);
+                }
+                if !self.reset_sent
+                    && !self.busy
+                    && button(ui, l("已有验证码", "I have a code"), false, false)
+                {
+                    self.reset_sent = true;
+                    self.error.clear();
+                }
+            });
+            if !self.auth_info.is_empty() {
+                skin::info(ui, Self::status_banner(en, &self.auth_info));
+            }
+            if self.reset_sent {
+                ui.add_space(2.);
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    for (id, label, hint) in [
+                        (
+                            9,
+                            l("邮箱验证码", "Verification code"),
+                            l("6 位数字验证码", "6-digit code"),
+                        ),
+                        (
+                            10,
+                            l("新密码", "New password"),
+                            l("至少 6 个字符", "At least 6 characters"),
+                        ),
+                        (
+                            11,
+                            l("确认新密码", "Confirm new password"),
+                            l("再次输入新密码", "Repeat new password"),
+                        ),
+                    ] {
+                        ui.label(RichText::new(label).size(13.5));
+                        enter_confirm |= self.field(ui, id, hint);
+                    }
+                });
+            }
+            if !self.error.is_empty() {
+                skin::notice(ui, en, &self.error);
+            }
+            ui.add_space(3.);
+            ui.horizontal_wrapped(|ui| {
+                if self.reset_sent {
+                    let submit_label = if self.busy {
+                        l("提交中…", "Resetting…")
+                    } else {
+                        l("重置密码", "Reset password")
+                    };
+                    if ui
+                        .add_enabled_ui(!self.busy, |ui| button(ui, submit_label, true, false))
+                        .inner
+                        || enter_confirm
+                    {
+                        self.confirm_reset_password(&ctx, en);
+                    }
+                }
+                if !self.busy && button(ui, l("返回登录", "Back to sign in"), false, false) {
+                    self.set_auth_mode(AuthMode::SignIn);
+                }
+            });
+            ui.add_space(2.);
+            helper(
+                ui,
+                l(
+                    "若账号尚未绑定邮箱，请联系管理员在管理后台重置密码或代为绑定邮箱。",
+                    "If your account has no bound email yet, ask your administrator to reset your password.",
+                ),
+            );
+            return;
+        }
+        let register = mode == AuthMode::Register;
         let submit = ui
             .add_enabled_ui(!self.busy, |ui| {
-                let user = if self.register {
+                let user = if register {
                     l("注册账号", "Choose a username")
                 } else {
                     l("登录账号", "Username")
@@ -701,11 +817,16 @@ impl Link {
                     (
                         0,
                         user,
-                        if self.register {
+                        if register {
                             l("3–32 位字母、数字、_ 或 -", "3–32 letters, digits, _ or -")
                         } else {
                             l("输入 codex.rs 账号", "codex.rs username")
                         },
+                    ),
+                    (
+                        7,
+                        l("绑定邮箱", "Email"),
+                        l("用于忘记密码时接收验证码", "Used for password recovery"),
                     ),
                     (
                         1,
@@ -723,7 +844,7 @@ impl Link {
                         l("在其他设备上显示的名称", "Name shown to other devices"),
                     ),
                 ] {
-                    if id == 2 && !self.register {
+                    if matches!(id, 2 | 7) && !register {
                         continue;
                     }
                     ui.label(RichText::new(label).size(13.5));
@@ -732,6 +853,9 @@ impl Link {
                 submit
             })
             .inner;
+        if !self.auth_info.is_empty() {
+            skin::info(ui, Self::status_banner(en, &self.auth_info));
+        }
         if !self.error.is_empty() {
             skin::notice(ui, en, &self.error);
         }
@@ -739,7 +863,7 @@ impl Link {
         ui.horizontal_wrapped(|ui| {
             let label = if self.busy {
                 l("连接中…", "Connecting…")
-            } else if self.register {
+            } else if register {
                 l("创建账号", "Register")
             } else {
                 l("登录", "Sign in")
@@ -751,19 +875,19 @@ impl Link {
             {
                 self.authenticate(&ctx, en);
             }
-            if !self.busy
-                && button(
-                    ui,
-                    if self.register {
-                        l("返回登录", "Back to sign in")
-                    } else {
-                        l("注册账号", "Register")
-                    },
-                    false,
-                    false,
-                )
-            {
-                self.switch_auth();
+            if !self.busy {
+                if register {
+                    if button(ui, l("返回登录", "Back to sign in"), false, false) {
+                        self.set_auth_mode(AuthMode::SignIn);
+                    }
+                } else {
+                    if button(ui, l("注册账号", "Register"), false, false) {
+                        self.set_auth_mode(AuthMode::Register);
+                    }
+                    if button(ui, l("忘记密码", "Forgot password"), false, false) {
+                        self.set_auth_mode(AuthMode::Reset);
+                    }
+                }
             }
         });
         ui.add_space(2.);
@@ -1140,6 +1264,118 @@ impl Link {
         if row.show(ui) {
             ui.ctx().copy_text(user.into());
             ui.data_mut(|d| d.insert_temp(id, now + Duration::from_secs(2)));
+        }
+        let ctx = ui.ctx().clone();
+        let bound_email = txt(&self.data["email"]).to_owned();
+        let email_status = if self.email_editing {
+            l("收起", "Close")
+        } else if bound_email.is_empty() {
+            l("绑定邮箱", "Bind email")
+        } else {
+            l("更换邮箱", "Change")
+        };
+        let email_row = Row {
+            art: Art::Globe,
+            title: l("绑定邮箱", "Recovery email"),
+            detail: if bound_email.is_empty() {
+                l(
+                    "未绑定 · 绑定后可找回密码",
+                    "Not set · Bind for password recovery",
+                )
+            } else {
+                &bound_email
+            },
+            status: if self.online { email_status } else { "" },
+            color: if bound_email.is_empty() {
+                ui.visuals().warn_fg_color
+            } else {
+                accent(ui)
+            },
+            action: self.online.then_some(email_status),
+            expanded: self.email_editing,
+        };
+        if ui.push_id("account-email", |ui| email_row.show(ui)).inner {
+            self.open_email_editor(!self.email_editing);
+        }
+        if !self.email_editing && !self.email_info.is_empty() {
+            skin::info(ui, Self::status_banner(en, &self.email_info));
+        }
+        if self.email_editing {
+            let cooldown = Self::cooldown_left(&ctx, self.email_cooldown);
+            card(ui, |ui| {
+                ui.strong(if bound_email.is_empty() {
+                    l("绑定恢复邮箱", "Bind recovery email")
+                } else {
+                    l("更换恢复邮箱", "Change recovery email")
+                });
+                helper(
+                    ui,
+                    l(
+                        "输入新邮箱与当前密码，获取 6 位验证码后完成绑定。",
+                        "Enter your new email and current password, then verify the 6-digit code.",
+                    ),
+                );
+                let mut enter_code = false;
+                ui.add_enabled_ui(self.online && !self.email_busy, |ui| {
+                    ui.label(RichText::new(l("新邮箱地址", "New email")).size(13.));
+                    self.field(ui, 7, l("name@example.com", "name@example.com"));
+                    ui.label(RichText::new(l("当前密码", "Current password")).size(13.));
+                    self.field(
+                        ui,
+                        1,
+                        l("输入当前 codex.rs 密码", "Current codex.rs password"),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let send_label = if self.email_busy && !self.email_sent {
+                            l("发送中…", "Sending…").to_owned()
+                        } else if cooldown > 0 {
+                            if en {
+                                format!("Resend ({cooldown}s)")
+                            } else {
+                                format!("{cooldown} 秒后重发")
+                            }
+                        } else {
+                            l("发送验证码", "Send code").to_owned()
+                        };
+                        if ui
+                            .add_enabled_ui(cooldown == 0, |ui| {
+                                button(ui, &send_label, !self.email_sent, false)
+                            })
+                            .inner
+                        {
+                            self.request_email_code(&ctx, en);
+                        }
+                        if !self.email_sent && button(ui, l("取消", "Cancel"), false, false) {
+                            self.open_email_editor(false);
+                        }
+                    });
+                    if !self.email_info.is_empty() {
+                        skin::info(ui, Self::status_banner(en, &self.email_info));
+                    }
+                    if self.email_sent {
+                        ui.label(RichText::new(l("邮箱验证码", "Verification code")).size(13.));
+                        enter_code = self.field(ui, 9, l("6 位数字验证码", "6-digit code"));
+                        ui.horizontal_wrapped(|ui| {
+                            if button(
+                                ui,
+                                if self.email_busy {
+                                    l("保存中…", "Saving…")
+                                } else {
+                                    l("确认绑定", "Save email")
+                                },
+                                true,
+                                false,
+                            ) || enter_code
+                            {
+                                self.confirm_email_bind(&ctx, en);
+                            }
+                            if button(ui, l("取消", "Cancel"), false, false) {
+                                self.open_email_editor(false);
+                            }
+                        });
+                    }
+                });
+            });
         }
         let others = array(&self.data["devices"])
             .iter()

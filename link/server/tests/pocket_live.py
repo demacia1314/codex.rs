@@ -146,7 +146,7 @@ def trial(engine, cmd, binary, park):
                        creationflags=FLAGS, check=True)
         with boot(binary, home), ThreadingHTTPServer((HOST, 0), Model) as model:
             admin = rpc(None, "login", admin=True, user="admin", password=key, label="QA")
-            pc = rpc(None, "register", user="alex", label="Studio PC", password=password,
+            pc = rpc(None, "register", user="alex", email="alex@example.com", label="Studio PC", password=password,
                      invite=rpc(admin, "invite")["code"])
             model.opened = threading.Event()
             model.release = threading.Event()

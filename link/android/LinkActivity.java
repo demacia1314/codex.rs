@@ -720,7 +720,8 @@ public final class LinkActivity extends CoreHost {
             heading.setGravity(Gravity.CENTER_VERTICAL);
             ImageView icon = new ImageView(getContext());
             icon.setScaleType(ImageView.ScaleType.CENTER);
-            icon.setImageDrawable(new Glyph(id >= 0 && id <= 5 ? id : 5, id == 2 ? 0xffffca61 : MINT));
+            int glyph = id == 9 ? 2 : (id == 10 || id == 11) ? 1 : (id == 7 || id == 8) ? 0 : (id >= 0 && id <= 5 ? id : 5);
+            icon.setImageDrawable(new Glyph(glyph, (id == 2 || id == 9) ? 0xffffca61 : MINT));
             heading.addView(icon, dp(22), dp(22));
             TextView caption = new TextView(getContext());
             caption.setTextColor(TEXT);
@@ -755,15 +756,17 @@ public final class LinkActivity extends CoreHost {
             input.setSingleLine(!multi);
             input.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
             input.setVerticalScrollBarEnabled(multi);
-            int flags = secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD :
-                (multi ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-            input.setInputType(InputType.TYPE_CLASS_TEXT | flags);
+            int inputType = secret ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD) :
+                id == 9 ? InputType.TYPE_CLASS_NUMBER :
+                (id == 7 || id == 8) ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) :
+                (InputType.TYPE_CLASS_TEXT | (multi ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+            input.setInputType(inputType);
             input.setTypeface(font.current());
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN |
                 (multi ? EditorInfo.IME_ACTION_NONE : EditorInfo.IME_ACTION_DONE) |
                 (secret ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0));
             input.setSaveEnabled(false);
-            if (id == 0 || id == 1) input.setAutofillHints(id == 0 ? View.AUTOFILL_HINT_USERNAME : View.AUTOFILL_HINT_PASSWORD);
+            if (id == 0 || id == 1 || id == 7) input.setAutofillHints(id == 0 ? View.AUTOFILL_HINT_USERNAME : id == 7 ? View.AUTOFILL_HINT_EMAIL_ADDRESS : View.AUTOFILL_HINT_PASSWORD);
             else input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
             if (Build.VERSION.SDK_INT >= 29) {
                 android.graphics.drawable.GradientDrawable cursor = new android.graphics.drawable.GradientDrawable();

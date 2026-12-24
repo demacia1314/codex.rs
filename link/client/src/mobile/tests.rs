@@ -112,19 +112,50 @@ impl Phone {
 #[test]
 fn registration_names_the_field_and_disables_repeat_submission() {
     let mut p = Phone::new(vec2(320., 810.));
-    p.tap("Register with an invite");
-    assert!(p.app.register);
+    p.tap("Register");
+    assert_eq!(p.app.auth_mode, AuthMode::Register);
     p.tap("Choose a username");
     assert_eq!(p.app.edit.as_ref().unwrap().field_id(), 0);
     p.app.commit_edit(Some("test_phone".into()));
     p.tap("Create account");
     assert!(!p.app.error.is_empty() && p.rx.try_recv().is_err());
+    p.app.inputs[7] = "phone@example.com".into();
     p.app.inputs[1] = "sample".into();
     p.app.inputs[2] = "F456".into();
     p.tap("Create account");
-    assert_eq!(p.rx.try_recv().unwrap()["op"], "register");
+    let req = p.rx.try_recv().unwrap();
+    assert_eq!(req["op"], "register");
+    assert_eq!(req["email"], "phone@example.com");
     p.tap("Connecting");
     assert!(p.rx.try_recv().is_err());
+}
+
+#[test]
+fn forgot_password_flow_validates_inputs_and_submits_reset_ops() {
+    let mut p = Phone::new(vec2(340., 820.));
+    p.tap("Forgot password");
+    assert_eq!(p.app.auth_mode, AuthMode::Reset);
+    p.tap("Send reset code");
+    assert!(!p.app.error.is_empty() && p.rx.try_recv().is_err());
+    p.app.inputs[8] = "alice@example.com".into();
+    p.tap("Send reset code");
+    let req = p.rx.try_recv().unwrap();
+    assert_eq!(req["op"], "resetRequest");
+    assert_eq!(req["account"], "alice@example.com");
+    p.app.busy = false;
+    p.app.reset_sent = true;
+    p.app.inputs[9] = "123456".into();
+    p.app.inputs[10] = "newpass123".into();
+    p.app.inputs[11] = "mismatch".into();
+    p.tap("Reset password");
+    assert!(!p.app.error.is_empty() && p.rx.try_recv().is_err());
+    p.app.inputs[11] = "newpass123".into();
+    p.tap("Reset password");
+    let confirm = p.rx.try_recv().unwrap();
+    assert_eq!(confirm["op"], "resetConfirm");
+    assert_eq!(confirm["account"], "alice@example.com");
+    assert_eq!(confirm["code"], "123456");
+    assert_eq!(confirm["password"], "newpass123");
 }
 
 #[test]

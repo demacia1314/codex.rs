@@ -57,11 +57,23 @@ $('#attach').ariaLabel=t('添加附件','Attach');
 $('#closeSheet').ariaLabel=t('关闭','Close');
 $('#file button[data-icon]').ariaLabel=t('移除附件','Remove file');
 $('#userLabel').textContent=t('登录账号','Username');
+$('#emailLabel').textContent=t('绑定邮箱','Recovery email');
 $('#passLabel').textContent=t('密码','Password');
 $('#inviteLabel').textContent=t('管理员邀请码','Admin invitation');
 $('#deviceLabel').textContent=t('设备名','Device name');
+$('#resetAccountLabel').textContent=t('账号或绑定邮箱','Username or bound email');
+$('#resetAccount').placeholder=t('输入 codex.rs 账号或邮箱','codex.rs username or email');
+$('#resetCodeLabel').textContent=t('邮箱验证码','Verification code');
+$('#resetCode').placeholder=t('6 位数字验证码','6-digit code');
+$('#resetPassLabel').textContent=t('新密码','New password');
+$('#resetPass').placeholder=t('至少 6 个字符','At least 6 characters');
+$('#resetPass2Label').textContent=t('确认新密码','Confirm new password');
+$('#resetPass2').placeholder=t('再次输入新密码','Repeat new password');
+$('#haveResetCode').textContent=t('已有验证码？直接填写','Already have a code?');
+$('#resetSubmit').textContent=t('重置密码','Reset password');
+$('#forgot').textContent=t('忘记密码','Forgot password');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.11-1';
+const pocketBuild='0.9.12-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -1250,21 +1262,24 @@ function exclusiveAuth(run){
   return persistent && navigator.locks ? navigator.locks.request('pocket-auth',run) : run();
 }
 async function rpc(body, controller = new AbortController(), who = session) {
-  const cancel=body.op==='pocket_forget',cold=body.op==='pocket_resume'||cancel,login=body.op==='login'||body.op==='register';
-  const secure=persistent && (cold || login || who.cookie);
+  const cancel=body.op==='pocket_forget',cold=body.op==='pocket_resume'||cancel,login=body.op==='login'||body.op==='register',reset=body.op==='resetRequest'||body.op==='resetConfirm';
+  const secure=persistent && (cold || login || reset || who.cookie);
   const headers={'Content-Type':'application/json'};
   if(secure){
     headers['X-Codex-Pocket']='1';
     if(cold || login)body={...body,install:installation()};
-    else headers['X-Codex-Device']=who.id;
+    else if(!reset)headers['X-Codex-Device']=who.id;
     if(cold && who.token)headers.Authorization='Bearer '+who.token;
-  }else headers.Authorization='Bearer '+(who.token||'');
+  }else if(!reset)headers.Authorization='Bearer '+(who.token||'');
   const timeout = setTimeout(() => controller.abort(), cold ? 8500 : 24000);
   try {
     const reply = await fetch('../api', {method:'POST', cache:'no-store',
       credentials:secure?'same-origin':'omit', redirect:'error', signal:controller.signal,
       headers,body:JSON.stringify({...body,web:true})});
-    if (!reply.ok) throw Object.assign(new Error('HTTP ' + reply.status),{status:reply.status});
+    if (!reply.ok) {
+      const text = await reply.text().catch(()=>'');
+      throw Object.assign(new Error('HTTP ' + reply.status),{status:reply.status,body:text});
+    }
     const data=await reply.json();
     if(secure && cold && body.startDevice && !body.startProof && /^[a-f0-9]{64}$/.test(data.startChallenge) &&
        !data.token && !data.cookie)return data;
@@ -1674,7 +1689,11 @@ function logout(remote) {
   retry=0;
   remember();
   $('#auth').reset();
+  $('#resetForm').reset();
+  $('#resetInfo').hidden=true;
+  authMode='login'; resetSent=false;
   $('#invite').hidden=true;
+  $('#email').hidden=true;
   if(!remote)return auth();
   const attempt=loginAttempt;
   const showAuth=()=>{if(attempt===loginAttempt && !signedIn())auth();};
@@ -1691,18 +1710,21 @@ function logout(remote) {
   }) :rpc({op:'logout'},new AbortController(),old);
   end.catch(()=>{
     if(attempt===loginAttempt)toast(t('退出尚未确认，请联网后重试或从其他设备移除','Sign-out not confirmed. Reconnect or revoke this device in Link.'));
-  }).finally(()=>{if($('#auth').hidden)showAuth();});
+  }).finally(()=>{if($('#auth').hidden && $('#resetForm').hidden)showAuth();});
 }
 function beginSession(result){
   session=result;
   clearTimeout(retryLogin);
   retryDelay=0;
+  authMode='login'; resetSent=false;
   $('#auth').reset();
+  $('#resetForm').reset();
+  $('#resetInfo').hidden=true;
   remember();
   refresh();
 }
 function restoreSession(){
-  if(signedIn() || restoring || $('#login').disabled)return;
+  if(signedIn() || restoring || $('#login').disabled || authMode==='reset')return;
   const old=previousSession();
   if(!persistent){
     if(old.token)beginSession(old);else auth();
@@ -1712,7 +1734,7 @@ function restoreSession(){
   const attempt=++loginAttempt;
   restoring=true;
   let known=!!(old.token||storage.get('device')),row;
-  if(!storage.get('signout') && $('#auth').hidden){
+  if(!storage.get('signout') && $('#auth').hidden && $('#resetForm').hidden){
     status(t('连接中','Connecting'),true);
     $('#welcomeTitle').textContent=t('正在连接','Connecting');
     $('#subtitle').textContent=t('恢复设备连接','Restoring your session');
@@ -1754,33 +1776,149 @@ function restoreSession(){
     retryLogin=setTimeout(()=>{if(!document.hidden)restoreSession();},retryDelay);
   }).finally(()=>{if(attempt===loginAttempt)restoring=false;});
 }
+let authMode='login', resetSent=false, resetCooldownUntil=0, resetCooldownTimer=0;
+function emailErrorText(e, fallback) {
+  if(e?.status===429)return t('操作频繁，请稍后再试','Too many attempts. Try again shortly.');
+  if(e?.status===503)return t('服务端尚未配置发信服务，请联系管理员重置密码','Email reset is not configured. Contact your admin.');
+  if(e?.status===502)return t('验证码邮件发送失败，请稍后重试或联系管理员','Failed to send verification email. Retry later.');
+  const msg=e?.body||'';
+  if(msg.includes('Email already in use'))return t('此邮箱已被其他账号绑定','This email is already used by another account.');
+  if(msg.includes('Email unchanged'))return t('新邮箱与当前绑定邮箱相同','That email is already bound to your account.');
+  if(msg.includes('Valid email required'))return t('请输入有效的邮箱地址','Enter a valid email address.');
+  if(msg.includes('Invalid or expired reset code')||msg.includes('Invalid or expired verification code'))
+    return t('验证码无效、已过期或错误次数过多，请重新获取','Code is invalid, expired, or locked. Request a new code.');
+  if(msg.includes('Check username and password'))return t('当前密码错误，请核对后重试','Incorrect password.');
+  return fallback;
+}
+function updateResetCooldown() {
+  clearTimeout(resetCooldownTimer);
+  const left=Math.max(0,Math.ceil((resetCooldownUntil-Date.now())/1000));
+  const btn=$('#sendResetCode');
+  btn.disabled=left>0 || btn.dataset.busy==='1';
+  btn.classList.toggle('secondary',resetSent);
+  btn.textContent=btn.dataset.busy==='1'?t('发送中…','Sending…'):
+    left>0?t(left+' 秒后重发','Resend ('+left+'s)'):
+    resetSent?t('重新发送验证码','Resend code'):t('发送验证码','Send code');
+  if(left>0)resetCooldownTimer=setTimeout(updateResetCooldown,500);
+}
 function auth() {
   $('#nav').disabled = $('#create').disabled = true;
   home.reset();
-  $('#inviteField').hidden=$('#invite').hidden;
-  $('#welcomeTitle').textContent=$('#invite').hidden?t('连接你的设备','Connect your devices'):t('创建 codex.rs 账号','Create a codex.rs account');
+  const isReg=authMode==='register', isReset=authMode==='reset';
+  $('#invite').hidden=!isReg;
+  $('#inviteField').hidden=!isReg;
+  $('#email').hidden=!isReg;
+  $('#emailField').hidden=!isReg;
+  $('#email').required=isReg;
+  $('#invite').required=isReg;
+  $('#auth').hidden=isReset;
+  $('#resetForm').hidden=!isReset;
+  $('#resetStep2').hidden=!resetSent;
+  $('#haveResetCode').hidden=resetSent;
+  $('#authActions').hidden=false;
+  $('#register').hidden=false;
+  $('#forgot').hidden=isReg||isReset;
+  $('#welcomeTitle').textContent=isReset?t('重置账号密码','Reset your password'):
+    isReg?t('创建 codex.rs 账号','Create a codex.rs account'):t('连接你的设备','Connect your devices');
+  $('#subtitle').textContent=isReset?t('输入账号或绑定邮箱，通过 6 位验证码重设密码','Enter your username or bound email for a 6-digit code'):
+    t('连接电脑，继续你的对话','Pick up a conversation from your desktop');
   $('#authNote').hidden=false;
-  $('#authNote').textContent=t('请使用 codex.rs 账号。请勿输入 OpenAI 密码或密钥。中继服务可读取同步内容。',
+  $('#authNote').textContent=isReset?t('重置密码后，该账号下所有设备都会退出登录。未绑定邮箱请联系管理员重置。',
+    'Resetting signs out all devices. Contact your admin if no email is bound.'):
+    t('请使用 codex.rs 账号。请勿输入 OpenAI 密码或密钥。中继服务可读取同步内容。',
     'Use your codex.rs account. Never enter an OpenAI password or key. The relay can read shared data.');
-  $('#auth').hidden = $('#register').hidden = false;
-  $('#subtitle').textContent = t('连接电脑，继续你的对话','Pick up a conversation from your desktop');
   status('Codex Link');
-  const signIn = $('#invite').hidden;
-  $('#register').textContent = signIn ? t('使用邀请码注册','Register with an invite') : t('已有账号','Sign in');
-  $('#login').textContent = signIn ? t('登录','Sign in') : t('注册','Register');
-  $('#pass').autocomplete = signIn ? 'current-password' : 'new-password';
+  $('#register').textContent=isReset||isReg?t('返回登录','Back to sign in'):t('使用邀请码注册','Register with an invite');
+  $('#login').textContent=isReg?t('注册','Register'):t('登录','Sign in');
+  $('#pass').autocomplete=isReg?'new-password':'current-password';
+  if(isReset)updateResetCooldown();
 }
-$('#register').onclick = () => {$('#invite').hidden = !$('#invite').hidden; auth();};
+$('#register').onclick = () => {
+  authMode = authMode==='login' ? 'register' : 'login';
+  resetSent=false; $('#resetInfo').hidden=true;
+  auth();
+};
+$('#forgot').onclick = () => {
+  authMode='reset';
+  resetSent=false;
+  $('#resetInfo').hidden=true;
+  $('#resetForm').reset();
+  if($('#user').value.trim())$('#resetAccount').value=$('#user').value.trim();
+  auth();
+  $('#resetAccount').focus();
+};
+$('#haveResetCode').onclick = () => {
+  resetSent=true;
+  auth();
+  $('#resetCode').focus();
+};
+$('#sendResetCode').onclick = async () => {
+  const account=$('#resetAccount').value.trim().toLowerCase();
+  if(!account||account.length<3){toast(t('请输入有效的账号或邮箱','Enter a valid username or email'));$('#resetAccount').focus();return;}
+  if($('#sendResetCode').disabled)return;
+  $('#sendResetCode').dataset.busy='1';
+  updateResetCooldown();
+  try {
+    await rpc({op:'resetRequest',account});
+    resetSent=true;
+    resetCooldownUntil=Date.now()+60000;
+    $('#resetInfo').textContent=t('若该账号已绑定邮箱，6 位验证码已发送（10 分钟内有效）。未绑定邮箱请联系管理员重置。',
+      'If this account has a bound email, a 6-digit code was sent (valid 10 min). Contact your admin if unbound.');
+    $('#resetInfo').hidden=false;
+    auth();
+    $('#resetCode').focus();
+  } catch(e) {
+    toast(emailErrorText(e,t('验证码发送失败，请检查账号或网络','Could not send code. Check account or connection.')));
+  } finally {
+    delete $('#sendResetCode').dataset.busy;
+    updateResetCooldown();
+  }
+};
+$('#resetForm').onsubmit = async e => {
+  e.preventDefault();
+  if($('#resetSubmit').disabled)return;
+  const account=$('#resetAccount').value.trim().toLowerCase();
+  const code=$('#resetCode').value.trim();
+  const password=$('#resetPass').value;
+  const pass2=$('#resetPass2').value;
+  if(!/^[0-9]{6}$/.test(code)){toast(t('请输入 6 位数字验证码','Enter the 6-digit code'));$('#resetCode').focus();return;}
+  if([...password].length<6||new TextEncoder().encode(password).length>256){
+    toast(t('新密码至少 6 个字符，最多 256 字节','Use 6+ characters and at most 256 bytes'));$('#resetPass').focus();return;
+  }
+  if(password!==pass2){toast(t('两次输入的新密码不一致','Passwords do not match'));$('#resetPass2').focus();return;}
+  $('#resetSubmit').disabled=$('#register').disabled=true;
+  try {
+    const res=await rpc({op:'resetConfirm',account,code,password});
+    authMode='login';
+    resetSent=false;
+    resetCooldownUntil=0;
+    $('#resetForm').reset();
+    $('#resetInfo').hidden=true;
+    $('#auth').reset();
+    if(res?.user)$('#user').value=res.user;
+    auth();
+    toast(t('密码已重置，请使用新密码登录','Password reset. Sign in with your new password.'));
+    $('#pass').focus();
+  } catch(e) {
+    toast(emailErrorText(e,t('重置失败，请核对验证码后重试','Reset failed. Check the code and try again.')));
+  } finally {$('#resetSubmit').disabled=$('#register').disabled=false;}
+};
 $('#auth').onsubmit = async e => {
   e.preventDefault();
   if($('#login').disabled || signedIn())return;
+  const isReg=authMode==='register';
+  const email=$('#email').value.trim().toLowerCase();
+  if(isReg && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)){
+    toast(t('请输入有效的绑定邮箱','Enter a valid email address'));$('#email').focus();return;
+  }
   const attempt=++loginAttempt;
   restoring=false;
   clearTimeout(retryLogin);
-  $('#login').disabled = $('#register').disabled = true;
+  $('#login').disabled = $('#register').disabled = $('#forgot').disabled = true;
   try {
-    const body={op:$('#invite').hidden ? 'login' : 'register',user:$('#user').value.trim(),
+    const body={op:isReg ? 'register' : 'login',user:$('#user').value.trim(),
       password:$('#pass').value,label:$('#deviceName').value.trim()||'iPhone',invite:$('#invite').value.trim()};
+    if(isReg)body.email=email;
     const result=await exclusiveAuth(async()=>{
       if(!persistent)return rpc(body);
       const row=await readInstall();
@@ -1788,12 +1926,12 @@ $('#auth').onsubmit = async e => {
       if(attempt===loginAttempt)return enrollPocket(body,row);
     });
     if(attempt!==loginAttempt)return;
+    authMode='login';
     beginSession(result);
     if(persistent)navigator.storage?.persist?.().catch(()=>{});
   } catch(e) {
-    if(attempt===loginAttempt)toast(e.status===429?t('操作频繁，请稍后再试','Try again in a minute'):
-      t('登录失败，请检查账号或网络','Check your account or connection'));
-  } finally {$('#login').disabled = $('#register').disabled = false;}
+    if(attempt===loginAttempt)toast(emailErrorText(e,t('登录失败，请检查账号或网络','Check your account or connection')));
+  } finally {$('#login').disabled = $('#register').disabled = $('#forgot').disabled = false;}
 };
 function suspendReads() {
   ++generation;
@@ -1808,7 +1946,7 @@ function refresh(reread=false) {
   if (document.hidden || navigationTimer || !signedIn()) return;
   $('#nav').disabled = false;
   $('#welcome').classList.add('signed');
-  $('#authNote').hidden=$('#auth').hidden=$('#register').hidden=true;
+  $('#authNote').hidden=$('#auth').hidden=$('#resetForm').hidden=$('#authActions').hidden=$('#register').hidden=true;
   if(!device)home.paint();
   $('#create').disabled = !!branch || !active || !control || !!pending || !view.independent;
   if (!active && !connected && retrySync.hidden) {
@@ -2370,14 +2508,14 @@ viewport();
     // A new worker can take control without interrupting a conversation.
     // Only auto-refresh an untouched, signed-out shell.
     navigator.serviceWorker.addEventListener('controllerchange',()=>{
-      if(!signedIn() && !restoring && !$('#login').disabled && !$('#auth').hidden &&
-         !$('#user').value && !$('#pass').value && !$('#invite').value && $('#shade').hidden)
+      if(!signedIn() && !restoring && !$('#login').disabled && !$('#auth').hidden && $('#resetForm').hidden &&
+         !$('#user').value && !$('#email').value && !$('#pass').value && !$('#invite').value && $('#shade').hidden)
         navigator.serviceWorker.controller?.postMessage({checkBuild:pocketBuild});
     });
     navigator.serviceWorker.addEventListener('message',e=>{
       if(e.source===navigator.serviceWorker.controller && e.data?.newBuild && e.data.newBuild!==pocketBuild &&
-         !signedIn() && !restoring && !$('#login').disabled && !$('#auth').hidden &&
-         !$('#user').value && !$('#pass').value && !$('#invite').value && $('#shade').hidden)location.reload();
+         !signedIn() && !restoring && !$('#login').disabled && !$('#auth').hidden && $('#resetForm').hidden &&
+         !$('#user').value && !$('#email').value && !$('#pass').value && !$('#invite').value && $('#shade').hidden)location.reload();
     });
   }
   restoreSession();

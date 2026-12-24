@@ -33,11 +33,24 @@
 <h1 id="welcomeTitle"></h1><p id="subtitle"></p>
 <form id="auth" hidden>
 <label><i class="px avatar"></i><span id="userLabel"></span><input id="user" required autocapitalize="none" spellcheck="false" autocomplete="username" maxlength="32" placeholder="账号"></label>
+<label id="emailField" hidden><i class="px network"></i><span id="emailLabel"></span><input id="email" type="email" hidden autocapitalize="none" spellcheck="false" autocomplete="email" maxlength="254" placeholder="name@example.com"></label>
 <label><i class="px shield"></i><span id="passLabel"></span><input id="pass" required type="password" autocomplete="current-password" maxlength="256" placeholder="密码"></label>
 <label id="inviteField" hidden><i class="px star"></i><span id="inviteLabel"></span><input id="invite" hidden maxlength="32" placeholder="邀请码"></label>
 <label><i class="px phone"></i><span id="deviceLabel"></span><input id="deviceName" value="iPhone" maxlength="40" autocomplete="off"></label>
 <button id="login" class="primary"></button></form>
-<button id="register" hidden></button><p id="authNote"></p>
+<form id="resetForm" hidden>
+<label><i class="px avatar"></i><span id="resetAccountLabel"></span><input id="resetAccount" required autocapitalize="none" spellcheck="false" autocomplete="username" maxlength="254"></label>
+<div class="resetRow"><button id="sendResetCode" type="button" class="primary"></button><button id="haveResetCode" type="button"></button></div>
+<p id="resetInfo" class="authInfo" hidden></p>
+<div id="resetStep2" hidden>
+<label><i class="px star"></i><span id="resetCodeLabel"></span><input id="resetCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6 位数字"></label>
+<label><i class="px shield"></i><span id="resetPassLabel"></span><input id="resetPass" type="password" autocomplete="new-password" maxlength="256"></label>
+<label><i class="px shield"></i><span id="resetPass2Label"></span><input id="resetPass2" type="password" autocomplete="new-password" maxlength="256"></label>
+<button id="resetSubmit" class="primary" type="submit"></button>
+</div>
+</form>
+<div id="authActions" hidden><button id="register" type="button"></button><button id="forgot" type="button"></button></div>
+<p id="authNote"></p>
 <button id="install"></button>
 <div id="starts"></div>
 </section>

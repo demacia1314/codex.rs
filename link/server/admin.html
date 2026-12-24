@@ -140,13 +140,28 @@ dialog::backdrop{background:#000c}
 .metrics button svg{color:var(--tone);width:24px;height:24px;align-self:start}
 .metrics button>strong{grid-column:1/-1;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;font:600 30px/1.2 Consolas,ui-monospace,monospace;color:var(--tone)}
 .metrics small{grid-column:1/-1}
-#policy{margin:8px 0 18px;border-left:3px solid var(--mint);display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-#policy p{margin-top:5px}
-#policy .grow{min-width:190px}
-#policy[data-off=true]{border-color:var(--gold)}
-#policy[data-off=true] #regInfo{color:var(--gold)}
-#policy[data-off=false] #regInfo{color:var(--mint)}
-#regToggle{min-width:108px}
+#policy,#mailPolicy{margin:8px 0 14px;border-left:3px solid var(--mint);display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:15px 18px}
+#policy p,#mailPolicy p{margin-top:5px}
+#policy .grow,#mailPolicy .grow{min-width:190px}
+#policy[data-off=true],#mailPolicy[data-off=true]{border-color:var(--gold)}
+#policy[data-off=true] #regInfo,#mailPolicy[data-off=true] #mailInfo{color:var(--gold)}
+#policy[data-off=false] #regInfo,#mailPolicy[data-off=false] #mailInfo{color:var(--mint)}
+#regToggle,#mailOpen{min-width:108px}
+#mailDialog,#emailDialog{border-top-color:var(--mint);width:min(450px,92vw)}
+#mailDialog form,#emailDialog form{display:grid;gap:11px;margin-top:10px}
+#mailDialog label,#emailDialog label{display:grid;gap:5px;width:100%;font-size:13.5px;color:var(--dim)}
+#mailDialog .toggle-row{display:flex;align-items:center;gap:8px;color:var(--ink);cursor:pointer}
+#mailDialog .toggle-row input{width:16px;height:16px;min-height:0;margin:0;cursor:pointer}
+#mailDialog .dialog-actions,#emailDialog .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+#mailDialog hr{border:0;border-top:1px solid var(--line);margin:14px 0 10px}
+#mailDialog .test-row{display:flex;gap:8px;align-items:center}
+#mailDialog .test-row input{flex:1}
+#mailError,#mailStatus,#emailError{margin:0;font-size:13px;overflow-wrap:anywhere}
+#mailError,#emailError{color:var(--red)}
+#mailStatus{color:var(--mint)}
+#mailError:empty,#mailStatus:empty,#emailError:empty{display:none}
+.user-email{color:var(--sky);margin-right:8px}
+.user-email.empty-email{color:var(--dim)}
 #regToggle[data-on=true]:hover{border-color:var(--gold);color:var(--gold);background:#231d0c}
 #regToggle[data-on=false]{color:var(--mint)}
 #autoLabel{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:13px;cursor:pointer}
@@ -817,6 +832,10 @@ button.warn{border-color:#52323a;background:#23171b}
 <div class="grow"><h2>邀请注册</h2><p id="regInfo">正在读取注册设置…</p></div>
 <button id="regToggle" disabled>设置</button>
 </article>
+<article id="mailPolicy">
+<div class="grow"><h2>邮箱发信（Resend）</h2><p id="mailInfo">正在读取发信设置…</p></div>
+<button id="mailOpen" disabled>配置发信</button>
+</article>
 <div class="bar" style="margin-top:24px"><h2 class="grow">最近操作</h2><button data-open="audit">全部记录 →</button></div>
 <section id="feed"></section>
 </div>
@@ -850,7 +869,7 @@ button.warn{border-color:#52323a;background:#23171b}
 </div>
 <div id="accounts" hidden>
 <div class="list-title"><h2>用户账号</h2><span id="userStats"></span></div>
-<div class="bar"><input type="search" id="filter" aria-label="搜索账号" placeholder="搜索用户名">
+<div class="bar"><input type="search" id="filter" aria-label="搜索账号" placeholder="搜索用户名或邮箱">
 <select id="accountState" aria-label="账号状态"><option value="">全部账号</option><option value="active">正常</option><option value="disabled">已停用</option></select></div>
 <section id="users"></section></div>
 <div id="devices" hidden>
@@ -895,6 +914,38 @@ button.warn{border-color:#52323a;background:#23171b}
 <p id="resetError" role="alert"></p>
 </div>
 <span class="grow"></span><button value="cancel" autofocus>取消</button><button value="ok" class="warn" id="approve">确认</button></form></dialog>
+<dialog id="mailDialog" aria-labelledby="mailTitle">
+<h2 id="mailTitle">邮箱发信配置（Resend）</h2>
+<p style="margin:6px 0 8px">用于账号忘记密码和绑定邮箱验证码。API Key 使用服务端主密钥加密保存，不会明文回传。</p>
+<form id="mailForm">
+<label class="toggle-row"><input type="checkbox" id="mailEnabled">启用邮箱验证码与找回密码</label>
+<label>Resend API Key<input type="password" id="mailApiKey" autocomplete="off" spellcheck="false" placeholder="re_..."></label>
+<label>发件人 (From)<input type="text" id="mailFrom" autocomplete="off" spellcheck="false" maxlength="254" placeholder="codex.rs &lt;noreply@yourdomain.com&gt;"></label>
+<label>回复地址 (Reply-To，可选)<input type="email" id="mailReplyTo" autocomplete="off" spellcheck="false" maxlength="254" placeholder="support@yourdomain.com"></label>
+<p id="mailError" role="alert"></p>
+<p id="mailStatus" role="status"></p>
+<div class="dialog-actions">
+<button type="button" id="mailCancel">关闭</button>
+<button type="submit" class="primary" id="mailSave">保存配置</button>
+</div>
+</form>
+<hr>
+<form id="mailTestForm">
+<label>发送测试邮件<div class="test-row"><input type="email" id="mailTestTo" autocomplete="off" spellcheck="false" maxlength="254" placeholder="收件人邮箱"><button type="submit" id="mailTestBtn">发送测试</button></div></label>
+</form>
+</dialog>
+<dialog id="emailDialog" aria-labelledby="emailTitle">
+<h2 id="emailTitle">设置账号邮箱</h2>
+<p id="emailTarget" style="margin:6px 0 8px"></p>
+<form id="emailForm">
+<label>绑定邮箱（留空可清除）<input type="email" id="emailValue" autocomplete="off" spellcheck="false" maxlength="254" placeholder="user@example.com"></label>
+<p id="emailError" role="alert"></p>
+<div class="dialog-actions">
+<button type="button" id="emailCancel">取消</button>
+<button type="submit" class="primary" id="emailSave">保存邮箱</button>
+</div>
+</form>
+</dialog>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
@@ -983,7 +1034,7 @@ document.addEventListener('keydown',e=>{
     if(e.target===$('password')){e.preventDefault();$('repeat').focus()}
     else if(e.target===$('repeat')){e.preventDefault();$('approve').click()}
   }
-  if($('confirm').open||$('manual').open||$('record').open||$('board').hidden)return;
+  if($('confirm').open||$('manual').open||$('record').open||$('mailDialog').open||$('emailDialog').open||$('board').hidden)return;
   if(e.key==='Escape'&&editing&&current==='codes')edit();
   if(e.key==='/'&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.target.matches('input,select')){
     const field=$(current).querySelector('input[type=search]');
@@ -1017,10 +1068,13 @@ async function api(op,data={},controller=new AbortController()){
     if(op==='save_invite'&&[400,403,404,409].includes(r.status))throw Error('原码不匹配或记录已更新，请核对后重试');
     if(op==='copy_invite'&&[400,404,409].includes(r.status))throw Error('无法取回邀请码，请刷新发放记录');
     if(op==='adminDisconnect'&&r.status===409)throw Object.assign(Error('连接状态已变化，未执行操作。请核对最新状态后再试。'),{staleConnection:true});
+    if(op==='setUserEmail'&&r.status===409)throw Error('此邮箱已被其他账号绑定');
     if(!r.ok)throw Error(({400:'请检查输入内容',
       403:op==='login'?'账号或密码错误，或没有管理权限':'操作未获允许，目标状态可能已变，请刷新',
       409:op==='login'?'管理端会话数已达上限。请从已登录的后台退出其他会话。':'此邀请码已使用、撤销或过期，请刷新',
-      429:'请求频繁，请稍后再试'})[r.status]||'请求失败 · '+r.status);
+      429:'请求频繁，请稍后再试',
+      502:'邮件发送失败，请检查 Resend 配置',
+      503:'发信服务尚未配置'})[r.status]||'请求失败 · '+r.status);
     const result=r.status===204?{}:await r.json();
     if(superseded()||controller.signal.aborted)throw new DOMException('','AbortError');
     return result;
@@ -1044,6 +1098,8 @@ const eventName={logout_all:'退出所有管理端',save_invite:'补录原码',c
   register:'注册',login:'登录',logout:'退出',revoke:'移除设备',grant:'调整权限',permit:'允许连接',disconnect:'断开连接',
   connect:'申请连接',leave:'结束连接',request:'申请好友',accept:'接受好友',remove:'移除好友',registration:'调整注册策略',
   adminDisconnect:'管理员断开连接',adminRevoke:'管理员移除设备',resetPassword:'重置密码',
+  resetRequest:'申请邮箱重置',emailReset:'邮箱重置密码',emailCode:'发送绑定验证码',setEmail:'绑定/更换邮箱',
+  setUserEmail:'管理员修改邮箱',mailConfig:'更新发信配置',testMail:'发送测试邮件',
   message:'发送消息',new:'新建会话',open:'打开会话',allow:'允许操作',deny:'拒绝操作',stop:'停止任务',note:'发送便笺',settings:'调整会话设置'};
 function deviceName(id){
   const d=deviceNames.get(id);
@@ -1055,6 +1111,8 @@ function readable([t,u,e,v]){
   else if(e==='cancel')target='';
   else if(e==='copy_invite'||e==='save_invite')target=/^[0-9a-f]{12}$/i.test(v)?'记录 #'+v.slice(0,10):'';
   else if(e==='registration')target=v==='enabled'?'已恢复':'已暂停';
+  else if(e==='mailConfig')target=v==='enabled'?'已启用':'已停用';
+  else if(e==='setUserEmail')target='@'+v;
   else if(e==='adminDisconnect')target=v.split(' / ').map(deviceName).join(' → ');
   else if(['logout','revoke','adminRevoke','permit','disconnect','connect','leave','message','new','open','allow','deny','stop','note','settings'].includes(e))
     target=deviceName(v);
@@ -1534,7 +1592,7 @@ function jumpToList(tab,field,term){
   viewState.delete(tab);
   openTab(tab,true);
 }
-function entry({key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing,device,connection}){
+function entry({key,label,hint,email,tone=color.idle,buttons=[],fresh=false,state,log,owner,missing,device,connection}){
   const r=document.createElement('div');r.className='entry';
   const name=document.createElement('div');name.className='grow';
   const title=document.createElement('span');title.textContent=label;
@@ -1559,6 +1617,12 @@ function entry({key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,
       const badge=document.createElement('span');
       badge.className='state';badge.style.setProperty('--tone',tone);badge.textContent=state;
       detail.append(badge);
+    }
+    if(email!==undefined){
+      const em=document.createElement('span');
+      em.className='user-email'+(email?'':' empty-email');
+      em.textContent=email||'未绑定邮箱';
+      detail.append(em);
     }
     if(owner){
       const link=document.createElement('a');
@@ -1619,6 +1683,7 @@ function entry({key,label,hint,tone=color.idle,buttons=[],fresh=false,state,log,
         b.className=tone===color.good?'copy-invite':'copy-invite archived';
         b.onclick=run(()=>copyInvite(arg.id));
       }else if(op==='save_invite')b.onclick=()=>beginRecord(arg.id);
+      else if(op==='setUserEmail')b.onclick=()=>beginUserEmail(arg.user,arg.email||'');
       else b.onclick=run(()=>action(caption,label,op,arg),true);
       actions.append(b);
     }
@@ -1747,17 +1812,29 @@ function renderOverview(){
   $('regToggle').disabled=false;
   setText('regToggle',s.registration?'暂停注册':'恢复注册');
   $('regToggle').dataset.on=String(s.registration);
+  const mail=snapshot.mail||{enabled:false,configured:false,from:'',replyTo:'',keyHint:''};
+  $('mailPolicy').dataset.off=String(!(mail.enabled&&mail.configured));
+  setText('mailInfo',mail.enabled&&mail.configured
+    ?'已启用 · '+mail.from+' · '+mail.keyHint
+    :mail.configured?'已配置但未启用 · '+mail.from+' · '+mail.keyHint
+    :'尚未配置 · 配置 Resend API Key 后用户可通过邮箱重置密码');
+  $('mailOpen').disabled=false;
   list('feed',snapshot.logs.slice(0,4),logItem,'暂无操作记录');
 }
 function renderUsers(){
   const q=query('filter').replace(/^@/,''),state=$('accountState').value;
   const {users,disabled}=snapshot.stats;
-  const rows=snapshot.users.filter(([u,off])=>matches(q,u)&&(!state||off===(state==='disabled')));
+  const rows=snapshot.users.filter(([u,off,,email])=>matches(q,u,email||'')&&(!state||off===(state==='disabled')));
   setText('userStats',(q||state?'匹配 '+rows.length+' / '+users+' 个账号':(users-disabled)+' 个正常 · '+disabled+' 个已停用'));
-  list('users',rows,([user,off,n])=>({
-    key:user,label:'@'+user,state:off?'已停用':'正常',hint:n+' 台已登录设备',owner:n?user:null,tone:off?color.bad:color.good,
-    buttons:[[off?'启用账号':'停用账号',off?'enable':'disable',{user}],['重置密码','resetPassword',{user}],...(n?[['全部登出','kick',{user}]]:[])]
-  }),q||state?'未找到匹配的账号，试试其他名称或状态':'尚无用户。可在「邀请码」生成首个注册码。');
+  list('users',rows,([user,off,n,email])=>({
+    key:user,label:'@'+user,state:off?'已停用':'正常',email:email||'',hint:n+' 台已登录设备',owner:n?user:null,tone:off?color.bad:color.good,
+    buttons:[
+      ['设置邮箱','setUserEmail',{user,email:email||''}],
+      [off?'启用账号':'停用账号',off?'enable':'disable',{user}],
+      ['重置密码','resetPassword',{user}],
+      ...(n?[['全部登出','kick',{user}]]:[])
+    ]
+  }),q||state?'未找到匹配的账号，试试其他名称、邮箱或状态':'尚无用户。可在「邀请码」生成首个注册码。');
 }
 function renderDevices(){
   const q=query('deviceFilter'),state=$('deviceState').value;
@@ -1824,7 +1901,7 @@ function logItem(row){
 function logGroup(op){
   switch(op){
     case 'invite':case 'save_invite':case 'copy_invite':case 'retime':case 'cancel':case 'registration':case 'register':return 'invite';
-    case 'kick':case 'enable':case 'disable':case 'login':case 'logout':case 'logout_all':case 'resetPassword':return 'access';
+    case 'kick':case 'enable':case 'disable':case 'login':case 'logout':case 'logout_all':case 'resetPassword':case 'resetRequest':case 'emailReset':case 'emailCode':case 'setEmail':case 'setUserEmail':case 'mailConfig':case 'testMail':return 'access';
     case 'message':case 'new':case 'open':case 'allow':case 'deny':case 'stop':case 'note':case 'settings':return 'remote';
     default:return 'link';
   }
@@ -2009,6 +2086,8 @@ function clear(showLogin=true){
   $('resume').setAttribute('aria-busy','false');
   $('refresh').hidden=$('board').hidden=$('exit').hidden=true;
   if($('confirm').open)$('confirm').close('cancel');
+  if($('mailDialog').open)$('mailDialog').close();
+  if($('emailDialog').open)$('emailDialog').close();
   $('login').reset();
   $('adminPassword').type='password';
   $('caps').hidden=true;
@@ -2019,6 +2098,8 @@ function clear(showLogin=true){
   $('regToggle').disabled=true;
   $('regToggle').textContent='设置';
   $('regInfo').textContent='正在读取注册设置…';
+  $('mailOpen').disabled=true;
+  $('mailInfo').textContent='正在读取发信设置…';
   for(const e of document.querySelectorAll('input[type=password],input[type=search],.bar select'))e.value='';
   $('activeOnly').checked=false;
   $('live').checked=true;
@@ -2028,6 +2109,105 @@ function clear(showLogin=true){
 }
 $('regToggle').onclick=run(async()=>{
   if(snapshot)await action($('regToggle').textContent,'邀请注册','registration',{enabled:!snapshot.stats.registration});
+},true);
+function openMailDialog(){
+  if(!operator||!snapshot)return;
+  const mail=snapshot.mail||{enabled:false,configured:false,from:'',replyTo:'',keyHint:''};
+  $('mailEnabled').checked=!!mail.enabled;
+  $('mailApiKey').value='';
+  $('mailApiKey').placeholder=mail.keyHint?'已保存 '+mail.keyHint+'（留空保持不变）':'re_...';
+  $('mailFrom').value=mail.from||'';
+  $('mailReplyTo').value=mail.replyTo||'';
+  $('mailTestTo').value='';
+  setText('mailError','');setText('mailStatus','');
+  $('mailDialog').showModal();
+  (mail.configured?$('mailFrom'):$('mailApiKey')).focus();
+}
+$('mailOpen').onclick=openMailDialog;
+$('mailCancel').onclick=()=>{if(!$('mailSave').disabled)$('mailDialog').close()};
+$('mailDialog').oncancel=e=>{if($('mailSave').disabled)e.preventDefault()};
+$('mailDialog').onclose=()=>{$('mailApiKey').value='';setText('mailError','');setText('mailStatus','')};
+$('mailForm').onsubmit=run(async()=>{
+  const session=operator;
+  const enabled=$('mailEnabled').checked;
+  const from=$('mailFrom').value.trim();
+  const replyTo=$('mailReplyTo').value.trim();
+  const apiKey=$('mailApiKey').value.trim();
+  const hasKey=!!(snapshot?.mail?.keyHint);
+  if(enabled&&(!from||(!apiKey&&!hasKey))){
+    setText('mailError','启用发信前请填写发件人和 Resend API Key');
+    return;
+  }
+  setText('mailError','');setText('mailStatus','');
+  setText('mailSave','正在保存…');$('mailSave').disabled=$('mailCancel').disabled=true;
+  try{
+    const payload={enabled,from,replyTo};
+    if(apiKey)payload.apiKey=apiKey;
+    const saved=await api('saveMail',payload);
+    if(session!==operator)return;
+    $('mailApiKey').value='';
+    $('mailApiKey').placeholder=saved.keyHint?'已保存 '+saved.keyHint+'（留空保持不变）':'re_...';
+    setText('mailStatus','发信配置已加密保存');
+    flash('发信配置已保存');
+    await load(true);
+  }catch(e){
+    if(session===operator)setText('mailError',e.message);
+  }finally{
+    setText('mailSave','保存配置');$('mailSave').disabled=$('mailCancel').disabled=false;
+  }
+},true);
+$('mailTestForm').onsubmit=run(async()=>{
+  const session=operator;
+  const to=$('mailTestTo').value.trim();
+  if(!to){setText('mailError','请输入测试收件人邮箱');$('mailTestTo').focus();return}
+  setText('mailError','');setText('mailStatus','正在通过 Resend 发送测试邮件…');
+  setText('mailTestBtn','发送中…');$('mailTestBtn').disabled=true;
+  try{
+    const res=await api('testMail',{to});
+    if(session!==operator)return;
+    if(res.ok){
+      setText('mailStatus','测试邮件已发送'+(res.id?' · ID '+res.id:''));
+      flash('测试邮件已发送');
+    }else{
+      setText('mailStatus','');
+      setText('mailError','发信失败：'+(res.error||'请检查 Resend 配置和域名验证状态'));
+    }
+  }catch(e){
+    if(session===operator){setText('mailStatus','');setText('mailError',e.message)}
+  }finally{
+    setText('mailTestBtn','发送测试');$('mailTestBtn').disabled=false;
+  }
+});
+let emailUser='';
+function beginUserEmail(user,currentEmail){
+  if(writing||!operator)return;
+  emailUser=user;
+  setText('emailTitle','设置账号邮箱 · @'+user);
+  setText('emailTarget',currentEmail?'当前绑定：'+currentEmail:'当前未绑定邮箱。绑定后该用户可使用邮箱重置密码。');
+  $('emailValue').value=currentEmail;
+  setText('emailError','');
+  $('emailDialog').showModal();
+  $('emailValue').focus();$('emailValue').select();
+}
+$('emailCancel').onclick=()=>{if(!$('emailSave').disabled)$('emailDialog').close()};
+$('emailDialog').oncancel=e=>{if($('emailSave').disabled)e.preventDefault()};
+$('emailDialog').onclose=()=>{emailUser='';$('emailValue').value='';setText('emailError','')};
+$('emailForm').onsubmit=run(async()=>{
+  const user=emailUser,session=operator;
+  const email=$('emailValue').value.trim();
+  setText('emailError','');setText('emailSave','正在保存…');
+  $('emailSave').disabled=$('emailCancel').disabled=true;
+  try{
+    await api('setUserEmail',{user,email});
+    if(session!==operator)return;
+    $('emailDialog').close();
+    flash(email?'已更新 @'+user+' 的邮箱':'已清除 @'+user+' 的邮箱');
+    await load(true);
+  }catch(e){
+    if(user===emailUser&&session===operator)setText('emailError',e.message);
+  }finally{
+    setText('emailSave','保存邮箱');$('emailSave').disabled=$('emailCancel').disabled=false;
+  }
 },true);
 $('abort').onclick=()=>{if(!$('issue').hasAttribute('aria-busy'))edit()};
 $('unit').onchange=unit;

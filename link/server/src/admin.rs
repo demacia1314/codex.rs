@@ -37,13 +37,16 @@ pub(super) fn manage(
         "admin" => {
             let users = list(
                 db,
-                "SELECT name,disabled,(SELECT count(*) FROM devices WHERE owner=name AND expires>unixepoch()) FROM users WHERE admin=0 ORDER BY name",
+                "SELECT u.name,u.disabled,(SELECT count(*) FROM devices WHERE owner=u.name AND expires>unixepoch()),e.email
+                 FROM users u LEFT JOIN user_emails e ON e.owner=u.name
+                 WHERE u.admin=0 ORDER BY u.name",
                 [],
                 |r| {
                     Ok(json!([
                         r.get::<_, String>(0)?,
                         r.get::<_, bool>(1)?,
-                        r.get::<_, i64>(2)?
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?
                     ]))
                 },
             )?;
@@ -127,10 +130,17 @@ pub(super) fn manage(
               "connections":connections.iter().filter(|c|c["allowed"]==true).count(),
               "invites":invites.iter().filter(|i|i[2].is_null() && i[1].as_i64().is_none_or(|v|v>t)).count(),
               "registration":registration(db)?});
+            let mail = email::config_summary(db)?;
             return Ok(
-                json!({"users":users,"invites":invites,"logs":logs,"now":t,"devices":devices,"connections":connections,"stats":stats,
+                json!({"users":users,"invites":invites,"logs":logs,"now":t,"devices":devices,"connections":connections,"stats":stats,"mail":mail,
                        "inviteHistory":{"page":page,"size":HISTORY_SIZE,"total":archived}}),
             );
+        }
+        "saveMail" => {
+            return email::save_config(h, &me.user, b);
+        }
+        "setUserEmail" => {
+            return email::admin_set_user_email(h, &me.user, b);
         }
         "invite" | "retime" | "cancel" | "copy_invite" | "save_invite" => {
             return h.invitations.manage(db, &me.user, b, op);
@@ -212,12 +222,16 @@ pub(super) fn manage(
                     params![secret.ok_or(DENY)?, u],
                 )
                 .map_err(sql)?;
+                email::clear_codes(&tx, &u)?;
             } else if op != "kick" {
                 tx.execute(
                     "UPDATE users SET disabled=? WHERE name=? AND admin=0",
                     params![op == "disable", u],
                 )
                 .map_err(sql)?;
+                if op == "disable" {
+                    email::clear_codes(&tx, &u)?;
+                }
             }
             let mut revoked = Vec::new();
             if op != "enable" {

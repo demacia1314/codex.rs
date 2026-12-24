@@ -188,6 +188,8 @@ def check(engine, url, exe, folder):
         invite=rpc(admin,'invite')['code']
         with open_browser() as (context,p):
             p.tap('#register')
+            if p.locator('#email').is_visible():
+                p.fill('#email', 'member@example.com')
             p.fill('#invite',invite)
             device=do_login(p)
             assert count()==1

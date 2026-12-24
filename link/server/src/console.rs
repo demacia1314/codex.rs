@@ -50,7 +50,10 @@ fn dispatch(app: &App, b: &V, headers: &HeaderMap) -> Result<(HeaderMap, Json<V>
         );
         return Ok((reply, Json(json!({"authenticated":true}))));
     }
-    if op == "register" || op == "sync" {
+    if matches!(
+        op,
+        "register" | "sync" | "resetRequest" | "resetConfirm" | "emailCode" | "setEmail"
+    ) {
         return Err(DENY);
     }
     if token.is_empty() {
@@ -97,6 +100,14 @@ pub(super) async fn api(
         || headers.contains_key(header::AUTHORIZATION)
     {
         return Err(DENY);
+    }
+    if body["op"].as_str() == Some("testMail") {
+        let token = session(&headers)?.to_owned();
+        if token.is_empty() {
+            return Err(AUTH);
+        }
+        let result = email::send_test_mail(&app, &token, &body).await?;
+        return Ok((HeaderMap::new(), Json(result)));
     }
     tokio::task::spawn_blocking(move || dispatch(&app, &body, &headers))
         .await

@@ -29,6 +29,10 @@ pub enum Event {
         retry_after: Option<u64>,
         conflict: bool,
     },
+    ResetSent,
+    ResetDone(String),
+    EmailCodeSent,
+    EmailUpdated(String),
     ProviderFailed(String),
     Error(String),
     Expired,
@@ -259,7 +263,9 @@ async fn run(
                     cursor = V::Null;
                     continue;
                 }
-                if token.is_empty() && !matches!(op, "login" | "register") {
+                if token.is_empty()
+                    && !matches!(op, "login" | "register" | "resetRequest" | "resetConfirm")
+                {
                     continue;
                 }
                 let message = op == "send"
@@ -275,12 +281,12 @@ async fn run(
                 } else if (sync.0 > 0
                     && matches!(
                         op,
-                        "send" | "permit" | "providers" | "configRead" | "configWrite"
+                        "send" | "permit" | "providers" | "configRead" | "configWrite" | "emailCode" | "setEmail"
                     ))
                     || (recheck
                         && matches!(
                             op,
-                            "send" | "permit" | "providers" | "configRead" | "configWrite"
+                            "send" | "permit" | "providers" | "configRead" | "configWrite" | "emailCode" | "setEmail"
                         ))
                 {
                     Err(Failure::Temporary)
@@ -299,6 +305,27 @@ async fn run(
                     Ok(data) if matches!(op, "login" | "register") => {
                         token = data["token"].as_str().unwrap_or("").to_owned();
                         emit(Event::Account(data));
+                    }
+                    Ok(_) if op == "resetRequest" => {
+                        emit(Event::ResetSent);
+                        continue;
+                    }
+                    Ok(data) if op == "resetConfirm" => {
+                        emit(Event::ResetDone(
+                            data["user"].as_str().unwrap_or_default().to_owned(),
+                        ));
+                        continue;
+                    }
+                    Ok(_) if op == "emailCode" => {
+                        emit(Event::EmailCodeSent);
+                        continue;
+                    }
+                    Ok(data) if op == "setEmail" => {
+                        emit(Event::EmailUpdated(
+                            data["email"].as_str().unwrap_or_default().to_owned(),
+                        ));
+                        cursor = V::Null;
+                        continue;
                     }
                     Ok(data) if matches!(op, "configRead" | "configWrite") => {
                         emit(Event::ConfigResult(data));
@@ -505,14 +532,22 @@ pub(super) async fn post(clients: &Clients, token: &str, body: &V) -> Result<V, 
                 .unwrap_or_default(),
         )),
         StatusCode::REQUEST_TIMEOUT => Err(Failure::Temporary),
-        status if status.is_client_error() => Err(Failure::Rejected(
-            r.text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(110)
-                .collect(),
-        )),
+        status
+            if status.is_client_error()
+                || (matches!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY
+                ) && matches!(body["op"].as_str(), Some("resetRequest" | "emailCode"))) =>
+        {
+            Err(Failure::Rejected(
+                r.text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(110)
+                    .collect(),
+            ))
+        }
         _ => Err(Failure::Temporary),
     }
 }

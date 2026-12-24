@@ -149,8 +149,8 @@ def run():
             time.sleep(1)
             assert server.poll() is None
             admin = rpc({},"login",admin=True,user="admin",password=admin_key,label="QA")
-            pc = rpc({},"register",user="alex",label="Studio PC",invite=rpc(admin,"invite")["code"],password=user_key)
-            ally=rpc({},"register",user="morgan",label="Studio tablet",invite=rpc(admin,"invite")["code"],password=user_key)
+            pc = rpc({},"register",user="alex",email="alex@example.com",label="Studio PC",invite=rpc(admin,"invite")["code"],password=user_key)
+            ally=rpc({},"register",user="morgan",email="morgan@example.com",label="Studio tablet",invite=rpc(admin,"invite")["code"],password=user_key)
             rpc(ally,"logout")
             thread = threading.Thread(target=desktop,args=(pc,),daemon=True)
             thread.start()

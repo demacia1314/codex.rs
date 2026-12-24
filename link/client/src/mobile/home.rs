@@ -726,6 +726,147 @@ impl Link {
             );
         }
         ui.add_space(18.);
+        section(ui, l("账号安全", "Account security"));
+        let bound_email = txt(&self.data["email"]).to_owned();
+        let email_row = Row {
+            icon: Art::Globe,
+            name: l("绑定邮箱", "Recovery email"),
+            info: if bound_email.is_empty() {
+                l(
+                    "未绑定 · 绑定后可找回密码",
+                    "Not set · Bind for password recovery",
+                )
+            } else {
+                &bound_email
+            },
+            label: if self.email_editing {
+                l("收起", "Close")
+            } else if bound_email.is_empty() {
+                l("绑定", "Bind")
+            } else {
+                l("更换", "Change")
+            },
+            color: if bound_email.is_empty() {
+                palette(ui).gold
+            } else {
+                palette(ui).mint
+            },
+            disclosure: self
+                .online
+                .then_some(if self.email_editing { Vec2::Y } else { Vec2::X }),
+        };
+        if email_row.show(ui, "account-email") {
+            self.open_email_editor(!self.email_editing);
+        }
+        if !self.email_editing && !self.email_info.is_empty() {
+            ui.add_space(8.);
+            info_notice(ui, Self::status_banner(en, &self.email_info));
+        }
+        if self.email_editing {
+            ui.add_space(6.);
+            let cooldown = Self::cooldown_left(ui.ctx(), self.email_cooldown);
+            panel_group(ui, |ui| {
+                section(
+                    ui,
+                    if bound_email.is_empty() {
+                        l("绑定恢复邮箱", "Bind recovery email")
+                    } else {
+                        l("更换恢复邮箱", "Change recovery email")
+                    },
+                );
+                body(
+                    ui,
+                    l(
+                        "输入新邮箱与当前密码，获取 6 位验证码后完成绑定。",
+                        "Enter your new email and current password, then verify the 6-digit code.",
+                    ),
+                    13.5,
+                    palette(ui).sub,
+                );
+                ui.add_space(10.);
+                ui.add_enabled_ui(self.online && !self.email_busy, |ui| {
+                    self.field(
+                        ui,
+                        7,
+                        l("新邮箱 · name@example.com", "New email · name@example.com"),
+                    );
+                    ui.add_space(8.);
+                    self.field(
+                        ui,
+                        1,
+                        l("当前密码 · 验证身份", "Current password · Verify identity"),
+                    );
+                });
+                ui.add_space(10.);
+                let send_label = if self.email_busy && !self.email_sent {
+                    l("正在发送", "Sending").to_owned()
+                } else if cooldown > 0 {
+                    if en {
+                        format!("Resend in {cooldown}s")
+                    } else {
+                        format!("{cooldown} 秒后重发")
+                    }
+                } else {
+                    l("发送验证码", "Send code").to_owned()
+                };
+                let r = space(ui, 48.);
+                if action(
+                    ui,
+                    r,
+                    "send-bind-code",
+                    &send_label,
+                    if self.email_sent {
+                        Tone::Subtle
+                    } else {
+                        Tone::Solid
+                    },
+                    self.online && !self.email_busy && cooldown == 0,
+                ) {
+                    self.request_email_code(ui.ctx(), en);
+                }
+                if !self.email_info.is_empty() {
+                    ui.add_space(8.);
+                    info_notice(ui, Self::status_banner(en, &self.email_info));
+                }
+                if self.email_sent {
+                    ui.add_space(8.);
+                    ui.add_enabled_ui(self.online && !self.email_busy, |ui| {
+                        self.field(
+                            ui,
+                            9,
+                            l("邮箱验证码 · 6 位数字", "Verification code · 6 digits"),
+                        );
+                    });
+                    ui.add_space(10.);
+                    let [cancel, save] = pair(space(ui, 48.));
+                    if action(
+                        ui,
+                        cancel,
+                        "cancel-bind-email",
+                        l("取消", "Cancel"),
+                        Tone::Subtle,
+                        !self.email_busy,
+                    ) {
+                        self.open_email_editor(false);
+                    }
+                    if action(
+                        ui,
+                        save,
+                        "save-bind-email",
+                        if self.email_busy {
+                            l("正在保存", "Saving")
+                        } else {
+                            l("确认绑定", "Save email")
+                        },
+                        Tone::Solid,
+                        self.online && !self.email_busy,
+                    ) {
+                        self.confirm_email_bind(ui.ctx(), en);
+                    }
+                }
+            });
+        }
+        ui.add_space(18.);
         body(
             ui,
             l(
