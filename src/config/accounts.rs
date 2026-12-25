@@ -311,6 +311,21 @@ impl Session {
         Ok(self.prepare(vault.find(key)?))
     }
 
+    /// Re-push the locally active external account if a reattached worker
+    /// reports no active account. Clears stale in-memory selection first so a
+    /// rejected token cannot leave the UI falsely claiming to be signed in.
+    pub fn resync_active(&mut self) -> Result<Option<Value>> {
+        ensure!(!self.pending() && !self.refreshing());
+        let Some(login) = self.active.take() else {
+            return Ok(None);
+        };
+        let vault = Vault::read(self.path()?)?;
+        match vault.find(&login.key) {
+            Ok(account) => Ok(Some(self.prepare(account))),
+            Err(_) => Ok(None),
+        }
+    }
+
     fn prepare(&mut self, account: &Account) -> Value {
         self.pending = Some(Login {
             key: account.key.clone(),
@@ -536,6 +551,38 @@ mod tests {
                 .import_json("{\"accounts\":[{\"credentials\":{\"access_token\":\"bad\"}}]}")
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resync_active_rebuilds_login_payload_and_clears_stale_active_on_rejection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("accounts.dpapi");
+        let mut session = Session {
+            path: Some(path),
+            ..Default::default()
+        };
+        session.add("Primary", &fixture("one"), "rt-1", "")?;
+        let key = session.profiles[0].0.clone();
+        session.begin(&key)?;
+        session.finish(true, false)?;
+        assert_eq!(session.active(), Some(key.as_str()));
+
+        let payload = session.resync_active()?.expect("resync payload");
+        assert_eq!(payload["type"], "chatgptAuthTokens");
+        assert_eq!(payload["chatgptAccountId"], "one");
+        assert!(session.active().is_none() && session.pending());
+
+        // If the engine rejects the re-pushed token, active stays cleared.
+        session.finish(false, false)?;
+        assert!(session.active().is_none() && !session.pending());
+        // If re-accepted, active is restored.
+        session.begin(&key)?;
+        session.finish(true, false)?;
+        assert_eq!(session.active(), Some(key.as_str()));
+        let _ = session.resync_active()?;
+        session.finish(true, false)?;
+        assert_eq!(session.active(), Some(key.as_str()));
         Ok(())
     }
 

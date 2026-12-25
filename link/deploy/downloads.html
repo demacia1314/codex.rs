@@ -38,19 +38,19 @@ footer{flex-wrap:wrap;font-size:13px}
 @media(prefers-reduced-motion:no-preference){.action{transition:transform .17s ease,filter .17s ease}.action:hover{transform:translateY(-2px);filter:brightness(1.06)}.action:active{transform:translateY(1px)}}
 </style>
 <main>
-<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.13</small></header>
-<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.13/SHA256SUMS.txt" download>SHA-256</a></nav></div>
+<header><div class="brand"><img src="/icon.png" width="36" height="36" alt="">codex<b>.rs</b></div><small>v0.9.14</small></header>
+<div class="title"><h1>下载与更新</h1><nav class="tools"><a href="v0.9.3/Preview.html" download>离线预览</a><a href="v0.9.14/SHA256SUMS.txt" download>SHA-256</a></nav></div>
 <div class="tiles">
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path d="M1 4h8v6H1zm10-1 8-1v8h-8zM1 11h8v6H1zm10 0h8v8l-8-1z"/></svg>Windows x64</h2>
-  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0、0.8.2–0.8.12、0.9.0–0.9.12。</p>
-  <a class="action" href="v0.9.13/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>10.30 MiB ↓</span></a>
-  <a class="more" href="v0.9.13/codex-rs-windows-x64.exe" download>首次安装 · 完整版 188.89 MiB</a>
+  <p>等任务结束后关闭应用，选择原来的 EXE。支持原版 0.8.0、0.8.2–0.8.12、0.9.0–0.9.13。</p>
+  <a class="action" href="v0.9.14/codex-rs-windows-x64-upgrade.exe" download>离线升级 <span>10.32 MiB ↓</span></a>
+  <a class="more" href="v0.9.14/codex-rs-windows-x64.exe" download>首次安装 · 完整版 188.92 MiB</a>
 </article>
 <article>
   <h2><svg viewBox="0 0 20 20" aria-hidden="true" shape-rendering="crispEdges"><path fill-rule="evenodd" d="M4 1h2v2H4zm10 0h2v2h-2zM6 3h8v2h2v2h2v3H2V7h2V5h2zm0 4v2h2V7zm6 0v2h2V7zM4 11h12v5h-2v3h-2v-3H8v3H6v-3H4zm-3 0h2v4H1zm16 0h2v4h-2z"/></svg>Android ARM64</h2>
   <p>原生应用内置本地 Core。更新时直接覆盖安装，保留对话和设置。请勿先卸载。</p>
-  <a class="action" href="v0.9.13/codex-rs-android-arm64.apk" download>下载 APK <span>77.89 MiB ↓</span></a>
+  <a class="action" href="v0.9.14/codex-rs-android-arm64.apk" download>下载 APK <span>77.91 MiB ↓</span></a>
   <small class="more">已签名 · 支持断点续传</small>
 </article>
 <article>
@@ -61,23 +61,23 @@ footer{flex-wrap:wrap;font-size:13px}
 </article>
 </div>
 <details id="notes">
-  <summary>0.9.13 更新记录</summary>
-  <p>全面升级 Windows 端内置文件预览引擎：新增主题自适应多语言代码语法高亮、可见行缓存与 Ctrl+F 文件内查找；将 XLSX / ODS / CSV / TSV 升级为原生虚拟化网格表格（多工作表标签、吸顶表头、筛选、点击单元格查看与复制）；支持 DOCX / ODT 富文本排版与表格图片、PPTX / ODP 幻灯片卡片与演讲者备注、EPUB 章节阅读及安全只读 HTML 预览。</p>
-  <p>大幅优化媒体与专业文件预览性能：PDF 改用常驻隔离渲染进程 + 12 页 LRU 缓存 + 下一页预取与适宽模式；新增纯 Rust SVG 矢量预览、GIF 动图播放、Ctrl+滚轮缩放与拖拽平移、透明图棋盘格底纹、JSON / JSONL 折叠树、ZIP / TAR / TAR.GZ 归档内联只读预览、WAV 波形试听与音频信息卡、二进制魔数识别彩色十六进制检查器，以及 Markdown Frontmatter、目录跳转与本地图片渲染。</p>
-  <p>Link 服务端与 CMS 补充邮件发信失败审计诊断（mailError）及 Resend 测试发件人状态提醒。</p>
+  <summary>0.9.14 更新记录</summary>
+  <p>Windows 端与 Link 远程控制新增结构化失败诊断：对引擎错误、HTTP 状态码、服务商网关报错及半截回复回退进行安全白名单分类（AUTH / ACCESS / LIMIT / RATE / BUSY / MODEL / ENDPOINT / AUDIO / INPUT / LENGTH / PARTIAL / LINK / UNKNOWN），桌面端结束卡片显示清晰原因与处理建议，并将原因代码同步至桌面 Link、Android 与 iOS Pocket，告别模糊的「本轮执行失败」。</p>
+  <p>新增未登录 Codex 路由本地前置拦截与外部账号自动重同步：官方 Codex 未登录时立即提示，不再卡在 401 重试循环；引擎重连若检测到会话丢失会自动重推当前本地外部 ChatGPT 账号，失效时及时清理陈旧状态。Windows 主机同步向已授权 Link 控制器广播登录状态，并支持在空闲会话中直接原地切换 Codex 与服务商路由模型。</p>
+  <p>全面优化桌面端 Link 远程对话界面：改为铺满视口的居中阅读布局与底部固定输入操作栏，明确区分「路由 ·」与「Codex ·」来源，新增未登录 Codex 提醒条与一键切换服务商路由、失败/中断后的「重试上一条 / 继续」快捷操作、Enter 发送 / Shift+Enter 换行、各端默认对话标题中文化，以及切换主机对话菜单选中后自动收起。</p>
   <p>0.9.2 及更早版本如果查不到更新，请先使用离线升级工具或覆盖安装 APK。0.9.3 起可通过签名清单获取增量更新；电脑升级到 0.9.10 或以上后，后续新版本即可在手机端一键远程更新。</p>
-  <a href="v0.9.13/codex-rs-stable.txt" download>签名清单</a>
+  <a href="v0.9.14/codex-rs-stable.txt" download>签名清单</a>
   <a href="v0.8.0/codex-rs-4k.mp4" download>4K 演示 · 0.8 版</a>
 </details>
 <details>
   <summary>源码与自托管</summary>
-  <a href="v0.9.13/codex.rs-v0.9.13-source.zip" download>项目源码</a>
+  <a href="v0.9.14/codex.rs-v0.9.14-source.zip" download>项目源码</a>
   <a href="v0.9.3/android-third-party-source.zip" download>Android 组件源码</a>
-  <a href="v0.9.13/codex-link-server-linux-x64" download>Linux x64 服务端</a>
-  <a href="v0.9.13/codex-link-web.tar.gz" download>Web 客户端</a>
-  <a href="v0.9.13/codex-link-web.sha256" download>Web 校验值</a>
-  <a href="v0.9.13/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
+  <a href="v0.9.14/codex-link-server-linux-x64" download>Linux x64 服务端</a>
+  <a href="v0.9.14/codex-link-web.tar.gz" download>Web 客户端</a>
+  <a href="v0.9.14/codex-link-web.sha256" download>Web 校验值</a>
+  <a href="v0.9.14/codex-pocket-ios-pwa.zip" download>iOS PWA</a>
 </details>
-<footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.24</span></footer>
+<footer><span>Windows 文件未签名，建议核对 SHA-256。</span><span>2026.12.25</span></footer>
 </main>
 </html>

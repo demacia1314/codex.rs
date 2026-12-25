@@ -276,10 +276,7 @@ pub(super) fn thread_menu(ui: &mut Ui, en: bool, device: &str, view: &V) -> Opti
                 continue;
             }
             let active = item["id"] == view["thread"];
-            let label = match txt(&item["title"]) {
-                "" => tr(en, "新对话", "New chat"),
-                title => title,
-            };
+            let label = display_title(txt(&item["title"]), en, false);
             let state = task_label(item, en);
             let named;
             let label = if state.is_empty() {
@@ -296,6 +293,10 @@ pub(super) fn thread_menu(ui: &mut Ui, en: bool, device: &str, view: &V) -> Opti
             }
         }
     });
+    if choice.is_some() {
+        state.set_open(false);
+        state.store(ui.ctx());
+    }
     choice
 }
 

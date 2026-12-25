@@ -43,9 +43,12 @@ pub(super) fn advertise<'a>(c: &'a Chat, s: &Settings, view: &mut V, pool_models
     view["steerSupported"] = json!(follow_up);
     view["queuedCount"] = json!(c.queued.len());
     view["messageAckSupported"] = json!(true);
+    if let Some(signed) = c.codex_signed_in() {
+        view["codexSignedIn"] = json!(signed);
+    }
     let mut choices = Vec::new();
     let mut budget = 24000usize;
-    let draft = c.active.id.is_empty();
+    let can_switch_route = c.active.id.is_empty() || (!c.busy && !c.temporary);
     let mut seen = std::collections::HashSet::new();
     let mut option = |pool: bool, id: &'a str| {
         if id.len() > 256 || choices.len() >= 128 || budget < 80 || !seen.insert((pool, id)) {
@@ -71,7 +74,7 @@ pub(super) fn advertise<'a>(c: &'a Chat, s: &Settings, view: &mut V, pool_models
             choices.push(entry);
         }
     };
-    if !c.pool || draft {
+    if !c.pool || can_switch_route {
         if !c.pool {
             option(false, c.effective_model());
         }
@@ -79,7 +82,7 @@ pub(super) fn advertise<'a>(c: &'a Chat, s: &Settings, view: &mut V, pool_models
             option(false, id);
         }
     }
-    if c.pool || draft {
+    if c.pool || can_switch_route {
         if c.pool {
             option(true, c.effective_model());
         }
@@ -105,13 +108,14 @@ pub(super) fn apply(c: &mut Chat, s: &Settings, p: &V) -> bool {
     ) else {
         return false;
     };
-    if !c.adjustable() || id.len() > 256 || (pool != c.pool && !c.active.id.is_empty()) {
+    let can_switch_route = c.active.id.is_empty() || (!c.busy && !c.temporary);
+    if !c.adjustable() || id.len() > 256 || (pool != c.pool && !can_switch_route) {
         return false;
     }
     let change = pool != c.pool || id != c.effective_model();
     if change
         && if pool {
-            !s.models().iter().any(|x| x == id)
+            !s.models().iter().any(|x| x == id) && s.scoped_model(id).is_none()
         } else {
             !c.models.iter().any(|x| x == id)
         }
@@ -129,7 +133,11 @@ pub(super) fn apply(c: &mut Chat, s: &Settings, p: &V) -> bool {
         _ => return false,
     };
     if change {
-        c.use_model(pool, id);
+        if !c.active.id.is_empty() && pool != c.pool {
+            c.switch_model(pool, id);
+        } else {
+            c.use_model(pool, id);
+        }
     }
     c.effort = effort.into();
     c.tier = service;

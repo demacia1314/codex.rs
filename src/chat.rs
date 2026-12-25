@@ -16,7 +16,7 @@ mod catalog;
 mod commands;
 mod context_meter;
 mod ending;
-pub(crate) use ending::{Reply, TurnEnd};
+pub(crate) use ending::{FailureReason, Reply, TurnEnd};
 mod form;
 mod library;
 pub(crate) use library::thread_tree;
@@ -233,6 +233,7 @@ pub struct Entry {
     pub(crate) questions: Option<Box<Value>>,
     pub(crate) reply: Reply,
     pub(crate) end: Option<TurnEnd>,
+    pub(crate) failure: Option<FailureReason>,
     pub activity: Option<Activity>,
     pub caption: Option<Box<str>>,
     pub agent_slot: Option<usize>,
@@ -594,6 +595,8 @@ pub struct Chat {
     pub(crate) check_terminals: bool,
     pub(crate) worker_update: WorkerUpdate,
     pub account: String,
+    account_checked: bool,
+    external_auth_resynced: bool,
     pub quota: quota::Quota,
     pub login: Option<Login>,
     login_start: Option<(u64, SignIn)>,
@@ -601,6 +604,7 @@ pub struct Chat {
     pub import_result: Value,
     pub import_id: Option<String>,
     pub error: String,
+    last_failure: Option<ending::FailureReason>,
     pub warnings: VecDeque<String>,
     pub history: Vec<Thread>,
     titles: titles::Cache,
@@ -736,6 +740,8 @@ impl Chat {
             check_terminals: false,
             worker_update: WorkerUpdate::Current,
             account: String::new(),
+            account_checked: false,
+            external_auth_resynced: false,
             quota: Default::default(),
             login: None,
             login_start: None,
@@ -743,6 +749,7 @@ impl Chat {
             import_result: Value::Null,
             import_id: None,
             error: String::new(),
+            last_failure: None,
             warnings: VecDeque::new(),
             history: Vec::new(),
             titles: Default::default(),
@@ -960,6 +967,7 @@ impl Chat {
         self.fill_model_choice();
         if self.ready {
             self.error.clear();
+            self.last_failure = None;
             self.load_skills(false);
         }
     }
@@ -1116,6 +1124,22 @@ impl Chat {
         }
     }
 
+    pub fn codex_signed_in(&self) -> Option<bool> {
+        if !self.account.is_empty() || self.external_auth.active().is_some() {
+            return Some(true);
+        }
+        if !self.account_checked
+            || self.login.is_some()
+            || self.external_auth.pending()
+            || self.external_auth.refreshing()
+            || self.waiting("account/read")
+            || self.waiting("account/login/start")
+        {
+            return None;
+        }
+        Some(false)
+    }
+
     pub fn send(&mut self) {
         self.submit(false);
     }
@@ -1178,7 +1202,17 @@ impl Chat {
             self.error = crate::i18n::text("请在供应商页配置并选择可用模型").into();
             return;
         }
+        if !self.pool && !command && self.codex_signed_in() == Some(false) {
+            self.error = if crate::i18n::english() {
+                "Not signed in to Codex. Sign in under Account, or switch to a routed provider model."
+            } else {
+                "尚未登录 Codex 官方账号。请先在「账号」登录，或切换到已配置的服务商模型。"
+            }
+            .into();
+            return;
+        }
         self.error.clear();
+        self.last_failure = None;
         if literal.is_none() && !self.prepare_attachments() {
             return;
         }
@@ -1385,6 +1419,7 @@ impl Chat {
         self.busy = false;
         self.approvals.clear();
         self.retry_status.clear();
+        self.last_failure = None;
         self.question_answers.clear();
         self.mcp_reply = McpForm::default();
     }
@@ -1407,6 +1442,8 @@ impl Chat {
         self.login_start = None;
         self.import_id = None;
         self.account.clear();
+        self.account_checked = false;
+        self.external_auth_resynced = false;
         self.quota = Default::default();
         self.goal_pending = false;
         self.loaded = false;
@@ -1883,13 +1920,31 @@ impl Chat {
                 self.import_id = result["importId"].as_str().map(str::to_owned);
             }
             "account/read" => {
-                self.quota.sign_in(result, &self.external_auth);
+                self.account_checked = true;
                 let account = &result["account"];
                 self.account = account["email"]
                     .as_str()
                     .or(account["type"].as_str())
                     .unwrap_or_default()
                     .into();
+                if !self.account.is_empty() {
+                    self.external_auth_resynced = false;
+                } else if self.external_auth.active().is_some()
+                    && !self.external_auth_resynced
+                    && !self.waiting("account/logout")
+                    && !self.waiting("account/login/start")
+                    && !self.external_auth.pending()
+                    && !self.external_auth.refreshing()
+                {
+                    self.external_auth_resynced = true;
+                    match self.external_auth.resync_active() {
+                        Ok(Some(params)) => self.rpc("account/login/start", params),
+                        Ok(None) => {}
+                        Err(_) => self.error = local_account_error().into(),
+                    }
+                }
+                self.quota.sign_in(result, &self.external_auth);
+                self.link_ready = true;
             }
             "account/login/cancel" => self.login = None,
             "account/logout" => {
@@ -2645,6 +2700,7 @@ impl Chat {
             "turn/started" => {
                 self.progress.idle_since = None;
                 self.progress.probe = None;
+                self.last_failure = None;
                 self.outcomes.remove(&self.active.id);
                 self.tracked = true;
                 if !self.busy {
@@ -2671,6 +2727,7 @@ impl Chat {
                     turn,
                     Some(self.since.elapsed().as_secs()),
                     &self.error,
+                    self.last_failure,
                 );
                 if end == Some(TurnEnd::Interrupted)
                     && let Some((id, source)) = &self.progress.stop_request
@@ -2706,6 +2763,10 @@ impl Chat {
                     && params["turnId"].as_str().is_some_and(|s| s != self.turn)
                 {
                     return;
+                }
+                let reason = ending::FailureReason::classify(&params["error"], false);
+                if reason != ending::FailureReason::Unknown {
+                    self.last_failure = Some(reason);
                 }
                 if params["willRetry"] == true {
                     self.retry_status = error_message(&params["error"]);

@@ -487,6 +487,34 @@ impl Link {
         self.change_view(view);
     }
 
+    pub(super) fn codex_unsigned(&self) -> bool {
+        self.view["codexSignedIn"] == false && self.view["prefs"]["pool"] != true
+    }
+
+    pub(super) fn first_routed_choice(&self) -> Option<V> {
+        array(&self.view["choices"])
+            .iter()
+            .find(|m| m["pool"] == true && !txt(&m["id"]).is_empty())
+            .cloned()
+    }
+
+    pub(super) fn switch_to_choice(&mut self, ctx: &Context, entry: &V, connected_to_pc: bool) {
+        if !self.view["prefs"].is_object() {
+            return;
+        }
+        let mut prefs = self.view["prefs"].clone();
+        prefs["model"] = entry["id"].clone();
+        prefs["pool"] = entry["pool"].clone();
+        prefs["effort"] = entry["saved"].clone();
+        prefs["tier"] = entry["tier"].clone();
+        if prefs != self.view["prefs"] {
+            self.view["prefs"] = prefs;
+            if connected_to_pc {
+                self.action(ctx, "settings", "");
+            }
+        }
+    }
+
     pub(super) fn remote_preferences(&mut self, ui: &mut Ui, en: bool) {
         self.preferences(ui, en, true);
     }
@@ -519,22 +547,45 @@ impl Link {
             pos2(level_rect.right() + gap, r.top()),
             vec2((r.right() - (level_rect.right() + gap)).max(1.), r.height()),
         );
-        let model = match model_label(txt(&prefs["model"])) {
+        let pool = prefs["pool"] == true;
+        let unsigned = self.view["codexSignedIn"] == false;
+        let has_both = array(&self.view["choices"])
+            .iter()
+            .any(|m| m["pool"] == true)
+            && array(&self.view["choices"])
+                .iter()
+                .any(|m| m["pool"] != true);
+        let base_model = match model_label(txt(&prefs["model"])) {
             "" => tr(en, "默认模型", "Default"),
             v => v,
         };
-        let trigger = chip(ui, model_rect, "model", model, true, enabled, None);
+        let model = if pool {
+            format!("{} · {base_model}", tr(en, "路由", "Routed"))
+        } else if unsigned {
+            format!("Codex · {base_model} · {}", tr(en, "未登录", "Unsigned"))
+        } else if has_both {
+            format!("Codex · {base_model}")
+        } else {
+            base_model.to_owned()
+        };
+        let model_tone = (!pool && unsigned).then_some(ui.visuals().warn_fg_color);
+        let trigger = chip(ui, model_rect, "model", &model, true, enabled, model_tone);
         if enabled {
             menu(&trigger, 295., None, |ui| {
                 let mut last = None;
                 for entry in array(&self.view["choices"]) {
                     let pool = entry["pool"] == true;
                     if last != Some(pool) {
-                        ui.weak(if pool {
-                            tr(en, "服务商路由", "Routed models")
+                        if pool {
+                            ui.weak(tr(en, "服务商路由", "Routed models"));
+                        } else if unsigned {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                tr(en, "Codex · 未登录", "Codex · Not signed in"),
+                            );
                         } else {
-                            "Codex"
-                        });
+                            ui.weak("Codex");
+                        }
                         last = Some(pool);
                     }
                     let label = match model_label(txt(&entry["id"])) {

@@ -73,7 +73,7 @@ $('#haveResetCode').textContent=t('已有验证码？直接填写','Already have
 $('#resetSubmit').textContent=t('重置密码','Reset password');
 $('#forgot').textContent=t('忘记密码','Forgot password');
 $('#blank span').textContent=t('发送消息，开始对话','Send a message to get started.');
-const pocketBuild='0.9.13-1';
+const pocketBuild='0.9.14-1';
 const home=createHome();
 const appMode=matchMedia('(display-mode: standalone), (display-mode: fullscreen)');
 function updateAppMode(){
@@ -570,7 +570,9 @@ function showPrefs(){
   const p=prefs||view.prefs||{}, model=modelChoice(p);
   const level=p.effort||'auto';
   const enabled=!!view.choices?.length && !pending && !view.busy && view.adjustable!==false && !!pin;
-  $('#model span').textContent=modelLabel(p.model||view.model)||'Codex';
+  const name=modelLabel(p.model||view.model)||'Codex';
+  const unsigned=view.codexSignedIn===false && !p.pool;
+  $('#model span').textContent=p.pool ? t('路由 · ','Routed · ')+name : (unsigned ? name+t(' (未登录)',' (Unsigned)') : name);
   $('#effort span').textContent=levels[level]||t('推理','Effort');
   document.body.dataset.effort=Object.hasOwn(levels,level)?level:'auto';
   $('#plan').disabled=!enabled;
@@ -950,7 +952,12 @@ function render() {
     }
   });
   while (rows.childElementCount > list.length) rows.lastChild.remove();
-  $('#title').textContent = view.title || t('新对话','New conversation');
+  const displayTitle = raw => {
+    if (!raw || raw === '新对话' || raw === 'New conversation' || raw === 'New chat') return t('新对话','New conversation');
+    if (raw === '临时对话' || raw === 'Temporary chat') return t('临时对话','Temporary chat');
+    return raw;
+  };
+  $('#title').textContent = displayTitle(view.title);
   $('#blank').hidden = !!list.length || !!pending || !!confirmed.childElementCount;
   $('#blankTitle').textContent=t('还没有消息','No messages yet');
   showStats(view.stats || {});
@@ -977,7 +984,12 @@ function render() {
   else if (connected) {
     const host=devices.find(d => d.id===device)?.label||'PC';
     const folder = currentProject();
-    status((folder ? folder.name+'  ·  ' : '')+host+'  ·  '+(!control?t('只读','View only'):view.busy?t('工作中','Working'):modelLabel(view.model)||'Codex'),view.busy);
+    const unsigned = view.codexSignedIn === false && !view.prefs?.pool;
+    const state = !control ? t('只读','View only')
+      : view.busy ? t('工作中','Working')
+      : unsigned ? t('未登录 Codex','Codex unsigned')
+      : (view.prefs?.pool ? t('路由 · ','Routed · ') : '') + (modelLabel(view.model)||'Codex');
+    status((folder ? folder.name+'  ·  ' : '')+host+'  ·  '+state,view.busy || unsigned);
   }
   changeDraft();
   follow(bottom);
@@ -991,8 +1003,11 @@ function settings() {
   const selected = prefs || view.prefs || {};
   const picker = el('div','','modelPicker'), select = el('select');
   select.ariaLabel = t('模型','Model');
-  choices.forEach((m,i) => select.add(new Option(modelLabel(m.id) + (m.pool ? ' · Pool' : ''),i,false,
-    selected.model === m.id && !!selected.pool === !!m.pool)));
+  choices.forEach((m,i) => {
+    const suffix = m.pool ? t(' · 路由',' · Routed') : (view.codexSignedIn === false ? t(' · Codex 未登录',' · Codex unsigned') : '');
+    select.add(new Option(modelLabel(m.id) + suffix,i,false,
+      selected.model === m.id && !!selected.pool === !!m.pool));
+  });
   picker.append(select,el('i','','px chip'),el('i','','chevron'));
   const slider = el('input'), title = el('div','','effortTitle'), value = el('strong');
   slider.type = 'range'; slider.min = 0; slider.step = 1;

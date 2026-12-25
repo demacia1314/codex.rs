@@ -375,6 +375,11 @@ fn transcript(c: &Chat) -> V {
         }
         if let Some((kind, _)) = terminal {
             row["kind"] = kind.into();
+            if kind == "failed"
+                && let Some(reason) = entry.failure
+            {
+                row["reason"] = reason.code().into();
+            }
         } else if entry.file_change {
             row["kind"] = "diff".into();
         } else if !entry.label.is_empty() {
@@ -1365,7 +1370,11 @@ fn apply_link(c: &mut Chat, s: &Settings, a: &V, file: Option<&str>) -> bool {
             }
         }
         "settings" if a["preferences"].is_object() => {
-            return options::apply(c, s, &a["preferences"]);
+            let applied = options::apply(c, s, &a["preferences"]);
+            if applied {
+                c.link_ready = true;
+            }
+            return applied;
         }
         "stop" if c.busy && !c.turn.is_empty() => c.stop_via_link(),
         "allow" | "deny" if approval(c).is_some_and(|(id, _)| a["approval"] == id) => {
@@ -2089,6 +2098,93 @@ mod tests {
         assert_eq!(msg["params"]["serviceTier"], "priority");
         assert!(c.plan_mode);
         assert_eq!(c.effort, "high");
+    }
+
+    #[tokio::test]
+    async fn remote_failed_turn_forwards_structured_reason_without_raw_diagnostics() {
+        let (engine, _rx) = crate::engine::Engine::test_channel();
+        let mut c = Chat::with_engine(engine, &Settings::default());
+        c.ready = true;
+        c.active.id = "chat".into();
+        c.dispatch_packet(
+            &Context::default(),
+            json!({"method":"turn/started","params":{"threadId":"chat","turn":{"id":"t1"}}}),
+        );
+        c.dispatch_packet(
+            &Context::default(),
+            json!({"method":"turn/completed","params":{"threadId":"chat","turn":{
+                "id":"t1",
+                "status":"failed",
+                "error":{
+                    "message":"unexpected status 401 Unauthorized: secret token C:\\private\\key",
+                    "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}
+                }
+            }}}),
+        );
+        let state = snapshot(&c);
+        let row = &state["rows"][0];
+        assert_eq!(row["kind"], "failed");
+        assert_eq!(row["reason"], "AUTH");
+        assert!(!state.to_string().contains("secret"));
+        assert!(!state.to_string().contains("private"));
+    }
+
+    #[tokio::test]
+    async fn link_preferences_expose_codex_auth_and_allow_idle_route_switch() {
+        let (engine, mut wire) = crate::engine::Engine::test_channel();
+        let mut s = Settings::default();
+        let mut p = crate::config::Provider {
+            name: "Custom".into(),
+            base: "https://example.test/v1".into(),
+            keys: vec!["k".into()],
+            ..Default::default()
+        };
+        p.sync_models(&["gpt-6.3-astra".into()]);
+        s.providers.push(p);
+        let mut c = Chat::with_engine(engine, &s);
+        c.ready = true;
+        c.active.id = "chat-1".into();
+        c.active.cwd = "C:/project".into();
+        c.active.provider = "openai".into();
+        c.models = vec!["gpt-6.3-astra".into()];
+        c.use_model(false, "gpt-6.3-astra");
+        // Simulate account/read returning no signed-in Codex account.
+        c.rpc("account/read", json!({"refreshToken":false}));
+        let req = wire.try_recv().unwrap();
+        c.dispatch_packet(
+            &Context::default(),
+            json!({"id":req["id"],"result":{"account":null}}),
+        );
+        assert_eq!(c.codex_signed_in(), Some(false));
+        let mut v = snapshot(&c);
+        options::advertise(&c, &s, &mut v, &s.models());
+        assert_eq!(v["codexSignedIn"], false);
+        assert!(
+            v["choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["pool"] == true && m["id"] == "gpt-6.3-astra")
+        );
+        // Unsigned Codex send fails fast without starting a thread or sending RPCs.
+        c.draft = "hi".into();
+        c.send();
+        assert!(!c.busy && !c.error.is_empty());
+        assert!(wire.try_recv().is_err());
+        // Switching an idle non-temporary chat from Codex to routed pool succeeds via Link.
+        let switch =
+            json!({"model":"gpt-6.3-astra","pool":true,"effort":"high","tier":"","plan":false});
+        assert!(options::apply(&mut c, &s, &switch));
+        assert!(c.pool && c.model == "gpt-6.3-astra" && c.effort == "high");
+        // Next send unsubscribes to switch route cleanly onto codex_relay.
+        c.send();
+        assert!(c.busy);
+        assert_eq!(wire.try_recv().unwrap()["method"], "thread/unsubscribe");
+        // Temporary non-draft chats still refuse route switching.
+        c.busy = false;
+        c.temporary = true;
+        let back = json!({"model":"gpt-6.3-astra","pool":false,"effort":"","tier":"","plan":false});
+        assert!(!options::apply(&mut c, &s, &back));
     }
 
     #[test]

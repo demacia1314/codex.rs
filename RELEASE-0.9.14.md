@@ -1,0 +1,12 @@
+# codex.rs 0.9.14
+
+- **Structured failure diagnostics on Windows & Link**: Added safe, allowlisted turn failure classification (`AUTH`, `ACCESS`, `LIMIT`, `RATE`, `BUSY`, `MODEL`, `ENDPOINT`, `AUDIO`, `INPUT`, `LENGTH`, `PARTIAL`, `LINK`, `UNKNOWN`) on the Windows desktop host covering `codexErrorInfo` variants, HTTP status codes, gateway diagnostics, and partial-reply fallbacks. Desktop turn-end cards now show structured reason tags with actionable tips, and Link snapshots forward the sanitized reason code so Desktop Link, Android, and iOS Pocket explain why a turn failed instead of showing an opaque error.
+- **Unauthenticated Codex preflight & external account resync**: Added fast local preflight checks so sending on an unsigned official Codex route fails immediately instead of hanging through repeated 401 retries, and fixed worker reattachment to automatically re-push an active local external ChatGPT account when `account/read` reports no active session (clearing stale state if rejected).
+- **In-place Link route switching & auth visibility**: Windows hosts now advertise `codexSignedIn` status to authorized Link controllers and allow switching between `Codex` and routed provider models on idle non-temporary conversations with immediate snapshot publishing.
+- **Upgraded Link desktop remote chat UX**: Refactored the desktop Link remote session into a viewport-filling layout with centered reading width, bottom-pinned controls/composer, explicit `Routed` vs `Codex` route labels, an unsigned-Codex warning banner with one-click switching to a routed model, one-click `Retry` / `Continue` recovery actions after failed or interrupted turns, `Enter`-to-send (`Shift+Enter` for newlines), localized default conversation titles across Link clients and Pocket, and automatic collapse of the host thread menu on selection.
+
+## Installation
+
+[Download the release](https://ios.codex.rs.demacia1314.icu/downloads/) and verify the files against SHA256SUMS.txt. Windows executables are unsigned. For an offline upgrade, finish tasks, exit codex.rs and select your original executable (0.8.0–0.8.12 or 0.9.0–0.9.13). Install the signed ARM64 APK over the existing app to retain your data. On iPhone and iPad, reopen Pocket to load the updated web app. Once a Windows host is on 0.9.10 or newer, future updates can be triggered remotely from your phone via Link.
+
+[Android component sources](https://ios.codex.rs.demacia1314.icu/downloads/v0.9.3/android-third-party-source.zip)

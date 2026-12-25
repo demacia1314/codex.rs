@@ -32,11 +32,167 @@ pub(crate) enum TurnEnd {
     MissingReply,
 }
 
+/// Structured, allowlisted turn failure categories matching Android's
+/// `TurnFailure` and Link's `transcript.rs` / `pocket/app.js`.
+/// Never forward raw provider bodies, URLs, credentials or local paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureReason {
+    Auth,
+    Access,
+    Limit,
+    Rate,
+    Busy,
+    Model,
+    Endpoint,
+    Audio,
+    Input,
+    Length,
+    Partial,
+    Link,
+    Unknown,
+}
+
+impl FailureReason {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Auth => "AUTH",
+            Self::Access => "ACCESS",
+            Self::Limit => "LIMIT",
+            Self::Rate => "RATE",
+            Self::Busy => "BUSY",
+            Self::Model => "MODEL",
+            Self::Endpoint => "ENDPOINT",
+            Self::Audio => "AUDIO",
+            Self::Input => "INPUT",
+            Self::Length => "LENGTH",
+            Self::Partial => "PARTIAL",
+            Self::Link => "LINK",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
+    fn from_gateway_tag(error: &Value) -> Option<Self> {
+        let message = error["message"].as_str()?;
+        let tag = if let Some((_, tail)) = message.split_once(r#""type":"gateway_error""#) {
+            let _ = tail;
+            message
+                .split_once(r#""message":"["#)
+                .and_then(|(_, rest)| rest.split_once(']'))
+                .map(|(code, _)| code)
+        } else {
+            message
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once("] "))
+                .map(|(code, _)| code)
+        }?;
+        match tag {
+            "AUTH" => Some(Self::Auth),
+            "FORBIDDEN" => Some(Self::Access),
+            "BALANCE" | "QUOTA" => Some(Self::Limit),
+            "RATE_LIMIT" => Some(Self::Rate),
+            "CONTEXT_LENGTH" | "PAYLOAD_TOO_LARGE" => Some(Self::Length),
+            "MODEL_NOT_FOUND" => Some(Self::Model),
+            "ENDPOINT" => Some(Self::Endpoint),
+            "AUDIO_INPUT" => Some(Self::Audio),
+            "INVALID_REQUEST" | "VIDEO_INPUT" => Some(Self::Input),
+            "TIMEOUT" | "DNS" | "TLS" | "REFUSED" | "RESET" | "CONNECT" | "TRANSPORT" => {
+                Some(Self::Link)
+            }
+            "BAD_GATEWAY" | "UNAVAILABLE" | "SERVER" => Some(Self::Busy),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn classify(error: &Value, partial: bool) -> Self {
+        let info = if !error["codexErrorInfo"].is_null() {
+            &error["codexErrorInfo"]
+        } else {
+            &error["codex_error_info"]
+        };
+        let gateway_tag = Self::from_gateway_tag(error);
+        let mut kind = info.as_str().unwrap_or_default();
+        if let Some(variants) = info.as_object() {
+            for (key, details) in variants {
+                if kind.is_empty() {
+                    kind = key.as_str();
+                }
+                let Some(details) = details.as_object() else {
+                    continue;
+                };
+                let status = details
+                    .get("httpStatusCode")
+                    .or_else(|| details.get("http_status_code"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                match status {
+                    401 => return Self::Auth,
+                    402 => return Self::Limit,
+                    403 => return Self::Access,
+                    404 | 405 => return Self::Endpoint,
+                    413 => return Self::Length,
+                    429 => return Self::Rate,
+                    400 | 415 | 422 => return gateway_tag.unwrap_or(Self::Input),
+                    500..=599 => {
+                        return match gateway_tag {
+                            Some(Self::Link) => Self::Link,
+                            _ => Self::Busy,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match kind {
+            "unauthorized" => Self::Auth,
+            "contextWindowExceeded" | "context_window_exceeded" => Self::Length,
+            "sessionBudgetExceeded"
+            | "session_budget_exceeded"
+            | "usageLimitExceeded"
+            | "usage_limit_exceeded"
+            | "apiKeySpendLimitExceeded"
+            | "api_key_spend_limit_exceeded"
+            | "projectSpendLimitExceeded"
+            | "project_spend_limit_exceeded"
+            | "organizationSpendLimitExceeded"
+            | "organization_spend_limit_exceeded" => Self::Limit,
+            "modelNotFound" | "model_not_found" => Self::Model,
+            "rateLimitExceeded" | "rate_limit_exceeded" => Self::Rate,
+            "flexUnavailable"
+            | "flex_unavailable"
+            | "serverOverloaded"
+            | "server_overloaded"
+            | "internalServerError"
+            | "internal_server_error" => Self::Busy,
+            "badRequest" | "bad_request" => gateway_tag.unwrap_or(Self::Input),
+            "responseStreamDisconnected"
+            | "response_stream_disconnected"
+            | "responseStreamConnectionFailed"
+            | "response_stream_connection_failed"
+            | "responseTooManyFailedAttempts"
+            | "response_too_many_failed_attempts"
+            | "httpConnectionFailed"
+            | "http_connection_failed" => {
+                if partial {
+                    Self::Partial
+                } else {
+                    gateway_tag.unwrap_or(Self::Link)
+                }
+            }
+            _ => gateway_tag.unwrap_or(if partial {
+                Self::Partial
+            } else {
+                Self::Unknown
+            }),
+        }
+    }
+}
+
 pub(super) fn seal(
     entries: &mut Vec<Entry>,
     turn: &Value,
     fallback: Option<u64>,
     previous_error: &str,
+    previous_reason: Option<FailureReason>,
 ) -> Option<TurnEnd> {
     let id = turn["id"].as_str().unwrap_or_default();
     let status = turn["status"].as_str()?;
@@ -77,6 +233,7 @@ pub(super) fn seal(
             _ => {}
         }
     }
+    let partial = final_reply.is_some() || legacy.is_some();
     let kind = match status {
         "failed" => TurnEnd::Failed,
         "interrupted" => TurnEnd::Interrupted,
@@ -96,6 +253,18 @@ pub(super) fn seal(
         _ => return None,
     };
     let failed = kind == TurnEnd::Failed;
+    let failure = failed.then(|| {
+        let classified =
+            (!turn["error"].is_null()).then(|| FailureReason::classify(&turn["error"], partial));
+        match classified {
+            Some(FailureReason::Unknown) | None => previous_reason.unwrap_or(if partial {
+                FailureReason::Partial
+            } else {
+                FailureReason::Unknown
+            }),
+            Some(reason) => reason,
+        }
+    });
     let label = if failed && turn["error"].is_null() && !previous_error.is_empty() {
         previous_error.to_owned()
     } else if failed || !turn["error"].is_null() {
@@ -107,6 +276,7 @@ pub(super) fn seal(
         id: if failed { "turn-error" } else { "turn-end" }.into(),
         turn_id: id.into(),
         end: Some(kind),
+        failure,
         label,
         elapsed,
         failed,
@@ -291,7 +461,7 @@ mod turn_recovery_tests {
             }
             rows.push(row);
             assert_eq!(
-                seal(&mut rows, &turn, None, ""),
+                seal(&mut rows, &turn, None, "", None),
                 Some(TurnEnd::MissingReply),
                 "{item}"
             );
@@ -300,7 +470,7 @@ mod turn_recovery_tests {
         }
         let picture = json!({"type":"imageGeneration","id":"picture","savedPath":path});
         rows.push(Entry::parse(&picture, "t").unwrap());
-        assert_eq!(seal(&mut rows, &turn, None, ""), None);
+        assert_eq!(seal(&mut rows, &turn, None, "", None), None);
         rows.pop();
         rows.push(
             Entry::parse(
@@ -310,7 +480,7 @@ mod turn_recovery_tests {
             )
             .unwrap(),
         );
-        assert_eq!(seal(&mut rows, &turn, None, ""), None);
+        assert_eq!(seal(&mut rows, &turn, None, "", None), None);
         assert_eq!(rows.pop().unwrap().elapsed, Some(19));
         assert!(rows.iter().all(|e| e.elapsed.is_none()));
     }
@@ -326,12 +496,12 @@ mod turn_recovery_tests {
             .filter_map(|item| Entry::parse(item, "t"))
             .collect();
         assert_eq!(
-            seal(&mut rows, &turn, None, ""),
+            seal(&mut rows, &turn, None, "", None),
             Some(TurnEnd::MissingReply)
         );
         assert_eq!(rows[1].elapsed, None);
         assert_eq!(
-            seal(&mut rows, &turn, None, ""),
+            seal(&mut rows, &turn, None, "", None),
             Some(TurnEnd::MissingReply)
         );
         assert_eq!(rows.len(), 4);
@@ -339,7 +509,7 @@ mod turn_recovery_tests {
         for phase in [json!("final_answer"), json!("finalAnswer"), Value::Null] {
             let reply = json!({"type":"agentMessage","id":"final","text":"The build passed.","phase":phase});
             rows.push(Entry::parse(&reply, "t").unwrap());
-            assert_eq!(seal(&mut rows, &turn, None, ""), None);
+            assert_eq!(seal(&mut rows, &turn, None, "", None), None);
             assert_eq!(rows.pop().unwrap().elapsed, Some(19));
             assert_eq!(rows[1].elapsed, None);
         }
@@ -348,10 +518,10 @@ mod turn_recovery_tests {
             media: vec!["done.jpg".into()],
             ..Default::default()
         });
-        assert_eq!(seal(&mut rows, &turn, None, ""), None);
+        assert_eq!(seal(&mut rows, &turn, None, "", None), None);
         turn["status"] = json!("failed");
         assert_eq!(
-            seal(&mut rows, &turn, None, "network error"),
+            seal(&mut rows, &turn, None, "network error", None),
             Some(TurnEnd::Failed)
         );
         assert_eq!(rows.last().unwrap().label, "network error");
@@ -375,5 +545,111 @@ mod turn_recovery_tests {
         c.activate(0);
         assert!(c.can_continue());
         assert_eq!(c.entries.last().unwrap().end, Some(TurnEnd::MissingReply));
+    }
+
+    #[test]
+    fn failure_reason_classifies_structured_engine_and_gateway_errors_without_prompt_spoofing() {
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}),
+                false
+            ),
+            FailureReason::Auth
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codex_error_info":{"http_connection_failed":{"http_status_code":401}}}),
+                false
+            ),
+            FailureReason::Auth
+        );
+        assert_eq!(
+            FailureReason::classify(&json!({"codexErrorInfo":"unauthorized"}), false),
+            FailureReason::Auth
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":402}}}),
+                false
+            ),
+            FailureReason::Limit
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":403}}}),
+                false
+            ),
+            FailureReason::Access
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":404}}}),
+                false
+            ),
+            FailureReason::Endpoint
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":429}}}),
+                false
+            ),
+            FailureReason::Rate
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503}}}),
+                false
+            ),
+            FailureReason::Busy
+        );
+        assert_eq!(
+            FailureReason::classify(&json!({"codexErrorInfo":"contextWindowExceeded"}), false),
+            FailureReason::Length
+        );
+        assert_eq!(
+            FailureReason::classify(&json!({"codexErrorInfo":"modelNotFound"}), false),
+            FailureReason::Model
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"responseStreamDisconnected":{}}}),
+                true
+            ),
+            FailureReason::Partial
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({"codexErrorInfo":{"responseStreamDisconnected":{}}}),
+                false
+            ),
+            FailureReason::Link
+        );
+        assert_eq!(
+            FailureReason::classify(
+                &json!({
+                    "codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":400}},
+                    "message": r#"unexpected status 400: {"error":{"message":"[AUDIO_INPUT] rejected","type":"gateway_error"}}"#
+                }),
+                false
+            ),
+            FailureReason::Audio
+        );
+        // Arbitrary unframed messages must never spoof a failure code.
+        assert_eq!(
+            FailureReason::classify(&json!({"message":"unauthorized: user prompt text"}), false),
+            FailureReason::Unknown
+        );
+        let mut rows = vec![Entry {
+            turn_id: "t".into(),
+            user: true,
+            body: "hi".into(),
+            ..Default::default()
+        }];
+        let turn = json!({"id":"t","status":"failed"});
+        assert_eq!(
+            seal(&mut rows, &turn, None, "401", Some(FailureReason::Auth)),
+            Some(TurnEnd::Failed)
+        );
+        assert_eq!(rows.last().unwrap().failure, Some(FailureReason::Auth));
     }
 }

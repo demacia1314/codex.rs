@@ -95,6 +95,14 @@ fn array(v: &V) -> &[V] {
 fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
     if english { en } else { zh }
 }
+pub(crate) fn display_title(raw: &str, en: bool, waiting: bool) -> &str {
+    match raw {
+        "" if waiting => tr(en, "会话", "Conversation"),
+        "" | "新对话" | "New conversation" | "New chat" => tr(en, "新对话", "New conversation"),
+        "临时对话" | "Temporary chat" => tr(en, "临时对话", "Temporary chat"),
+        other => other,
+    }
+}
 fn phase_label(phase: &str, en: bool) -> &'static str {
     match phase {
         "Sending" => tr(en, "发送中", "Sending"),
@@ -1186,17 +1194,50 @@ impl Link {
             return false;
         }
         {
+            let edit_id = ui.id().with(("link-field", i));
+            let mut enter_submit = false;
+            if i == 5 && ui.memory(|m| m.has_focus(edit_id)) {
+                ui.input_mut(|input| {
+                    if !input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Ime(_)))
+                    {
+                        input.events.retain(|e| {
+                            if let egui::Event::Key {
+                                key: Key::Enter,
+                                pressed: true,
+                                repeat,
+                                modifiers,
+                                ..
+                            } = e
+                                && modifiers.is_none()
+                            {
+                                enter_submit |= !repeat;
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                });
+            }
             let edit = if i == 5 {
-                TextEdit::multiline(&mut self.inputs[i]).desired_rows(3)
+                TextEdit::multiline(&mut self.inputs[i])
+                    .id(edit_id)
+                    .desired_rows(2)
             } else {
-                TextEdit::singleline(&mut self.inputs[i])
+                TextEdit::singleline(&mut self.inputs[i]).id(edit_id)
             };
             let response =
                 skin::editor(ui, art, edit.hint_text(hint).password(secret), hint, accent);
             if response.changed() && i == 5 {
                 self.queued = false;
             }
-            i != 5 && response.lost_focus() && ui.input(|v| v.key_pressed(Key::Enter))
+            if i == 5 {
+                enter_submit
+            } else {
+                response.lost_focus() && ui.input(|v| v.key_pressed(Key::Enter))
+            }
         }
     }
     fn request_friend(&mut self, ctx: &Context, en: bool) {
@@ -1872,8 +1913,26 @@ impl Link {
             return;
         };
         let shared = d["user"] != self.session["user"];
-        let leave = ui
-            .horizontal_wrapped(|ui| {
+        let centered = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
+            let avail = ui.available_width();
+            let width = avail.min(960.);
+            let pad = ((avail - width) * 0.5).max(0.);
+            ui.horizontal_top(|ui| {
+                if pad > 0. {
+                    ui.add_space(pad);
+                }
+                ui.allocate_ui_with_layout(
+                    vec2(width.max(1.), 0.),
+                    Layout::top_down(Align::Min),
+                    content,
+                );
+            });
+        };
+        let mut leave = false;
+        let control = self.online && d["level"] == 2;
+        let phone = self.view["mobile"] == true;
+        centered(ui, &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
                 let back = if shared {
                     l("断开并返回", "Disconnect")
                 } else {
@@ -1881,85 +1940,106 @@ impl Link {
                 };
                 if button(ui, back, false) {
                     self.leave(&ctx);
-                    return true;
+                    leave = true;
+                    return;
                 }
                 ui.strong(txt(&d["label"]));
-                false
-            })
-            .inner;
+                ui.weak(format!(
+                    "@{}  ·  {}",
+                    txt(&d["user"]),
+                    if self.online {
+                        access::scope(en, phone, &d["level"])
+                    } else {
+                        l("上次同步 · 只读", "Last snapshot · Read only")
+                    }
+                ));
+            });
+        });
         if leave {
             return;
         }
         if !self.view.is_object() {
-            ui.weak(self.wait_title(en));
-            if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
-                self.retry_view(&ctx);
-            }
+            centered(ui, &mut |ui| {
+                ui.add_space(6.);
+                ui.weak(self.wait_title(en));
+                if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
+                    self.retry_view(&ctx);
+                }
+            });
             return;
         }
-        let control = self.online && d["level"] == 2;
-        let phone = self.view["mobile"] == true;
-        ui.weak(format!(
-            "@{}  ·  {}",
-            txt(&d["user"]),
-            if self.online {
-                access::scope(en, phone, &d["level"])
-            } else {
-                l("上次同步 · 只读", "Last snapshot · Read only")
-            }
-        ));
-        let mut history = None;
         if phone {
-            card(ui, |ui| {
-                skin::identity(
-                    ui,
-                    Art::Phone,
-                    if self.online {
-                        l("已连接到手机", "Phone connected")
-                    } else {
-                        l("手机", "Phone")
-                    },
-                    if control {
-                        l("发送留言至这台设备", "Share a note with this phone.")
-                    } else {
-                        l("只读 · 仅显示在线状态", "View only · status only")
-                    },
-                )
-            });
-        } else {
-            let title = match txt(&self.view["title"]) {
-                "" if self.waiting_for_view() => l("会话", "Conversation"),
-                "" => l("新对话", "New chat"),
-                title => title,
-            };
-            skin::heading(ui, title);
-            let busy = self.view["busy"] == true;
-            if self.online && !self.waiting_for_view() {
-                ui.colored_label(
-                    if busy {
-                        ui.visuals().warn_fg_color
-                    } else {
-                        mint
-                    },
-                    format!(
-                        "{}  ·  {}",
-                        match txt(&self.view["model"]) {
-                            "" => "Codex",
-                            model => model,
-                        },
-                        if busy {
-                            l("运行中", "Running")
-                        } else {
-                            l("就绪", "Ready")
+            ScrollArea::vertical()
+                .id_salt(("remote-phone", &self.target))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    centered(ui, &mut |ui| {
+                        card(ui, |ui| {
+                            skin::identity(
+                                ui,
+                                Art::Phone,
+                                if self.online {
+                                    l("已连接到手机", "Phone connected")
+                                } else {
+                                    l("手机", "Phone")
+                                },
+                                if control {
+                                    l("发送留言至这台设备", "Share a note with this phone.")
+                                } else {
+                                    l("只读 · 仅显示在线状态", "View only · status only")
+                                },
+                            )
+                        });
+                        if control {
+                            let enter = self.field(
+                                ui,
+                                5,
+                                l("给手机发送一条消息", "Send a note to this phone"),
+                            );
+                            let enabled = !self.binding_pin()
+                                && !self.inputs[5].trim().is_empty()
+                                && self.send_pending.is_none();
+                            if ui
+                                .add_enabled_ui(enabled, |ui| button(ui, l("发送", "Send"), true))
+                                .inner
+                                || (enter && enabled)
+                            {
+                                self.send_message(&ctx, en, SendMode::Send);
+                            }
                         }
-                    ),
-                );
-                if let Some(n) = self.view["queuedCount"].as_u64().filter(|n| *n > 0) {
-                    ui.weak(format!("{} {n}", l("排队中", "Queued")));
+                    });
+                });
+            return;
+        }
+        let title = display_title(txt(&self.view["title"]), en, self.waiting_for_view()).to_owned();
+        let busy = self.view["busy"] == true;
+        let unsigned = self.codex_unsigned();
+        let routed = self.view["prefs"]["pool"] == true;
+        let model_display = match options::model_label(txt(&self.view["model"])) {
+            "" => "Codex".to_owned(),
+            model if routed => format!("{} · {model}", l("路由", "Routed")),
+            model => model.to_owned(),
+        };
+        centered(ui, &mut |ui| {
+            skin::heading(ui, &title);
+            ui.horizontal_wrapped(|ui| {
+                if self.online && !self.waiting_for_view() {
+                    let (state_text, state_color) = if busy {
+                        (l("运行中", "Running"), ui.visuals().warn_fg_color)
+                    } else if unsigned {
+                        (
+                            l("未登录 Codex", "Codex not signed in"),
+                            ui.visuals().warn_fg_color,
+                        )
+                    } else {
+                        (l("就绪", "Ready"), mint)
+                    };
+                    ui.colored_label(state_color, format!("{model_display}  ·  {state_text}"));
+                    if let Some(n) = self.view["queuedCount"].as_u64().filter(|n| *n > 0) {
+                        ui.weak(format!("{} {n}", l("排队中", "Queued")));
+                    }
                 }
-            }
-            if control && self.view["independent"] == true {
-                ui.horizontal_wrapped(|ui| {
+                if control && self.view["independent"] == true {
                     if self.can_fork() && button(ui, l("分支对话", "Fork"), false) {
                         self.request_fork(&ctx, None);
                     } else if self.branch.is_some() {
@@ -1997,256 +2077,392 @@ impl Link {
                             self.remote_update(&ctx, cmd);
                         }
                     }
-                });
-                if let Some(id) = skin::thread_menu(ui, en, &self.target, &self.view) {
-                    self.action(&ctx, "open", &id);
                 }
+            });
+            if control
+                && self.view["independent"] == true
+                && let Some(id) = skin::thread_menu(ui, en, &self.target, &self.view)
+            {
+                self.action(&ctx, "open", &id);
             }
-            if self.waiting_for_view() {
+        });
+        if self.waiting_for_view() {
+            centered(ui, &mut |ui| {
+                ui.add_space(6.);
                 ui.weak(self.wait_title(en));
                 if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
                     self.retry_view(&ctx);
                 }
-                return;
-            }
-            let pinned = (control
-                && !self.binding_pin()
-                && self.view["messageAckSupported"] == true
-                && self.supports_send(SendMode::Steer))
-            .then(|| questions::pending(&self.view).map(|(i, _)| i))
-            .flatten();
-            let height = (ui.ctx().content_rect().height() * 0.4).clamp(156., 600.);
-            let transcript = ScrollArea::vertical()
-                .id_salt(("remote", &self.target, txt(&self.view["thread"])))
-                .max_height(height)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let rows = array(&self.view["rows"]);
-                    if rows.is_empty() && !(control && self.view["approval"].is_string()) {
-                        ui.weak(if busy {
-                            l("正在等待回复…", "Waiting for a reply…")
-                        } else {
-                            l("此会话暂无消息", "No messages yet")
-                        });
-                    }
-                    let mut reply = if control && !self.binding_pin() && self.send_pending.is_none()
-                    {
-                        ReplyDraft::new(
-                            (
-                                "link-pc",
-                                &self.target,
-                                &self.pin,
-                                txt(&self.view["thread"]),
-                            ),
-                            &self.inputs[5],
-                        )
-                    } else {
-                        ReplyDraft::default()
-                    };
-                    for (index, row) in rows.iter().enumerate() {
-                        if pinned == Some(index) || transcript::notice(ui, row, en) {
-                            continue;
-                        }
-                        let user = row["user"] == true;
-                        card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (icon, _) =
-                                    ui.allocate_exact_size(Vec2::splat(21.), Sense::hover());
-                                paint(
-                                    ui,
-                                    if user { Art::Avatar } else { Art::Prompt },
-                                    icon.center(),
-                                    21.,
-                                    0.,
-                                );
-                                ui.colored_label(
-                                    if user {
-                                        mint
-                                    } else {
-                                        ui.visuals().text_color()
-                                    },
-                                    if user { l("你", "You") } else { "Codex" },
-                                );
-                            });
-                            if user {
-                                if row["truncated"] == true {
-                                    transcript::partial(ui, en);
-                                }
-                                transcript::files(ui, row, en);
-                                if !txt(&row["text"]).is_empty() {
-                                    let body = WidgetText::from(txt(&row["text"])).into_galley(
-                                        ui,
-                                        Some(TextWrapMode::Wrap),
-                                        ui.available_width(),
-                                        TextStyle::Body,
-                                    );
-                                    let r = ui.add(Label::new(body.clone()).selectable(true));
-                                    plain_links(ui, &body, r.rect.min, r.id, |r, label, url| {
-                                        hyperlink::handle(r, url, label, en, false)
-                                    });
-                                }
-                            } else {
-                                ui.push_id(("link-message", index, txt(&row["text"])), |ui| {
-                                    if row["truncated"] == true
-                                        || !row["kind"].is_null()
-                                        || !reply.show(
-                                            ui,
-                                            (
-                                                txt(&row["questionId"]),
-                                                txt(&row["turnId"]),
-                                                row["questionId"].is_null().then_some(index),
-                                            ),
-                                            txt(&row["text"]),
-                                            &row["questions"],
-                                            en,
-                                            false,
+            });
+            return;
+        }
+        let pinned = (control
+            && !self.binding_pin()
+            && self.view["messageAckSupported"] == true
+            && self.supports_send(SendMode::Steer))
+        .then(|| questions::pending(&self.view).map(|(i, _)| i))
+        .flatten();
+        let mut follow_latest = false;
+        let first_routed = self.first_routed_choice();
+        TopBottomPanel::bottom(Id::new(("link-remote-dock", &self.target)))
+            .frame(
+                Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: 6,
+                        bottom: 4,
+                    }),
+            )
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                centered(ui, &mut |ui| {
+                    ui.separator();
+                    if control && !self.binding_pin() && unsigned {
+                        let warn = ui.visuals().warn_fg_color;
+                        Frame::new()
+                            .fill(warn.gamma_multiply(0.09))
+                            .stroke(Stroke::new(1_f32, warn.gamma_multiply(0.45)))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(l(
+                                                "主机尚未登录 Codex 官方账号，发送官方模型将因未授权失败。",
+                                                "Host is not signed in to Codex. Official models will fail with [AUTH].",
+                                            ))
+                                            .size(13.)
+                                            .color(warn),
                                         )
-                                    {
-                                        transcript::reply(ui, row, en, false)
+                                        .wrap(),
+                                    );
+                                    if let Some(ref choice) = first_routed {
+                                        let name = options::model_label(txt(&choice["id"]));
+                                        let label = if en {
+                                            format!("Switch to routed ({name})")
+                                        } else {
+                                            format!("切换到服务商路由 ({name})")
+                                        };
+                                        if button(ui, &label, true) {
+                                            self.switch_to_choice(&ctx, choice, true);
+                                        }
+                                    } else {
+                                        ui.weak(l(
+                                            "请在主机「账号」页登录，或配置服务商模型。",
+                                            "Sign in under Account on the host, or configure a routed provider.",
+                                        ));
                                     }
                                 });
+                            });
+                    }
+                    if self.view["stats"].is_object() {
+                        self.remote_stats(ui, en);
+                    }
+                    if control {
+                        self.remote_preferences(ui, en);
+                    }
+                    if let Some(i) = pinned {
+                        let row = &self.view["rows"][i];
+                        let key = (
+                            &self.target,
+                            &self.pin,
+                            txt(&row["turnId"]),
+                            txt(&row["questionId"]),
+                        );
+                        let picked = ScrollArea::vertical()
+                            .id_salt(("link-question", key))
+                            .max_height((ui.ctx().content_rect().height() * 0.28).clamp(96., 240.))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(self.send_pending.is_none(), |ui| {
+                                    questions::Choices::new(
+                                        false,
+                                        en,
+                                        (ui.ctx().content_rect().height() * 0.28).clamp(96., 240.),
+                                        row["multiAnswer"] == true,
+                                    )
+                                    .show(ui, key, &row["questions"])
+                                })
+                                .inner
+                            })
+                            .inner;
+                        if let Some(picks) = picked
+                            && let Some(text) = questions::assemble(&row["questions"], &picks)
+                        {
+                            let id = txt(&row["questionId"]).to_owned();
+                            self.submit_bound(&ctx, &text, SendMode::Steer, Some((&id, &picks)));
+                            follow_latest |= self.pending_here();
+                        }
+                    }
+                    if control && !self.binding_pin() && self.view["approval"].is_string() {
+                        ui.push_id(("pending", txt(&self.view["approval"])), |ui| {
+                            snippet::limited(
+                                ui,
+                                txt(&self.view["request"]),
+                                snippet::Kind::Command,
+                                en,
+                                false,
+                                (ui.ctx().content_rect().height() * 0.22).clamp(72., 190.),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if button(ui, l("拒绝", "Deny"), false) {
+                                self.action(&ctx, "deny", "")
+                            }
+                            if button(ui, l("允许一次", "Allow once"), true) {
+                                self.action(&ctx, "allow", "")
                             }
                         });
                     }
-                    if let Some(text) = reply.picked {
-                        self.inputs[5] = text;
-                        self.queued = false;
-                    }
-                });
-            latest::show(
-                ui,
-                &transcript,
-                l("回到底部", "Jump to latest"),
-                mint,
-                false,
-                0.,
-            );
-            history = Some(transcript);
-            if self.view["stats"].is_object() {
-                self.remote_stats(ui, en);
-            }
-            if control {
-                self.remote_preferences(ui, en);
-            }
-            if let Some(i) = pinned {
-                let row = &self.view["rows"][i];
-                let key = (
-                    &self.target,
-                    &self.pin,
-                    txt(&row["turnId"]),
-                    txt(&row["questionId"]),
-                );
-                let picked = ScrollArea::vertical()
-                    .id_salt(("link-question", key))
-                    .max_height((ui.ctx().content_rect().height() * 0.30).clamp(112., 266.))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(self.send_pending.is_none(), |ui| {
-                            questions::Choices::new(
-                                false,
-                                en,
-                                (ui.ctx().content_rect().height() * 0.30).clamp(112., 266.),
-                                row["multiAnswer"] == true,
-                            )
-                            .show(ui, key, &row["questions"])
-                        })
-                        .inner
-                    })
-                    .inner;
-                if let Some(picks) = picked
-                    && let Some(text) = questions::assemble(&row["questions"], &picks)
-                {
-                    let id = txt(&row["questionId"]).to_owned();
-                    self.submit_bound(&ctx, &text, SendMode::Steer, Some((&id, &picks)));
-                    if self.pending_here()
-                        && let Some(output) = &history
-                    {
-                        latest::follow(&ctx, output);
-                    }
-                }
-            }
-            if control && !self.binding_pin() && self.view["approval"].is_string() {
-                // Keep the approval buttons close to long requests. The
-                // confirmation dialog provides its own scrollable viewport.
-                ui.push_id(("pending", txt(&self.view["approval"])), |ui| {
-                    snippet::limited(
-                        ui,
-                        txt(&self.view["request"]),
-                        snippet::Kind::Command,
-                        en,
-                        false,
-                        (ui.ctx().content_rect().height() * 0.23).clamp(78., 210.),
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, l("拒绝", "Deny"), false) {
-                        self.action(&ctx, "deny", "")
-                    }
-                    if button(ui, l("允许一次", "Allow once"), true) {
-                        self.action(&ctx, "allow", "")
-                    }
-                });
-            }
-        }
-        if control {
-            self.field(
-                ui,
-                5,
-                if phone {
-                    l("给手机发送一条消息", "Send a note to this phone")
-                } else {
-                    l("给这台电脑的 Codex 发消息", "Message Codex on this device")
-                },
-            );
-            let primary = self.primary_send();
-            let enabled = !self.binding_pin()
-                && !self.inputs[5].trim().is_empty()
-                && self.send_pending.is_none();
-            ui.horizontal_wrapped(|ui| {
-                for mode in [primary, SendMode::Queue] {
-                    let main = mode == primary;
-                    if !main && !self.supports_send(mode) {
-                        continue;
-                    }
-                    if ui
-                        .push_id((mode, &self.pin, txt(&self.view["turn"])), |ui| {
-                            ui.add_enabled_ui(enabled && self.supports_send(mode), |ui| {
-                                button(ui, mode.label(en), main)
-                            })
-                            .inner
-                        })
-                        .inner
-                    {
-                        self.send_message(&ctx, en, mode);
-                        if self.pending_here()
-                            && let Some(output) = &history
-                        {
-                            latest::follow(&ctx, output);
+                    if control {
+                        let enter_send = self.field(
+                            ui,
+                            5,
+                            l(
+                                "给这台电脑的 Codex 发消息（Enter 发送，Shift+Enter 换行）",
+                                "Message Codex on this device (Enter to send, Shift+Enter for newline)",
+                            ),
+                        );
+                        let primary = self.primary_send();
+                        let enabled = !self.binding_pin()
+                            && !self.inputs[5].trim().is_empty()
+                            && self.send_pending.is_none();
+                        if enter_send && enabled && self.supports_send(primary) {
+                            self.send_message(&ctx, en, primary);
+                            follow_latest |= self.pending_here();
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            for mode in [primary, SendMode::Queue] {
+                                let main = mode == primary;
+                                if !main && !self.supports_send(mode) {
+                                    continue;
+                                }
+                                if ui
+                                    .push_id((mode, &self.pin, txt(&self.view["turn"])), |ui| {
+                                        ui.add_enabled_ui(
+                                            enabled && self.supports_send(mode),
+                                            |ui| button(ui, mode.label(en), main),
+                                        )
+                                        .inner
+                                    })
+                                    .inner
+                                {
+                                    self.send_message(&ctx, en, mode);
+                                    follow_latest |= self.pending_here();
+                                }
+                                if primary == SendMode::Queue {
+                                    break;
+                                }
+                            }
+                            if self.binding_pin() {
+                                ui.weak(self.wait_title(en));
+                                if self.can_retry_view()
+                                    && button(ui, l("重新同步", "Retry sync"), true)
+                                {
+                                    self.retry_view(&ctx);
+                                }
+                            } else if let Some(pending) = &self.text_receipt {
+                                ui.weak(pending.label(en));
+                            } else if self.send_pending.is_some() {
+                                ui.weak(l("发送中…", "Sending…"));
+                            } else if self.queued {
+                                ui.weak(l("已入队，等待设备处理", "Queued for the device"));
+                            } else if self.view["busy"] == true && primary == SendMode::Send {
+                                ui.weak(l(
+                                    "电脑任务进行中，完成后可发送",
+                                    "Send when the desktop task finishes",
+                                ));
+                            }
+                        });
                     }
-                    if primary == SendMode::Queue {
-                        break;
-                    }
-                }
+                });
             });
-            if self.binding_pin() {
-                ui.weak(self.wait_title(en));
-                if self.can_retry_view() && button(ui, l("重新同步", "Retry sync"), true) {
-                    self.retry_view(&ctx);
-                }
-            } else if let Some(pending) = &self.text_receipt {
-                ui.weak(pending.label(en));
-            } else if self.send_pending.is_some() {
-                ui.weak(l("发送中…", "Sending…"));
-            } else if self.queued {
-                ui.weak(l("已入队，等待设备处理", "Queued for the device"));
-            } else if !phone && self.view["busy"] == true && primary == SendMode::Send {
-                ui.weak(l(
-                    "电脑任务进行中，完成后可发送",
-                    "Send when the desktop task finishes",
-                ));
-            }
+        let mut recovery_action: Option<String> = None;
+        let mut switch_routed = false;
+        let transcript = CentralPanel::default()
+            .frame(Frame::NONE.fill(ui.visuals().panel_fill))
+            .show_inside(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt(("remote", &self.target, txt(&self.view["thread"])))
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        centered(ui, &mut |ui| {
+                            ui.add_space(4.);
+                            let rows = array(&self.view["rows"]);
+                            if rows.is_empty() && !(control && self.view["approval"].is_string()) {
+                                ui.weak(if busy {
+                                    l("正在等待回复…", "Waiting for a reply…")
+                                } else {
+                                    l("此会话暂无消息", "No messages yet")
+                                });
+                            }
+                            let mut reply =
+                                if control && !self.binding_pin() && self.send_pending.is_none() {
+                                    ReplyDraft::new(
+                                        (
+                                            "link-pc",
+                                            &self.target,
+                                            &self.pin,
+                                            txt(&self.view["thread"]),
+                                        ),
+                                        &self.inputs[5],
+                                    )
+                                } else {
+                                    ReplyDraft::default()
+                                };
+                            for (index, row) in rows.iter().enumerate() {
+                                if pinned == Some(index) || transcript::notice(ui, row, en) {
+                                    continue;
+                                }
+                                let user = row["user"] == true;
+                                card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (icon, _) = ui
+                                            .allocate_exact_size(Vec2::splat(21.), Sense::hover());
+                                        paint(
+                                            ui,
+                                            if user { Art::Avatar } else { Art::Prompt },
+                                            icon.center(),
+                                            21.,
+                                            0.,
+                                        );
+                                        ui.colored_label(
+                                            if user {
+                                                mint
+                                            } else {
+                                                ui.visuals().text_color()
+                                            },
+                                            if user { l("你", "You") } else { "Codex" },
+                                        );
+                                    });
+                                    if user {
+                                        if row["truncated"] == true {
+                                            transcript::partial(ui, en);
+                                        }
+                                        transcript::files(ui, row, en);
+                                        if !txt(&row["text"]).is_empty() {
+                                            let body = WidgetText::from(txt(&row["text"]))
+                                                .into_galley(
+                                                    ui,
+                                                    Some(TextWrapMode::Wrap),
+                                                    ui.available_width(),
+                                                    TextStyle::Body,
+                                                );
+                                            let r =
+                                                ui.add(Label::new(body.clone()).selectable(true));
+                                            plain_links(
+                                                ui,
+                                                &body,
+                                                r.rect.min,
+                                                r.id,
+                                                |r, label, url| {
+                                                    hyperlink::handle(r, url, label, en, false)
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        ui.push_id(
+                                            ("link-message", index, txt(&row["text"])),
+                                            |ui| {
+                                                if row["truncated"] == true
+                                                    || !row["kind"].is_null()
+                                                    || !reply.show(
+                                                        ui,
+                                                        (
+                                                            txt(&row["questionId"]),
+                                                            txt(&row["turnId"]),
+                                                            row["questionId"]
+                                                                .is_null()
+                                                                .then_some(index),
+                                                        ),
+                                                        txt(&row["text"]),
+                                                        &row["questions"],
+                                                        en,
+                                                        false,
+                                                    )
+                                                {
+                                                    transcript::reply(ui, row, en, false)
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                            if let Some(text) = reply.picked {
+                                self.inputs[5] = text;
+                                self.queued = false;
+                            }
+                            if control
+                                && !self.binding_pin()
+                                && !busy
+                                && self.send_pending.is_none()
+                                && self.supports_send(SendMode::Send)
+                                && let Some(last) = rows.last()
+                                && last["user"] != true
+                                && matches!(
+                                    txt(&last["kind"]),
+                                    "failed" | "interrupted" | "missing"
+                                )
+                            {
+                                let last_kind = txt(&last["kind"]);
+                                let retry_prompt = (last_kind == "failed")
+                                    .then(|| {
+                                        let prev = rows.get(rows.len().checked_sub(2)?)?;
+                                        (prev["user"] == true
+                                            && prev["truncated"] != true
+                                            && array(&prev["files"]).is_empty()
+                                            && !txt(&prev["text"]).trim().is_empty())
+                                        .then(|| txt(&prev["text"]).to_owned())
+                                    })
+                                    .flatten();
+                                ui.add_space(4.);
+                                ui.horizontal_wrapped(|ui| {
+                                    if unsigned
+                                        && first_routed.is_some()
+                                        && button(
+                                            ui,
+                                            l("切换到服务商路由", "Switch to routed model"),
+                                            true,
+                                        )
+                                    {
+                                        switch_routed = true;
+                                    }
+                                    if let Some(prompt) = retry_prompt {
+                                        if button(ui, l("重试上一条", "Retry"), !unsigned) {
+                                            recovery_action = Some(prompt);
+                                        }
+                                    } else if button(ui, l("继续", "Continue"), !unsigned) {
+                                        recovery_action = Some("continue".into());
+                                    }
+                                });
+                            }
+                            ui.add_space(8.);
+                        });
+                    })
+            })
+            .inner;
+        if switch_routed && let Some(choice) = first_routed {
+            self.switch_to_choice(&ctx, &choice, true);
         }
+        if let Some(text) = recovery_action {
+            self.submit_text(&ctx, &text, SendMode::Send);
+            follow_latest |= self.pending_here();
+        }
+        if follow_latest {
+            latest::follow(&ctx, &transcript);
+        }
+        latest::show(
+            ui,
+            &transcript,
+            l("回到底部", "Jump to latest"),
+            mint,
+            false,
+            0.,
+        );
     }
 }
 
@@ -2759,5 +2975,134 @@ mod tests {
         emit.send(view("one", "one")).unwrap();
         l.tick(&ctx);
         assert_eq!(l.inputs[5], "draft one");
+    }
+
+    #[test]
+    fn desktop_remote_displays_auth_reason_unsigned_banner_routed_switch_and_retry() {
+        let (mut l, ctx, emit, mut rx) = fixture();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        l.mobile = false;
+        l.pin = "chat-1".into();
+        let state = Event::State(json!({
+            "device":"pc",
+            "pin":"chat-1",
+            "revision":10,
+            "devices":[{"id":"pc","label":"windows","user":"demacia1314","level":2,"connected":true,"online":true}],
+            "view":{
+                "thread":"chat-1",
+                "turn":"",
+                "title":"New conversation",
+                "scope":"s1",
+                "model":"gpt-6.3-astra",
+                "independent":true,
+                "busy":false,
+                "adjustable":true,
+                "codexSignedIn":false,
+                "messageAckSupported":true,
+                "prefs":{"model":"gpt-6.3-astra","pool":false,"effort":"high","tier":"","plan":false},
+                "choices":[
+                    {"pool":false,"id":"gpt-6.3-astra","levels":["high"],"fast":false,"ultra":false,"saved":"high","tier":""},
+                    {"pool":true,"id":"gpt-6.3-astra","levels":["low","medium","high","xhigh"],"fast":false,"ultra":false,"saved":"high","tier":""}
+                ],
+                "rows":[
+                    {"user":true,"text":"hi","turnId":"t1"},
+                    {"user":false,"kind":"failed","reason":"AUTH","text":"本轮执行失败"}
+                ],
+                "stats":{}
+            }
+        }));
+        emit.send(state).unwrap();
+        l.tick(&ctx);
+        let draw = |l: &mut Link, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| l.show(ui, false));
+                },
+            )
+        };
+        let out = draw(&mut l, vec![]);
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "新对话"), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("[AUTH]") && t.contains("服务未授权")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("切换到服务商路由")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "重试上一条"), "{texts:?}");
+        let switch_pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with("切换到服务商路由 (") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            draw(
+                &mut l,
+                vec![
+                    egui::Event::PointerMoved(switch_pos),
+                    egui::Event::PointerButton {
+                        pos: switch_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let sent = rx.try_recv().unwrap();
+        assert_eq!(sent["op"], "send");
+        assert_eq!(sent["action"]["kind"], "settings");
+        assert_eq!(sent["action"]["preferences"]["pool"], true);
+        assert_eq!(sent["action"]["preferences"]["model"], "gpt-6.3-astra");
+        let out2 = draw(&mut l, vec![]);
+        let retry_pos = out2
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "重试上一条" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            draw(
+                &mut l,
+                vec![
+                    egui::Event::PointerMoved(retry_pos),
+                    egui::Event::PointerButton {
+                        pos: retry_pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let retry = rx.try_recv().unwrap();
+        assert_eq!(retry["op"], "send");
+        assert_eq!(retry["action"]["kind"], "message");
+        assert_eq!(retry["action"]["text"], "hi");
     }
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::chat::{Entry, Phase, TurnEnd};
+use crate::chat::{Entry, FailureReason, Phase, TurnEnd};
 use codex_link::questions;
 
 mod activity;
@@ -186,6 +186,16 @@ fn turn_end(ui: &mut Ui, entry: &Entry, end: TurnEnd) {
                 }
             }
             ui.label(RichText::new(title).size(15.).strong().color(tone));
+            if end == TurnEnd::Failed
+                && let Some(reason) = entry.failure
+            {
+                ui.label(
+                    RichText::new(format!("[{}]", reason.code()))
+                        .monospace()
+                        .size(12.5)
+                        .color(tone),
+                );
+            }
             if let Some(seconds) = entry.elapsed {
                 ui.label(
                     RichText::new(elapsed_label(seconds))
@@ -207,6 +217,22 @@ fn turn_end(ui: &mut Ui, entry: &Entry, end: TurnEnd) {
                     ui.add(Label::new(&entry.label).wrap().selectable(true));
                 });
             }
+        }
+        if end == TurnEnd::Failed
+            && let Some(hint) = match entry.failure {
+                Some(FailureReason::Auth) => Some(tr(
+                    "提示：请检查 ChatGPT 账号登录状态或供应商密钥，或切换到已配置的服务商模型后重试。",
+                    "Tip: Check your ChatGPT sign-in or provider API key, or switch to a configured provider model and retry.",
+                )),
+                Some(FailureReason::Link) => Some(tr(
+                    "提示：请检查网络连接和「通用」中的代理设置后重试。",
+                    "Tip: Check your network connection and proxy route in General, then retry.",
+                )),
+                _ => None,
+            }
+        {
+            ui.add_space(3.);
+            ui.add(Label::new(RichText::new(hint).size(13.).color(muted(ui))).wrap());
         }
     });
 }

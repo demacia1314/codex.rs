@@ -368,7 +368,7 @@ impl Chat {
             );
             // The end marker and elapsed time already belong to the suffix.
             if turn["olderFragment"] != true {
-                ending::seal(&mut rows, turn, None, "");
+                ending::seal(&mut rows, turn, None, "", None);
             }
         }
         rows

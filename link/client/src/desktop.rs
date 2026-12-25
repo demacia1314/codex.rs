@@ -636,29 +636,35 @@ impl Link {
             &self.target,
             &self.workspace,
         ));
-        ScrollArea::vertical()
-            .id_salt(page)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(3.);
-                let elapsed = skin::enter(ui, page);
-                if signed {
-                    self.requests(ui, en);
-                    match self.tab {
-                        1 => self.friends(ui, en),
-                        2 => self.account_tab(ui, en),
-                        _ if self.workspace.is_some() => self.workspace_list(ui, en),
-                        _ if self.target.is_empty() => self.devices(ui, en),
-                        _ => self.desktop_remote(ui, en),
+        if signed && self.tab == 0 && self.workspace.is_none() && !self.target.is_empty() {
+            ui.add_space(3.);
+            let _ = skin::enter(ui, page);
+            self.requests(ui, en);
+            self.desktop_remote(ui, en);
+        } else {
+            ScrollArea::vertical()
+                .id_salt(page)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(3.);
+                    let elapsed = skin::enter(ui, page);
+                    if signed {
+                        self.requests(ui, en);
+                        match self.tab {
+                            1 => self.friends(ui, en),
+                            2 => self.account_tab(ui, en),
+                            _ if self.workspace.is_some() => self.workspace_list(ui, en),
+                            _ => self.devices(ui, en),
+                        }
+                    } else {
+                        let gap = ((ui.available_width() - 464.) * 0.5).max(0.);
+                        Frame::NONE
+                            .inner_margin(Margin::symmetric(gap.min(127.) as i8, 0))
+                            .show(ui, |ui| self.login(ui, en, elapsed));
                     }
-                } else {
-                    let gap = ((ui.available_width() - 464.) * 0.5).max(0.);
-                    Frame::NONE
-                        .inner_margin(Margin::symmetric(gap.min(127.) as i8, 0))
-                        .show(ui, |ui| self.login(ui, en, elapsed));
-                }
-                ui.add_space(12.);
-            });
+                    ui.add_space(12.);
+                });
+        }
         if let Some((title, b)) = self.confirm.clone() {
             self.confirm_action(ui, en, title, b);
         }

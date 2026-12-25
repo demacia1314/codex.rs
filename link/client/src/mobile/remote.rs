@@ -253,10 +253,7 @@ fn picker(ui: &Ui, en: bool, link: &Link, projects: bool) -> Option<PickerAction
                             if id.is_empty() {
                                 continue;
                             }
-                            let text = match txt(&thread["title"]) {
-                                "" => tr(en, "新对话", "New chat"),
-                                text => text,
-                            };
+                            let text = display_title(txt(&thread["title"]), en, false);
                             let active = thread["id"] == view["thread"];
                             let drafted = if active {
                                 !link.inputs[5].is_empty() || link.capture.ready()
@@ -786,11 +783,9 @@ impl Link {
                 "" if loading || unavailable => array(&self.view["threads"])
                     .iter()
                     .find(|t| t["id"] == self.pin)
-                    .map(|t| txt(&t["title"]))
-                    .filter(|s| !s.is_empty())
+                    .map(|t| display_title(txt(&t["title"]), en, false))
                     .unwrap_or(l("会话", "Conversation")),
-                "" => l("新对话", "New chat"),
-                title => title,
+                raw => display_title(raw, en, false),
             };
             let label = if self.branch.is_some() {
                 l("创建分支…", "Forking…").to_owned()
@@ -826,6 +821,12 @@ impl Link {
                 )
             } else if phone {
                 access::scope(en, true, &peer["level"]).to_owned()
+            } else if self.codex_unsigned() && !phone {
+                l(
+                    "主机未登录 Codex · 请切换路由",
+                    "Host unsigned · switch route",
+                )
+                .to_owned()
             } else {
                 format!(
                     "{}  ·  {}",

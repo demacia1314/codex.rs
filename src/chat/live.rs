@@ -60,7 +60,7 @@ session_fields! {
     engine_access:Option<engine::Access>, retry_status:String, confirm_full_access:bool,
     plan_mode:bool, effort:String, draft:String, images:Vec<String>, meter:context_meter::Meter, usage:u64, window:u64,
     catalog:catalog::Catalog, skills:Vec<(String,String,String)>, diff:String, diff_stats:(usize,usize,usize),
-    plan:Vec<(String,String)>, error:String, search_dirty_from:usize,
+    plan:Vec<(String,String)>, error:String, last_failure:Option<ending::FailureReason>, search_dirty_from:usize,
 }
 impl Session {
     pub(crate) fn phase(&self) -> Option<Phase> {
